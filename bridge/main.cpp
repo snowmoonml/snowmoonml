@@ -98,10 +98,10 @@ namespace
             style_nonce = " 'nonce-" + nonce + "'";
         }
         mg_printf(connection,
-                  "HTTP/1.1 200 OK\r\nContent-Type: %s; charset=utf-8\r\nContent-Length: %zu\r\n"
+                  "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
                   "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
                   "Content-Security-Policy: default-src 'self'; script-src 'self'; "
-                  "style-src 'self'%s; img-src data:; connect-src ws://%s; "
+                  "style-src 'self'%s; img-src 'self' data:; connect-src ws://%s; "
                   "frame-ancestors 'none'; base-uri 'none'\r\n\r\n",
                   file->type.data(), content.size(), style_nonce.c_str(), config.host.c_str());
         mg_write(connection, content.data(), content.size());
