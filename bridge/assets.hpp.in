@@ -1,0 +1,7 @@
+#pragma once
+
+namespace snowmoon::assets
+{
+    inline constexpr char html[] = R"moon-html(@NOTEBOOK_HTML@)moon-html";
+    inline constexpr char js[] = R"moon-js(@NOTEBOOK_JS@)moon-js";
+}

@@ -19,6 +19,30 @@ ctest --test-dir build --output-on-failure
 The kernel entry point is `build/snowmoon-kernel -f connection.json`.
 The client provides a standard Jupyter connection file.
 
+## Run in the browser
+
+Enable the optional C++ bridge on a POSIX host. CMake fetches a pinned
+CivetWeb release for HTTP and WebSockets. The bridge exchanges signed
+Jupyter messages with the kernel over ZeroMQ. The build uses the native
+toolchain and requires the ZeroMQ and OpenSSL development libraries.
+
+```sh
+cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/dependencies -DSNOWMOON_BUILD_BRIDGE=ON
+cmake --build build
+./build/snowmoon-bridge
+```
+
+Open `http://127.0.0.1:8765`. Run the two example cells in order, or use
+**Run all from scratch**. Each browser tab starts its own native LuaJIT
+process on the first run. Resetting or closing the tab discards that
+session. A cell that runs for more than 60 seconds ends its session.
+
+The bridge listens on IPv4 loopback and accepts WebSockets only from
+its own origin. Use it to run trusted local code. The built-in page is an
+execution demo with in-memory cell editing. It displays JSON and images.
+The browser, C++ bridge, and native LuaJIT kernel are the only runtime
+components.
+
 Each process owns one persistent LuaJIT state. `print`, `io.write`,
 `io.stdout:write` and `io.stderr:write` publish notebook streams. Syntax
 and runtime errors are sent back as error replies. Execution uses Lua

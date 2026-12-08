@@ -14,6 +14,11 @@ target_link_libraries(snowmoon-interpreter PUBLIC xeus PRIVATE "${LUAJIT_LIBRARY
 add_executable(snowmoon-kernel src/main.cpp)
 target_link_libraries(snowmoon-kernel PRIVATE snowmoon-interpreter xeus-zmq)
 
+option(SNOWMOON_BUILD_BRIDGE "Build the local browser bridge" OFF)
+if(SNOWMOON_BUILD_BRIDGE)
+    add_subdirectory(bridge)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(engine-spec test/engine_spec.cpp)
