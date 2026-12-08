@@ -1,6 +1,4 @@
-/* Copyright 2026 Marimo. All rights reserved. */
-// Adapted from marimo's components/editor/cell/code/cell-editor.tsx under
-// Apache-2.0. SnowMoon mounts the editor eagerly and supplies Lua and run hooks.
+/* Modified by SnowMoon. Third-party attribution: third-party/editor-notice.txt. */
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { indentUnit, StreamLanguage } from "@codemirror/language";
 import { lua } from "@codemirror/legacy-modes/mode/lua";

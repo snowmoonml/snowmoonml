@@ -11,5 +11,7 @@ namespace snowmoon::assets
         {"/notebook.js", "text/javascript", notebook_js},
         {"/theme.js", "text/javascript", R"moon-js(@THEME_JS@)moon-js"},
         {"/notebook.css", "text/css", R"moon-css(@NOTEBOOK_CSS@)moon-css"},
+        {"/third-party-notices.txt", "text/plain", R"moon-notice(@EDITOR_NOTICE@)moon-notice"},
+        {"/LICENSE-APACHE-2.0.txt", "text/plain", R"moon-license(@APACHE_LICENSE@)moon-license"},
     };
 }

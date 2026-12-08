@@ -1,6 +1,4 @@
-/* Copyright 2026 Marimo. All rights reserved. */
-// Adapted from marimo's components/editor/cell/RunButton.tsx under Apache-2.0.
-// SnowMoon keeps the stale/ready/disabled variants for its sequential runner.
+/* Modified by SnowMoon. Third-party attribution: third-party/editor-notice.txt. */
 export type RunState = "idle" | "running" | "ran" | "stale" | "error";
 
 export function RunButton({ status, disabled, onClick }: {

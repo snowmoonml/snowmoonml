@@ -31,6 +31,8 @@ endfunction()
 read_web_asset(web/index.html NOTEBOOK_HTML)
 read_web_asset(web/theme.js THEME_JS)
 read_web_asset(web/notebook.css NOTEBOOK_CSS)
+read_web_asset(../third-party/editor-notice.txt EDITOR_NOTICE)
+read_web_asset(../third-party/LICENSE-APACHE-2.0.txt APACHE_LICENSE)
 configure_file(assets.hpp.in assets.hpp @ONLY)
 
 find_program(SNOWMOON_NODE node REQUIRED)
@@ -42,9 +44,9 @@ add_custom_command(
     COMMAND "${SNOWMOON_NODE}" build.mjs "${CMAKE_CURRENT_BINARY_DIR}/notebook_bundle.hpp"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/web"
     DEPENDS web/build.mjs web/package.json web/pnpm-lock.yaml web/notebook.js web/session.ts web/slider.js
-        web/marimo/cell-editor.tsx web/marimo/editor-theme.ts web/marimo/mount-cell.tsx
-        web/marimo/notebook-cell.tsx web/marimo/run-button.tsx
-    COMMENT "Bundling SnowMoon's adapted marimo frontend"
+        web/cells/cell-editor.tsx web/cells/editor-theme.ts web/cells/mount-cell.tsx
+        web/cells/notebook-cell.tsx web/cells/run-button.tsx
+    COMMENT "Bundling the SnowMoon frontend"
     VERBATIM
 )
 add_executable(snowmoon-bridge main.cpp kernel_session.cpp jupyter_wire.cpp)

@@ -1,9 +1,10 @@
-import { mountCell } from "./marimo/mount-cell";
+import { mountCell } from "./cells/mount-cell";
 import { NotebookSession } from "./session";
 import { createSliders } from "./slider.js";
 
 const get = (id) => document.getElementById(id);
 const cells = [];
+let activeCell;
 let working = false;
 const session = new NotebookSession((ready) => {
   setStatus(ready ? "Ready · LuaJIT starts with the first cell" : "Disconnected. Reload for a new session.");
@@ -119,6 +120,15 @@ function markStale(index) {
   }
 }
 
+function selectCell(cell) {
+  if (activeCell === cell) return;
+  activeCell?.outline.removeAttribute("aria-current");
+  activeCell?.section.removeAttribute("data-active");
+  cell.outline.setAttribute("aria-current", "location");
+  cell.section.dataset.active = "";
+  activeCell = cell;
+}
+
 function addCell(code = "") {
   const index = cells.length + 1;
   const section = document.createElement("section");
@@ -135,8 +145,17 @@ function addCell(code = "") {
     () => work(async () => await run(cell) ? "Cell completed" : "Cell failed"),
     () => markStale(cells.indexOf(cell)),
   );
-  const cell = { view, output: view.output, status: "idle", outline };
+  const cell = { view, output: view.output, status: "idle", outline, section };
+  outline.addEventListener("click", (event) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    selectCell(cell);
+    section.scrollIntoView({ block: "nearest" });
+    view.input.focus();
+  });
+  section.addEventListener("focusin", () => selectCell(cell));
   cells.push(cell);
+  if (!activeCell) selectCell(cell);
   refreshControls();
   return view.input;
 }

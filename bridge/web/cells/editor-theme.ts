@@ -1,14 +1,13 @@
-/* Copyright 2026 Marimo. All rights reserved. */
-// Adapted from marimo's core/codemirror/theme/{light,dark}.ts under Apache-2.0.
-// SnowMoon combines the palettes using CSS variables and drops reactive links.
+/* Modified by SnowMoon. Third-party attribution: third-party/editor-notice.txt. */
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { EditorView } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 
 export const editorTheme = [
   EditorView.theme({
-    "&": { backgroundColor: "var(--editor)", color: "var(--text)", fontSize: "14px" },
-    ".cm-content": { caretColor: "var(--accent)", padding: "12px 0", minHeight: "84px" },
+    "&": { backgroundColor: "var(--editor)", color: "var(--code-text)", fontSize: "14px" },
+    ".cm-content": { caretColor: "var(--code-caret)", padding: "12px 0", minHeight: "84px" },
+    ".cm-cursor": { borderLeftColor: "var(--code-caret)" },
     ".cm-line": { padding: "0 14px" },
     ".cm-scroller": { fontFamily: 'ui-monospace, "SF Mono", Consolas, monospace' },
     ".cm-gutters": { backgroundColor: "var(--editor)", color: "var(--muted)", border: "none" },
@@ -20,7 +19,7 @@ export const editorTheme = [
     },
   }),
   syntaxHighlighting(HighlightStyle.define([
-    { tag: t.comment, color: "var(--muted)" },
+    { tag: t.comment, color: "var(--code-comment)" },
     { tag: [t.string, t.special(t.brace)], color: "var(--code-string)" },
     { tag: [t.number, t.bool, t.null], color: "var(--code-number)" },
     { tag: t.keyword, color: "var(--code-keyword)", fontWeight: "500" },

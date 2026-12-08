@@ -25,7 +25,7 @@ Enable the optional C++ bridge on a POSIX host. CMake fetches a pinned
 CivetWeb release for HTTP and WebSockets. The bridge exchanges signed
 Jupyter messages with the kernel over ZeroMQ. The build uses the native
 toolchain and requires the ZeroMQ and OpenSSL development libraries.
-The browser uses a [small, pinned adaptation of marimo's editor](bridge/web/marimo/README.md).
+The browser uses a [pinned adaptation of upstream editor components](third-party/editor-notice.txt).
 Node and pnpm are used to build the browser assets.
 
 ```sh

@@ -1,6 +1,4 @@
-/* Copyright 2026 Marimo. All rights reserved. */
-// Adapted from marimo's components/editor/notebook-cell.tsx under Apache-2.0.
-// SnowMoon retains the cell tray, floating run toolbar, and inline output.
+/* Modified by SnowMoon. Third-party attribution: third-party/editor-notice.txt. */
 import type { Ref } from "react";
 import { CellEditor, type CellInput } from "./cell-editor";
 import { RunButton, type RunState } from "./run-button";

@@ -1,0 +1,27 @@
+SnowMoon Editor — Third-party notice
+
+Copyright 2026 Marimo. All rights reserved.
+Upstream commit: 7d144ef87bf3f85cc06b2130a07ae7c3b3db4aa9
+Source: https://github.com/marimo-team/marimo
+License: Apache-2.0 (see LICENSE-APACHE-2.0.txt)
+
+SnowMoon modified the following upstream components:
+
+- bridge/web/cells/cell-editor.tsx
+  frontend/src/components/editor/cell/code/cell-editor.tsx
+  Retains the CodeMirror lifecycle, with a Lua editor and local run hooks.
+- bridge/web/cells/run-button.tsx
+  frontend/src/components/editor/cell/RunButton.tsx
+  Adapts the run button's freshness and availability behavior.
+- bridge/web/cells/notebook-cell.tsx
+  frontend/src/components/editor/notebook-cell.tsx
+  Adapts the cell tray, run toolbar, and inline output layout.
+- bridge/web/cells/editor-theme.ts and bridge/web/notebook.css
+  frontend/src/core/codemirror/theme/light.ts
+  frontend/src/core/codemirror/theme/dark.ts
+  frontend/src/css/globals.css
+  frontend/src/components/editor/cell/toolbar.tsx
+  Integrates upstream syntax and editor colors with SnowMoon's stylesheet.
+
+SnowMoon's frontend mount and transport adapter are separate from these
+adapted components.

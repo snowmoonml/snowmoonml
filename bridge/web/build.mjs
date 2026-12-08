@@ -12,7 +12,7 @@ const { outputFiles } = await build({
   charset: "ascii",
   legalComments: "eof",
   target: "es2022",
-  banner: { js: "/* Portions adapted from marimo under Apache-2.0. See bridge/web/marimo/LICENSE. */" },
+  banner: { js: "/* Third-party attribution and license: /third-party-notices.txt */" },
 });
 const fragments = outputFiles[0].text.match(/[\s\S]{1,8192}/g) ?? [];
 const literals = fragments.map((part) => JSON.stringify(part).replaceAll("?", "\\?")).join("\n");
