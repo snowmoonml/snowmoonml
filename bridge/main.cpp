@@ -15,6 +15,7 @@
 #include <thread>
 
 #include <civetweb.h>
+#include <openssl/rand.h>
 
 namespace
 {
@@ -66,14 +67,44 @@ namespace
             mg_send_http_error(connection, 404, "%s", "Not found");
             return 404;
         }
+        auto content = file->content;
+        std::string page;
+        std::string style_nonce;
+        if (uri == "/")
+        {
+            unsigned char bytes[16];
+            if (RAND_bytes(bytes, sizeof(bytes)) != 1)
+            {
+                mg_send_http_error(connection, 500, "%s", "Unable to prepare notebook page.");
+                return 500;
+            }
+            constexpr char hex[] = "0123456789abcdef";
+            std::string nonce;
+            for (unsigned char byte : bytes)
+            {
+                nonce += hex[byte >> 4];
+                nonce += hex[byte & 15];
+            }
+            constexpr std::string_view placeholder = "SNOWMOON_STYLE_NONCE";
+            const auto position = content.find(placeholder);
+            if (position == std::string_view::npos)
+            {
+                mg_send_http_error(connection, 500, "%s", "Notebook page is missing its editor style marker.");
+                return 500;
+            }
+            page = content;
+            page.replace(position, placeholder.size(), nonce);
+            content = page;
+            style_nonce = " 'nonce-" + nonce + "'";
+        }
         mg_printf(connection,
                   "HTTP/1.1 200 OK\r\nContent-Type: %s; charset=utf-8\r\nContent-Length: %zu\r\n"
                   "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
                   "Content-Security-Policy: default-src 'self'; script-src 'self'; "
-                  "style-src 'self'; img-src data:; connect-src ws://%s; "
+                  "style-src 'self'%s; img-src data:; connect-src ws://%s; "
                   "frame-ancestors 'none'; base-uri 'none'\r\n\r\n",
-                  file->type.data(), file->content.size(), config.host.c_str());
-        mg_write(connection, file->content.data(), file->content.size());
+                  file->type.data(), content.size(), style_nonce.c_str(), config.host.c_str());
+        mg_write(connection, content.data(), content.size());
         return 200;
     }
 

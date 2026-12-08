@@ -25,8 +25,11 @@ Enable the optional C++ bridge on a POSIX host. CMake fetches a pinned
 CivetWeb release for HTTP and WebSockets. The bridge exchanges signed
 Jupyter messages with the kernel over ZeroMQ. The build uses the native
 toolchain and requires the ZeroMQ and OpenSSL development libraries.
+The browser uses a [small, pinned adaptation of marimo's editor](bridge/web/marimo/README.md).
+Node and pnpm are used to build the browser assets.
 
 ```sh
+pnpm --dir bridge/web install --frozen-lockfile
 cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/dependencies -DSNOWMOON_BUILD_BRIDGE=ON
 cmake --build build
 ./build/snowmoon-bridge
@@ -39,8 +42,9 @@ session. A cell that runs for more than 60 seconds ends its session.
 
 The bridge listens on IPv4 loopback and accepts WebSockets only from
 its own origin. Use it to run trusted local code. The built-in page is an
-execution demo with in-memory cell editing. It displays JSON and images
-and remembers your light or dark theme preference. Use **Shift+Enter** to
+execution demo with Lua syntax highlighting, line numbers, and in-memory
+cell editing. It displays JSON and images and remembers your light or
+dark theme preference. Use **Shift+Enter** to
 run a cell, or **Escape** then **Tab** to move focus out of a cell editor.
 Editing an earlier cell marks its downstream results stale.
 The browser, C++ bridge, and native LuaJIT kernel are the only runtime

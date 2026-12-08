@@ -1,5 +1,6 @@
 #pragma once
 #include <string_view>
+#include "notebook_bundle.hpp"
 
 namespace snowmoon::assets
 {
@@ -7,10 +8,8 @@ namespace snowmoon::assets
 
     inline constexpr file files[]{
         {"/", "text/html", R"moon-html(@NOTEBOOK_HTML@)moon-html"},
-        {"/notebook.js", "text/javascript", R"moon-js(@NOTEBOOK_JS@)moon-js"},
+        {"/notebook.js", "text/javascript", notebook_js},
         {"/theme.js", "text/javascript", R"moon-js(@THEME_JS@)moon-js"},
-        {"/editor.js", "text/javascript", R"moon-js(@EDITOR_JS@)moon-js"},
-        {"/slider.js", "text/javascript", R"moon-js(@SLIDER_JS@)moon-js"},
         {"/notebook.css", "text/css", R"moon-css(@NOTEBOOK_CSS@)moon-css"},
     };
 }

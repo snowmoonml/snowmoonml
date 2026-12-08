@@ -1,28 +1,33 @@
-import { bindEditor } from "./editor.js";
+import { mountCell } from "./marimo/mount-cell";
+import { NotebookSession } from "./session";
 import { createSliders } from "./slider.js";
 
 const get = (id) => document.getElementById(id);
 const cells = [];
-const socket = new WebSocket(`ws://${location.host}/session`);
-let pending;
 let working = false;
+const session = new NotebookSession((ready) => {
+  setStatus(ready ? "Ready · LuaJIT starts with the first cell" : "Disconnected. Reload for a new session.");
+  refreshControls();
+});
 
 const sliders = createSliders((id, value, output) => work(async () => {
-  const ok = await request({ type: "slider", id, value });
+  const ok = await session.request({ type: "slider", id, value }, receive());
   if (!ok) throw new Error("The kernel did not accept the slider update");
   markStale(cells.findIndex((cell) => cell.output === output) + 1);
   return "Slider updated";
 }));
 
 function refreshControls() {
-  const disconnected = socket.readyState !== WebSocket.OPEN;
+  const disabled = working || !session.ready;
   document.querySelectorAll("[data-run-control]").forEach((button) => {
-    button.disabled = working || disconnected;
+    button.disabled = disabled;
   });
   get("add").disabled = working;
-  document.querySelectorAll("textarea").forEach((editor) => {
-    editor.readOnly = working;
-  });
+  for (const cell of cells) {
+    cell.view.setDisabled(disabled);
+    cell.view.input.setReadOnly(working);
+  }
+  get("connection").dataset.connected = String(session.ready);
 }
 
 function print(output, value, error = false) {
@@ -46,127 +51,94 @@ function display(output, bundle) {
     print(output, JSON.stringify(bundle["application/json"], null, 2));
 }
 
-function request(message, output) {
-  return new Promise((resolve, reject) => {
-    socket.send(JSON.stringify(message));
-    pending = { resolve, reject, output };
-  });
+function receive(output) {
+  return ({ type, content }) => {
+    if (type === "comm_msg") sliders.update(content);
+    if (!output) return;
+    if (type === "stream") print(output, content.text, content.name === "stderr");
+    if (type === "error") print(output, content.evalue, true);
+    if (type === "display_data") display(output, content.data);
+    if (type === "comm_open") {
+      sliders.render(content, output);
+      refreshControls();
+    }
+  };
 }
 
-socket.addEventListener("open", () => {
-  get("status").textContent = "Ready · LuaJIT starts with the first cell";
-  refreshControls();
-});
-
-socket.addEventListener("close", () => {
-  pending?.reject(new Error("Disconnected. Reload to start a new session."));
-  pending = undefined;
-  get("status").textContent = "Disconnected. Reload to start a new session.";
-  refreshControls();
-});
-
-socket.addEventListener("message", ({ data }) => {
-  if (!pending) return;
-  const { type, status, content, message } = JSON.parse(data);
-  const { output } = pending;
-  if (type === "stream") print(output, content.text, content.name === "stderr");
-  if (type === "error") print(output, content.evalue, true);
-  if (type === "display_data") display(output, content.data);
-  if (type === "comm_open") {
-    sliders.render(content, output);
-    refreshControls();
-  }
-  if (type === "comm_msg") sliders.update(content);
-  if (["done", "reset", "bridge_error", "slider_done"].includes(type)) {
-    const { resolve, reject } = pending;
-    pending = undefined;
-    if (type === "bridge_error") reject(new Error(message));
-    else resolve(status !== "error");
-  }
-});
+function setStatus(message) { get("status").textContent = message; }
 
 async function work(action) {
-  if (working || socket.readyState !== WebSocket.OPEN) return;
+  if (working || !session.ready) return;
   working = true;
   refreshControls();
-  get("status").textContent = "Running…";
+  setStatus("Running…");
   try {
-    get("status").textContent = await action();
+    setStatus(await action());
   } catch (error) {
-    get("status").textContent = error.message;
+    setStatus(error.message);
   } finally {
     working = false;
     refreshControls();
   }
 }
 
-async function run({ editor, output }) {
-  const index = cells.findIndex((cell) => cell.editor === editor);
+async function run(cell) {
+  const { output, view } = cell;
+  const index = cells.indexOf(cell);
   markStale(index + 1);
-  setCellState(cells[index], "Running");
+  setCellState(cell, "running");
   output.replaceChildren();
   try {
-    const success = await request({ type: "execute", code: editor.value }, output);
-    setCellState(cells[index], success ? "Ran" : "Error");
+    const success = await session.request({ type: "execute", code: view.input.value }, receive(output));
+    setCellState(cell, success ? "ran" : "error");
     return success;
   } catch (error) {
-    setCellState(cells[index], "Error");
+    setCellState(cell, "error");
     throw error;
   }
 }
 
 async function reset() {
-  await request({ type: "reset" });
+  await session.request({ type: "reset" });
   sliders.clear();
   for (const cell of cells) {
     cell.output.replaceChildren();
-    setCellState(cell, "");
+    setCellState(cell, "idle");
   }
 }
 
 function setCellState(cell, state) {
-  cell.state.textContent = state;
-  cell.state.dataset.state = state;
+  cell.status = state;
+  cell.outline.dataset.state = state;
+  cell.view.setStatus(state);
 }
 
 function markStale(index) {
   for (const cell of cells.slice(index)) {
-    if (["Ran", "Error"].includes(cell.state.dataset.state)) setCellState(cell, "Stale");
+    if (cell.status === "ran" || cell.status === "error") setCellState(cell, "stale");
   }
 }
 
 function addCell(code = "") {
+  const index = cells.length + 1;
   const section = document.createElement("section");
-  const bar = document.createElement("div");
-  bar.className = "cell-bar";
-  const label = document.createElement("span");
-  label.className = "cell-label";
-  label.textContent = `Cell ${cells.length + 1}`;
-  const state = document.createElement("span");
-  state.className = "cell-state";
-  const button = document.createElement("button");
-  button.type = "button";
-  button.dataset.runControl = "";
-  button.textContent = "Run cell";
-  const editor = document.createElement("textarea");
-  editor.rows = 3;
-  editor.value = code;
-  editor.spellcheck = false;
-  editor.setAttribute("aria-label", `Lua cell ${cells.length + 1}`);
-  editor.title = "Shift+Enter to run. Escape then Tab to leave the editor.";
-  const output = document.createElement("div");
-  output.className = "output";
-  output.setAttribute("aria-live", "polite");
-  const cell = { editor, output, state };
-  const execute = () => work(async () => await run(cell) ? "Cell completed" : "Cell failed");
-  button.addEventListener("click", execute);
-  bindEditor(editor, execute, () => markStale(cells.indexOf(cell)));
-  bar.append(label, state, button);
-  section.append(bar, editor, output);
+  section.id = `cell-${index}`;
+  section.setAttribute("aria-label", `Cell ${index}`);
   get("cells").append(section);
+  const row = document.createElement("li");
+  const outline = document.createElement("a");
+  outline.href = `#${section.id}`;
+  outline.textContent = `Cell ${index}`;
+  row.append(outline);
+  get("outline").append(row);
+  const view = mountCell(section, index, code,
+    () => work(async () => await run(cell) ? "Cell completed" : "Cell failed"),
+    () => markStale(cells.indexOf(cell)),
+  );
+  const cell = { view, output: view.output, status: "idle", outline };
   cells.push(cell);
   refreshControls();
-  return editor;
+  return view.input;
 }
 
 get("add").addEventListener("click", () => addCell().focus());

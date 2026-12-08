@@ -29,14 +29,26 @@ function(read_web_asset path name)
     set("${name}" "${content}" PARENT_SCOPE)
 endfunction()
 read_web_asset(web/index.html NOTEBOOK_HTML)
-read_web_asset(web/notebook.js NOTEBOOK_JS)
 read_web_asset(web/theme.js THEME_JS)
-read_web_asset(web/editor.js EDITOR_JS)
-read_web_asset(web/slider.js SLIDER_JS)
 read_web_asset(web/notebook.css NOTEBOOK_CSS)
 configure_file(assets.hpp.in assets.hpp @ONLY)
 
+find_program(SNOWMOON_NODE node REQUIRED)
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/web/node_modules/esbuild/package.json")
+    message(FATAL_ERROR "Run pnpm --dir bridge/web install --frozen-lockfile before building the browser bridge.")
+endif()
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/notebook_bundle.hpp"
+    COMMAND "${SNOWMOON_NODE}" build.mjs "${CMAKE_CURRENT_BINARY_DIR}/notebook_bundle.hpp"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/web"
+    DEPENDS web/build.mjs web/package.json web/pnpm-lock.yaml web/notebook.js web/session.ts web/slider.js
+        web/marimo/cell-editor.tsx web/marimo/editor-theme.ts web/marimo/mount-cell.tsx
+        web/marimo/notebook-cell.tsx web/marimo/run-button.tsx
+    COMMENT "Bundling SnowMoon's adapted marimo frontend"
+    VERBATIM
+)
 add_executable(snowmoon-bridge main.cpp kernel_session.cpp jupyter_wire.cpp)
+target_sources(snowmoon-bridge PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/notebook_bundle.hpp")
 target_compile_features(snowmoon-bridge PRIVATE cxx_std_17)
 target_include_directories(snowmoon-bridge PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(snowmoon-bridge PRIVATE civetweb-c-library xeus xeus-zmq libzmq OpenSSL::Crypto)
