@@ -23,12 +23,24 @@ int main(int argc, char** argv)
 
     try
     {
+        auto interpreter = std::make_unique<snowmoon::interpreter>();
+        auto* engine = interpreter.get();
         xeus::xkernel kernel(
             xeus::load_configuration(argv[2]), xeus::get_user_name(),
-            xeus::make_zmq_context(), std::make_unique<snowmoon::interpreter>(),
+            xeus::make_zmq_context(), std::move(interpreter),
             xeus::make_xserver_shell_main, xeus::make_in_memory_history_manager(),
             nullptr, xeus::make_null_debugger, nlohmann::json::object());
-        kernel.start();
+        try
+        {
+            kernel.start();
+        }
+        catch (...)
+        {
+            engine->release_widgets();
+            throw;
+        }
+        // Release comm objects while the kernel's comm manager is still alive.
+        engine->release_widgets();
     }
     catch (const std::exception& error)
     {

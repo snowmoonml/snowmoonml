@@ -19,6 +19,7 @@ namespace snowmoon
         ~kernel_session();
 
         nlohmann::json execute(const std::string& code, const output_sink& output);
+        bool update_slider(const std::string& comm_id, double value, const output_sink& output);
 
     private:
         struct connection;

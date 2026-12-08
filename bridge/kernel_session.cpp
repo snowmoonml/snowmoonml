@@ -132,21 +132,27 @@ namespace snowmoon
             return id;
         }
 
-        json wait(const std::string& id, clock_type::time_point deadline, const output_sink& output)
+        json wait(const std::string& id, clock_type::time_point deadline, const output_sink& output,
+                  const std::string& widget = {})
         {
             bool idle = false;
-            json reply;
+            json reply = widget.empty() ? json(nullptr) : json::object();
             while (clock_type::now() < deadline)
             {
                 if (stopping()) throw std::runtime_error("Bridge stopping");
                 if (process.exited()) throw std::runtime_error("LuaJIT kernel exited");
                 auto event = wire.receive();
-                if (!event || !event->parent.is_object() || event->parent.value("msg_id", "") != id ||
-                    !event->header.is_object() || !event->content.is_object()) continue;
+                if (!event || !event->header.is_object() || !event->content.is_object()) continue;
                 const auto type = event->header.value("msg_type", "");
+                const bool same_request = event->parent.is_object() && event->parent.value("msg_id", "") == id;
+                // xeus attaches comm responses to the last execute request.
+                const bool widget_reply = !widget.empty() && event->published && type == "comm_msg" &&
+                                          event->content.value("comm_id", "") == widget;
+                if (!same_request && !widget_reply) continue;
                 if (!event->published) reply = std::move(event->content);
                 else if (type == "status" && event->content.value("execution_state", "") == "idle") idle = true;
-                else if (type == "stream" || type == "error" || type == "display_data")
+                else if (type == "stream" || type == "error" || type == "display_data" ||
+                         type == "comm_open" || type == "comm_msg")
                     output({{"type", type}, {"content", std::move(event->content)}});
                 if (idle && !reply.is_null()) return reply;
             }
@@ -189,5 +195,18 @@ namespace snowmoon
         auto result = kernel->wait(id, clock_type::now() + 60s, output);
         if (result.is_null()) throw std::runtime_error("Cell exceeded the 60-second execution limit");
         return result;
+    }
+
+    bool kernel_session::update_slider(const std::string& comm_id, double value, const output_sink& output)
+    {
+        const auto id = kernel->send("comm_msg", {{"comm_id", comm_id}, {"data", {{"value", value}}}});
+        bool acknowledged = false;
+        const auto result = kernel->wait(id, clock_type::now() + 5s, [&](json event)
+        {
+            if (event.at("type") == "comm_msg") acknowledged = true;
+            output(std::move(event));
+        }, comm_id);
+        if (result.is_null()) throw std::runtime_error("Slider update timed out");
+        return acknowledged;
     }
 }

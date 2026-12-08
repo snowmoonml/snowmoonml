@@ -28,6 +28,7 @@ namespace
     struct session
     {
         std::vector<std::pair<std::string, json>> events;
+        xeus::xcomm_manager comms;
         snowmoon::interpreter engine;
 
         session()
@@ -36,6 +37,7 @@ namespace
             {
                 events.emplace_back(kind, std::move(content));
             });
+            engine.register_comm_manager(&comms);
             engine.configure();
         }
 
@@ -91,6 +93,19 @@ int main(int argc, char** argv)
         session fresh;
         check(fresh.run("assert(value == nil)")["status"] == "ok", "Unexpected shared state");
         std::cout << "PASS LuaJIT, FFI, cell state, streams, errors, and session isolation\n";
+
+        check(notebook.run("gain = snowmoon.slider('Gain', 0, 10, 1, 3); assert(gain:get() == 3)")["status"] == "ok",
+              "Slider setup failed");
+        check(notebook.comms.comms().size() == 1, "Expected one registered slider comm");
+        const auto slider_id = std::string(notebook.comms.comms().begin()->first);
+        notebook.comms.comm_msg(xeus::xmessage({}, json::object(), json::object(), json::object(),
+                                              {{"comm_id", slider_id}, {"data", {{"value", 7}}}}, {}));
+        check(notebook.run("assert(gain:get() == 7); gain:set(12); assert(gain:get() == 10)")["status"] == "ok",
+              "Slider did not apply, clamp, and retain its value");
+        check(notebook.run("assert(snowmoon.slider('Gain', 0, 10, 1, 3):get() == 10)")["status"] == "ok",
+              "Rerunning the slider cell reset its value");
+        check(notebook.run("snowmoon.slider('Bad', 10, 0, 1, 3)")["status"] == "error",
+              "Invalid slider range did not fail");
 
         const auto display = fixture(cells / "display.lua");
         check(notebook.run(display)["status"] == "ok", "Display cell failed");

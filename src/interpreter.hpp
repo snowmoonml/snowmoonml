@@ -11,10 +11,14 @@ struct lua_State;
 
 namespace snowmoon
 {
+    class widget_registry;
+
     class interpreter final : public xeus::xinterpreter
     {
     public:
         interpreter();
+        ~interpreter() override;
+        void release_widgets();
 
     private:
         void configure_impl() override;
@@ -30,8 +34,13 @@ namespace snowmoon
 
         static int stream(lua_State* state);
         static int display(lua_State* state);
+        static int create_slider(lua_State* state);
+        static int get_slider(lua_State* state);
+        static int set_slider(lua_State* state);
         void install_display();
+        void install_widgets();
         bool silent = true;
+        std::unique_ptr<widget_registry> widgets;
         std::unique_ptr<lua_State, void (*)(lua_State*)> lua;
     };
 }

@@ -6,7 +6,7 @@ find_package(xeus-zmq 4 REQUIRED)
 find_path(LUAJIT_INCLUDE_DIR luajit.h PATH_SUFFIXES luajit-2.1 REQUIRED)
 find_library(LUAJIT_LIBRARY NAMES luajit-5.1 luajit REQUIRED)
 
-add_library(snowmoon-interpreter STATIC src/interpreter.cpp src/display.cpp)
+add_library(snowmoon-interpreter STATIC src/interpreter.cpp src/display.cpp src/widgets.cpp)
 target_compile_features(snowmoon-interpreter PUBLIC cxx_std_17)
 target_include_directories(snowmoon-interpreter PUBLIC src PRIVATE "${LUAJIT_INCLUDE_DIR}")
 target_link_libraries(snowmoon-interpreter PUBLIC xeus PRIVATE "${LUAJIT_LIBRARY}")

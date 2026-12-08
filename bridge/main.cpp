@@ -1,11 +1,14 @@
 #include "assets.hpp"
 #include "kernel_session.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -55,31 +58,22 @@ namespace
             return 405;
         }
         const std::string_view uri(request.local_uri);
-        std::string_view body;
-        const char* type;
-        if (uri == "/")
-        {
-            body = snowmoon::assets::html;
-            type = "text/html; charset=utf-8";
-        }
-        else if (uri == "/notebook.js")
-        {
-            body = snowmoon::assets::js;
-            type = "text/javascript; charset=utf-8";
-        }
-        else
+        const auto& files = snowmoon::assets::files;
+        const auto file = std::find_if(std::begin(files), std::end(files),
+                                      [uri](const auto& entry) { return entry.path == uri; });
+        if (file == std::end(files))
         {
             mg_send_http_error(connection, 404, "%s", "Not found");
             return 404;
         }
         mg_printf(connection,
-                  "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                  "HTTP/1.1 200 OK\r\nContent-Type: %s; charset=utf-8\r\nContent-Length: %zu\r\n"
                   "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
                   "Content-Security-Policy: default-src 'self'; script-src 'self'; "
-                  "style-src 'unsafe-inline'; img-src data:; connect-src ws://%s; "
+                  "style-src 'self'; img-src data:; connect-src ws://%s; "
                   "frame-ancestors 'none'; base-uri 'none'\r\n\r\n",
-                  type, body.size(), config.host.c_str());
-        mg_write(connection, body.data(), body.size());
+                  file->type.data(), file->content.size(), config.host.c_str());
+        mg_write(connection, file->content.data(), file->content.size());
         return 200;
     }
 
@@ -122,6 +116,25 @@ namespace
                 return send(connection, {{"type", "reset"}});
             }
 
+            const auto output = [connection](json event)
+            {
+                if (!send(connection, event)) throw std::runtime_error("Browser disconnected");
+            };
+            if (request["type"] == "slider")
+            {
+                const auto id = request.find("id");
+                const auto value = request.find("value");
+                if (!session->kernel || id == request.end() || !id->is_string() ||
+                    value == request.end() || !value->is_number())
+                    return send(connection, {{"type", "bridge_error"}, {"message", "Invalid slider update"}});
+                const auto& comm = id->get_ref<const std::string&>();
+                const auto number = value->get<double>();
+                if (comm.size() != 32 || comm.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos ||
+                    !std::isfinite(number))
+                    return send(connection, {{"type", "bridge_error"}, {"message", "Invalid slider update"}});
+                const bool acknowledged = session->kernel->update_slider(comm, number, output);
+                return send(connection, {{"type", "slider_done"}, {"status", acknowledged ? "ok" : "error"}});
+            }
             if (request["type"] != "execute" || !request.contains("code") || !request["code"].is_string())
                 return send(connection, {{"type", "bridge_error"}, {"message", "Expected Lua cell code"}});
 
@@ -129,11 +142,7 @@ namespace
             if (!session->kernel)
                 session->kernel = std::make_unique<snowmoon::kernel_session>(
                     config.launcher, [] { return stopping.load(std::memory_order_relaxed); });
-            const auto result = session->kernel->execute(request["code"].get_ref<const std::string&>(),
-                [connection](json event)
-                {
-                    if (!send(connection, event)) throw std::runtime_error("Browser disconnected");
-                });
+            const auto result = session->kernel->execute(request["code"].get_ref<const std::string&>(), output);
             return send(connection, {{"type", "done"}, {"status", result.value("status", "error")}});
         }
         catch (const std::exception& error)

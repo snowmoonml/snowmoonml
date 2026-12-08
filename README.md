@@ -39,7 +39,10 @@ session. A cell that runs for more than 60 seconds ends its session.
 
 The bridge listens on IPv4 loopback and accepts WebSockets only from
 its own origin. Use it to run trusted local code. The built-in page is an
-execution demo with in-memory cell editing. It displays JSON and images.
+execution demo with in-memory cell editing. It displays JSON and images
+and remembers your light or dark theme preference. Use **Shift+Enter** to
+run a cell, or **Escape** then **Tab** to move focus out of a cell editor.
+Editing an earlier cell marks its downstream results stale.
 The browser, C++ bridge, and native LuaJIT kernel are the only runtime
 components.
 
@@ -62,3 +65,17 @@ PNG or JPEG. A client can choose how to render the output.
 snowmoon.display("application/json", [[{"kind":"line","values":[3,2,1]}]])
 -- snowmoon.display("image/png", base64_png)
 ```
+
+## Slider
+
+```lua
+gain = snowmoon.slider("Gain", 0, 10, 1, 3) -- label, min, max, step, initial
+-- In a later cell:
+print(gain:get())
+gain:set(5)
+```
+
+The built-in browser frontend sends changes over a Jupyter comm and
+updates its readout when Lua changes the value. Labels identify sliders
+within a session, so rerunning the defining cell preserves the value.
+Rerun downstream cells to use the new value.

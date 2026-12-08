@@ -2,6 +2,7 @@
 // Copyright (c) 2021, Thorsten Beier and QuantStack.
 
 #include "interpreter.hpp"
+#include "widgets.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -91,6 +92,14 @@ namespace snowmoon
             throw std::runtime_error(error_text(state));
         }
         install_display();
+        install_widgets();
+    }
+
+    interpreter::~interpreter() = default;
+
+    void interpreter::release_widgets()
+    {
+        widgets.reset();
     }
 
     int interpreter::stream(lua_State* state)
@@ -112,7 +121,10 @@ namespace snowmoon
         return 0;
     }
 
-    void interpreter::configure_impl() {}
+    void interpreter::configure_impl()
+    {
+        widgets = std::make_unique<widget_registry>(comm_manager());
+    }
 
     void interpreter::execute_request_impl(send_reply_callback reply, int execution_count,
                                            const std::string& code, xeus::execute_request_config config,

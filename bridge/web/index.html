@@ -4,35 +4,25 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SnowMoon Notebook</title>
-  <style>
-    :root { color-scheme: dark; font: 15px/1.5 system-ui, sans-serif; background: #14181c; color: #ecf0ef; }
-    * { box-sizing: border-box; }
-    body { margin: 0; }
-    main { width: min(780px, 100% - 32px); margin: 48px auto; }
-    header, .cell-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-    h1 { margin: 0 auto 0 0; font-size: 1.4rem; }
-    button { color: inherit; border: 1px solid #42504f; background: #273131; border-radius: 6px; padding: 6px 12px; cursor: pointer; font: inherit; }
-    button:disabled { opacity: .55; cursor: default; }
-    #run-all { background: #9ddcc6; border-color: #9ddcc6; color: #142720; }
-    #status { margin: 10px 0 18px; color: #afbcbb; }
-    section { margin: 0 0 14px; border: 1px solid #364140; border-radius: 8px; overflow: hidden; }
-    .cell-bar { padding: 8px 12px; }
-    .cell-bar span { margin-right: auto; color: #afbcbb; }
-    textarea { display: block; font: 14px/1.5 ui-monospace, monospace; width: 100%; border: 0; border-top: 1px solid #364140; padding: 12px; background: #1a2023; color: #ecf0ef; resize: vertical; }
-    pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-    .output:not(:empty) { padding: 10px 12px; border-top: 1px solid #364140; }
-    .error { color: #ffaaa3; }
-    img { max-width: 100%; }
-    button:focus-visible, textarea:focus-visible { outline: 2px solid #9ddcc6; outline-offset: -2px; }
-  </style>
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/notebook.css">
   <script type="module" src="/notebook.js"></script>
 </head>
 <body>
   <main>
+    <button type="button" id="theme-toggle" class="theme-toggle" aria-label="Switch to dark theme">
+      <svg class="moon-icon" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M20.5 13A8.5 8.5 0 0 1 11 3.5 8.5 8.5 0 1 0 20.5 13z"/>
+      </svg>
+      <svg class="sun-icon" viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="4"/>
+        <path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42m-14.14 0 1.42-1.42m11.3-11.3 1.42-1.42"/>
+      </svg>
+    </button>
     <header>
       <h1>SnowMoon Notebook</h1>
-      <button type="button" id="reset">Reset kernel</button>
-      <button type="button" id="run-all">Run all from scratch</button>
+      <button type="button" id="reset" data-run-control>Reset kernel</button>
+      <button type="button" id="run-all" data-run-control>Run all from scratch</button>
     </header>
     <p id="status" role="status">Connecting…</p>
     <div id="cells"></div>

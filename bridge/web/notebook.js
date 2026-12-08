@@ -1,14 +1,25 @@
+import { bindEditor } from "./editor.js";
+import { createSliders } from "./slider.js";
+
 const get = (id) => document.getElementById(id);
 const cells = [];
 const socket = new WebSocket(`ws://${location.host}/session`);
 let pending;
 let working = false;
 
+const sliders = createSliders((id, value, output) => work(async () => {
+  const ok = await request({ type: "slider", id, value });
+  if (!ok) throw new Error("The kernel did not accept the slider update");
+  markStale(cells.findIndex((cell) => cell.output === output) + 1);
+  return "Slider updated";
+}));
+
 function refreshControls() {
   const disconnected = socket.readyState !== WebSocket.OPEN;
-  document.querySelectorAll("button").forEach((button) => {
-    button.disabled = working || (disconnected && button.id !== "add");
+  document.querySelectorAll("[data-run-control]").forEach((button) => {
+    button.disabled = working || disconnected;
   });
+  get("add").disabled = working;
   document.querySelectorAll("textarea").forEach((editor) => {
     editor.readOnly = working;
   });
@@ -61,7 +72,12 @@ socket.addEventListener("message", ({ data }) => {
   if (type === "stream") print(output, content.text, content.name === "stderr");
   if (type === "error") print(output, content.evalue, true);
   if (type === "display_data") display(output, content.data);
-  if (type === "done" || type === "reset" || type === "bridge_error") {
+  if (type === "comm_open") {
+    sliders.render(content, output);
+    refreshControls();
+  }
+  if (type === "comm_msg") sliders.update(content);
+  if (["done", "reset", "bridge_error", "slider_done"].includes(type)) {
     const { resolve, reject } = pending;
     pending = undefined;
     if (type === "bridge_error") reject(new Error(message));
@@ -85,13 +101,38 @@ async function work(action) {
 }
 
 async function run({ editor, output }) {
+  const index = cells.findIndex((cell) => cell.editor === editor);
+  markStale(index + 1);
+  setCellState(cells[index], "Running");
   output.replaceChildren();
-  return request({ type: "execute", code: editor.value }, output);
+  try {
+    const success = await request({ type: "execute", code: editor.value }, output);
+    setCellState(cells[index], success ? "Ran" : "Error");
+    return success;
+  } catch (error) {
+    setCellState(cells[index], "Error");
+    throw error;
+  }
 }
 
 async function reset() {
   await request({ type: "reset" });
-  for (const { output } of cells) output.replaceChildren();
+  sliders.clear();
+  for (const cell of cells) {
+    cell.output.replaceChildren();
+    setCellState(cell, "");
+  }
+}
+
+function setCellState(cell, state) {
+  cell.state.textContent = state;
+  cell.state.dataset.state = state;
+}
+
+function markStale(index) {
+  for (const cell of cells.slice(index)) {
+    if (["Ran", "Error"].includes(cell.state.dataset.state)) setCellState(cell, "Stale");
+  }
 }
 
 function addCell(code = "") {
@@ -99,28 +140,28 @@ function addCell(code = "") {
   const bar = document.createElement("div");
   bar.className = "cell-bar";
   const label = document.createElement("span");
+  label.className = "cell-label";
   label.textContent = `Cell ${cells.length + 1}`;
+  const state = document.createElement("span");
+  state.className = "cell-state";
   const button = document.createElement("button");
   button.type = "button";
+  button.dataset.runControl = "";
   button.textContent = "Run cell";
   const editor = document.createElement("textarea");
   editor.rows = 3;
   editor.value = code;
   editor.spellcheck = false;
   editor.setAttribute("aria-label", `Lua cell ${cells.length + 1}`);
+  editor.title = "Shift+Enter to run. Escape then Tab to leave the editor.";
   const output = document.createElement("div");
   output.className = "output";
   output.setAttribute("aria-live", "polite");
-  const cell = { editor, output };
+  const cell = { editor, output, state };
   const execute = () => work(async () => await run(cell) ? "Cell completed" : "Cell failed");
   button.addEventListener("click", execute);
-  editor.addEventListener("keydown", (event) => {
-    if (event.shiftKey && event.key === "Enter") {
-      event.preventDefault();
-      execute();
-    }
-  });
-  bar.append(label, button);
+  bindEditor(editor, execute, () => markStale(cells.indexOf(cell)));
+  bar.append(label, state, button);
   section.append(bar, editor, output);
   get("cells").append(section);
   cells.push(cell);
@@ -141,5 +182,5 @@ get("run-all").addEventListener("click", () => work(async () => {
   return "All cells completed";
 }));
 
-addCell('value = 42\nprint(jit.version)');
-addCell('assert(value == 42, "Run the first cell")\nprint("Value from cell 1:", value)');
+addCell('value = 42\ngain = snowmoon.slider("Gain", 0, 10, 1, 3)\nprint(jit.version)');
+addCell('assert(value == 42, "Run the first cell")\nprint("Value from cell 1:", value)\nprint("Gain:", gain:get())');
