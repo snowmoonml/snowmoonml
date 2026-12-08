@@ -91,6 +91,26 @@ int main(int argc, char** argv)
         session fresh;
         check(fresh.run("assert(value == nil)")["status"] == "ok", "Unexpected shared state");
         std::cout << "PASS LuaJIT, FFI, cell state, streams, errors, and session isolation\n";
+
+        const auto display = fixture(cells / "display.lua");
+        check(notebook.run(display)["status"] == "ok", "Display cell failed");
+        std::vector<json> bundles;
+        for (const auto& [kind, content] : notebook.events)
+        {
+            if (kind == "display_data") bundles.push_back(content.at("data"));
+        }
+        check(bundles.size() == 2, "Expected two display outputs");
+        check(bundles[0].at("application/json").at("values") == json::array({3, 2, 1}),
+              "Plot data must arrive as structured JSON");
+        check(bundles[1].at("image/png").get<std::string>().find("iVBOR") == 0,
+              "PNG payload did not arrive as base64");
+        check(notebook.run(display, true)["status"] == "ok" && notebook.events.empty(),
+              "Silent cell emitted display data");
+        check(notebook.run("snowmoon.display('application/json', '{')")["status"] == "error",
+              "Invalid JSON was accepted");
+        check(notebook.run("snowmoon.display('text/html', '<p>hi</p>')")["status"] == "error",
+              "Unsupported MIME type was accepted");
+        std::cout << "PASS structured JSON, PNG payloads, silent display, and display errors\n";
     }
     catch (const std::exception& error)
     {

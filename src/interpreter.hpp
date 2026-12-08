@@ -29,6 +29,8 @@ namespace snowmoon
         nlohmann::json interrupt_request_impl() override;
 
         static int stream(lua_State* state);
+        static int display(lua_State* state);
+        void install_display();
         bool silent = true;
         std::unique_ptr<lua_State, void (*)(lua_State*)> lua;
     };

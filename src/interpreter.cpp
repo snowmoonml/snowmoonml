@@ -90,6 +90,7 @@ namespace snowmoon
         {
             throw std::runtime_error(error_text(state));
         }
+        install_display();
     }
 
     int interpreter::stream(lua_State* state)

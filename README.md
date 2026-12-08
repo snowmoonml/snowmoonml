@@ -27,3 +27,14 @@ and interrupts are outside the current scope.
 
 The C++ test runner sends requests to the same xeus interpreter class the
 kernel uses. Lua fixtures contain the language-level assertions.
+
+## Rich output
+
+Call `snowmoon.display(mime_type, payload)` in a cell. JSON is parsed into
+structured Jupyter output. For images, the payload is an already base64-encoded
+PNG or JPEG. A client can choose how to render the output.
+
+```lua
+snowmoon.display("application/json", [[{"kind":"line","values":[3,2,1]}]])
+-- snowmoon.display("image/png", base64_png)
+```
