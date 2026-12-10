@@ -27,7 +27,23 @@ return function(path)
     end)
 
     local dataset = { vocabulary = vocabulary, training_bytes = boundary, validation_bytes = #encoded - boundary }
-    function dataset:batches(split, batch_size, context, seed, device)
+    function dataset:bigram()
+        local totals, transitions = {}, {}
+        for token = 1, vocabulary do totals[token], transitions[token] = 0, {} end
+        for index = 2, boundary do
+            local previous, following = encoded:byte(index - 1, index)
+            previous, following = previous + 1, following + 1
+            local row = transitions[previous]
+            totals[previous] = totals[previous] + 1
+            row[following] = (row[following] or 0) + 1
+        end
+        return function(previous, following)
+            local count = transitions[previous][following] or 0
+            return math.log((totals[previous] + vocabulary) / (count + 1))
+        end
+    end
+
+    function dataset:batches(split, batch_size, context, seed, device, skip)
         assert(split == "train" or split == "validation", "expected train or validation split")
         assert(type(batch_size) == "number" and batch_size >= 1 and batch_size % 1 == 0,
             "batch size must be a positive integer")
@@ -37,6 +53,7 @@ return function(path)
         local last = (split == "train" and boundary or #encoded) - context
         assert(last >= first, "context must fit inside the selected split")
         local draw = random(seed)
+        for _ = 1, (skip or 0) * batch_size do draw() end
         return function()
             local inputs, targets = {}, {}
             for row = 1, batch_size do

@@ -1,0 +1,75 @@
+#!/bin/sh
+set -eu
+
+rocks=$1
+prefix=$2
+rock=$3
+source=$4
+device=$5
+corpus=${6:-}
+baseline=${7:-}
+runner="$prefix/bin/luajit"
+
+case "$device" in
+    cpu|cuda) ;;
+    *) printf '%s\n' 'Expected cpu or cuda' >&2; exit 1 ;;
+esac
+case "$baseline" in
+    ''|/*) ;;
+    *) baseline="$PWD/$baseline" ;;
+esac
+
+checksum() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"
+    else shasum -a 256 "$1"
+    fi
+}
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+mkdir "$scratch/consumer"
+checksum "$rock"
+"$rocks" --lua-dir="$prefix" --lua-version=5.1 --tree="$scratch/tree" \
+    install --deps-mode=one "$rock"
+
+installed="$scratch/tree/share/lua/5.1"
+diff -r "$source/snowmoon" "$installed/snowmoon"
+cmp "$source/snowmoon.lua" "$installed/snowmoon.lua"
+
+cp "$source/examples/quickstart.lua" "$scratch/consumer/"
+unset LUA_INIT LUA_INIT_5_1
+export LUA_PATH="$installed/?.lua" LUA_CPATH=
+(
+    cd "$scratch/consumer"
+    output=$("$runner" quickstart.lua "$device")
+    printf '%s\n' "$output"
+    test "$output" = "$device | loss 0.693147 -> 0.021477 | 2/2 correct"
+)
+if [ -z "$corpus" ]; then exit 0; fi
+
+case "$corpus" in
+    /*) ;;
+    *) corpus="$PWD/$corpus" ;;
+esac
+expected=86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed
+if [ ! -f "$corpus" ] || [ "$(checksum "$corpus" | awk '{print $1}')" != "$expected" ]; then
+    printf 'Missing or mismatched Tiny Shakespeare corpus at %s\n' "$corpus" >&2
+    exit 1
+fi
+
+mkdir "$scratch/suite"
+cp -R "$source/tests" "$source/examples" "$scratch/suite/"
+cd "$scratch/suite"
+export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua"
+"$runner" tests/checkpoint.lua "$device"
+TEST_DEVICE="$device" "$runner" -e 'require("tests.asr")(os.getenv("TEST_DEVICE"))'
+
+export GPT_VALIDATION_BATCHES=4
+"$runner" examples/tiny_gpt/tiny_gpt.lua "$corpus" 4 "$device" "$scratch/full.ckpt" > "$scratch/full.log"
+"$runner" examples/tiny_gpt/tiny_gpt.lua "$corpus" 2 "$device" "$scratch/half.ckpt" > "$scratch/half.log"
+"$runner" examples/tiny_gpt/tiny_gpt.lua "$corpus" 4 "$device" "$scratch/resumed.ckpt" "$scratch/half.ckpt"
+"$runner" tests/release/compare_checkpoints.lua "$scratch/full.ckpt" "$scratch/resumed.ckpt"
+cmp "$scratch/full.ckpt" "$scratch/resumed.ckpt"
+printf '%s\n' 'Restarted and uninterrupted checkpoints are byte-identical.'
+"$runner" tests/release/large_embedding.lua "$device"
+"$runner" tests/performance.lua "$baseline" "$device"

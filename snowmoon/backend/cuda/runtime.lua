@@ -7,6 +7,7 @@ int cudaSetDevice(int device);
 int cudaMalloc(void **pointer, size_t bytes);
 int cudaFree(void *pointer);
 int cudaMemcpy(void *destination, const void *source, size_t bytes, int kind);
+int cudaMemset(void *destination, int value, size_t bytes);
 int cudaGetLastError(void);
 int cudaDeviceSynchronize(void);
 const char *cudaGetErrorString(int status);

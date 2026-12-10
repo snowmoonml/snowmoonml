@@ -28,6 +28,9 @@ local function test()
     local ones = { 1, 1, 1, 1, 1, 1, 1, 1, 1 }
     check.tensor(inputs, { 1, 9 }, ones)
     check.tensor(targets, { 1, 9 }, ones)
+    local bigram = data:bigram()
+    assert(math.abs(bigram(1, 2) - math.log(33 / 31)) < 1e-12)
+    assert(math.abs(bigram(1, 1) - math.log(33)) < 1e-12)
     check.fails("fit inside", function() data:batches("validation", 1, 10, 1741) end)
 end
 

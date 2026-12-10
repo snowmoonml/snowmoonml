@@ -6,10 +6,16 @@ LUAJIT := $(LUAJIT_PREFIX)/bin/luajit
 LUAROCKS ?= luarocks
 ROCKSPEC := snowmoon-0.1.0-1.rockspec
 ROCK := $(abspath build/rocks/$(basename $(ROCKSPEC)).all.rock)
+ROCK_DEVICE ?= cpu
+RELEASE_DEVICE ?= $(ROCK_DEVICE)
+RELEASE_CORPUS ?= build/tiny-shakespeare.txt
+RELEASE_BASELINE ?= $(PERF_BASELINE)
 MNIST_EPOCHS ?= 3
 MNIST_OPTIMIZER ?= sgd
 GPT_STEPS ?= 128
 GPT_DEVICE ?= cpu
+GPT_VALIDATION_BATCHES ?= 32
+PERF_DEVICE ?= cpu
 FUZZ_SEEDS ?= 32
 FUZZ_ROUNDS ?= 24
 FUZZ_START ?= 9137
@@ -20,8 +26,10 @@ KWS_EVAL ?= validation
 KWS_DATA := build/speech-commands
 KWS_FEATURES := $(KWS_DATA)/features-v1
 ASR_DATA := build/librispeech
+ASR_TRAIN_CACHE ?= $(ASR_DATA)/train-1h.cache
 ASR_CHECKPOINT ?= $(ASR_DATA)/asr-1h.weights
 ASR_STEPS ?= 512
+ASR_OVERFIT_STEPS ?= 600
 ASR_DEVICE ?= cpu
 
 ifeq ($(shell uname -s),Darwin)
@@ -29,8 +37,9 @@ export MACOSX_DEPLOYMENT_TARGET ?= 11.0
 endif
 
 .PHONY: luajit test test-ml test-cuda test-cuda-compile fuzz stability milestones cuda-bundle mnist tiny-gpt kws-fetch kws-features kws
-.PHONY: asr-features asr-train asr-evaluate
-.PHONY: rock test-rock
+.PHONY: asr-features asr-train asr-evaluate asr-overfit asr-diagnose
+.PHONY: rock test-rock test-release
+.PHONY: performance
 .PHONY: test-cuda-allocator test-cuda-lifetime test-cuda-soak test-cuda-trim test-cuda-slow
 luajit: $(LUAJIT_BUILD)/install/.ready
 
@@ -61,24 +70,20 @@ rock: luajit
 		mv "$(notdir $(ROCK))" "$(ROCK)"
 
 test-rock: rock
-	@set -eu; \
-		staging=$$(mktemp -d); \
-		trap 'rm -rf "$$staging"' EXIT; \
-		mkdir "$$staging/consumer"; \
-		cp examples/quickstart.lua "$$staging/consumer"; \
-		cd "$$staging/consumer"; \
-		"$(LUAROCKS)" --lua-dir="$(LUAJIT_PREFIX)" --lua-version=5.1 --tree="$$staging/tree" \
-			install --deps-mode=one "$(ROCK)"; \
-		diff -r "$(CURDIR)/snowmoon" "$$staging/tree/share/lua/5.1/snowmoon"; \
-		diff "$(CURDIR)/snowmoon.lua" "$$staging/tree/share/lua/5.1/snowmoon.lua"; \
-		unset LUA_INIT LUA_INIT_5_1; \
-		LUA_PATH="$$staging/tree/share/lua/5.1/?.lua" LUA_CPATH= "$(LUAJIT)" quickstart.lua "$${ROCK_DEVICE:-cpu}"
+	sh tests/release/check.sh "$(LUAROCKS)" "$(LUAJIT_PREFIX)" "$(ROCK)" "$(CURDIR)" "$(ROCK_DEVICE)"
+
+test-release: $(if $(RELEASE_ROCK),luajit,rock)
+	@if [ "$(RELEASE_CORPUS)" = build/tiny-shakespeare.txt ] && [ ! -f "$(RELEASE_CORPUS)" ]; then \
+		sh examples/tiny_gpt/fetch_shakespeare.sh "$(RELEASE_CORPUS)"; \
+	fi
+	sh tests/release/check.sh "$(LUAROCKS)" "$(LUAJIT_PREFIX)" "$(or $(RELEASE_ROCK),$(ROCK))" "$(CURDIR)" \
+		"$(RELEASE_DEVICE)" "$(RELEASE_CORPUS)" "$(RELEASE_BASELINE)"
 
 test-ml: luajit
 	"$(LUAJIT)" -v
 	"$(LUAJIT)" tests/runtime.lua
 	"$(LUAJIT)" tests/layers.lua
-	"$(LUAJIT)" tests/tensor.lua
+	"$(LUAJIT)" tests/core/tensor_test.lua
 	"$(LUAJIT)" tests/ops.lua
 	"$(LUAJIT)" tests/autograd.lua
 	"$(LUAJIT)" tests/saved_versions.lua
@@ -86,27 +91,29 @@ test-ml: luajit
 	"$(LUAJIT)" tests/dtype_reference.lua cpu
 	"$(LUAJIT)" tests/module_lifetime.lua
 	"$(LUAJIT)" tests/training.lua
-	"$(LUAJIT)" tests/cuda_allocator.lua
-	"$(LUAJIT)" tests/cuda_target.lua
+	"$(LUAJIT)" tests/backend/cuda/allocator_test.lua
+	"$(LUAJIT)" tests/backend/cuda/compiler_test.lua
 	"$(LUAJIT)" tests/transformer.lua
 	"$(LUAJIT)" tests/gpt_reference.lua cpu
+	"$(LUAJIT)" tests/checkpoint.lua cpu
 	"$(LUAJIT)" tests/audio.lua
-	"$(LUAJIT)" -e 'require("tests.jit")("cpu")'
-	"$(LUAJIT)" -e 'require("tests.fusion")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.jit.compile_test")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.jit.fusion_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.bfloat16")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.asr")("cpu")'
 
 test-cuda: luajit
 	"$(LUAJIT)" tests/cuda.lua
-	"$(LUAJIT)" tests/cuda_empty_cache.lua
+	"$(LUAJIT)" tests/backend/cuda/allocator_integration_test.lua
 	"$(LUAJIT)" tests/dtype_reference.lua cuda
 	"$(LUAJIT)" tests/fuzz.lua 4 16 9137 cuda
 	"$(LUAJIT)" tests/cuda_gpt.lua
 	"$(LUAJIT)" tests/gpt_reference.lua cuda
+	"$(LUAJIT)" tests/checkpoint.lua cuda
 	"$(LUAJIT)" tests/stability.lua cuda
 
 test-cuda-compile: luajit
-	"$(LUAJIT)" tests/cuda_compile.lua
+	"$(LUAJIT)" tests/backend/cuda/compiler_integration_test.lua
 
 test-cuda-allocator: luajit
 	"$(LUAJIT)" tests/gpt_allocator.lua cuda
@@ -122,7 +129,7 @@ test-cuda-slow: luajit
 	"$(LUAJIT)" tests/gpt_allocator.lua cuda 10000 7500 soak
 
 test-cuda-trim: luajit
-	"$(LUAJIT)" tests/cuda_empty_cache.lua
+	"$(LUAJIT)" tests/backend/cuda/allocator_integration_test.lua
 	"$(LUAJIT)" tests/gpt_allocator.lua cuda 1000 200 reload
 	"$(LUAJIT)" tests/gpt_allocator.lua cuda 1000 200 trim
 
@@ -132,7 +139,7 @@ cuda-bundle:
 		scratch=$$(mktemp -d build/.cuda-bundle.XXXXXX); \
 		trap 'rm -rf "$$scratch"' EXIT; \
 		COPYFILE_DISABLE=1 tar --no-xattrs -cf "$$scratch/source.tar" Makefile LICENSE third-party/luajit.commit snowmoon.lua snowmoon tests \
-		examples/mnist examples/tiny_gpt examples/kws examples/quickstart.lua; \
+		examples/mnist examples/tiny_gpt examples/kws examples/asr examples/training_checkpoint.lua examples/quickstart.lua; \
 		gzip -n -c "$$scratch/source.tar" > "$$scratch/source.tar.gz"; \
 		mv "$$scratch/source.tar.gz" build/snowmoon-cuda.tar.gz
 
@@ -141,7 +148,10 @@ fuzz: luajit
 
 stability: luajit
 	"$(LUAJIT)" tests/stability.lua cpu
-	"$(LUAJIT)" tests/performance.lua "$(PERF_BASELINE)"
+	$(MAKE) performance PERF_DEVICE=cpu
+
+performance: luajit
+	"$(LUAJIT)" tests/performance.lua "$(PERF_BASELINE)" "$(PERF_DEVICE)"
 
 milestones:
 	$(MAKE) mnist MNIST_EPOCHS=10 MNIST_OPTIMIZER=adamw
@@ -159,7 +169,7 @@ mnist: luajit
 
 tiny-gpt: luajit
 	sh examples/tiny_gpt/fetch_shakespeare.sh build/tiny-shakespeare.txt
-	"$(LUAJIT)" examples/tiny_gpt/tiny_gpt.lua build/tiny-shakespeare.txt "$(GPT_STEPS)" "$(GPT_DEVICE)"
+	GPT_VALIDATION_BATCHES="$(GPT_VALIDATION_BATCHES)" "$(LUAJIT)" examples/tiny_gpt/tiny_gpt.lua build/tiny-shakespeare.txt "$(GPT_STEPS)" "$(GPT_DEVICE)" "$(GPT_CHECKPOINT)" "$(GPT_RESUME)"
 
 kws-fetch:
 	sh examples/kws/fetch_speech_commands.sh "$(KWS_DATA)"
@@ -190,7 +200,13 @@ asr-features: luajit
 		done
 
 asr-train: luajit
-	"$(LUAJIT)" examples/asr/asr.lua train "$(ASR_DATA)/train-1h.cache" "$(ASR_CHECKPOINT)" "$(ASR_STEPS)" "$(ASR_DEVICE)"
+	"$(LUAJIT)" examples/asr/asr.lua train "$(ASR_TRAIN_CACHE)" "$(ASR_CHECKPOINT)" "$(ASR_STEPS)" "$(ASR_DEVICE)" "$(ASR_RESUME)" "$(ASR_VALIDATION_CACHE)"
 
 asr-evaluate: luajit
-	"$(LUAJIT)" examples/asr/asr.lua evaluate "$(ASR_DATA)/train-1h.cache" "$(ASR_CHECKPOINT)" "$(ASR_DATA)/test-clean.cache" "$(ASR_DEVICE)"
+	"$(LUAJIT)" examples/asr/asr.lua evaluate "$(ASR_TRAIN_CACHE)" "$(ASR_CHECKPOINT)" "$(ASR_DATA)/test-clean.cache" "$(ASR_DEVICE)"
+
+asr-overfit: luajit
+	"$(LUAJIT)" examples/asr/asr.lua overfit "$(ASR_TRAIN_CACHE)" "$(ASR_OVERFIT_STEPS)" "$(ASR_DEVICE)"
+
+asr-diagnose: luajit
+	"$(LUAJIT)" examples/asr/asr.lua diagnose "$(ASR_TRAIN_CACHE)" "$(ASR_CHECKPOINT)" "$(ASR_VALIDATION_CACHE)" "$(ASR_DEVICE)"

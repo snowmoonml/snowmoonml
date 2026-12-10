@@ -15,3 +15,11 @@ check.gradient(function(x) return sm.nn.cross_entropy(x, targets) end,
 check.fails("class out of range", function() sm.nn.cross_entropy(large, sm.tensor({ 1.5 })) end)
 check.fails("class out of range", function() sm.nn.cross_entropy(large, sm.tensor({ 0 })) end)
 check.fails("one target per sample", function() sm.nn.cross_entropy(large, targets) end)
+
+local compiled = sm.jit(sm.nn.cross_entropy)
+local selected = sm.tensor({ 2 })
+check.tensor(compiled(large, selected), {}, { 1 + math.log(1 + math.exp(-1)) }, 1e-6)
+check.fails("class out of range", function() compiled(large, sm.tensor({ 3 })) end)
+local pending = compiled(logits, targets)
+targets:set_(2, 1)
+check.fails("saved input 2 was modified in place", function() pending:backward() end)

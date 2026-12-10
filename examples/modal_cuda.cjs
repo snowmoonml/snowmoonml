@@ -7,11 +7,16 @@ const root = path.resolve(__dirname, "..");
 const baseImage = "nvidia/cuda:12.6.3-runtime-ubuntu22.04";
 const gpu = process.env.SNOWMOON_MODAL_GPU || "L4";
 
+function archiveChunks(archive) {
+  return archive.toString("base64").match(/.{1,60000}/g);
+}
+
 async function prepareImage(modal, app, archive, gpt, kws, cancelled) {
   const commands = [
     "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git make gcc libc6-dev && rm -rf /var/lib/apt/lists/*",
     "WORKDIR /opt/snowmoon",
-    `RUN printf '%s' '${archive.toString("base64")}' | base64 -d | tar -xzf -`,
+    ...archiveChunks(archive).map(chunk => `RUN printf '%s' '${chunk}' >> /tmp/snowmoon-archive.b64`),
+    "RUN base64 -d /tmp/snowmoon-archive.b64 | tar -xzf - && rm /tmp/snowmoon-archive.b64",
     "RUN make -j2 test-ml test-cuda-compile",
   ];
   if (gpt || kws) {
@@ -40,14 +45,17 @@ async function main() {
   const benchmark = mode === "--run-kws-benchmark";
   const verify = mode === "--verify-cuda";
   const verifyGpt = mode === "--verify-gpt";
+  const gptSteps = process.env.SNOWMOON_GPT_VERIFY_STEPS || "4096";
+  if (verifyGpt && !/^[1-9][0-9]*$/.test(gptSteps)) throw new Error("Expected a positive GPT verify step count");
   const verifyAllocator = mode === "--verify-allocator";
   const verifyLifetime = mode === "--verify-lifetime";
   const verifyLongLifetime = mode === "--verify-long-lifetime";
   const verifySoak = mode === "--verify-soak";
   const verifyTrim = mode === "--verify-trim";
   const verifyClean = mode === "--verify-clean";
+  const verifyPerformance = mode === "--verify-performance";
   const useArchive = verify || verifyGpt || verifyAllocator || verifyLifetime || verifyLongLifetime
-    || verifySoak || verifyTrim || verifyClean;
+    || verifySoak || verifyTrim || verifyClean || verifyPerformance;
   const reuse = benchmark || useArchive;
   const imageId = process.argv[3];
   const action = reuse ? "--run" : gpt || kws ? mode.slice(0, -4) : mode;
@@ -57,7 +65,7 @@ async function main() {
   if (!["L4", "T4", "A10G"].includes(gpu)) throw new Error("Expected L4, T4, or A10G for SNOWMOON_MODAL_GPU");
   if (reuse ? process.argv.length !== 4 || !/^im-[A-Za-z0-9]+$/.test(imageId)
                 : process.argv.length > 3 || !["--plan", "--prepare", "--run"].includes(action)) {
-    throw new Error("Usage: node examples/modal_cuda.cjs [--plan|--prepare|--run][-gpt|-kws] or [--run-kws-benchmark|--verify-cuda|--verify-gpt|--verify-allocator|--verify-lifetime|--verify-long-lifetime|--verify-soak|--verify-trim|--verify-clean] IMAGE_ID");
+    throw new Error("Usage: node examples/modal_cuda.cjs [--plan|--prepare|--run][-gpt|-kws] or [--run-kws-benchmark|--verify-cuda|--verify-gpt|--verify-allocator|--verify-lifetime|--verify-long-lifetime|--verify-soak|--verify-trim|--verify-clean|--verify-performance] IMAGE_ID");
   }
   let archive;
   if (!benchmark) {
@@ -104,25 +112,29 @@ async function main() {
       : gpt ? ["tiny-gpt", "GPT_STEPS=128", "GPT_DEVICE=cuda"] : ["test-cuda"];
     const command = useArchive ? ["sh", "-eu", "-c", `
       scratch=$(mktemp -d)
-      printf '%s' "$1" | base64 -d | tar -xzf - -C "$scratch"
+      trap 'rm -rf "$scratch"' EXIT
+      mode=$1
+      steps=$2
+      shift 2
+      printf '%s' "$@" | base64 -d | tar -xzf - -C "$scratch"
       cd "$scratch"
       runner="/opt/snowmoon/build/luajit/$(cat third-party/luajit.commit)/install/bin/luajit"
-      if [ "$2" = --verify-gpt ]; then
-        "$runner" examples/tiny_gpt/tiny_gpt.lua /opt/snowmoon/build/tiny-shakespeare.txt 4096 cuda
-      elif [ "$2" = --verify-allocator ]; then
+      if [ "$mode" = --verify-gpt ]; then
+        "$runner" examples/tiny_gpt/tiny_gpt.lua /opt/snowmoon/build/tiny-shakespeare.txt "$steps" cuda
+      elif [ "$mode" = --verify-allocator ]; then
         "$runner" tests/gpt_allocator.lua cuda
-      elif [ "$2" = --verify-lifetime ]; then
+      elif [ "$mode" = --verify-lifetime ]; then
         "$runner" tests/cuda_gpt.lua
         "$runner" tests/gpt_allocator.lua cuda 1000 200 reload
-      elif [ "$2" = --verify-long-lifetime ]; then
+      elif [ "$mode" = --verify-long-lifetime ]; then
         "$runner" tests/gpt_allocator.lua cuda 1000 200 reload 300
-      elif [ "$2" = --verify-soak ]; then
+      elif [ "$mode" = --verify-soak ]; then
         "$runner" tests/gpt_allocator.lua cuda 10000 7500 soak
-      elif [ "$2" = --verify-trim ]; then
-        "$runner" tests/cuda_empty_cache.lua
+      elif [ "$mode" = --verify-trim ]; then
+        "$runner" tests/backend/cuda/allocator_integration_test.lua
         "$runner" tests/gpt_allocator.lua cuda 1000 200 reload
         "$runner" tests/gpt_allocator.lua cuda 1000 200 trim
-      elif [ "$2" = --verify-clean ]; then
+      elif [ "$mode" = --verify-clean ]; then
         revision=$(cat third-party/luajit.commit)
         source="build/luajit/$revision/source"
         mkdir -p "$source"
@@ -139,16 +151,31 @@ async function main() {
         LUA_PATH="$scratch/library/?.lua" LUA_CPATH= "$runner" quickstart.lua cpu
         LUA_PATH="$scratch/library/?.lua" LUA_CPATH= "$runner" quickstart.lua cuda
       else
-        "$runner" tests/cuda_compile.lua
+        if [ "$mode" = --verify-performance ]; then
+          for run in 1 2 3; do
+            "$runner" tests/performance.lua '' cuda >> performance-samples.txt
+          done
+          echo 'CUDA performance samples (ms)'
+          cat performance-samples.txt
+          for name in matmul_128_cuda_ms softmax_64x128_cuda_ms tiny_gpt_training_cuda_ms; do
+            awk -v name="$name" '$1 == name' performance-samples.txt | sort -k2,2n | sed -n '2p'
+          done > performance-baseline.txt
+          echo 'CUDA performance baseline (ms)'
+          cat performance-baseline.txt
+          echo 'CUDA performance repeat (ms)'
+          "$runner" tests/performance.lua performance-baseline.txt cuda
+        fi
+        "$runner" tests/backend/cuda/compiler_integration_test.lua
         "$runner" tests/cuda.lua
-        "$runner" tests/cuda_empty_cache.lua
+        "$runner" tests/backend/cuda/allocator_integration_test.lua
         "$runner" tests/dtype_reference.lua cuda
         "$runner" tests/fuzz.lua 4 16 9137 cuda
         "$runner" tests/cuda_gpt.lua
         "$runner" tests/gpt_reference.lua cuda
+        "$runner" tests/checkpoint.lua cuda
         "$runner" tests/stability.lua cuda
       fi
-    `, "snowmoon-cuda-check", archive.toString("base64"), mode] : ["make", "-s", ...workload];
+    `, "snowmoon-cuda-check", mode, gptSteps, ...archiveChunks(archive)] : ["make", "-s", ...workload];
     sandbox = await modal.sandboxes.create(app, image, {
       gpu, runtime: "gvisor", timeoutMs: lifetimeMs, workdir: "/opt/snowmoon", blockNetwork: true,
       command: ["timeout", "--kill-after=5s", commandTimeout, ...command],

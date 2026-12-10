@@ -44,10 +44,11 @@ typedef struct {
     int input_bfloat16, output_bfloat16;
 } sm_cast;
 typedef struct {
-    float *output;
-    const float *input;
+    void *output;
+    const void *input;
     const sm_index *metadata;
     sm_index count, rank, offset;
+    int bfloat16;
 } sm_scatter;
 typedef struct {
     float *output;
@@ -58,6 +59,16 @@ typedef struct {
     sm_index right_offset, right_inner_stride, right_column_stride;
     int bfloat16;
 } sm_matmul;
+typedef struct {
+    float *output;
+    const float *values, *indices;
+    const sm_index *metadata;
+    sm_index count, rank, width, classes, columns;
+    sm_index index_offset, value_offset, row_stride, column_stride;
+    int by_row;
+    int *invalid;
+    sm_index *heads, *links;
+} sm_indexed;
 ]]):format(max_fused_inputs)
 
 local pointwise_helpers = [[
@@ -106,6 +117,121 @@ __device__ double calculate(int operation, double a, double b)
 ]]
 
 local kernels = [[
+__device__ sm_index class_index(sm_indexed args, sm_index item)
+{
+    const sm_index offset = position(item, args.metadata, args.metadata + args.rank, args.rank);
+    const float label = args.indices[args.index_offset + offset];
+    return label >= 1 && (double)label <= (double)args.classes && floorf(label) == label ? (sm_index)label : 0;
+}
+
+extern "C" __global__ void sm_indexed_read_kernel(sm_indexed args)
+{
+    SM_GRID_LOOP(i, args.count) {
+        const sm_index item = i / args.width;
+        const sm_index label = class_index(args, item);
+        if (label == 0) {
+            atomicExch(args.invalid, 1);
+        } else {
+            const sm_index row = args.by_row ? item : label - 1;
+            const sm_index column = args.by_row ? label - 1 : i % args.width;
+            args.output[i] = args.values[args.value_offset + row * args.row_stride + column * args.column_stride];
+        }
+    }
+}
+
+extern "C" __global__ void sm_indexed_add_kernel(sm_indexed args)
+{
+    const sm_index *gradient_strides = args.metadata + 2 * args.rank;
+    SM_GRID_LOOP(item, args.count) {
+        const sm_index label = class_index(args, item);
+        if (label == 0) continue;
+        const sm_index offset = args.value_offset + position(item, args.metadata, gradient_strides, args.rank);
+        args.output[item * args.columns + label - 1] = args.values[offset];
+    }
+}
+
+extern "C" __global__ void sm_embedding_group_kernel(sm_indexed args)
+{
+    SM_GRID_LOOP(item, args.count / args.width) {
+        const sm_index label = class_index(args, item);
+        if (label != 0) args.links[item] = atomicExch(args.heads + label - 1, item + 1);
+    }
+}
+
+// Buckets contain one-based token positions. Merge their lists in place so
+// each gradient sums in token order regardless of GPU scheduling.
+extern "C" __global__ void sm_embedding_order_kernel(sm_indexed args)
+{
+    SM_GRID_LOOP(row, args.classes) {
+        sm_index head = args.heads[row];
+        if (head == 0 || args.links[head - 1] == 0) continue;
+        for (sm_index width = 1; ; width *= 2) {
+            sm_index input = head, sorted = 0, tail = 0, merges = 0;
+            while (input != 0) {
+                ++merges;
+                sm_index left = input, right = input, left_count = 0, right_count = width;
+                while (left_count < width && right != 0) {
+                    ++left_count;
+                    right = args.links[right - 1];
+                }
+                while (left_count > 0 || (right_count > 0 && right != 0)) {
+                    sm_index next;
+                    if (left_count > 0 && (right_count == 0 || right == 0 || left < right)) {
+                        next = left;
+                        left = args.links[left - 1];
+                        --left_count;
+                    } else {
+                        next = right;
+                        right = args.links[right - 1];
+                        --right_count;
+                    }
+                    if (tail != 0) args.links[tail - 1] = next;
+                    else sorted = next;
+                    tail = next;
+                }
+                input = right;
+            }
+            args.links[tail - 1] = 0;
+            head = sorted;
+            if (merges == 1) break;
+        }
+        args.heads[row] = head;
+    }
+}
+
+extern "C" __global__ void sm_embedding_gradient_kernel(sm_indexed args)
+{
+    const sm_index *gradient_strides = args.metadata + 2 * args.rank;
+    SM_GRID_LOOP(i, args.classes * args.width) {
+        const sm_index row = i / args.width;
+        const sm_index channel = (i % args.width) * args.column_stride;
+        float total = 0;
+        for (sm_index item = args.heads[row]; item != 0; item = args.links[item - 1]) {
+            const sm_index offset = position(item - 1, args.metadata, gradient_strides, args.rank);
+            total += args.values[args.value_offset + offset + channel];
+        }
+        args.output[i] = total;
+    }
+}
+
+extern "C" __global__ void sm_embedding_small_gradient_kernel(sm_indexed args)
+{
+    const sm_index *gradient_strides = args.metadata + 2 * args.rank;
+    const sm_index tokens = args.count / args.width;
+    SM_GRID_LOOP(i, args.classes * args.width) {
+        const sm_index label = i / args.width + 1;
+        const sm_index channel = (i % args.width) * args.column_stride;
+        float total = 0;
+        for (sm_index item = 0; item < tokens; ++item) {
+            if (class_index(args, item) == label) {
+                const sm_index offset = position(item, args.metadata, gradient_strides, args.rank);
+                total += args.values[args.value_offset + offset + channel];
+            }
+        }
+        args.output[i] = total;
+    }
+}
+
 __device__ unsigned short encode_bfloat16(float value)
 {
     const unsigned int bits = __float_as_uint(value);
@@ -208,7 +334,8 @@ extern "C" __global__ void sm_scatter_kernel(sm_scatter args)
 {
     SM_GRID_LOOP(i, args.count) {
         const sm_index at = args.offset + position(i, args.metadata, args.metadata + args.rank, args.rank);
-        args.output[at] = args.input[i];
+        if (args.bfloat16) ((unsigned short *)args.output)[at] = ((const unsigned short *)args.input)[i];
+        else ((float *)args.output)[at] = ((const float *)args.input)[i];
     }
 }
 

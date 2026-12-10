@@ -45,8 +45,8 @@ layers. External callers use `require("snowmoon")`. Internal dependencies use
 literal, dotted `require` calls on one line so `tests/layers.lua` can scan them.
 
 The [notebook repository](https://github.com/snowmoonml/notebook) owns the
-browser UI and the C++ xeus kernel. The kernel embeds LuaJIT and loads the
-ML library through the Lua module path.
+browser UI, the local bridge, and the standalone LuaJIT Jupyter kernel.
+The kernel loads the ML library through the Lua module path.
 
 ## Tensors and memory
 
@@ -113,6 +113,11 @@ registry.define{
 
 The tape owns gradient tracking and only the registry notifies it of new
 operations. `loss:backward()` and `grad(f)` invoke the same first-order engine.
+Embedding reads only the selected rows, and cross-entropy reads only the
+target logit per row. The backward pass accumulates repeated embedding
+indices in token order. On CUDA, each row's sorted group fixes the float32
+accumulation order while using scratch space proportional to the vocabulary
+and number of tokens.
 Nested differentiation is deferred beyond v1. Higher-order support needs
 gradient recording and a policy for backward rules that use in-place writes
 or dedicated kernels, including CTC.
@@ -163,8 +168,13 @@ Milestone A reached 97.24% accuracy on all 10,000 MNIST test images after
 
 Milestone B's 18,017-parameter decoder completed 4,096 updates on both an
 A10G and a T4. On each card, held-out loss moved from 4.1837 to 2.1993 nats
-per character across the same eight seeded validation batches. The 1.5
-quality target remains open.
+per character across the same eight seeded validation batches. Extending
+the same recipe on A10G reached 2.1430 at step 6,144 and 2.1349 at step
+8,192. A smoothed bigram trained on the same training split scored 2.5179
+on those batches. The 1.5 quality target remains open.
+A fresh A10G run with 4,096 updates and 32 seeded validation batches scored
+2.1598 nats per character over 4,096 sampled targets. The bigram scored
+2.4904 on those same targets. Earlier milestone runs used eight batches.
 nanoGPT reports 1.4697 on Shakespeare using six layers, width 384, and a
 256-character context. Snowmoon uses one layer, width 32, and a 32-character
 context. [nanoGPT Shakespeare benchmark](https://github.com/karpathy/nanoGPT#quick-start)
@@ -188,10 +198,28 @@ run. [Libri-Light benchmark paper](https://arxiv.org/abs/1912.07875)
 
 The first run trained 74,269 parameters for 512 CPU updates on 286
 utterances. Greedy decoding reached 99.94% WER (52,542 edits over 52,576
-reference words) on the official split. This establishes an end-to-end
-baseline. An empty transcript scores 100% WER, so the measured recognition
-quality remains poor.
+reference words) on the official split. Every utterance produced at least
+one nonblank token, but the initial previews read `T`, `T T`, and `T`.
+All evaluation targets passed the label round-trip and minimum CTC frame
+checks, including the extra frames required by repeated labels.
 
 A separate CPU run with the same model and optimizer fit two fixed training
 utterances sampled with seed 10214. CTC loss fell from 7.7255 to 0.0112 in
 200 updates, and the greedy decoder recovered all 35 reference words.
+The ten-utterance check with the same seed reached 0.00% training WER
+(0 edits over 156 reference words) after 500 updates using CPU OpenBLAS.
+CTC loss fell from 9.1446 to 0.0233.
+
+A development baseline held out five of the 24 speakers in the local
+one-hour cache with seed 9137. Training used 225 utterances from 19 speakers
+and evaluation used 61 utterances from the other five. After 256 CPU
+OpenBLAS updates, development CTC loss moved from 8.5421 to 4.1686 and
+WER reached 99.95% (1,957 edits over 1,958 words).
+On that development split, CER including normalized spaces fell from
+99.02% to 86.81%. The checkpoint predicted blank on 22.16% of valid frames
+and averaged 25.44 decoded characters per utterance, compared with 169.75
+in the references. The five transcript previews contain short repetitions
+of a few characters. All 61 utterances produced nonblank tokens.
+The ten-utterance rerun with the same diagnostics reached zero character
+errors over 827 characters and zero word errors over 156 words at step 500.
+It averaged 82.70 decoded characters per utterance, matching the references.

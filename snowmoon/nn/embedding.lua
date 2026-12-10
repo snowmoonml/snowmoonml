@@ -1,13 +1,10 @@
 local Module = require("snowmoon.nn.module")
 local parameter = require("snowmoon.nn.parameter")
-local one_hot = require("snowmoon.ops.composites.one_hot")
+local op = require("snowmoon.ops.registry").call
 local random = require("snowmoon.core.random")
 
 local function forward(self, indices)
-    local selected = one_hot(indices, self._classes, "Embedding index"):matmul(self.weight)
-    local shape = indices:shape()
-    shape[#shape + 1] = self._width
-    return selected:reshape(shape)
+    return op("embedding_lookup", self.weight, indices)
 end
 
 return function(classes, width, seed, device)
@@ -24,6 +21,5 @@ return function(classes, width, seed, device)
     local weight = parameter(values, { classes, width }, device)
     local layer = Module(forward, { weight })
     layer.weight = weight
-    layer._classes, layer._width = classes, width
     return layer
 end

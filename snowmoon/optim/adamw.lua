@@ -21,5 +21,5 @@ return function(parameters, options)
         weight_decay = 0.01 }, options)
     assert(settings.beta1 < 1 and settings.beta2 < 1, "AdamW betas must be below 1")
     assert(settings.eps > 0, "AdamW eps must be positive")
-    return optimizer.new(parameters, settings, update)
+    return optimizer.new(parameters, "AdamW", settings, update)
 end

@@ -5,5 +5,5 @@ local function update(_, gradient, _, settings)
 end
 
 return function(parameters, options)
-    return optimizer.new(parameters, optimizer.options({ lr = 0.01 }, options), update)
+    return optimizer.new(parameters, "SGD", optimizer.options({ lr = 0.01 }, options), update)
 end

@@ -42,7 +42,7 @@ function cuda.copy(destination, source)
     end
     local metadata = compiler.metadata(destination.shape, destination.strides)
     local args = ffi.new("sm_scatter[1]", {{ destination.buffer.data, source.buffer.data + source.offset,
-        metadata, source.count, #destination.shape, destination.offset }})
+        metadata, source.count, #destination.shape, destination.offset, source.buffer.dtype == "bfloat16" and 1 or 0 }})
     compiler.launch("sm_scatter_kernel", source.count, args, metadata)
 end
 

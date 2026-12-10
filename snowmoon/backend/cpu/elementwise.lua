@@ -44,7 +44,7 @@ function cpu.copy(destination, source)
     local target_data, source_data = destination.buffer.data, source.buffer.data
     for index = 0, source.count - 1 do
         local offset = layout.offset(index, destination.shape, destination.strides, destination.offset)
-        target_data[offset] = source_data[index]
+        target_data[offset] = source_data[source.offset + index]
     end
 end
 

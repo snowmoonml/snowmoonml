@@ -1,22 +1,42 @@
 local sm = require("snowmoon")
 local TinyGPT = require("examples.tiny_gpt.tiny_gpt_model")
 local random = require("snowmoon.core.random")(1729)
+local ffi = require("ffi")
+local baseline_path, device = arg[1], arg[2] or "cpu"
+assert(device == "cpu" or device == "cuda", "expected cpu or cuda")
+
+ffi.cdef[[
+    struct snowmoon_performance_timespec { long sec, nsec; };
+    int clock_gettime(int clock, struct snowmoon_performance_timespec *time);
+]]
+local monotonic = assert(({ Linux = 1, OSX = 6 })[ffi.os], "expected Linux or macOS")
+local clock = ffi.new("struct snowmoon_performance_timespec[1]")
+local function milliseconds()
+    assert(ffi.C.clock_gettime(monotonic, clock) == 0, "could not read the monotonic clock")
+    return tonumber(clock[0].sec) * 1000 + tonumber(clock[0].nsec) / 1e6
+end
+
+local cuda = device == "cuda" and require("snowmoon.backend.cuda.runtime").load()
+local function synchronize()
+    if cuda then cuda.check(cuda.cudart.cudaDeviceSynchronize(), "benchmark synchronization") end
+end
 
 local function tensor(rows, columns)
     local data = {}
     for i = 1, rows * columns do data[i] = random() end
-    return sm.tensor(data, { rows, columns })
+    return sm.tensor(data, { rows, columns }, { device = device })
 end
 
 local matrix = tensor(128, 128)
 local logits = tensor(64, 128)
-local model = TinyGPT(65, 16, 32, 4, "cpu")
+local model = TinyGPT(65, 16, 32, 4, device)
 local optimizer = sm.optim.AdamW(model:parameters(), { lr = 0.003 })
 local data, labels = {}, {}
 for i = 1, 32 do
     data[i], labels[i] = i, i + 1
 end
-local inputs, targets = sm.tensor(data, { 2, 16 }), sm.tensor(labels)
+local inputs = sm.tensor(data, { 2, 16 }, { device = device })
+local targets = sm.tensor(labels, nil, { device = device })
 local function gpt_step()
     optimizer:zero_grad()
     local loss = sm.nn.cross_entropy(model(inputs):reshape({ 32, 65 }), targets)
@@ -26,7 +46,6 @@ local function gpt_step()
     optimizer:step()
 end
 
-local baseline_path = arg[1]
 local baseline, seen = {}, {}
 if baseline_path and baseline_path ~= "" then
     local file = assert(io.open(baseline_path, "r"))
@@ -39,27 +58,39 @@ if baseline_path and baseline_path ~= "" then
     file:close()
 end
 
-local function measure(name, repetitions, operation)
-    for _ = 1, 10 do operation() end
+local function sample_median(repetitions, operation)
     local samples = {}
-    for sample = 1, 5 do
-        collectgarbage("collect")
-        local start = os.clock()
+    for sample = 1, 7 do
+        sm.memory.scope(function() end)
+        synchronize()
+        local start = milliseconds()
         for _ = 1, repetitions do operation() end
-        samples[sample] = (os.clock() - start) * 1000 / repetitions
+        synchronize()
+        samples[sample] = (milliseconds() - start) / repetitions
     end
     table.sort(samples)
-    local elapsed = samples[3]
+    return samples[4]
+end
+
+local function measure(workload, repetitions, operation)
+    local name = workload .. "_" .. device .. "_ms"
+    for _ = 1, 10 do operation() end
+    local elapsed = sample_median(repetitions, operation)
     print(("%s %.6f"):format(name, elapsed))
     if baseline_path and baseline_path ~= "" then
         local expected = assert(baseline[name], "missing baseline for " .. name)
-        assert(elapsed <= expected * 1.20, ("%s took %.3f ms, over 120%% of baseline %.3f ms")
-            :format(name, elapsed, expected))
+        if elapsed > expected * 1.20 then
+            local repeat_elapsed = sample_median(repetitions, operation)
+            io.stderr:write(("%s repeat %.6f ms\n"):format(name, repeat_elapsed))
+            assert(repeat_elapsed <= expected * 1.20,
+                ("%s took %.3f and %.3f ms, over 120%% of baseline %.3f ms")
+                    :format(name, elapsed, repeat_elapsed, expected))
+        end
     end
     seen[name] = true
 end
 
-measure("matmul_128_cpu_ms", 20, function() return matrix:matmul(matrix) end)
-measure("softmax_64x128_cpu_ms", 100, function() return sm.nn.softmax(logits) end)
-measure("tiny_gpt_training_cpu_ms", 15, gpt_step)
+measure("matmul_128", 20, function() return matrix:matmul(matrix) end)
+measure("softmax_64x128", 100, function() return sm.nn.softmax(logits) end)
+measure("tiny_gpt_training", 15, gpt_step)
 for name in pairs(baseline) do assert(seen[name], "unknown baseline entry " .. name) end

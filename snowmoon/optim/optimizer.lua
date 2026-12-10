@@ -1,3 +1,4 @@
+local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
@@ -23,7 +24,7 @@ function optimizer.options(defaults, options)
     return settings
 end
 
-function optimizer.new(parameters, settings, update)
+function optimizer.new(parameters, kind, settings, update)
     assert(type(parameters) == "table", "optimizer expects a parameter array")
     local unique, seen, count, length = {}, {}, 0, #parameters
     for index in next, parameters do
@@ -42,11 +43,63 @@ function optimizer.new(parameters, settings, update)
             unique[#unique + 1] = value
         end
     end
-    return setmetatable({ _parameters = unique, _settings = settings, _state = {}, _update = update },
+    return setmetatable({ _parameters = unique, _kind = kind, _settings = settings, _state = {}, _update = update },
         { __index = methods })
 end
 
+local function copy_moment(value, parameter)
+    local source, target = tensor.state(value), tensor.state(parameter)
+    assert(source and source.buffer.dtype == "float32" and layout.same_shape(source.shape, target.shape),
+        "optimizer moment must match its parameter shape and dtype")
+    return value:to(target.buffer.device)
+end
+
+local function copy_state(state, parameter)
+    return { step = state.step, first = copy_moment(state.first, parameter),
+        second = copy_moment(state.second, parameter) }
+end
+
+function methods:state_dict()
+    return tape.no_grad(function()
+        local settings, states = {}, {}
+        for name, value in pairs(self._settings) do settings[name] = value end
+        for index, parameter in ipairs(self._parameters) do
+            local state = self._state[parameter]
+            states[index] = state and copy_state(state, parameter) or false
+        end
+        return { kind = self._kind, settings = settings, states = states }
+    end)
+end
+
+function methods:parameters()
+    return layout.copy(self._parameters)
+end
+
+function methods:load_state_dict(data)
+    assert(type(data) == "table" and data.kind == self._kind, "optimizer kind mismatch")
+    assert(type(data.settings) == "table", "missing optimizer settings")
+    for name, value in pairs(self._settings) do
+        assert(data.settings[name] == value, "optimizer setting mismatch: " .. name)
+    end
+    for name in pairs(data.settings) do assert(self._settings[name] ~= nil, "unknown optimizer setting: " .. name) end
+    assert(type(data.states) == "table" and #data.states == #self._parameters, "optimizer parameter count mismatch")
+    local states = tape.no_grad(function()
+        local result = {}
+        for index, parameter in ipairs(self._parameters) do
+            local state = data.states[index]
+            if state ~= false then
+                assert(self._kind == "AdamW" and type(state) == "table" and type(state.step) == "number"
+                    and state.step >= 1 and state.step < 2^53 and state.step % 1 == 0, "invalid optimizer state")
+                result[parameter] = copy_state(state, parameter)
+            end
+        end
+        return result
+    end)
+    self._state = states
+end
+
 function methods:zero_grad()
+    capture.require_eager("clearing gradients")
     for _, parameter in ipairs(self._parameters) do
         rawset(parameter, "grad", nil)
     end

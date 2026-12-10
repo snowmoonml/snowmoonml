@@ -2,11 +2,11 @@ local sm = require("snowmoon")
 local TinyGPT = require("examples.tiny_gpt.tiny_gpt_model")
 local device = arg[1] or "cpu"
 
-require("tests.nn.embedding")(device)
-require("tests.nn.layer_norm")(device)
-require("tests.nn.attention")(device)
-require("tests.ops.composites.softmax")(device)
-require("tests.ops.composites.gelu")(device)
+require("tests.nn.embedding_test")(device)
+require("tests.nn.layer_norm_test")(device)
+require("tests.nn.attention_test")(device)
+require("tests.ops.composites.softmax_test")(device)
+require("tests.ops.composites.gelu_test")(device)
 require("tests.data.shakespeare")
 
 local model = TinyGPT(3, 4, 8, 2, device)

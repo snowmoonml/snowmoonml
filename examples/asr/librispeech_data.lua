@@ -167,7 +167,7 @@ function speech.open(path, device)
         count = #entries,
         speakers = speakers,
         close = function() assert(file:close()) end,
-        batches = function(size, seed)
+        batches = function(size, seed, skip)
             assert(type(size) == "number" and size >= 1 and size % 1 == 0, "invalid LibriSpeech batch size")
             local order = {}
             for index = 1, #entries, size do order[#order + 1] = index end
@@ -178,7 +178,7 @@ function speech.open(path, device)
                     order[index], order[other] = order[other], order[index]
                 end
             end
-            local position = 0
+            local position = skip or 0
             return function()
                 position = position + 1
                 local index = order[position]

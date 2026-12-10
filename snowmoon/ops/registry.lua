@@ -3,6 +3,7 @@ local cuda = require("snowmoon.backend.cuda.elementwise")
 local capture = require("snowmoon.core.capture")
 local datatype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
+local memory = require("snowmoon.core.memory")
 local tensor = require("snowmoon.core.tensor")
 
 local registry = {}
@@ -115,6 +116,34 @@ end
 
 function registry.call(name, ...)
     return operations[name](...)
+end
+
+function registry.copy_into(destination, source)
+    capture.require_eager("in-place tensor writes")
+    local target, input = tensor.state(destination), tensor.state(source)
+    assert(target and input, "copy_ expects tensors")
+    assert(layout.same_shape(target.shape, input.shape), "copy_ requires matching shapes")
+    local device, dtype = target.buffer.device, target.buffer.dtype
+    assert(dtype == input.buffer.dtype, "copy_ requires matching dtypes")
+    tensor.assert_writable(target)
+    if observer then observer.before_write(2, destination, source) end
+    if target.count > 0 then
+        if target.buffer == input.buffer or not layout.is_contiguous(input) then
+            input = tensor.state(registry.call("to", source, device))
+        end
+        if layout.is_contiguous(target) then
+            local bytes = target.count * datatype.resolve(dtype).bytes
+            memory.copy(target.buffer.data + target.offset, device, input.buffer.data + input.offset,
+                input.buffer.device, bytes)
+        else
+            if input.buffer.device ~= device then
+                input = tensor.state(registry.call("to", source, device))
+            end
+            copy[device](target, input)
+        end
+    end
+    tensor.bump(target)
+    return destination
 end
 
 function registry.pointwise(name)

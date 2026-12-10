@@ -1,45 +1,41 @@
-local ffi = require("ffi")
 local sm = require("snowmoon")
+local checkpoint = require("examples.training_checkpoint")
 
-ffi.cdef[[int getpid(void);]]
-local checkpoint = {}
-local header = "SNOWMOON ASR CONV CTC V1\n"
+local legacy_header = "SNOWMOON ASR CONV CTC V1"
+local legacy_shapes = { "64,25,40", "64", "64,64", "64", "64,64", "64", "29,64", "29" }
 
-function checkpoint.save(path, parameters)
-    local temporary = ("%s.%d.partial"):format(path, ffi.C.getpid())
-    local file = assert(io.open(temporary, "wb"))
-    assert(file:write(header))
-    sm.no_grad(function()
-        for _, parameter in ipairs(parameters) do
-            local flat = parameter:to("cpu"):reshape({ parameter:numel() })
-            assert(file:write(flat:numel(), "\n"))
-            for index = 1, flat:numel() do assert(file:write(("%.9g\n"):format(flat:get(index)))) end
-        end
-    end)
-    assert(file:close())
-    assert(os.rename(temporary, path))
-end
-
-function checkpoint.load(path, parameters)
-    local file = assert(io.open(path, "rb"))
-    assert(file:read(#header) == header, "invalid speech checkpoint")
-    local weights = {}
-    for index, parameter in ipairs(parameters) do
-        assert(tonumber(file:read("*l")) == parameter:numel(), "speech checkpoint shape mismatch")
-        local values = {}
-        for i = 1, parameter:numel() do
-            local value = tonumber(file:read("*l"))
-            assert(value and value == value and math.abs(value) < math.huge, "invalid speech checkpoint weight")
-            values[i] = value
-        end
-        weights[index] = sm.tensor(values, nil, { device = parameter:device() })
-    end
-    assert(file:read(1) == nil and file:close(), "unexpected data in speech checkpoint")
-    sm.no_grad(function()
+local function legacy_weights(path, parameters)
+    assert(#parameters == #legacy_shapes, "legacy speech checkpoint shape mismatch")
+    return checkpoint.with_file(path, "rb", function(file)
+        assert(file:read("*l") == legacy_header, "invalid legacy speech checkpoint")
+        local weights = {}
         for index, parameter in ipairs(parameters) do
-            parameter:reshape({ parameter:numel() }):mul_(0):add_(weights[index])
+            local shape = parameter:shape()
+            assert(parameter:dtype() == "float32" and table.concat(shape, ",") == legacy_shapes[index]
+                and tonumber(file:read("*l")) == parameter:numel(), "legacy speech checkpoint shape mismatch")
+            local values = {}
+            for i = 1, parameter:numel() do
+                local value = tonumber(file:read("*l"))
+                assert(value and math.abs(value) <= 3.4028235e38, "invalid legacy speech checkpoint weight")
+                values[i] = value
+            end
+            weights[index] = sm.tensor(values, shape, { device = parameter:device() })
         end
+        assert(file:read(1) == nil, "unexpected data in legacy speech checkpoint")
+        return weights
     end)
 end
 
-return checkpoint
+return {
+    save = checkpoint.save,
+    load = function(path, parameters, optimizer)
+        local first = checkpoint.with_file(path, "rb", function(file) return file:read("*l") end)
+        if first ~= legacy_header then return checkpoint.load(path, parameters, optimizer) end
+        assert(not optimizer, "legacy speech checkpoint has no optimizer state")
+        sm.no_grad(function()
+            local weights = legacy_weights(path, parameters)
+            for index, parameter in ipairs(parameters) do parameter:copy_(weights[index]) end
+        end)
+        return 0
+    end,
+}

@@ -1,5 +1,7 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
+local speech = require("examples.asr.librispeech_data")
+local metrics = require("examples.asr.metrics")
 
 return function(device)
     local function tensor(values, shape)
@@ -42,5 +44,16 @@ return function(device)
     local edits, words = sm.data.word_errors("THE RED FROG", "THE BLUE SMALL FROG")
     assert(edits == 2 and words == 3)
     assert(sm.data.word_errors("A B", "") == 2 and sm.data.word_errors("", "A B") == 2)
+    local frames = { 2, 1, 2, 3, 1, 2, 1, 1, 1, 2, 2, 2 }
+    local scores = {}
+    for _, label in ipairs(frames) do
+        for class = 1, speech.classes do scores[#scores + 1] = class == label and 1 or 0 end
+    end
+    local total = metrics.new()
+    metrics.add(total, tensor(scores, { 2, 6, speech.classes }), { 5, 3 },
+        { { 2, speech.classes, 3 }, { 2 } }, { { text = "A B", id = "first" }, { text = "A", id = "second" } })
+    assert(total.frames == 8 and total.blanks == 5 and total.empty == 1)
+    assert(total.char_errors == 2 and total.characters == 4 and total.decoded_characters == 3)
+    assert(total.word_errors == 3 and total.words == 3 and total.utterances == 2)
     print("PASS " .. device .. " CTC alignments, numerical gradients, decoding, and word errors")
 end
