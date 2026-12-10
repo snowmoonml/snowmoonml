@@ -18,7 +18,8 @@ local function check_cublas(tensor)
     local ok, result = pcall(sm.matmul, a, b)
     compiler.launch = launch
     assert(ok, result)
-    assert(not fallback, "aligned bfloat16 matmul did not use cuBLAS")
+    local capability = require("snowmoon.backend.cuda.runtime").load().capability
+    assert(fallback == (capability < 80), "aligned bfloat16 matmul took an unexpected backend path")
     check.tensor(result:to("cpu"), { 16, 16 }, values)
 end
 

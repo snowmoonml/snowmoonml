@@ -1,5 +1,5 @@
 local sm = require("snowmoon")
-local TinyGPT = require("examples.tiny_gpt_model")
+local TinyGPT = require("examples.tiny_gpt.tiny_gpt_model")
 local device = arg[1] or "cpu"
 
 require("tests.nn.embedding")(device)

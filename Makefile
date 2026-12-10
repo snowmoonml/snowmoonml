@@ -45,6 +45,7 @@ test-ml: luajit
 	"$(LUAJIT)" tests/autograd.lua
 	"$(LUAJIT)" tests/training.lua
 	"$(LUAJIT)" tests/cuda_allocator.lua
+	"$(LUAJIT)" tests/cuda_target.lua
 	"$(LUAJIT)" tests/transformer.lua
 	"$(LUAJIT)" tests/audio.lua
 	"$(LUAJIT)" -e 'require("tests.jit")("cpu")'
@@ -64,35 +65,32 @@ cuda-bundle:
 		scratch=$$(mktemp -d build/.cuda-bundle.XXXXXX); \
 		trap 'rm -rf "$$scratch"' EXIT; \
 		COPYFILE_DISABLE=1 tar --no-xattrs -cf "$$scratch/source.tar" Makefile LICENSE third-party/luajit.commit snowmoon.lua snowmoon tests \
-			examples/mnist_data.lua examples/shakespeare_data.lua \
-			examples/tiny_gpt.lua examples/tiny_gpt_model.lua examples/fetch_shakespeare.sh \
-			examples/kws.lua examples/kws_model.lua examples/speech_commands.lua examples/prepare_kws.lua \
-			examples/fetch_speech_commands.sh; \
+			examples/mnist/mnist_data.lua examples/tiny_gpt examples/kws; \
 		gzip -n -c "$$scratch/source.tar" > "$$scratch/source.tar.gz"; \
 		mv "$$scratch/source.tar.gz" build/snowmoon-cuda.tar.gz
 
 mnist: luajit
-	sh examples/fetch_mnist.sh build/mnist
-	"$(LUAJIT)" examples/mlp_mnist.lua build/mnist "$(MNIST_EPOCHS)" "$(MNIST_OPTIMIZER)"
+	sh examples/mnist/fetch_mnist.sh build/mnist
+	"$(LUAJIT)" examples/mnist/mlp_mnist.lua build/mnist "$(MNIST_EPOCHS)" "$(MNIST_OPTIMIZER)"
 
 tiny-gpt: luajit
-	sh examples/fetch_shakespeare.sh build/tiny-shakespeare.txt
-	"$(LUAJIT)" examples/tiny_gpt.lua build/tiny-shakespeare.txt "$(GPT_STEPS)" "$(GPT_DEVICE)"
+	sh examples/tiny_gpt/fetch_shakespeare.sh build/tiny-shakespeare.txt
+	"$(LUAJIT)" examples/tiny_gpt/tiny_gpt.lua build/tiny-shakespeare.txt "$(GPT_STEPS)" "$(GPT_DEVICE)"
 
 kws-fetch:
-	sh examples/fetch_speech_commands.sh "$(KWS_DATA)"
+	sh examples/kws/fetch_speech_commands.sh "$(KWS_DATA)"
 
 kws-features: luajit kws-fetch
 	mkdir -p "$(KWS_FEATURES)"
-	"$(LUAJIT)" examples/prepare_kws.lua "$(KWS_DATA)" "$(KWS_FEATURES)" train
-	"$(LUAJIT)" examples/prepare_kws.lua "$(KWS_DATA)" "$(KWS_FEATURES)" validation
-	"$(LUAJIT)" examples/prepare_kws.lua "$(KWS_DATA)" "$(KWS_FEATURES)" test
+	"$(LUAJIT)" examples/kws/prepare_kws.lua "$(KWS_DATA)" "$(KWS_FEATURES)" train
+	"$(LUAJIT)" examples/kws/prepare_kws.lua "$(KWS_DATA)" "$(KWS_FEATURES)" validation
+	"$(LUAJIT)" examples/kws/prepare_kws.lua "$(KWS_DATA)" "$(KWS_FEATURES)" test
 
 kws: luajit
-	"$(LUAJIT)" examples/kws.lua "$(KWS_FEATURES)" "$(KWS_STEPS)" "$(KWS_DEVICE)" "$(KWS_EVAL)"
+	"$(LUAJIT)" examples/kws/kws.lua "$(KWS_FEATURES)" "$(KWS_STEPS)" "$(KWS_DEVICE)" "$(KWS_EVAL)"
 
 asr-features: luajit
-	sh examples/fetch_librispeech.sh "$(ASR_DATA)"
+	sh examples/asr/fetch_librispeech.sh "$(ASR_DATA)"
 	@set -eu; \
 		scratch=$$(mktemp -d "$(ASR_DATA)/.features.XXXXXX"); \
 		trap 'rm -rf "$$scratch"' EXIT; \
@@ -103,12 +101,12 @@ asr-features: luajit
 				train-1h) source="$(abspath $(ASR_DATA))/librispeech_finetuning/1h" ;; \
 				test-clean) source="$(abspath $(ASR_DATA))/LibriSpeech/test-clean" ;; \
 			esac; \
-			"$(LUAJIT)" examples/prepare_asr.lua "$$source" "$$scratch/$$split.cache" "$$scratch/audio.ffconcat"; \
+			"$(LUAJIT)" examples/asr/prepare_asr.lua "$$source" "$$scratch/$$split.cache" "$$scratch/audio.ffconcat"; \
 			mv "$$scratch/$$split.cache" "$$cache"; \
 		done
 
 asr-train: luajit
-	"$(LUAJIT)" examples/asr.lua train "$(ASR_DATA)/train-1h.cache" "$(ASR_CHECKPOINT)" "$(ASR_STEPS)" "$(ASR_DEVICE)"
+	"$(LUAJIT)" examples/asr/asr.lua train "$(ASR_DATA)/train-1h.cache" "$(ASR_CHECKPOINT)" "$(ASR_STEPS)" "$(ASR_DEVICE)"
 
 asr-evaluate: luajit
-	"$(LUAJIT)" examples/asr.lua evaluate "$(ASR_DATA)/train-1h.cache" "$(ASR_CHECKPOINT)" "$(ASR_DATA)/test-clean.cache" "$(ASR_DEVICE)"
+	"$(LUAJIT)" examples/asr/asr.lua evaluate "$(ASR_DATA)/train-1h.cache" "$(ASR_CHECKPOINT)" "$(ASR_DATA)/test-clean.cache" "$(ASR_DEVICE)"

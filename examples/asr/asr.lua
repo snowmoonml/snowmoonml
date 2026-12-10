@@ -1,7 +1,7 @@
 local sm = require("snowmoon")
-local speech = require("examples.librispeech_data")
-local acoustic_model = require("examples.asr_model")
-local checkpoint = require("examples.asr_checkpoint")
+local speech = require("examples.asr.librispeech_data")
+local acoustic_model = require("examples.asr.asr_model")
+local checkpoint = require("examples.asr.asr_checkpoint")
 
 local action, training_path, destination = arg[1], arg[2], arg[3]
 local device = arg[5] or "cpu"

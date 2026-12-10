@@ -13,6 +13,8 @@ int nvrtcGetProgramLog(void *program, char *log);
 int nvrtcGetPTXSize(void *program, size_t *bytes);
 int nvrtcGetPTX(void *program, char *ptx);
 int nvrtcDestroyProgram(void **program);
+int nvrtcGetNumSupportedArchs(int *count);
+int nvrtcGetSupportedArchs(int *architectures);
 const char *nvrtcGetErrorString(int status);
 ]]
 
@@ -21,41 +23,61 @@ local module, functions = nil, {}
 local byte = { bytes = 1, pointer = ffi.typeof("char *") }
 local index = { bytes = ffi.sizeof("sm_index"), pointer = ffi.typeof("sm_index *") }
 
-function compiler.compile(nvrtc, source)
-    local function check(status, operation)
-        if status ~= 0 then
-            error(operation .. ": " .. ffi.string(nvrtc.nvrtcGetErrorString(status)), 2)
-        end
+local function check(nvrtc, status, operation)
+    if status ~= 0 then
+        error(operation .. ": " .. ffi.string(nvrtc.nvrtcGetErrorString(status)), 2)
     end
+end
 
+function compiler.target(nvrtc, capability)
+    local count = ffi.new("int[1]")
+    check(nvrtc, nvrtc.nvrtcGetNumSupportedArchs(count), "nvrtcGetNumSupportedArchs")
+    assert(count[0] > 0, "NVRTC reported no supported architectures")
+    local supported = ffi.new("int[?]", count[0])
+    check(nvrtc, nvrtc.nvrtcGetSupportedArchs(supported), "nvrtcGetSupportedArchs")
+    local best = 0
+    for index = 0, count[0] - 1 do
+        local architecture = supported[index]
+        if architecture <= capability then best = math.max(best, architecture) end
+    end
+    assert(best >= 75, ("NVRTC has no compatible target for CUDA compute capability %d"):format(capability))
+    return best
+end
+
+function compiler.compile(nvrtc, architecture, source)
+    local function verify(status, operation)
+        check(nvrtc, status, operation)
+    end
     local program = ffi.new("void *[1]")
-    check(nvrtc.nvrtcCreateProgram(program, source or kernels.source, "snowmoon.cu", 0, nil, nil), "nvrtcCreateProgram")
+    verify(nvrtc.nvrtcCreateProgram(program, source or kernels.source, "snowmoon.cu", 0, nil, nil), "nvrtcCreateProgram")
     local ok, result = pcall(function()
-        local options = ffi.new("const char *[3]", "--gpu-architecture=compute_80", "--std=c++11", "--fmad=false")
+        local target = ("--gpu-architecture=compute_%d"):format(architecture)
+        local options = ffi.new("const char *[3]", target, "--std=c++11", "--fmad=false")
         local status = nvrtc.nvrtcCompileProgram(program[0], 3, options)
         local bytes = ffi.new("size_t[1]")
         if status ~= 0 then
-            check(nvrtc.nvrtcGetProgramLogSize(program[0], bytes), "nvrtcGetProgramLogSize")
+            verify(nvrtc.nvrtcGetProgramLogSize(program[0], bytes), "nvrtcGetProgramLogSize")
             local log = memory.allocate(tonumber(bytes[0]), byte, "cpu")
-            check(nvrtc.nvrtcGetProgramLog(program[0], log), "nvrtcGetProgramLog")
+            verify(nvrtc.nvrtcGetProgramLog(program[0], log), "nvrtcGetProgramLog")
             error("NVRTC could not compile Snowmoon kernels: " .. ffi.string(log), 0)
         end
-        check(nvrtc.nvrtcGetPTXSize(program[0], bytes), "nvrtcGetPTXSize")
+        verify(nvrtc.nvrtcGetPTXSize(program[0], bytes), "nvrtcGetPTXSize")
         local ptx = memory.allocate(tonumber(bytes[0]), byte, "cpu")
-        check(nvrtc.nvrtcGetPTX(program[0], ptx), "nvrtcGetPTX")
+        verify(nvrtc.nvrtcGetPTX(program[0], ptx), "nvrtcGetPTX")
         return ptx
     end)
     local destroy_status = nvrtc.nvrtcDestroyProgram(program)
     if not ok then
         error(result, 0)
     end
-    check(destroy_status, "nvrtcDestroyProgram")
+    verify(destroy_status, "nvrtcDestroyProgram")
     return result
 end
 
 local function load_module(api, source)
     local driver = api.driver
-    local ptx = compiler.compile(api.nvrtc, source)
+    api.architecture = api.architecture or compiler.target(api.nvrtc, api.capability)
+    local ptx = compiler.compile(api.nvrtc, api.architecture, source)
     local compiled = ffi.new("void *[1]")
     api.check_driver(driver.cuModuleLoadData(compiled, ptx), "cuModuleLoadData")
     return ffi.gc(compiled[0], function(pointer) driver.cuModuleUnload(pointer) end)

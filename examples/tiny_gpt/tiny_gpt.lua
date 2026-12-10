@@ -1,6 +1,6 @@
 local sm = require("snowmoon")
-local shakespeare = require("examples.shakespeare_data")
-local TinyGPT = require("examples.tiny_gpt_model")
+local shakespeare = require("examples.tiny_gpt.shakespeare_data")
+local TinyGPT = require("examples.tiny_gpt.tiny_gpt_model")
 
 local path = arg[1] or "build/tiny-shakespeare.txt"
 local steps = tonumber(arg[2] or "128")

@@ -3,6 +3,7 @@ local check = require("tests.check")
 
 local available, problem = sm.cuda.is_available()
 assert(available, problem)
+local api = require("snowmoon.backend.cuda.runtime").load()
 
 local original = sm.tensor
 sm.tensor = function(values, shape, options)
@@ -14,6 +15,8 @@ sm.tensor = function(values, shape, options)
 end
 
 dofile("tests/ops.lua")
+assert(api.architecture and api.architecture <= api.capability, "CUDA kernels used an incompatible target")
+print(("PASS CUDA device capability %d with NVRTC target compute_%d"):format(api.capability, api.architecture))
 dofile("tests/autograd.lua")
 require("tests.nn.conv1d")("cuda")
 require("tests.jit")("cuda")

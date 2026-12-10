@@ -4,7 +4,6 @@ ffi.cdef[[
 int cudaGetDeviceCount(int *count);
 int cudaGetDevice(int *device);
 int cudaSetDevice(int device);
-int cudaDeviceGetAttribute(int *value, int attribute, int device);
 int cudaMalloc(void **pointer, size_t bytes);
 int cudaFree(void *pointer);
 int cudaMemcpy(void *destination, const void *source, size_t bytes, int kind);
@@ -13,6 +12,7 @@ int cudaDeviceSynchronize(void);
 const char *cudaGetErrorString(int status);
 
 int cuInit(unsigned int flags);
+int cuDeviceGetAttribute(int *value, int attribute, int device);
 int cuCtxGetCurrent(void **context);
 int cuGetErrorString(int status, const char **message);
 int cuModuleLoadData(void **module, const void *image);
@@ -25,6 +25,7 @@ int cuLaunchKernel(void *function, unsigned int gx, unsigned int gy, unsigned in
 
 local runtime = {}
 local instance
+local capability_major, capability_minor = 75, 76
 
 local function library(name)
     local ok, result = pcall(ffi.load, name)
@@ -63,15 +64,18 @@ function runtime.load()
     assert(value[0] > 0, "CUDA found no visible NVIDIA GPU")
     check(cudart.cudaGetDevice(value), "cudaGetDevice")
     local device = tonumber(value[0])
-    check(cudart.cudaDeviceGetAttribute(value, 75, device), "CUDA compute capability")
-    assert(value[0] >= 8, "Snowmoon CUDA requires an Ampere or newer GPU")
+    check_driver(driver.cuDeviceGetAttribute(value, capability_major, device), "CUDA compute capability major")
+    local major = tonumber(value[0])
+    check_driver(driver.cuDeviceGetAttribute(value, capability_minor, device), "CUDA compute capability minor")
+    local capability = major * 10 + tonumber(value[0])
+    assert(capability >= 75, "Snowmoon CUDA requires compute capability 7.5 or newer")
     check(cudart.cudaSetDevice(device), "cudaSetDevice")
     local context = ffi.new("void *[1]")
     check_driver(driver.cuCtxGetCurrent(context), "cuCtxGetCurrent")
     assert(context[0] ~= nil, "CUDA did not initialize a primary context")
 
     instance = { driver = driver, cudart = cudart, nvrtc = nvrtc, cublas = cublas,
-        check = check, check_driver = check_driver }
+        capability = capability, check = check, check_driver = check_driver }
     return instance
 end
 

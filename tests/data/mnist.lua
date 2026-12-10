@@ -1,4 +1,4 @@
-local mnist = require("examples.mnist_data")
+local mnist = require("examples.mnist.mnist_data")
 local check = require("tests.check")
 
 local image_path, label_path = os.tmpname(), os.tmpname()

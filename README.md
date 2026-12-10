@@ -1,11 +1,10 @@
 # Snowmoon
 
-Snowmoon ML is a LuaJIT machine learning project with a native notebook kernel.
+Snowmoon ML is a machine learning framework for LuaJIT.
 See [DESIGN.md](DESIGN.md) for the milestones and implementation rules.
 
-The kernel is derived from xeus-lua at upstream commit
-`757dc51`. The launcher and interpreter are adapted locally under the
-upstream BSD-3-Clause license. The interpreter uses the LuaJIT C API.
+The browser UI and Jupyter kernel live in
+[Snowmoon Notebook](https://github.com/snowmoonml/notebook).
 
 ## Snowmoon ML development
 
@@ -134,7 +133,7 @@ make mnist
 make mnist MNIST_EPOCHS=1 MNIST_OPTIMIZER=adamw
 ```
 
-[The example](examples/mlp_mnist.lua) composes `sm.nn.Module`, `Linear`, and
+[The example](examples/mnist/mlp_mnist.lua) composes `sm.nn.Module`, `Linear`, and
 `ReLU`. `model:parameters()` collects the leaf tensors it owns, including
 those of its child modules. `sm.nn.cross_entropy(logits, targets)` returns the
 mean loss from `[batch, classes]` logits and a vector of one-based class
@@ -228,10 +227,12 @@ reference word count so callers can compute corpus-level WER.
 
 ### CUDA verification
 
-On a Linux machine with an Ampere or newer NVIDIA GPU, a compatible driver,
+On a Linux machine with an NVIDIA GPU of compute capability 7.5 or newer, a compatible driver,
 and CUDA 12.x runtime libraries, run `make test-cuda`. It runs the same op and
 autograd suites on CUDA and checks host transfers, pointwise fusion, and
 allocator accounting.
+NVRTC selects a target for the active GPU. Bfloat16 matmul uses the CUDA
+fallback kernel on Turing and can use cuBLAS on Ampere and newer cards.
 `make test-cuda-compile` checks that NVRTC can compile the kernels on a Linux
 CPU machine with the CUDA 12.x NVRTC library installed.
 
@@ -270,150 +271,3 @@ and the launcher terminates it if the invocation is interrupted.
 Pass a prepared image ID to `node examples/modal_cuda.cjs --verify-cuda "$IMAGE_ID"`
 to run the current source bundle with that image's existing LuaJIT and CUDA
 libraries.
-
-## Local build
-
-Install C99 and C++17 compilers, CMake 3.24+, xeus 6.2+, xeus-zmq 4.x,
-pkg-config, libgd, and OpenSSL. The kernel uses the same pinned LuaJIT as
-the ML library. If your other dependencies live outside standard search paths,
-pass their installation prefix to CMake.
-
-```sh
-make luajit
-cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/dependencies
-cmake --build build
-ctest --test-dir build --output-on-failure
-```
-
-The kernel entry point is `build/snowmoon-kernel -f connection.json`.
-The client provides a standard Jupyter connection file.
-
-## Run in the browser
-
-Enable the optional C++ bridge on a POSIX host. CMake fetches a pinned
-CivetWeb release for HTTP and WebSockets. The bridge exchanges signed
-Jupyter messages with the kernel over ZeroMQ. The build uses the native
-toolchain and requires the ZeroMQ and OpenSSL development libraries.
-The browser uses a [pinned adaptation of upstream editor components](third-party/editor-notice.txt).
-Node and pnpm are used to build the browser assets.
-
-```sh
-make luajit
-pnpm --dir bridge/web install --frozen-lockfile
-cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/dependencies -DSNOWMOON_BUILD_BRIDGE=ON
-cmake --build build
-./build/snowmoon-bridge
-```
-
-Open `http://127.0.0.1:8765`. Run the starter cells in order, or use
-**Run all** to run them in the current session. **Notebook options** offers
-**Restart and run all** for a fresh session. Each browser tab starts its own native LuaJIT
-process on the first run. Cells can run without a fixed execution deadline.
-**Stop** ends a running cell by restarting the LuaJIT state. Resetting or
-closing the tab also discards the kernel state.
-
-The bridge listens on IPv4 loopback and accepts WebSockets only from
-its own origin. Use it to run trusted local code. The notebook supports
-Lua syntax highlighting, Markdown cells, JSON and image outputs, and light
-and dark themes. Use **Shift+Enter** to
-run a cell, or **Escape** then **Tab** to move focus out of a cell editor.
-Editing a cell marks its previous results and affected downstream results
-as **Stale**. An edited cell that has yet to run shows **Edited**.
-The browser, C++ bridge, and native LuaJIT kernel are the only runtime
-components.
-
-## Notebook files
-
-Use **Open** to load Jupyter `.ipynb` notebooks containing Lua and
-Markdown cells. Use **Save**, **Ctrl+S**, or **⌘S** to save. **Notebook
-options** contains **New notebook**, **Save As**, and export commands.
-Chromium can save directly to a chosen file and autosave after edits when
-write access is available. Other browsers use file upload and download.
-An external disk edit pauses autosave. Use **Save As** to keep a copy.
-
-Snowmoon keeps a browser draft for recovery. After a reload, **Open** or
-**Save** lets you select a file again. Opening a notebook restores its
-cells and recorded outputs without running Lua. **Export .ipynb**
-downloads an editable copy. **Export HTML** downloads a static report
-with rendered Markdown, Lua source, and supported text and image outputs.
-Live widgets are recreated by running their Lua cells.
-
-## Existing-folder workspace
-
-Start the bridge with an existing project folder:
-
-```sh
-./build/snowmoon-bridge 8765 --workspace "/path/to/project"
-```
-
-Open the sidebar from the button beside the Snowmoon logo, then select **Project files**.
-Click a folder or breadcrumb to navigate, or filter the current folder by name. Use **Import files**
-to add files to the current subfolder, **Copy** for a relative path, or
-click a file to download it. Imports preserve existing files with the same
-name. Symbolic links are skipped by the file browser. The list refreshes
-after a cell runs, and **Refresh** picks up changes made in Finder or
-another editor.
-
-Every kernel in that bridge process starts in the chosen project folder.
-For example, `io.open("data/input.csv")` resolves relative to that
-folder, regardless of which notebook you opened. The file browser stays
-within the selected folder. Trusted Lua code runs with your usual OS
-file permissions. To reopen a project, start the bridge with the same
-folder.
-
-Each process owns one persistent LuaJIT state. `print`, `io.write`,
-`io.stdout:write` and `io.stderr:write` publish notebook streams. Syntax
-and runtime errors are sent back as error replies. A single expression or
-an explicit `return` displays scalar and tensor results. For example, set
-`x = 2 + 3` in one cell and run `x * 10` in the next to display `50`.
-The build finds Snowmoon ML through the source checkout, including when
-cells run in a separate project folder. Stdin, code
-completion, and interrupts that preserve LuaJIT state are outside the
-current scope.
-
-The C++ test runner sends requests to the same xeus interpreter class the
-kernel uses. Lua fixtures contain the language-level assertions.
-
-## Rich output
-
-Use `require("snowmoon")` for the ML library. Returning a tensor publishes a
-bounded preview with shape, dtype, device, and values. The preview is saved
-with the notebook and included in HTML exports.
-
-```lua
-local sm = require("snowmoon")
-local matrix = sm.tensor({1, 2, 3, 4, 5, 6}, {2, 3})
-return matrix:transpose(1, 2)
-```
-
-Call `snowmoon.display(mime_type, payload)` in a cell. JSON is parsed into
-structured Jupyter output. For images, the payload is an already base64-encoded
-PNG or JPEG. A client can choose how to render the output.
-
-```lua
-snowmoon.display("application/json", [[{"kind":"line","values":[3,2,1]}]])
--- snowmoon.display("image/png", base64_png)
-```
-
-`snowmoon.plot(values, title)` draws a line plot. Pass a Lua array of finite
-numbers and an optional title. The horizontal axis uses Lua's one-based
-indices. The kernel renders a PNG in native C using libgd. Snowmoon includes
-the image in `.ipynb` files and HTML exports.
-
-```lua
-snowmoon.plot({0.81, 0.57, 0.39, 0.28}, "Training loss")
-```
-
-## Slider
-
-```lua
-gain = snowmoon.slider("Gain", 0, 10, 1, 3) -- label, min, max, step, initial
--- In a later cell:
-print(gain:get())
-gain:set(5)
-```
-
-The built-in browser frontend sends changes over a Jupyter comm and
-updates its readout when Lua changes the value. Labels identify sliders
-within a session, so rerunning the defining cell preserves the value.
-Rerun downstream cells to use the new value.

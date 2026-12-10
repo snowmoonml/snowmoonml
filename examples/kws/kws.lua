@@ -1,6 +1,6 @@
 local sm = require("snowmoon")
-local speech = require("examples.speech_commands")
-local model = require("examples.kws_model")
+local speech = require("examples.kws.speech_commands")
+local model = require("examples.kws.kws_model")
 
 local root = arg[1] or "build/speech-commands/features-v1"
 local steps = tonumber(arg[2] or "128")

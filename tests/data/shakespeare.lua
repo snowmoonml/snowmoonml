@@ -1,4 +1,4 @@
-local shakespeare = require("examples.shakespeare_data")
+local shakespeare = require("examples.tiny_gpt.shakespeare_data")
 local check = require("tests.check")
 
 local path = os.tmpname()

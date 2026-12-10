@@ -74,9 +74,11 @@ return function(output, plan, inputs)
     end
     local left, right = inputs[1], inputs[2]
     local bfloat16 = left.buffer.dtype == "bfloat16"
+    local blas_supported = not bfloat16 or runtime.load().capability >= 80
     local a_op, lda = matrix_layout(plan.rows, plan.inner, plan.left_row_stride, plan.left_inner_stride)
     local b_op, ldb = matrix_layout(plan.inner, plan.columns, plan.right_inner_stride, plan.right_column_stride)
-    if plan.inner > 0 and lda and ldb and math.max(plan.rows, plan.inner, plan.columns, lda, ldb) <= limit then
+    if blas_supported and plan.inner > 0 and lda and ldb
+        and math.max(plan.rows, plan.inner, plan.columns, lda, ldb) <= limit then
         if gemm(output, plan, left, right, a_op, lda, b_op, ldb, bfloat16) then return end
     end
     local metadata = compiler.metadata(plan.batch_shape, plan.left_batch_strides, plan.right_batch_strides)

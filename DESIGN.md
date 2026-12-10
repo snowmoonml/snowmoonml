@@ -9,12 +9,14 @@ usable framework is speech-to-text on LibriSpeech, evaluated by word error rate.
 ## Runtime and hardware
 
 - [The LuaJIT pin](third-party/luajit.commit) specifies one upstream v2.1 commit.
-  The CLI and native kernel share the build. GC64 is required. FFI, `bit`, `jit`,
+  The CLI and notebook kernel use the same pin. GC64 is required. FFI, `bit`, `jit`,
   and `goto` are available. Source uses LuaJIT's Lua 5.1 baseline. The ML library,
   tests, tooling, examples, and native kernel use zero Python.
-- Develop on the local CPU. Use rented NVIDIA Ampere or newer GPUs with CUDA 12.x
-  starting with the tiny GPT milestone. The device vocabulary is `cpu` and `cuda`
-  from the start. CPU is the default.
+- Develop on the local CPU. The original GPU milestones used Ampere or newer
+  GPUs. The CUDA 12.x backend targets compute capability 7.5 and up. NVRTC
+  uses the device's capability when available and the highest compatible
+  target when the installed compiler lacks an exact match. CPU is the default
+  device.
 - Load CUDA libraries at runtime via FFI. GPU kernels compile at runtime with
   NVRTC. The package build has zero link-time dependence on CUDA. Ship prebuilt
   binary rocks through LuaRocks in the usable stage.
@@ -32,10 +34,8 @@ snowmoon/
   optim/          SGD, AdamW
   data/           loaders, WAV, mel spectrograms
   jit/            graph capture, specialization, and replay
-kernel/           native LuaJIT Jupyter interpreter, widgets, and output rendering
-tests/            Lua tests per op and layer, layer check, fixtures/
-test/             existing kernel tests and Lua cell fixtures
-examples/         mlp_mnist.lua, tiny_gpt.lua, kws.lua as milestones land
+tests/            Lua tests per op and layer, layer check
+examples/         mnist/, tiny_gpt/, kws/, asr/, and the shared Modal launcher
 ```
 
 Dependencies point down the stack from `nn`, `optim`, or `data` to `autograd`,
@@ -43,6 +43,10 @@ Dependencies point down the stack from `nn`, `optim`, or `data` to `autograd`,
 Modules can also use helpers in their own layer. `jit` sits above the eager
 layers. External callers use `require("snowmoon")`. Internal dependencies use
 literal, dotted `require` calls on one line so `tests/layers.lua` can scan them.
+
+The [notebook repository](https://github.com/snowmoonml/notebook) owns the
+browser UI and the C++ xeus kernel. The kernel embeds LuaJIT and loads the
+ML library through the Lua module path.
 
 ## Tensors and memory
 
@@ -107,7 +111,10 @@ registry.define{
 
 The tape owns gradient tracking and only the registry notifies it of new
 operations. `loss:backward()` and `grad(f)` invoke the same first-order engine.
-Backward rules use registered ops. The engine sums broadcast gradients to the
+Nested differentiation is deferred beyond v1. Higher-order support needs
+gradient recording and a policy for backward rules that use in-place writes
+or dedicated kernels, including CTC.
+Most backward rules use registered ops. The engine sums broadcast gradients to the
 input shape and accumulates every edge when a value is used multiple times.
 Nodes record versions only for the values read by their backward rule. Saved
 versions are checked before leaf gradients are published. `no_grad(fn)` suspends

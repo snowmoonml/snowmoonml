@@ -1,5 +1,5 @@
 local sm = require("snowmoon")
-local mnist = require("examples.mnist_data")
+local mnist = require("examples.mnist.mnist_data")
 
 local directory = arg[1] or "build/mnist"
 local epochs = tonumber(arg[2] or "3")

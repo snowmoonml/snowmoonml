@@ -1,7 +1,0 @@
-#pragma once
-
-namespace snowmoon
-{
-    inline constexpr char lua_package_root[] = R"moon-path(@CMAKE_CURRENT_SOURCE_DIR@)moon-path";
-    inline constexpr char tensor_preview_source[] = R"moon-tensor(@SNOWMOON_TENSOR_PREVIEW@)moon-tensor";
-}
