@@ -1,0 +1,62 @@
+local sm = require("snowmoon")
+
+-- Exercise native LuaJIT tracing without running a large model.
+jit.opt.start("hotloop=12", "hotexit=2")
+local nn, tensor = sm.nn, sm.tensor
+local function forward(self, input) return input + self.weight end
+local function module()
+    local weight = tensor({ 2 }):requires_grad_()
+    local layer = nn.Module(forward, { weight })
+    layer.weight = weight
+    return layer
+end
+
+local matrix = tensor({ 1, -2, 3, 4 }, { 2, 2 })
+local sequence = matrix:reshape({ 1, 2, 2 })
+local modules = {
+    { "Module", module, matrix },
+    { "Linear", function() return nn.Linear(2, 2, 17) end, matrix },
+    { "Conv1d", function() return nn.Conv1d(2, 2, 2, { seed = 17 }) end, sequence },
+    { "Embedding", function() return nn.Embedding(3, 2, 17) end, tensor({ 1, 2, 3 }) },
+    { "LayerNorm", function() return nn.LayerNorm(2) end, matrix },
+    { "Attention", function() return nn.Attention(2, { context = 2, heads = 1, seed = 17 }) end, sequence },
+    { "ReLU", nn.ReLU, matrix },
+}
+
+local function run(factory, input, make_optimizer, tracked)
+    local layer = factory()
+    local parameters = layer:parameters()
+    local optimizer = make_optimizer and make_optimizer(parameters)
+    tracked[layer] = "module"
+    if optimizer then tracked[optimizer] = "optimizer" end
+    for _, value in ipairs(parameters) do tracked[value] = "parameter" end
+    for _ = 1, 48 do
+        local loss = layer(input):sum()
+        local value = loss:get()
+        assert(value == value and math.abs(value) < math.huge)
+        if optimizer then
+            loss:backward()
+            optimizer:step()
+            optimizer:zero_grad()
+        end
+    end
+end
+
+local function verify(name, factory, input, make_optimizer)
+    local tracked = setmetatable({}, { __mode = "k" })
+    for iteration = 1, 8 do
+        sm.memory.scope(run, factory, input, make_optimizer, tracked)
+        local _, survivor = next(tracked)
+        assert(not survivor, ("%s retained a %s after iteration %d"):format(name, tostring(survivor), iteration))
+    end
+end
+
+for _, row in ipairs(modules) do
+    local name, factory, input = unpack(row)
+    assert(factory().forward == factory().forward, name .. " needs a shared forward function")
+    verify(name, factory, input)
+end
+for _, name in ipairs({ "SGD", "AdamW" }) do
+    verify(name, module, matrix, sm.optim[name])
+end
+print("PASS LuaJIT lifetime and shared forwards for all 7 module constructors and both optimizers")

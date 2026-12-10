@@ -1,5 +1,6 @@
 local sm = require("snowmoon")
 local mnist = require("examples.mnist.mnist_data")
+local MLP = require("examples.mnist.mlp_model")
 
 local directory = arg[1] or "build/mnist"
 local epochs = tonumber(arg[2] or "3")
@@ -14,12 +15,7 @@ end
 
 local training, testing = load("train"), load("t10k")
 local hidden_size, batch_size, classes = 64, 128, 10
-local hidden = sm.nn.Linear(training.features, hidden_size, 1729)
-local relu = sm.nn.ReLU()
-local classifier = sm.nn.Linear(hidden_size, classes, 1730)
-local model = sm.nn.Module(function(_, images)
-    return classifier(relu(hidden(images)))
-end, nil, { hidden, relu, classifier })
+local model = MLP(training.features, hidden_size, classes)
 local parameters = model:parameters()
 local optimizer = optimizer_name == "adamw" and sm.optim.AdamW(parameters, { lr = 0.001 })
     or sm.optim.SGD(parameters, { lr = 0.1 })

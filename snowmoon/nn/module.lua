@@ -5,6 +5,7 @@ local metatable = {
     __index = methods,
     __call = function(self, ...) return self:forward(...) end,
 }
+local function is_module(value) return getmetatable(value) == metatable end
 
 local function copy_list(list, valid, label)
     if list == nil then
@@ -22,24 +23,23 @@ local function copy_list(list, valid, label)
     return result
 end
 
-function methods:parameters()
-    local result, seen_modules, seen_parameters = {}, {}, {}
-    local function collect(module)
-        if seen_modules[module] then
-            return
-        end
-        seen_modules[module] = true
-        for _, parameter in ipairs(module._parameters) do
-            if not seen_parameters[parameter] then
-                seen_parameters[parameter] = true
-                result[#result + 1] = parameter
-            end
-        end
-        for _, child in ipairs(module._children) do
-            collect(child)
+local function collect(module, result, seen_modules, seen_parameters)
+    if seen_modules[module] then return end
+    seen_modules[module] = true
+    for _, parameter in ipairs(module._parameters) do
+        if not seen_parameters[parameter] then
+            seen_parameters[parameter] = true
+            result[#result + 1] = parameter
         end
     end
-    collect(self)
+    for _, child in ipairs(module._children) do
+        collect(child, result, seen_modules, seen_parameters)
+    end
+end
+
+function methods:parameters()
+    local result = {}
+    collect(self, result, {}, {})
     return result
 end
 
@@ -48,6 +48,6 @@ return function(forward, parameters, children)
     return setmetatable({
         forward = forward,
         _parameters = copy_list(parameters, tensor.state, "parameters"),
-        _children = copy_list(children, function(value) return getmetatable(value) == metatable end, "children"),
+        _children = copy_list(children, is_module, "children"),
     }, metatable)
 end

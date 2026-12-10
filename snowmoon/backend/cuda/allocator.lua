@@ -3,10 +3,13 @@ local memory = require("snowmoon.core.memory")
 
 return function(api)
     local bins = {}
+    local malloc = api.cudart.cudaMalloc
     local allocated, reserved, peak, retries = 0, 0, 0, 0
     local allocator = {}
 
-    local function purge()
+    function allocator.empty_cache()
+        if reserved == allocated then return end
+        api.check(api.cudart.cudaDeviceSynchronize(), "cudaDeviceSynchronize before empty_cache")
         for bytes, bin in pairs(bins) do
             while #bin > 0 do
                 api.check(api.cudart.cudaFree(bin[#bin]), "cudaFree")
@@ -23,31 +26,38 @@ return function(api)
         end
         local bin = bins[capacity]
         if not bin then
-            bin = {}
+            bin = { live_blocks = 0, peak_live_blocks = 0, fresh_allocations = 0 }
             bins[capacity] = bin
         end
+        local result
+        -- Creating the result slot can collect garbage and put a block back in the bin.
+        if #bin == 0 then result = ffi.new("void *[1]") end
         local raw = bin[#bin]
         if raw ~= nil then
             bin[#bin] = nil
         else
-            local result = ffi.new("void *[1]")
-            local status = api.cudart.cudaMalloc(result, capacity)
+            local status = malloc(result, capacity)
             if status == 2 then -- cudaErrorMemoryAllocation
                 retries = retries + 1
                 api.cudart.cudaGetLastError()
                 memory.collect()
-                purge()
-                status = api.cudart.cudaMalloc(result, capacity)
+                allocator.empty_cache()
+                status = malloc(result, capacity)
             end
-            api.check(status, "cudaMalloc")
-            raw = result[0]
+            if status ~= 0 then api.check(status, "cudaMalloc") end
             reserved = reserved + capacity
+            bin.fresh_allocations = bin.fresh_allocations + 1
         end
 
+        bin.live_blocks = bin.live_blocks + 1
+        bin.peak_live_blocks = math.max(bin.peak_live_blocks, bin.live_blocks)
         allocated = allocated + capacity
         peak = math.max(peak, allocated)
+        -- Account for the block before boxing the result pointer can run LuaJIT's collector.
+        if raw == nil then raw = result[0] end
         return ffi.gc(ffi.cast(pointer_type, raw), function()
             bin[#bin + 1] = raw
+            bin.live_blocks = bin.live_blocks - 1
             allocated = allocated - capacity
         end)
     end
@@ -55,6 +65,15 @@ return function(api)
     function allocator.stats()
         return { allocated_bytes = allocated, reserved_bytes = reserved, cached_bytes = reserved - allocated,
             peak_allocated_bytes = peak, pressure_retries = retries }
+    end
+
+    function allocator.block_stats()
+        local snapshot = {}
+        for capacity, bin in pairs(bins) do
+            snapshot[capacity] = { live_blocks = bin.live_blocks, cached_blocks = #bin,
+                peak_live_blocks = bin.peak_live_blocks, fresh_allocations = bin.fresh_allocations }
+        end
+        return snapshot
     end
 
     return allocator

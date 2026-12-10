@@ -69,6 +69,8 @@ and retries once. CUDA kernels and device-to-device transfers synchronize
 before the allocator can reuse their inputs. `memory.stats()` exposes that
 accounting. `memory.scope(fn, ...)` runs collection when a callback exits
 and preserves live tensors, shared views, and graphs through Lua reachability.
+`memory.empty_cache()` synchronizes before freeing cached CUDA blocks and
+does not run the Lua collector.
 CPU kernels start with Lua loops. Set `SNOWMOON_OPENBLAS` to a shared library
 with the standard 32-bit BLAS integer ABI to use SGEMM for dense CPU matmul.
 
@@ -155,6 +157,18 @@ tensor in each chain.
 | 9 (D) | Opt-in JIT and fusion, fused overrides, bf16, speech-to-text | Speech-to-text reports WER on LibriSpeech |
 | 10 | LuaRocks packaging and installation documentation | A binary rock installs and passes a smoke test with the pinned LuaJIT |
 
+Milestone A reached 97.24% accuracy on all 10,000 MNIST test images after
+10 CPU epochs with AdamW. Training loss fell from 0.4149 in epoch one to
+0.0591 in epoch ten.
+
+Milestone B's 18,017-parameter decoder completed 4,096 updates on both an
+A10G and a T4. On each card, held-out loss moved from 4.1837 to 2.1993 nats
+per character across the same eight seeded validation batches. The 1.5
+quality target remains open.
+nanoGPT reports 1.4697 on Shakespeare using six layers, width 384, and a
+256-character context. Snowmoon uses one layer, width 32, and a 32-character
+context. [nanoGPT Shakespeare benchmark](https://github.com/karpathy/nanoGPT#quick-start)
+
 Milestone C uses the official Speech Commands v0.02 split lists and the
 published 12-class test archive. Its initial target is the dataset paper's
 88.2% top-1 result on 4,890 clips. [Speech Commands evaluation protocol](https://arxiv.org/html/1804.03209#S7.SS1)
@@ -177,3 +191,7 @@ utterances. Greedy decoding reached 99.94% WER (52,542 edits over 52,576
 reference words) on the official split. This establishes an end-to-end
 baseline. An empty transcript scores 100% WER, so the measured recognition
 quality remains poor.
+
+A separate CPU run with the same model and optimizer fit two fixed training
+utterances sampled with seed 10214. CTC loss fell from 7.7255 to 0.0112 in
+200 updates, and the greedy decoder recovered all 35 reference words.

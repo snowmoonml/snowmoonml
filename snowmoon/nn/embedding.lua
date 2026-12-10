@@ -3,6 +3,13 @@ local parameter = require("snowmoon.nn.parameter")
 local one_hot = require("snowmoon.ops.composites.one_hot")
 local random = require("snowmoon.core.random")
 
+local function forward(self, indices)
+    local selected = one_hot(indices, self._classes, "Embedding index"):matmul(self.weight)
+    local shape = indices:shape()
+    shape[#shape + 1] = self._width
+    return selected:reshape(shape)
+end
+
 return function(classes, width, seed, device)
     assert(type(classes) == "number" and classes >= 1 and classes <= 2^24 and classes % 1 == 0,
         "Embedding class count must be a positive float32-exact integer")
@@ -15,12 +22,8 @@ return function(classes, width, seed, device)
         values[index] = (2 * draw() - 1) * bound
     end
     local weight = parameter(values, { classes, width }, device)
-    local layer = Module(function(_, indices)
-        local selected = one_hot(indices, classes, "Embedding index"):matmul(weight)
-        local shape = indices:shape()
-        shape[#shape + 1] = width
-        return selected:reshape(shape)
-    end, { weight })
+    local layer = Module(forward, { weight })
     layer.weight = weight
+    layer._classes, layer._width = classes, width
     return layer
 end

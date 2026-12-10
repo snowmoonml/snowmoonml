@@ -3,6 +3,43 @@
 Snowmoon ML is a machine learning framework for LuaJIT.
 See [DESIGN.md](DESIGN.md) for the milestones and implementation rules.
 
+Run `make test` for the CPU suite and fixed-batch training checks, `make fuzz`
+for seeded reference comparisons. `make test-cuda` runs the CUDA suite,
+including the bfloat16 arithmetic reference, 64 seeded tensor cases,
+Tiny GPT training-step parity, and allocator stability. Set
+`FUZZ_START`, `FUZZ_SEEDS`, and `FUZZ_ROUNDS` to replay a reported seed.
+Add `FUZZ_DEVICE=cuda` to test on a CUDA device.
+
+`make test-cuda-allocator` runs 1,000 Tiny GPT training steps with two
+alternating shapes. It checks post-collection live bytes, steady reserved
+bytes after warmup, and reuse of cached blocks. The workload collects at each
+step boundary. Pass `cuda 1000 200 auto` to `tests/gpt_allocator.lua` with
+the pinned LuaJIT to also allow automatic collections during steps.
+Teardown checks live bytes with native LuaJIT traces still in place.
+`make test-cuda-lifetime` checks 50 model replacements in one process.
+`make test-cuda-slow` starts with 300 replacements without trimming, then
+runs the automatic-GC training check. The replacement workload keeps two
+fixed input/target pairs alive in four 256-byte CUDA blocks and checks
+that every model returns to that 1 KiB baseline.
+`make test-cuda-soak` checks 10,000 training steps with automatic collection
+and no forced collection during training. It reports fresh CUDA allocations
+by block size, verifies they match per-size live peaks, and limits reserved
+memory growth to 1% over the final 2,500 steps. Teardown checks that live
+bytes return to baseline and that the remaining cache can be released.
+`make test-cuda-trim` compares 50 replacements with and without cache
+trimming and measures the first two steps after a trim.
+A shared module forward function that reads tensors from `self` avoids
+capturing them in the forward closure.
+
+`make milestones` trains and evaluates all four examples and runs the CPU
+stability checks. Set `GPT_DEVICE=cuda KWS_DEVICE=cuda ASR_DEVICE=cuda` on
+a compatible host to train those models on CUDA.
+
+`make -s stability` reports median CPU timings in milliseconds. To detect
+slowdowns above 20%, capture the timings on the same machine and backend
+with `make -s stability | awk 'NF == 2' > build/performance-baseline.txt`
+and pass `PERF_BASELINE=build/performance-baseline.txt` on subsequent runs.
+
 The browser UI and Jupyter kernel live in
 [Snowmoon Notebook](https://github.com/snowmoonml/notebook).
 
@@ -14,6 +51,17 @@ LuaJIT with GC64, prints its version, and runs the Lua tests. The checkout
 and installation live under `build/luajit/`. From the repo root the pinned
 interpreter can load the tensor API. Pass flat values in row-major order and
 an optional shape. Tensor indices and dimension numbers start at one.
+
+[The quickstart](examples/quickstart.lua) trains a two-class classifier
+using the public API. Run it with the pinned LuaJIT and pass `cpu` or `cuda`
+to select the backend.
+
+With LuaRocks installed, `make rock` builds the local package at
+`build/rocks/snowmoon-0.1.0-1.all.rock`. The package contains Snowmoon's Lua
+modules and uses the pinned LuaJIT already built by this repository.
+`make test-rock` installs it into an empty LuaRocks tree and runs the
+quickstart outside the checkout. On a CUDA Linux host with the CUDA
+runtime libraries available, use `make test-rock ROCK_DEVICE=cuda`.
 
 ```lua
 local sm = require("snowmoon")
@@ -249,12 +297,23 @@ print(sm.memory.stats().allocated_bytes)
 transfer. `sm.memory.stats()` reports CUDA block allocations, cached and
 reserved bytes, peak allocation, and allocation-pressure retries.
 
+`sm.memory.empty_cache()` synchronizes CUDA and returns cached blocks to
+the driver. Each block backs one allocation, so a live view keeps its
+entire backing block allocated. Live bytes, the allocation peak, and the
+retry count are preserved. The call is a no-op before CUDA allocation.
+Collection is explicit. Complete the model's `sm.memory.scope(...)` before
+trimming, or run `collectgarbage("collect")` twice after dropping its Lua
+references so weak tensor entries and their backing storage are collected.
+
 #### Modal one-shot check
 
 `node examples/modal_cuda.cjs --plan` builds the local test bundle and runs the
 CPU tests. It needs no Modal credentials. For the remote steps, use Node 22+
 and a configured [Modal SDK profile](https://modal.com/docs/sdk/js/latest#configuration).
 Set `MODAL_PROFILE=default` to select a profile named `[default]` explicitly.
+`--verify-clean IMAGE_ID` uses the prepared image's toolchain to rebuild
+the pinned LuaJIT in a fresh source tree, run the CPU and CUDA suites,
+and run the quickstart with only the library on the module path.
 
 ```sh
 node examples/modal_cuda.cjs --plan

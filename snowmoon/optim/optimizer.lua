@@ -52,6 +52,17 @@ function methods:zero_grad()
     end
 end
 
+local function apply_updates(self, active)
+    for _, entry in ipairs(active) do
+        local parameter = entry.parameter
+        entry.delta, entry.state = self._update(parameter, entry.gradient, self._state[parameter], self._settings)
+    end
+    for _, entry in ipairs(active) do
+        entry.parameter:sub_(entry.delta)
+        self._state[entry.parameter] = entry.state
+    end
+end
+
 function methods:step()
     local active = {}
     for _, parameter in ipairs(self._parameters) do
@@ -67,16 +78,7 @@ function methods:step()
         end
     end
 
-    tape.no_grad(function()
-        for _, entry in ipairs(active) do
-            local parameter = entry.parameter
-            entry.delta, entry.state = self._update(parameter, entry.gradient, self._state[parameter], self._settings)
-        end
-        for _, entry in ipairs(active) do
-            entry.parameter:sub_(entry.delta)
-            self._state[entry.parameter] = entry.state
-        end
-    end)
+    tape.no_grad(apply_updates, self, active)
 end
 
 return optimizer

@@ -31,4 +31,12 @@ function cuda.stats()
     return cache().stats()
 end
 
+function cuda.block_stats()
+    return cache().block_stats()
+end
+
+function cuda.empty_cache()
+    if allocator then allocator.empty_cache() end
+end
+
 return cuda

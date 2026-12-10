@@ -50,6 +50,11 @@ tensor.bind("zero_grad", function(value)
     return value
 end)
 
+local function empty_cache()
+    capture.require_eager("empty_cache")
+    cuda.empty_cache()
+end
+
 local function new(values, shape, options)
     if type(options) ~= "table" or options.requires_grad == nil then
         return tensor.new(values, shape, options)
@@ -75,5 +80,5 @@ return registry.export({
     optim = { SGD = SGD, AdamW = AdamW },
     data = { wav = wav, log_mel = log_mel, word_errors = word_errors },
     cuda = { is_available = cuda.is_available },
-    memory = { stats = cuda.stats, scope = memory.scope },
+    memory = { stats = cuda.stats, scope = memory.scope, empty_cache = empty_cache },
 })

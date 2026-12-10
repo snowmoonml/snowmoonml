@@ -1,6 +1,15 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
 
+local broadcast = require("tests.fixtures.broadcast")
+local left = sm.tensor(broadcast.left, { 3, 1 }):requires_grad_()
+local right = sm.tensor(broadcast.right, { 1, 4 }):requires_grad_()
+local result = left + right
+check.tensor(result, { 3, 4 }, broadcast.sum)
+result:sum():backward()
+check.tensor(left.grad, { 3, 1 }, broadcast.left_gradient)
+check.tensor(right.grad, { 1, 4 }, broadcast.right_gradient)
+
 check.elementwise("add", { 1, 2, 3 }, { 2 }, { 3, 4, 5 })
 local rows = sm.tensor({ 1, 2 }, { 2, 1 })
 local columns = sm.tensor({ 10, 20, 30 })

@@ -1,6 +1,15 @@
 local Module = require("snowmoon.nn.module")
 local parameter = require("snowmoon.nn.parameter")
 
+local function forward(self, input)
+    local shape = input:shape()
+    local axis, width = #shape, self._width
+    assert(shape[axis] == width, "LayerNorm expects its width on the last axis")
+    local centered = input - input:sum(axis, true) / width
+    local variance = (centered * centered):sum(axis, true) / width
+    return centered / (variance + self._epsilon):sqrt() * self.weight + self.bias
+end
+
 return function(width, epsilon, device)
     assert(type(width) == "number" and width >= 1 and width % 1 == 0, "LayerNorm width must be a positive integer")
     epsilon = epsilon == nil and 1e-5 or epsilon
@@ -10,14 +19,8 @@ return function(width, epsilon, device)
         ones[index], zeros[index] = 1, 0
     end
     local gain, bias = parameter(ones, nil, device), parameter(zeros, nil, device)
-    local layer = Module(function(_, input)
-        local shape = input:shape()
-        local axis = #shape
-        assert(shape[axis] == width, "LayerNorm expects its width on the last axis")
-        local centered = input - input:sum(axis, true) / width
-        local variance = (centered * centered):sum(axis, true) / width
-        return centered / (variance + epsilon):sqrt() * gain + bias
-    end, { gain, bias })
+    local layer = Module(forward, { gain, bias })
     layer.weight, layer.bias = gain, bias
+    layer._width, layer._epsilon = width, epsilon
     return layer
 end

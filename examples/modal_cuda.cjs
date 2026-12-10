@@ -5,7 +5,7 @@ const path = require("node:path");
 
 const root = path.resolve(__dirname, "..");
 const baseImage = "nvidia/cuda:12.6.3-runtime-ubuntu22.04";
-const gpu = "L4";
+const gpu = process.env.SNOWMOON_MODAL_GPU || "L4";
 
 async function prepareImage(modal, app, archive, gpt, kws, cancelled) {
   const commands = [
@@ -39,14 +39,25 @@ async function main() {
   const kws = mode.endsWith("-kws");
   const benchmark = mode === "--run-kws-benchmark";
   const verify = mode === "--verify-cuda";
-  const reuse = benchmark || verify;
+  const verifyGpt = mode === "--verify-gpt";
+  const verifyAllocator = mode === "--verify-allocator";
+  const verifyLifetime = mode === "--verify-lifetime";
+  const verifyLongLifetime = mode === "--verify-long-lifetime";
+  const verifySoak = mode === "--verify-soak";
+  const verifyTrim = mode === "--verify-trim";
+  const verifyClean = mode === "--verify-clean";
+  const useArchive = verify || verifyGpt || verifyAllocator || verifyLifetime || verifyLongLifetime
+    || verifySoak || verifyTrim || verifyClean;
+  const reuse = benchmark || useArchive;
   const imageId = process.argv[3];
   const action = reuse ? "--run" : gpt || kws ? mode.slice(0, -4) : mode;
-  const lifetimeMs = benchmark ? 120_000 : 90_000;
-  const commandTimeout = benchmark ? "105s" : "75s";
+  const extended = verifyGpt || verifySoak || verifyLongLifetime || verifyClean;
+  const lifetimeMs = extended ? 300_000 : reuse ? 120_000 : 90_000;
+  const commandTimeout = extended ? "275s" : reuse ? "105s" : "75s";
+  if (!["L4", "T4", "A10G"].includes(gpu)) throw new Error("Expected L4, T4, or A10G for SNOWMOON_MODAL_GPU");
   if (reuse ? process.argv.length !== 4 || !/^im-[A-Za-z0-9]+$/.test(imageId)
                 : process.argv.length > 3 || !["--plan", "--prepare", "--run"].includes(action)) {
-    throw new Error("Usage: node examples/modal_cuda.cjs [--plan|--prepare|--run][-gpt|-kws] or [--run-kws-benchmark|--verify-cuda] IMAGE_ID");
+    throw new Error("Usage: node examples/modal_cuda.cjs [--plan|--prepare|--run][-gpt|-kws] or [--run-kws-benchmark|--verify-cuda|--verify-gpt|--verify-allocator|--verify-lifetime|--verify-long-lifetime|--verify-soak|--verify-trim|--verify-clean] IMAGE_ID");
   }
   let archive;
   if (!benchmark) {
@@ -91,14 +102,53 @@ async function main() {
     const workload = benchmark ? ["kws", "KWS_STEPS=3072", "KWS_DEVICE=cuda", "KWS_EVAL=test"]
       : kws ? ["test-cuda", "kws", "KWS_STEPS=128", "KWS_DEVICE=cuda", "KWS_EVAL=validation"]
       : gpt ? ["tiny-gpt", "GPT_STEPS=128", "GPT_DEVICE=cuda"] : ["test-cuda"];
-    const command = verify ? ["sh", "-eu", "-c", `
+    const command = useArchive ? ["sh", "-eu", "-c", `
       scratch=$(mktemp -d)
       printf '%s' "$1" | base64 -d | tar -xzf - -C "$scratch"
       cd "$scratch"
       runner="/opt/snowmoon/build/luajit/$(cat third-party/luajit.commit)/install/bin/luajit"
-      "$runner" tests/cuda_compile.lua
-      "$runner" tests/cuda.lua
-    `, "snowmoon-cuda-check", archive.toString("base64")] : ["make", "-s", ...workload];
+      if [ "$2" = --verify-gpt ]; then
+        "$runner" examples/tiny_gpt/tiny_gpt.lua /opt/snowmoon/build/tiny-shakespeare.txt 4096 cuda
+      elif [ "$2" = --verify-allocator ]; then
+        "$runner" tests/gpt_allocator.lua cuda
+      elif [ "$2" = --verify-lifetime ]; then
+        "$runner" tests/cuda_gpt.lua
+        "$runner" tests/gpt_allocator.lua cuda 1000 200 reload
+      elif [ "$2" = --verify-long-lifetime ]; then
+        "$runner" tests/gpt_allocator.lua cuda 1000 200 reload 300
+      elif [ "$2" = --verify-soak ]; then
+        "$runner" tests/gpt_allocator.lua cuda 10000 7500 soak
+      elif [ "$2" = --verify-trim ]; then
+        "$runner" tests/cuda_empty_cache.lua
+        "$runner" tests/gpt_allocator.lua cuda 1000 200 reload
+        "$runner" tests/gpt_allocator.lua cuda 1000 200 trim
+      elif [ "$2" = --verify-clean ]; then
+        revision=$(cat third-party/luajit.commit)
+        source="build/luajit/$revision/source"
+        mkdir -p "$source"
+        git -C "$source" init -q
+        git -C "$source" fetch -q --no-tags "/opt/snowmoon/$source" "$revision"
+        make -s -j2 luajit
+        runner="$scratch/build/luajit/$revision/install/bin/luajit"
+        "$runner" -v
+        make -s test test-cuda-compile test-cuda
+        mkdir "$scratch/library" "$scratch/consumer"
+        cp -R snowmoon.lua snowmoon "$scratch/library/"
+        cp examples/quickstart.lua "$scratch/consumer/"
+        cd "$scratch/consumer"
+        LUA_PATH="$scratch/library/?.lua" LUA_CPATH= "$runner" quickstart.lua cpu
+        LUA_PATH="$scratch/library/?.lua" LUA_CPATH= "$runner" quickstart.lua cuda
+      else
+        "$runner" tests/cuda_compile.lua
+        "$runner" tests/cuda.lua
+        "$runner" tests/cuda_empty_cache.lua
+        "$runner" tests/dtype_reference.lua cuda
+        "$runner" tests/fuzz.lua 4 16 9137 cuda
+        "$runner" tests/cuda_gpt.lua
+        "$runner" tests/gpt_reference.lua cuda
+        "$runner" tests/stability.lua cuda
+      fi
+    `, "snowmoon-cuda-check", archive.toString("base64"), mode] : ["make", "-s", ...workload];
     sandbox = await modal.sandboxes.create(app, image, {
       gpu, runtime: "gvisor", timeoutMs: lifetimeMs, workdir: "/opt/snowmoon", blockNetwork: true,
       command: ["timeout", "--kill-after=5s", commandTimeout, ...command],
