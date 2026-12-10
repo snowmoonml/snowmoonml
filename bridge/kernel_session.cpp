@@ -6,6 +6,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <fstream>
+#include <optional>
 #include <openssl/rand.h>
 #include <stdexcept>
 #include <system_error>
@@ -132,12 +133,12 @@ namespace snowmoon
             return id;
         }
 
-        json wait(const std::string& id, clock_type::time_point deadline, const output_sink& output,
+        json wait(const std::string& id, std::optional<clock_type::time_point> deadline, const output_sink& output,
                   const std::string& widget = {})
         {
             bool idle = false;
             json reply = widget.empty() ? json(nullptr) : json::object();
-            while (clock_type::now() < deadline)
+            while (!deadline || clock_type::now() < *deadline)
             {
                 if (stopping()) throw std::runtime_error("Bridge stopping");
                 if (process.exited()) throw std::runtime_error("LuaJIT kernel exited");
@@ -151,7 +152,7 @@ namespace snowmoon
                 if (!same_request && !widget_reply) continue;
                 if (!event->published) reply = std::move(event->content);
                 else if (type == "status" && event->content.value("execution_state", "") == "idle") idle = true;
-                else if (type == "stream" || type == "error" || type == "display_data" ||
+                else if (type == "stream" || type == "error" || type == "display_data" || type == "execute_result" ||
                          type == "comm_open" || type == "comm_msg")
                     output({{"type", type}, {"content", std::move(event->content)}});
                 if (idle && !reply.is_null()) return reply;
@@ -192,9 +193,7 @@ namespace snowmoon
             {"code", code}, {"silent", false}, {"store_history", true},
             {"allow_stdin", false}, {"stop_on_error", true}, {"user_expressions", json::object()},
         });
-        auto result = kernel->wait(id, clock_type::now() + 60s, output);
-        if (result.is_null()) throw std::runtime_error("Cell exceeded the 60-second execution limit");
-        return result;
+        return kernel->wait(id, std::nullopt, output);
     }
 
     bool kernel_session::update_slider(const std::string& comm_id, double value, const output_sink& output)

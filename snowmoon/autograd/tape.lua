@@ -1,0 +1,139 @@
+local capture = require("snowmoon.core.capture")
+local tensor = require("snowmoon.core.tensor")
+
+local tape = {}
+local main_thread = {}
+local scopes = setmetatable({}, { __mode = "k" })
+local attachment, leaf = {}, {}
+local default = { graph = {}, recording = true }
+
+local function current()
+    return scopes[coroutine.running() or main_thread] or default
+end
+
+local function pack(...)
+    return { count = select("#", ...), ... }
+end
+
+function tape.scope(graph, recording, fn, ...)
+    capture.require_eager("changing the autograd scope")
+    local thread = coroutine.running() or main_thread
+    local previous = scopes[thread]
+    scopes[thread] = { graph = graph, recording = recording }
+    local result = pack(pcall(fn, ...))
+    scopes[thread] = previous
+    if not result[1] then
+        error(result[2], 0)
+    end
+    return unpack(result, 2, result.count)
+end
+
+function tape.graph()
+    return current().graph
+end
+
+function tape.recording()
+    return current().recording
+end
+
+local function entry(graph, value)
+    local entries = type(value) == "table" and rawget(value, attachment)
+    return entries and entries[graph] or nil
+end
+
+local function attach(graph, value, state)
+    local entries = rawget(value, attachment)
+    if not entries then
+        entries = setmetatable({}, { __mode = "k" })
+        rawset(value, attachment, entries)
+    end
+    entries[graph] = state
+end
+
+function tape.node(graph, value)
+    local tracked = entry(graph, value)
+    if tracked ~= leaf then
+        return tracked
+    end
+end
+
+function tape.is_leaf(graph, value)
+    return entry(graph, value) == leaf
+end
+
+function tape.requires_grad(value)
+    capture.require_eager("reading autograd state")
+    return entry(tape.graph(), value) ~= nil
+end
+
+function tape.require_grad(value, enabled)
+    capture.require_eager("changing autograd state")
+    local graph = tape.graph()
+    assert(tensor.state(value), "requires_grad_ expects a tensor")
+    assert(tape.node(graph, value) == nil, "requires_grad_ only supports leaf tensors")
+    assert(type(enabled) == "boolean", "requires_grad must be a boolean")
+    attach(graph, value, enabled and leaf or nil)
+    return value
+end
+
+function tape.no_grad(fn, ...)
+    assert(type(fn) == "function", "no_grad expects a function")
+    return tape.scope(tape.graph(), false, fn, ...)
+end
+
+function tape.before_write(count, ...)
+    local scope = current()
+    if not scope.recording then
+        return
+    end
+    for index = 1, count do
+        assert(entry(scope.graph, (select(index, ...))) == nil, "tracked in-place writes require no_grad")
+    end
+end
+
+function tape.record(definition, result, plan, ...)
+    local scope = current()
+    if not scope.recording then
+        return
+    end
+
+    local graph = scope.graph
+    local parents
+    for index = 1, definition.arity do
+        local value = select(index, ...)
+        if index ~= definition.mask_argument and entry(graph, value) then
+            parents = parents or {}
+            parents[index] = value
+        end
+    end
+    if not parents then
+        return
+    end
+
+    local arguments, saved = {}, {}
+    for index = 1, definition.arity do
+        arguments[index] = select(index, ...)
+    end
+    local save = definition.save_inputs
+    if type(save) == "function" then
+        save = save(parents)
+    end
+    for _, index in ipairs(save or {}) do
+        local state = tensor.state(arguments[index])
+        if state then
+            saved[index] = state.buffer.version
+        end
+    end
+    local save_output = definition.save_output
+    if type(save_output) == "function" then
+        save_output = save_output(parents)
+    end
+
+    -- Each result owns its node, so dropping a result releases its unused predecessors together.
+    attach(graph, result, {
+        definition = definition, plan = plan, parents = parents, arguments = arguments, saved = saved,
+        output_version = save_output and tensor.state(result).buffer.version or nil,
+    })
+end
+
+return tape

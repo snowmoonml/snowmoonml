@@ -1,0 +1,79 @@
+local capture = require("snowmoon.core.capture")
+local tensor = require("snowmoon.core.tensor")
+local memory = require("snowmoon.core.memory")
+local cuda = require("snowmoon.backend.cuda.device")
+local registry = require("snowmoon.ops.registry")
+local tape = require("snowmoon.autograd.tape")
+local backward = require("snowmoon.autograd.backward")
+local grad = require("snowmoon.autograd.grad")
+local Module = require("snowmoon.nn.module")
+local Linear = require("snowmoon.nn.linear")
+local Conv1d = require("snowmoon.nn.conv1d")
+local ReLU = require("snowmoon.nn.activation")
+local Embedding = require("snowmoon.nn.embedding")
+local LayerNorm = require("snowmoon.nn.layer_norm")
+local Attention = require("snowmoon.nn.attention")
+local cross_entropy = require("snowmoon.ops.composites.cross_entropy")
+local ctc_loss = require("snowmoon.ops.composites.ctc")
+local ctc_decode = require("snowmoon.nn.ctc_decode")
+local gelu = require("snowmoon.ops.composites.gelu")
+local softmax = require("snowmoon.ops.composites.softmax")
+local SGD = require("snowmoon.optim.sgd")
+local AdamW = require("snowmoon.optim.adamw")
+local wav = require("snowmoon.data.wav")
+local log_mel = require("snowmoon.data.log_mel")
+local word_errors = require("snowmoon.data.word_errors")
+local compile = require("snowmoon.jit.compile")
+
+require("snowmoon.ops.primitives.elementwise")
+require("snowmoon.ops.primitives.reductions")
+require("snowmoon.ops.primitives.matmul")
+require("snowmoon.ops.primitives.views")
+require("snowmoon.ops.primitives.transfer")
+require("snowmoon.ops.primitives.cast")
+require("snowmoon.ops.primitives.unfold1d")
+
+memory.register_cuda(cuda)
+registry.observe(tape)
+tensor.bind("set_", function(value, ...)
+    tape.before_write(1, value)
+    return tensor.set(value, ...)
+end)
+tensor.bind("backward", backward.apply)
+tensor.bind("requires_grad", tape.requires_grad)
+tensor.bind("requires_grad_", function(value, enabled)
+    return tape.require_grad(value, enabled == nil or enabled)
+end)
+tensor.bind("zero_grad", function(value)
+    capture.require_eager("clearing gradients")
+    rawset(value, "grad", nil)
+    return value
+end)
+
+local function new(values, shape, options)
+    if type(options) ~= "table" or options.requires_grad == nil then
+        return tensor.new(values, shape, options)
+    end
+    local enabled = options.requires_grad
+    assert(type(enabled) == "boolean", "requires_grad must be a boolean")
+    local tensor_options = {}
+    for name, option in pairs(options) do
+        if name ~= "requires_grad" then
+            tensor_options[name] = option
+        end
+    end
+    return tape.require_grad(tensor.new(values, shape, tensor_options), enabled)
+end
+
+return registry.export({
+    tensor = new, grad = grad, no_grad = tape.no_grad, jit = compile,
+    nn = {
+        Module = Module, Linear = Linear, Conv1d = Conv1d, ReLU = ReLU, cross_entropy = cross_entropy,
+        Embedding = Embedding, LayerNorm = LayerNorm, Attention = Attention, gelu = gelu, softmax = softmax,
+        ctc_loss = ctc_loss, ctc_decode = ctc_decode,
+    },
+    optim = { SGD = SGD, AdamW = AdamW },
+    data = { wav = wav, log_mel = log_mel, word_errors = word_errors },
+    cuda = { is_available = cuda.is_available },
+    memory = { stats = cuda.stats, scope = memory.scope },
+})

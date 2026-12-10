@@ -1,0 +1,86 @@
+local ffi = require("ffi")
+
+ffi.cdef[[
+int cudaGetDeviceCount(int *count);
+int cudaGetDevice(int *device);
+int cudaSetDevice(int device);
+int cudaDeviceGetAttribute(int *value, int attribute, int device);
+int cudaMalloc(void **pointer, size_t bytes);
+int cudaFree(void *pointer);
+int cudaMemcpy(void *destination, const void *source, size_t bytes, int kind);
+int cudaGetLastError(void);
+int cudaDeviceSynchronize(void);
+const char *cudaGetErrorString(int status);
+
+int cuInit(unsigned int flags);
+int cuCtxGetCurrent(void **context);
+int cuGetErrorString(int status, const char **message);
+int cuModuleLoadData(void **module, const void *image);
+int cuModuleUnload(void *module);
+int cuModuleGetFunction(void **function, void *module, const char *name);
+int cuLaunchKernel(void *function, unsigned int gx, unsigned int gy, unsigned int gz,
+    unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared_bytes,
+    void *stream, void **arguments, void **extra);
+]]
+
+local runtime = {}
+local instance
+
+local function library(name)
+    local ok, result = pcall(ffi.load, name)
+    assert(ok, "CUDA could not load " .. name .. ": " .. tostring(result))
+    return result
+end
+
+function runtime.load()
+    if instance then
+        return instance
+    end
+    assert(ffi.os == "Linux", "CUDA requires a Linux host with an NVIDIA GPU")
+    local driver = library("libcuda.so.1")
+    local cudart = library("libcudart.so.12")
+    local nvrtc = library("libnvrtc.so.12")
+    local cublas = library("libcublas.so.12")
+
+    local function check(status, operation)
+        if status ~= 0 then
+            local message = cudart.cudaGetErrorString(status)
+            error(operation .. ": " .. (message ~= nil and ffi.string(message) or tostring(status)), 2)
+        end
+    end
+
+    local function check_driver(status, operation)
+        if status ~= 0 then
+            local message = ffi.new("const char *[1]")
+            driver.cuGetErrorString(status, message)
+            error(operation .. ": " .. (message[0] ~= nil and ffi.string(message[0]) or tostring(status)), 2)
+        end
+    end
+
+    local value = ffi.new("int[1]")
+    check_driver(driver.cuInit(0), "cuInit")
+    check(cudart.cudaGetDeviceCount(value), "cudaGetDeviceCount")
+    assert(value[0] > 0, "CUDA found no visible NVIDIA GPU")
+    check(cudart.cudaGetDevice(value), "cudaGetDevice")
+    local device = tonumber(value[0])
+    check(cudart.cudaDeviceGetAttribute(value, 75, device), "CUDA compute capability")
+    assert(value[0] >= 8, "Snowmoon CUDA requires an Ampere or newer GPU")
+    check(cudart.cudaSetDevice(device), "cudaSetDevice")
+    local context = ffi.new("void *[1]")
+    check_driver(driver.cuCtxGetCurrent(context), "cuCtxGetCurrent")
+    assert(context[0] ~= nil, "CUDA did not initialize a primary context")
+
+    instance = { driver = driver, cudart = cudart, nvrtc = nvrtc, cublas = cublas,
+        check = check, check_driver = check_driver }
+    return instance
+end
+
+function runtime.is_available()
+    local ok, result = pcall(runtime.load)
+    if ok then
+        return true
+    end
+    return false, result
+end
+
+return runtime

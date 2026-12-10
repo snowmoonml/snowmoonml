@@ -1,0 +1,55 @@
+local memory = require("snowmoon.core.memory")
+local dtype = require("snowmoon.core.dtype")
+
+local storage = {}
+
+function storage.new(count, dtype, device)
+    local data = memory.allocate(count, dtype, device)
+    return { data = data, dtype = dtype.name, device = device, version = 0 }
+end
+
+function storage.populate(buffer, count, values, fill)
+    if count == 0 then
+        return
+    end
+    local format = dtype.resolve(buffer.dtype)
+    local encode = format.encode
+    local data = buffer.device == "cpu" and buffer.data or memory.allocate(count, format, "cpu")
+    if values then
+        for index = 1, count do
+            data[index - 1] = encode(values[index])
+        end
+    else
+        local encoded = encode(fill)
+        for index = 0, count - 1 do
+            data[index] = encoded
+        end
+    end
+    if buffer.device ~= "cpu" then
+        memory.copy(buffer.data, buffer.device, data, "cpu", count * format.bytes)
+    end
+end
+
+function storage.get(buffer, index)
+    local format = dtype.resolve(buffer.dtype)
+    if buffer.device == "cpu" then
+        return format.decode(buffer.data[index])
+    end
+    local host = memory.allocate(1, format, "cpu")
+    memory.copy(host, "cpu", buffer.data + index, buffer.device, format.bytes)
+    return format.decode(host[0])
+end
+
+function storage.set(buffer, index, value)
+    local format = dtype.resolve(buffer.dtype)
+    local encoded = format.encode(value)
+    if buffer.device == "cpu" then
+        buffer.data[index] = encoded
+        return
+    end
+    local host = memory.allocate(1, format, "cpu")
+    host[0] = encoded
+    memory.copy(buffer.data + index, buffer.device, host, "cpu", format.bytes)
+end
+
+return storage

@@ -1,4 +1,4 @@
-/* Modified by SnowMoon. Third-party attribution: third-party/editor-notice.txt. */
+/* Modified by Snowmoon. Third-party attribution: third-party/editor-notice.txt. */
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { EditorView } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
@@ -9,7 +9,7 @@ export const editorTheme = [
     ".cm-content": { caretColor: "var(--code-caret)", padding: "12px 0", minHeight: "84px" },
     ".cm-cursor": { borderLeftColor: "var(--code-caret)" },
     ".cm-line": { padding: "0 14px" },
-    ".cm-scroller": { fontFamily: 'ui-monospace, "SF Mono", Consolas, monospace' },
+    ".cm-scroller": { fontFamily: "var(--code-font)" },
     ".cm-gutters": { backgroundColor: "var(--editor)", color: "var(--muted)", border: "none" },
     ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px 0 12px" },
     ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "var(--code-line)" },

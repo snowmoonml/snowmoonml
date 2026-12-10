@@ -1,0 +1,23 @@
+local sm = require("snowmoon")
+
+return function(bands, classes, device)
+    local function layer(input, output, width, stride, seed)
+        return sm.nn.Conv1d(input, output, width, {
+            stride = stride, padding = math.floor(width / 2), seed = seed, device = device,
+        })
+    end
+    local stem = layer(bands, 24, 5, 2, 89)
+    local first = layer(24, 32, 5, 2, 97)
+    local second = layer(32, 48, 5, 2, 101)
+    local residual = layer(48, 48, 3, 1, 103)
+    local classifier = sm.nn.Linear(48, classes, 107, device)
+    local relu = sm.nn.ReLU()
+
+    return sm.nn.Module(function(_, input)
+        local features = relu(stem(input))
+        features = relu(first(features))
+        features = relu(second(features))
+        features = relu(residual(features) + features)
+        return classifier(features:sum(2) / features:shape()[2] + features:max(2))
+    end, nil, { stem, first, second, residual, classifier })
+end

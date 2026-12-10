@@ -4,49 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="editor-style-nonce" content="SNOWMOON_STYLE_NONCE">
-  <title>SnowMoon Notebook</title>
-  <link rel="icon" type="image/jpeg" href="/snowmoon-logo.jpg">
+  <title>Snowmoon Notebook</title>
+  <link rel="icon" type="image/png" href="/snowmoon-logo.png">
   <script src="/theme.js"></script>
   <link rel="stylesheet" href="/notebook.css">
   <script type="module" src="/notebook.js"></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <img class="brand-mark" src="/snowmoon-logo.jpg" alt="" width="29" height="29">
-      <span>SnowMoon</span>
-    </div>
-    <span class="connection" id="connection">Local LuaJIT</span>
-    <button type="button" id="theme-toggle" class="theme-toggle" aria-label="Switch to dark theme">
-      <svg class="moon-icon" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M20.5 13A8.5 8.5 0 0 1 11 3.5 8.5 8.5 0 1 0 20.5 13z"/>
-      </svg>
-      <svg class="sun-icon" viewBox="0 0 24 24" aria-hidden="true">
-        <circle cx="12" cy="12" r="4"/>
-        <path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42m-14.14 0 1.42-1.42m11.3-11.3 1.42-1.42"/>
-      </svg>
-    </button>
-  </header>
-  <div class="workspace">
-    <nav class="sidebar" aria-label="Notebook outline">
-      <h2>Outline</h2>
-      <ol id="outline"></ol>
-    </nav>
-    <main class="canvas">
-      <div class="notebook-header">
-        <h1>Untitled notebook</h1>
-        <div class="notebook-actions">
-          <button type="button" id="reset" data-run-control>Reset kernel</button>
-          <button type="button" id="run-all" data-run-control>Run all from scratch</button>
-        </div>
-      </div>
-      <div id="cells"></div>
-      <button type="button" id="add" class="add-cell">+ Add Lua cell</button>
-    </main>
-  </div>
-  <footer class="statusbar">
-    <span id="status" role="status">Connecting…</span>
-    <span class="shortcut"><kbd>Shift</kbd> <kbd>Enter</kbd> Run cell</span>
-  </footer>
+  <div id="app"></div>
 </body>
 </html>

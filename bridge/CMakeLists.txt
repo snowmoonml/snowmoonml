@@ -1,5 +1,5 @@
 if(NOT UNIX)
-    message(FATAL_ERROR "The SnowMoon bridge currently requires a POSIX host")
+    message(FATAL_ERROR "The Snowmoon bridge currently requires a POSIX host")
 endif()
 
 include(FetchContent)
@@ -33,8 +33,8 @@ read_web_asset(web/theme.js THEME_JS)
 read_web_asset(web/notebook.css NOTEBOOK_CSS)
 read_web_asset(../third-party/editor-notice.txt EDITOR_NOTICE)
 read_web_asset(../third-party/LICENSE-APACHE-2.0.txt APACHE_LICENSE)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS web/snowmoon-logo.jpg)
-file(READ web/snowmoon-logo.jpg logo_hex HEX)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS web/snowmoon-logo.png)
+file(READ web/snowmoon-logo.png logo_hex HEX)
 string(REGEX REPLACE "([0-9a-f][0-9a-f])" "\\\\x\\1" NOTEBOOK_LOGO "${logo_hex}")
 configure_file(assets.hpp.in assets.hpp @ONLY)
 
@@ -46,13 +46,16 @@ add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/notebook_bundle.hpp"
     COMMAND "${SNOWMOON_NODE}" build.mjs "${CMAKE_CURRENT_BINARY_DIR}/notebook_bundle.hpp"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/web"
-    DEPENDS web/build.mjs web/package.json web/pnpm-lock.yaml web/notebook.js web/session.ts web/slider.js
-        web/cells/cell-editor.tsx web/cells/editor-theme.ts web/cells/mount-cell.tsx
+    DEPENDS web/build.mjs web/package.json web/pnpm-lock.yaml web/notebook.js web/notebook-shell.tsx
+        web/notebook-toolbar.tsx web/session.ts
+        web/cells/cell-actions.tsx web/cells/cell-editor.tsx web/cells/editor-theme.ts web/cells/mount-cell.tsx
+        web/cells/cell-output.tsx web/cells/insert-controls.tsx web/cells/markdown-editor.tsx
         web/cells/notebook-cell.tsx web/cells/run-button.tsx
-    COMMENT "Bundling the SnowMoon frontend"
+        web/documents/files.ts web/documents/html.ts web/documents/ipynb.ts web/documents/output.ts web/workspace.tsx
+    COMMENT "Bundling the Snowmoon frontend"
     VERBATIM
 )
-add_executable(snowmoon-bridge main.cpp kernel_session.cpp jupyter_wire.cpp)
+add_executable(snowmoon-bridge main.cpp kernel_session.cpp jupyter_wire.cpp workspace.cpp)
 target_sources(snowmoon-bridge PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/notebook_bundle.hpp")
 target_compile_features(snowmoon-bridge PRIVATE cxx_std_17)
 target_include_directories(snowmoon-bridge PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

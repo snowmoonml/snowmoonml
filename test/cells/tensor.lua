@@ -1,0 +1,13 @@
+sm = require("snowmoon")
+assert(sm.tensor and sm.nn.Linear and snowmoon.plot and snowmoon.slider)
+assert(require("ffi").abi("gc64"))
+matrix = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }):requires_grad_()
+local loss = (matrix * matrix):sum()
+loss:backward()
+assert(matrix.grad:get(2, 3) == 12)
+local compiled = sm.jit(function(input)
+    return (input * input):sum()
+end)
+assert(compiled(matrix):get() == loss:get())
+assert(sm.grad(compiled)(matrix):get(2, 3) == 12)
+value = 2 + 3

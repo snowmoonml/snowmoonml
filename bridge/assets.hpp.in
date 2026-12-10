@@ -12,7 +12,7 @@ namespace snowmoon::assets
         {"/notebook.js", "text/javascript; charset=utf-8", notebook_js},
         {"/theme.js", "text/javascript; charset=utf-8", R"moon-js(@THEME_JS@)moon-js"},
         {"/notebook.css", "text/css; charset=utf-8", R"moon-css(@NOTEBOOK_CSS@)moon-css"},
-        {"/snowmoon-logo.jpg", "image/jpeg", {logo, sizeof(logo) - 1}},
+        {"/snowmoon-logo.png", "image/png", {logo, sizeof(logo) - 1}},
         {"/third-party-notices.txt", "text/plain; charset=utf-8", R"moon-notice(@EDITOR_NOTICE@)moon-notice"},
         {"/LICENSE-APACHE-2.0.txt", "text/plain; charset=utf-8", R"moon-license(@APACHE_LICENSE@)moon-license"},
     };

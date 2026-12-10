@@ -1,0 +1,172 @@
+# Snowmoon ML design
+
+Snowmoon starts as a learning framework for training small models. The transition
+to a usable framework comes when keyword spotting trains on one NVIDIA GPU and
+matches the published reference under a comparable Speech Commands evaluation
+protocol. That result is the v1 acceptance criterion. The first model on the
+usable framework is speech-to-text on LibriSpeech, evaluated by word error rate.
+
+## Runtime and hardware
+
+- [The LuaJIT pin](third-party/luajit.commit) specifies one upstream v2.1 commit.
+  The CLI and native kernel share the build. GC64 is required. FFI, `bit`, `jit`,
+  and `goto` are available. Source uses LuaJIT's Lua 5.1 baseline. The ML library,
+  tests, tooling, examples, and native kernel use zero Python.
+- Develop on the local CPU. Use rented NVIDIA Ampere or newer GPUs with CUDA 12.x
+  starting with the tiny GPT milestone. The device vocabulary is `cpu` and `cuda`
+  from the start. CPU is the default.
+- Load CUDA libraries at runtime via FFI. GPU kernels compile at runtime with
+  NVRTC. The package build has zero link-time dependence on CUDA. Ship prebuilt
+  binary rocks through LuaRocks in the usable stage.
+
+## Layout and dependencies
+
+```text
+snowmoon.lua      public entry point: local sm = require("snowmoon")
+snowmoon/
+  core/           tensor, storage, dtype, device, memory
+  backend/        cpu/ for Lua loops and OpenBLAS, cuda/ for cudart, cuBLAS, NVRTC
+  ops/            registry, broadcasting, primitives/, composites/
+  autograd/       tape, backward, grad, no_grad
+  nn/             Module, Linear, Conv1d, LayerNorm, Embedding, Attention
+  optim/          SGD, AdamW
+  data/           loaders, WAV, mel spectrograms
+  jit/            graph capture, specialization, and replay
+kernel/           native LuaJIT Jupyter interpreter, widgets, and output rendering
+tests/            Lua tests per op and layer, layer check, fixtures/
+test/             existing kernel tests and Lua cell fixtures
+examples/         mlp_mnist.lua, tiny_gpt.lua, kws.lua as milestones land
+```
+
+Dependencies point down the stack from `nn`, `optim`, or `data` to `autograd`,
+`ops`, `backend`, and `core`. These three top-level training layers are peers.
+Modules can also use helpers in their own layer. `jit` sits above the eager
+layers. External callers use `require("snowmoon")`. Internal dependencies use
+literal, dotted `require` calls on one line so `tests/layers.lua` can scan them.
+
+## Tensors and memory
+
+Default to `float32`, one-based user indices, and zero-based storage offsets.
+A tensor has shape, strides, offset, and a reference to storage. Storage owns the
+version counter shared by its views. An in-place op ends in `_` and updates the
+storage version on mutation. Backward checks the versions of saved tensors.
+
+Bfloat16 uses packed 16-bit storage. Construction and casts from float32
+round to nearest with ties to even. Views and transfers preserve the dtype.
+Matmul accepts matching bfloat16 operands and accumulates into float32.
+CUDA uses cuBLAS for compatible layouts and a strided NVRTC kernel for
+the remaining layouts. Casts use a straight-through backward rule.
+Gradients and optimizer master parameters stay float32.
+
+Route allocation through `snowmoon/core/memory.lua`. CPU allocations are
+released by `ffi.gc`. The CUDA allocator caches size-class blocks after
+collection. On allocation pressure, it runs the Lua GC, purges the cache,
+and retries once. CUDA kernels and device-to-device transfers synchronize
+before the allocator can reuse their inputs. `memory.stats()` exposes that
+accounting. `memory.scope(fn, ...)` runs collection when a callback exits
+and preserves live tensors, shared views, and graphs through Lua reachability.
+CPU kernels start with Lua loops. Set `SNOWMOON_OPENBLAS` to a shared library
+with the standard 32-bit BLAS integer ABI to use SGEMM for dense CPU matmul.
+
+## Eager execution and gradients
+
+All ops go through the registry. Out-of-place ops are pure and have no hidden
+global state. Each registered shape function is separate from its forward
+implementation. One helper implements NumPy-style broadcasting. Generate
+in-place variants for operations that support writing back into their input.
+The shape function produces an execution plan with the output shape and any
+stride or axis metadata the backend needs. Generated in-place ops compute the
+result before writing to the destination, so aliased inputs see the original
+values. A successful write bumps the destination's storage version once.
+
+Give roughly 20–30 primitives real kernels. They cover elementwise math such as
+`add`, `mul`, `div`, `neg`, `exp`, `log`, and `max`, reductions such as `sum` and
+`max`, `matmul`, `where`, and the `reshape`, `permute`, `slice`, and `expand`
+views. Composites such as softmax, LayerNorm, GELU, and cross-entropy get their
+gradients from primitive ops. Fused overrides reuse the same public API.
+The softmax override shares reduction shape planning with sum and max. It
+uses the output tensor for both exponentiation and normalization, including on
+strided inputs. When autograd tracks the input, dispatch uses the original
+composite and its saved values.
+
+```lua
+registry.define{
+    name = "mul",
+    arity = 2,
+    shape = broadcast.shape,
+    forward = { cpu = cpu.mul, cuda = cuda.mul },
+    save_inputs = gradients.save_other,
+    backward = function(g, node)
+        local a, b = unpack(node.arguments)
+        return node.parents[1] and g * b, node.parents[2] and g * a
+    end,
+    scalars = true,
+    inplace = true,
+}
+```
+
+The tape owns gradient tracking and only the registry notifies it of new
+operations. `loss:backward()` and `grad(f)` invoke the same first-order engine.
+Backward rules use registered ops. The engine sums broadcast gradients to the
+input shape and accumulates every edge when a value is used multiple times.
+Nodes record versions only for the values read by their backward rule. Saved
+versions are checked before leaf gradients are published. `no_grad(fn)` suspends
+recording in the current coroutine, including during parameter updates. A result
+keeps its graph alive while it is reachable.
+Forward tests use hand-worked expected values or known fixtures. Every
+differentiable op needs a numerical gradient check before merge.
+
+`jit(f)` captures a pure function with symbolic tensors. The registry runs
+its existing shape functions during capture. Replay records ordinary
+operators on the caller's tape when an input tracks gradients. A callable caches
+up to 16 specializations by input shape, strides, dtype, device, and argument
+identity pattern. Pass all tensor dependencies as arguments and keep Lua
+constants fixed for the callable's lifetime. Capture rejects in-place
+writes, tensor value reads, and changes to autograd state.
+
+Inference replay fuses chains of up to 12 adjacent pointwise operators
+with the same output shape. An intermediate can stay in the kernel when its
+only consumer is the next operator. Returns, shared intermediates, shape
+changes, and non-pointwise operators form boundaries. CPU fusion generates a
+Lua loop and CUDA fusion compiles a kernel through NVRTC. Both keep float32
+rounding at every original operator boundary and allocate only the final
+tensor in each chain.
+
+## Build order
+
+| Phase | Build | Acceptance check |
+| --- | --- | --- |
+| 0 | Pinned GC64 LuaJIT, package layout, design, layer test | `make test-ml` prints the pinned CLI version and passes the layer test |
+| 1 | Tensor, storage, shape, strides, offset, views, versions, memory | A transposed view shares storage and a write through the view bumps its version |
+| 2 | Registry, broadcasting, shape functions, CPU primitives, generated in-place variants | Each primitive passes its forward test |
+| 3 | Tape, backward, accumulation, `no_grad`, version checks | `c = a*b + a` accumulates the expected gradient for `a` and primitives pass numerical checks |
+| 4 (A) | Module, Linear, ReLU, cross-entropy, SGD, then AdamW, and `grad(f)` | MLP trains on MNIST on the CPU |
+| 5 (parallel) | Native kernel heartbeat, execution, errors, and tensor HTML | State survives across cells. `x = 2+3` followed by `print(x*10)` displays `50` |
+| 6 | CUDA FFI, NVRTC kernels, caching allocator, `memory.stats()` | The same op suite passes on `cuda` |
+| 7 (B) | Embedding, LayerNorm, softmax, attention, and GELU composites | Tiny GPT trains on tiny Shakespeare on one GPU |
+| 8 (C) | WAV, FFT, mel spectrograms, Conv1d, batching, and scopes | Speech Commands keyword spotting reaches the published accuracy range on one GPU |
+| 9 (D) | Opt-in JIT and fusion, fused overrides, bf16, speech-to-text | Speech-to-text reports WER on LibriSpeech |
+| 10 | LuaRocks packaging and installation documentation | A binary rock installs and passes a smoke test with the pinned LuaJIT |
+
+Milestone C uses the official Speech Commands v0.02 split lists and the
+published 12-class test archive. Its initial target is the dataset paper's
+88.2% top-1 result on 4,890 clips. [Speech Commands evaluation protocol](https://arxiv.org/html/1804.03209#S7.SS1)
+
+Snowmoon reached 88.69% top-1 (4,337/4,890) after 3,072 training steps on one
+NVIDIA L4. The 22,052-parameter model finished training and evaluation in
+52 seconds using the prepared feature cache. The benchmark and feature
+preparation live under `examples/`. Short WAV, Fourier, and gradient
+checks live under `tests/`.
+
+Milestone D uses a character CTC acoustic model trained from scratch on
+Libri-Light's one-hour LibriSpeech subset. Its evaluation sums the word edit
+counts and reference word counts across all 2,620 `test-clean` utterances.
+The data pipeline and model are examples. The engine provides CTC loss,
+greedy decoding, and word edit distance. LuaRocks packaging follows the WER
+run. [Libri-Light benchmark paper](https://arxiv.org/abs/1912.07875)
+
+The first run trained 74,269 parameters for 512 CPU updates on 286
+utterances. Greedy decoding reached 99.94% WER (52,542 edits over 52,576
+reference words) on the official split. This establishes an end-to-end
+baseline. An empty transcript scores 100% WER, so the measured recognition
+quality remains poor.

@@ -1,0 +1,38 @@
+local layout = require("snowmoon.core.layout")
+
+local broadcast = {}
+
+function broadcast.shape(inputs)
+    local rank = 0
+    for _, input in ipairs(inputs) do
+        rank = math.max(rank, #input.shape)
+    end
+
+    local shape, strides = {}, {}
+    for index = 1, #inputs do
+        strides[index] = {}
+    end
+    for axis = 1, rank do
+        local extent = 1
+        for index, input in ipairs(inputs) do
+            local input_axis = axis - (rank - #input.shape)
+            local size = input.shape[input_axis] or 1
+            assert(extent == size or extent == 1 or size == 1,
+                "shapes cannot broadcast at dimension " .. axis)
+            if extent == 1 then
+                extent = size
+            end
+            strides[index][axis] = size == 1 and 0 or input.strides[input_axis]
+        end
+        shape[axis] = extent
+    end
+    return { shape = shape, input_strides = strides }
+end
+
+function broadcast.to(input, shape)
+    local plan = broadcast.shape({ input, { shape = shape, strides = layout.contiguous(shape) } })
+    assert(layout.same_shape(plan.shape, shape), "cannot broadcast to the requested shape")
+    return plan.input_strides[1]
+end
+
+return broadcast

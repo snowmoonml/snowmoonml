@@ -1,0 +1,126 @@
+local broadcast = require("snowmoon.ops.broadcast")
+local cpu = require("snowmoon.backend.cpu.elementwise")
+local cuda = require("snowmoon.backend.cuda.elementwise")
+local dtype = require("snowmoon.core.dtype")
+local gradients = require("snowmoon.ops.gradients")
+local registry = require("snowmoon.ops.registry")
+local op = registry.call
+
+local function register(name, arity, forward, options)
+    options = options or {}
+    registry.define{
+        name = name,
+        arity = arity,
+        shape = broadcast.shape,
+        forward = { cpu = forward, cuda = cuda.operation(name) },
+        scalars = true,
+        inplace = options.inplace,
+        metamethod = options.metamethod,
+        backward = options.backward,
+        save_inputs = options.save_inputs,
+        save_output = options.save_output,
+        mask_argument = options.mask_argument,
+        pointwise = options.pointwise,
+    }
+end
+
+local function binary(name, operation, options)
+    options.inplace, options.pointwise = true, operation
+    register(name, 2, cpu.binary(operation), options)
+end
+
+local function unary(name, operation, options)
+    options.inplace, options.pointwise = true, operation
+    register(name, 1, cpu.unary(operation), options)
+end
+
+binary("add", function(a, b) return a + b end, {
+    metamethod = "__add", backward = function(g) return g, g end,
+})
+binary("sub", function(a, b) return a - b end, {
+    metamethod = "__sub", backward = function(g) return g, -g end,
+})
+binary("mul", function(a, b) return a * b end, {
+    metamethod = "__mul", save_inputs = gradients.save_other,
+    backward = function(g, node)
+        local a, b = unpack(node.arguments)
+        return node.parents[1] and g * b, node.parents[2] and g * a
+    end,
+})
+binary("div", function(a, b) return a / b end, {
+    metamethod = "__div",
+    save_inputs = function(parents) return parents[2] and { 1, 2 } or { 2 } end,
+    backward = function(g, node)
+        local a, b = unpack(node.arguments)
+        return node.parents[1] and g / b, node.parents[2] and -(g / b) * (a / b)
+    end,
+})
+binary("pow", function(a, b) return a ^ b end, {
+    metamethod = "__pow", save_inputs = { 1, 2 },
+    save_output = function(parents) return parents[2] ~= nil end,
+    backward = function(g, node, output)
+        local a, b = unpack(node.arguments)
+        if type(a) == "number" then a = dtype.scalar(a) end
+        if type(b) == "number" then b = dtype.scalar(b) end
+        local left, right
+        if node.parents[1] then
+            local is_number = type(b) == "number"
+            local exponent = is_number and b - 1 or op("sub", b, 1)
+            local zero = is_number and (b == 0 and 1 or 0) or op("eq", b, 0)
+            left = op("where", zero, 0, g * b * op("pow", a, exponent))
+        end
+        if node.parents[2] then
+            local is_number = type(a) == "number"
+            local zero_base = is_number and (a == 0 and 1 or 0) or op("eq", a, 0)
+            local logarithm = is_number and math.log(a) or op("log", a)
+            right = op("where", zero_base * op("lt", 0, b), 0, g * output * logarithm)
+        end
+        return left, right
+    end,
+})
+
+local function extrema_backward(g, node, maximum)
+    local a, b = unpack(node.arguments)
+    local tied = op("where", op("eq", a, b), g * 0.5, 0)
+    local less, greater = op("lt", a, b), op("lt", b, a)
+    local left_mask, right_mask = less, greater
+    if maximum then
+        left_mask, right_mask = greater, less
+    end
+    return op("where", left_mask, g, tied), op("where", right_mask, g, tied)
+end
+
+binary("maximum", function(a, b) return (a ~= a or a >= b) and a or b end, {
+    save_inputs = { 1, 2 }, backward = function(g, node) return extrema_backward(g, node, true) end,
+})
+binary("minimum", function(a, b) return (a ~= a or a <= b) and a or b end, {
+    save_inputs = { 1, 2 }, backward = function(g, node) return extrema_backward(g, node, false) end,
+})
+
+unary("neg", function(a) return -a end, { metamethod = "__unm", backward = function(g) return -g end })
+unary("exp", math.exp, { save_output = true, backward = function(g, _, output) return g * output end })
+unary("log", math.log, { save_inputs = { 1 }, backward = function(g, node) return g / node.arguments[1] end })
+unary("sqrt", math.sqrt, { save_output = true, backward = function(g, _, output) return g / (2 * output) end })
+unary("tanh", math.tanh, { save_output = true, backward = function(g, _, output) return g * (1 - output * output) end })
+unary("abs", math.abs, {
+    save_inputs = { 1 },
+    backward = function(g, node)
+        local a = node.arguments[1]
+        return op("where", op("lt", 0, a), g, op("where", op("lt", a, 0), -g, 0))
+    end,
+})
+
+local function comparison(name, operation)
+    register(name, 2, cpu.binary(operation), { pointwise = operation })
+end
+comparison("eq", function(a, b) return a == b and 1 or 0 end)
+comparison("lt", function(a, b) return a < b and 1 or 0 end)
+comparison("le", function(a, b) return a <= b and 1 or 0 end)
+register("where", 3, cpu.where, {
+    pointwise = function(mask, yes, no) return mask ~= 0 and yes or no end,
+    mask_argument = 1, save_inputs = { 1 },
+    backward = function(g, node)
+        local mask = node.arguments[1]
+        return nil, op("where", mask, g, 0), op("where", mask, 0, g)
+    end,
+})

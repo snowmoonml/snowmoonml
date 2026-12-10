@@ -1,0 +1,23 @@
+local ranks = { core = 1, backend = 2, ops = 3, autograd = 4, nn = 5, optim = 5, data = 5, jit = 6, public = 7 }
+local files = assert(io.popen("find snowmoon.lua snowmoon -type f -name '*.lua'"))
+local count = 0
+for path in files:lines() do
+    local source = path == "snowmoon.lua" and "public" or path:match("^snowmoon/([^/]+)/")
+    assert(ranks[source], "unknown layer in " .. path)
+    count = count + 1
+    local number = 0
+    for line in io.lines(path) do
+        number = number + 1
+        if not line:match("^%s*%-%-") then
+            for _, module in line:gmatch("%f[%w_]require%f[^%w_]%s*%(?%s*(['\"])([%w_.]+)%1") do
+                local target = module == "snowmoon" and "public" or module:match("^snowmoon%.([%w_]+)")
+                if target then
+                    assert(ranks[target] and (target == source or ranks[target] < ranks[source]),
+                        ("%s:%d: %s cannot require %s"):format(path, number, source, module))
+                end
+            end
+        end
+    end
+end
+assert(files:close() and count > 0, "could not scan Snowmoon modules")
+print(("PASS layer dependencies (%d Lua files)"):format(count))
