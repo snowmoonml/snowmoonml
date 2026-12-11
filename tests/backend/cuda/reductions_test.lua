@@ -1,0 +1,82 @@
+local sm = require("snowmoon")
+local check = require("tests.check")
+local compiler = require("snowmoon.backend.cuda.compiler")
+local core_tensor = require("snowmoon.core.tensor")
+
+local function tensor(values, shape)
+    return sm.tensor(values, shape, { device = "cuda" })
+end
+
+local function expect(shape, values, kernel, forward)
+    local metadata, enqueue = compiler.metadata, compiler.enqueue
+    local uploads, launches = 0, 0
+    compiler.metadata = function(...)
+        uploads = uploads + 1
+        return metadata(...)
+    end
+    compiler.enqueue = function(name, ...)
+        assert(name == kernel, "unexpected reduction kernel")
+        launches = launches + 1
+        return enqueue(name, ...)
+    end
+    local ok, output = pcall(forward)
+    compiler.metadata, compiler.enqueue = metadata, enqueue
+    assert(ok, output)
+    assert(launches == (kernel and 1 or 0) and uploads == (kernel and 0 or 1),
+        "unexpected CUDA reduction launch path")
+    check.tensor(output:to("cpu"), shape, values)
+end
+
+local matrix = tensor({ 99, 99, 99, 1, -2, 3, 4, 2, 4 }, { 3, 3 }):slice(1, 2, 3)
+local contiguous, strided = "sm_reduce_contiguous_kernel", "sm_reduce_kernel"
+expect({}, { 12 }, contiguous, function() return matrix:sum() end)
+expect({ 1, 3 }, { 5, 0, 7 }, contiguous, function() return matrix:sum(1, true) end)
+expect({ 2, 1 }, { 3, 4 }, contiguous, function() return matrix:max(2, true) end)
+
+local empty = tensor({}, { 2, 0 })
+expect({ 2, 1 }, { 0, 0 }, contiguous, function() return empty:sum(2, true) end)
+local vector = tensor({ 2 ^ 30, 1, -2 ^ 30 })
+expect({ 1 }, { 1 }, contiguous, function() return vector:sum(1, true) end)
+
+local transposed = matrix:transpose(1, 2)
+expect({ 3 }, { 5, 0, 7 }, nil, function() return transposed:sum(2) end)
+local volume = tensor({ 1, -2, 3, 4 }, { 1, 2, 2 })
+expect({ 1, 2 }, { 1, 4 }, strided, function() return volume:max(3) end)
+
+local values = {}
+for i = 1, 16 do values[i] = i end
+local offset = tensor({ -1, unpack(values) }):slice(1, 2, 17)
+local blocks = offset:reshape({ 2, 2, 2, 2 }):transpose(2, 4)
+expect({ 2, 2, 2 }, { 6, 10, 8, 12, 22, 26, 24, 28 }, strided, function() return blocks:sum(4) end)
+expect({ 2, 2, 1, 2 }, { 3, 7, 4, 8, 11, 15, 12, 16 }, strided, function() return blocks:max(3, true) end)
+expect({ 1, 1, 1, 1 }, { 136 }, strided, function() return blocks:sum(nil, true) end)
+expect({ 2, 1, 2, 1 }, { 0, 0, 0, 0 }, strided, function() return tensor({}, { 2, 0, 2, 1 }):sum(2, true) end)
+expect({}, { 136 }, nil, function() return offset:reshape({ 2, 2, 2, 2, 1 }):sum() end)
+check.gradient(function(x) return x:max(3, true) end, { blocks })
+check.gradient(function(x) return x:sum(2) end, { blocks })
+
+local alias = tensor({ 1, 2 }, { 1, 2, 1, 1 }):expand({ 2, 2, 3, 2 })
+expect({ 1, 1, 1, 1 }, { 36 }, strided, function() return alias:sum(nil, true) end)
+
+local function reuse_reduction_input()
+    local width = 257
+    local shape = { 2, 1, 1, width }
+    local data = {}
+    for i = 1, 2 * width do data[i] = i end
+    local writer = tensor(data, shape)
+    sm.memory.scope(function() end)
+    sm.memory.empty_cache()
+    local function queue()
+        local input = tensor(data, shape)
+        return input:slice(1, 2, 2):sum(4), tostring(core_tensor.state(input).buffer.data)
+    end
+    local sum, address = queue()
+    sm.memory.scope(function() end)
+    local replacement = writer + 100
+    assert(tostring(core_tensor.state(replacement).buffer.data) == address, "queued reduction input was not reused")
+    check.tensor(sum:to("cpu"), { 1, 1, 1 }, { width * (3 * width + 1) / 2 })
+    assert(replacement:get(1, 1, 1, 1) == 101)
+end
+
+reuse_reduction_input()
+print("PASS CUDA reductions with inline metadata, offsets, broadcast views, gradients, empty inputs, and fallback")

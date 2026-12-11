@@ -24,7 +24,7 @@ function optimizer.options(defaults, options)
     return settings
 end
 
-function optimizer.new(parameters, kind, settings, update)
+function optimizer.new(parameters, kind, settings, update, try_fused)
     assert(type(parameters) == "table", "optimizer expects a parameter array")
     local unique, seen, count, length = {}, {}, 0, #parameters
     for index in next, parameters do
@@ -43,7 +43,8 @@ function optimizer.new(parameters, kind, settings, update)
             unique[#unique + 1] = value
         end
     end
-    return setmetatable({ _parameters = unique, _kind = kind, _settings = settings, _state = {}, _update = update },
+    return setmetatable({ _parameters = unique, _kind = kind, _settings = settings, _state = {},
+        _update = update, _try_fused = try_fused },
         { __index = methods })
 end
 
@@ -106,6 +107,7 @@ function methods:zero_grad()
 end
 
 local function apply_updates(self, active)
+    if self._try_fused and self._try_fused(active, self._state, self._settings) then return end
     for _, entry in ipairs(active) do
         local parameter = entry.parameter
         entry.delta, entry.state = self._update(parameter, entry.gradient, self._state[parameter], self._settings)

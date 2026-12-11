@@ -1,7 +1,12 @@
 local ffi = require("ffi")
 local compiler = require("snowmoon.backend.cuda.compiler")
+local dtype = require("snowmoon.core.dtype")
+local memory = require("snowmoon.core.memory")
 
-return function(output, plan, inputs)
+local softmax = {}
+local float32 = dtype.resolve("float32")
+
+function softmax.forward(output, plan, inputs)
     if output.count == 0 then return end
     local input = inputs[1]
     local metadata = compiler.metadata(plan.groups, plan.group_strides)
@@ -13,3 +18,35 @@ return function(output, plan, inputs)
     params.offset = input.offset
     compiler.launch("sm_softmax_kernel", output.count / plan.width, args, metadata)
 end
+
+local function row_arguments(output, plan, input)
+    return ffi.new("sm_softmax_rows[1]", {{
+        output = output.buffer.data, input = input.buffer.data + input.offset,
+        weights = plan.weights, stats = plan.weights + output.count,
+        rows = output.count / plan.width, width = plan.width,
+    }})
+end
+
+function softmax.forward_rows(output, plan, inputs)
+    local rows = output.count / plan.width
+    plan.weights = memory.allocate(output.count + 2 * rows, float32, "cuda")
+    local kernel = plan.width <= 128 and "sm_softmax_rows_forward" or "sm_softmax_wide_forward"
+    compiler.enqueue(kernel, rows * 32, row_arguments(output, plan, inputs[1]),
+        output, { inputs, plan })
+end
+
+function softmax.backward_rows(output, plan, input, gradient)
+    local args = row_arguments(output, plan, input)
+    local params = args[0]
+    params.gradient = gradient.buffer.data + gradient.offset
+    params.rank = #gradient.shape
+    for axis, extent in ipairs(gradient.shape) do
+        params.shape[axis - 1] = extent
+        params.strides[axis - 1] = gradient.strides[axis]
+    end
+    local kernel = plan.width <= 128 and "sm_softmax_rows_backward" or "sm_softmax_wide_backward"
+    compiler.enqueue(kernel, (output.count / plan.width) * 32, args,
+        output, { input, gradient, plan })
+end
+
+return softmax

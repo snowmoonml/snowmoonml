@@ -59,16 +59,27 @@ Bfloat16 uses packed 16-bit storage. Construction and casts from float32
 round to nearest with ties to even. Views and transfers preserve the dtype.
 Matmul accepts matching bfloat16 operands and accumulates into float32.
 CUDA uses cuBLAS for compatible layouts and a strided NVRTC kernel for
-the remaining layouts. Casts use a straight-through backward rule.
+the remaining layouts. Float32 matmul uses one cuBLAS call per group when each
+operand has a regular stride across the same batch dimensions. Casts use a
+straight-through backward rule.
 Gradients and optimizer master parameters stay float32.
 
 Route allocation through `snowmoon/core/memory.lua`. CPU allocations are
 released by `ffi.gc`. The CUDA allocator caches size-class blocks after
 collection. On allocation pressure, it runs the Lua GC, purges the cache,
-and retries once. CUDA kernels and device-to-device transfers synchronize
-before the allocator can reuse their inputs. `memory.stats()` exposes that
-accounting. `memory.scope(fn, ...)` runs collection when a callback exits
-and preserves live tensors, shared views, and graphs through Lua reachability.
+and retries once. CUDA pointwise kernels, contiguous vector
+and matrix reductions, rank-three and rank-four reductions, indexed
+gradients, fused LayerNorm and softmax rows, successful cuBLAS calls, and fused
+CUDA AdamW updates return after submission on the legacy default stream. CUDA
+zero fills, casts, and device-to-device copies use the same stream. Pointwise
+ops, indexed ops, and view copies up to rank eight pass shapes and strides
+through kernel arguments. Indexed reads and cross-entropy still read a status
+flag before returning so invalid labels fail at the call site.
+Cached blocks stay allocated on the device, and work submitted later on the
+same stream can reuse them in order. Host reads wait for the transfer to
+finish. `memory.stats()` exposes allocator accounting. `memory.scope(fn, ...)`
+runs collection when a callback exits and preserves live tensors, shared
+views, and graphs through Lua reachability.
 `memory.empty_cache()` synchronizes before freeing cached CUDA blocks and
 does not run the Lua collector.
 CPU kernels start with Lua loops. Set `SNOWMOON_OPENBLAS` to a shared library
@@ -90,10 +101,12 @@ Give roughly 20–30 primitives real kernels. They cover elementwise math such a
 `max`, `matmul`, `where`, and the `reshape`, `permute`, `slice`, and `expand`
 views. Composites such as softmax, LayerNorm, GELU, and cross-entropy get their
 gradients from primitive ops. Fused overrides reuse the same public API.
-The softmax override shares reduction shape planning with sum and max. It
-uses the output tensor for both exponentiation and normalization, including on
-strided inputs. When autograd tracks the input, dispatch uses the original
-composite and its saved values.
+For contiguous CUDA inputs up to rank four with at most 256 elements on the
+last axis, softmax fuses the forward and backward passes. The wider variant
+uses register-local values and warp shuffles for pairwise reductions. The backward pass
+uses private exponentials and row statistics, and the tape checks the input's
+storage version for the max gradient. Other layouts use the composition for
+training and a fused kernel for inference.
 
 ```lua
 registry.define{
@@ -175,6 +188,11 @@ on those batches. The 1.5 quality target remains open.
 A fresh A10G run with 4,096 updates and 32 seeded validation batches scored
 2.1598 nats per character over 4,096 sampled targets. The bigram scored
 2.4904 on those same targets. Earlier milestone runs used eight batches.
+In a paired A10G run, Snowmoon and LibTorch 2.10 trained the same
+18,017-parameter decoder for 4,096 AdamW updates from identical float32
+weights and the same precomputed batches. Both ended at 2.15983 nats per
+character. Validation loss differed by at most 0.00000386 nats over eight
+checkpoints, including initialization.
 nanoGPT reports 1.4697 on Shakespeare using six layers, width 384, and a
 256-character context. Snowmoon uses one layer, width 32, and a 32-character
 context. [nanoGPT Shakespeare benchmark](https://github.com/karpathy/nanoGPT#quick-start)
@@ -223,3 +241,11 @@ of a few characters. All 61 utterances produced nonblank tokens.
 The ten-utterance rerun with the same diagnostics reached zero character
 errors over 827 characters and zero word errors over 156 words at step 500.
 It averaged 82.70 decoded characters per utterance, matching the references.
+
+At step 512, development CER was 85.79%, with 28.16 decoded characters per
+utterance on average and 27.39% blank frames. A separate check against
+LibTorch's float64 CTC used two batches of eight held-out utterances, with
+logits from initialization and step 512. The maximum loss difference was
+1.06e-7 and the maximum logit-gradient difference was 2.33e-10. This check
+compares the CTC objective on shared logits. The end-to-end ASR learning curve
+still needs a matched reference run.

@@ -134,7 +134,7 @@ function registry.copy_into(destination, source)
         if layout.is_contiguous(target) then
             local bytes = target.count * datatype.resolve(dtype).bytes
             memory.copy(target.buffer.data + target.offset, device, input.buffer.data + input.offset,
-                input.buffer.device, bytes)
+                input.buffer.device, bytes, input)
         else
             if input.buffer.device ~= device then
                 input = tensor.state(registry.call("to", source, device))

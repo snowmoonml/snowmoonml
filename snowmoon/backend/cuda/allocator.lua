@@ -55,6 +55,8 @@ return function(api)
         peak = math.max(peak, allocated)
         -- Account for the block before boxing the result pointer can run LuaJIT's collector.
         if raw == nil then raw = result[0] end
+        -- All GPU users of a recycled block are ordered on the default stream.
+        -- Returning a block to the driver goes through empty_cache's fence.
         return ffi.gc(ffi.cast(pointer_type, raw), function()
             bin[#bin + 1] = raw
             bin.live_blocks = bin.live_blocks - 1

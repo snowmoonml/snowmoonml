@@ -89,43 +89,65 @@ local function find_kernel(api, owner, name)
     return handle[0]
 end
 
-function compiler.metadata(...)
-    local arrays, count = { ... }, 0
-    for _, array in ipairs(arrays) do
-        count = count + #array
-    end
-    count = math.max(1, count)
-    local host, device = memory.allocate(count, index, "cpu"), memory.allocate(count, index, "cuda")
+function compiler.pack_metadata(destination, ...)
     local position = 0
-    for _, array in ipairs(arrays) do
+    for slot = 1, select("#", ...) do
+        local array = select(slot, ...)
         for _, value in ipairs(array) do
-            host[position] = value
+            destination[position] = value
             position = position + 1
         end
     end
-    if position == 0 then
+    return position
+end
+
+function compiler.metadata(...)
+    local count = 0
+    for slot = 1, select("#", ...) do
+        count = count + #select(slot, ...)
+    end
+    count = math.max(1, count)
+    local host, device = memory.allocate(count, index, "cpu"), memory.allocate(count, index, "cuda")
+    if compiler.pack_metadata(host, ...) == 0 then
         host[0] = 0
     end
     memory.copy(device, "cuda", host, "cpu", count * index.bytes)
     return device
 end
 
-local function launch(api, handle, name, count, args, keepalive)
+local function enqueue(api, handle, name, count, args)
     local threads = 128
     local blocks = math.min(65535, math.ceil(count / threads))
     local parameters = ffi.new("void *[1]", args)
     api.check_driver(api.driver.cuLaunchKernel(handle, blocks, 1, 1, threads, 1, 1,
         0, nil, parameters, nil), name)
+    return args
+end
+
+local function launch(api, handle, name, count, args, keepalive)
+    enqueue(api, handle, name, count, args)
     api.check(api.cudart.cudaDeviceSynchronize(), name)
     -- Keep the owning pointer reachable until the synchronous launch completes.
     return keepalive
 end
 
-function compiler.launch(name, count, args, keepalive)
-    local api = runtime.load()
+local function base_function(api, name)
     module = module or load_module(api)
     functions[name] = functions[name] or find_kernel(api, module, name)
-    return launch(api, functions[name], name, count, args, keepalive)
+    return functions[name]
+end
+
+function compiler.launch(name, count, args, keepalive)
+    local api = runtime.load()
+    return launch(api, base_function(api, name), name, count, args, keepalive)
+end
+
+function compiler.enqueue(name, count, args, output, inputs)
+    local api = runtime.load()
+    enqueue(api, base_function(api, name), name, count, args)
+    -- Keep the tensor storage owners reachable through submission. The allocator
+    -- can reuse the blocks on this stream, where later operations run in order.
+    return output, inputs
 end
 
 function compiler.specialize(name, source)

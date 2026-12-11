@@ -13,6 +13,10 @@ function storage.populate(buffer, count, values, fill)
         return
     end
     local format = dtype.resolve(buffer.dtype)
+    if values == nil and fill == 0 and 1 / fill > 0 then
+        memory.zero(buffer.data, buffer.device, count * format.bytes)
+        return
+    end
     local encode = format.encode
     local data = buffer.device == "cpu" and buffer.data or memory.allocate(count, format, "cpu")
     if values then

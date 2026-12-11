@@ -1,8 +1,10 @@
 local cpu = require("snowmoon.backend.cpu.softmax")
 local cuda = require("snowmoon.backend.cuda.softmax")
+local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
 local reduction = require("snowmoon.ops.reduction")
 local registry = require("snowmoon.ops.registry")
+local tensor = require("snowmoon.core.tensor")
 
 local function default_axis(rank, axis)
     if axis == nil and rank > 0 then
@@ -32,9 +34,31 @@ end
 
 registry.define{
     name = "softmax", arity = 1, parameters = 1, internal = true,
-    shape = shape, forward = { cpu = cpu, cuda = cuda }, reference = reference,
+    shape = shape, forward = { cpu = cpu, cuda = cuda.forward }, reference = reference,
+}
+
+registry.define{
+    name = "softmax_rows", arity = 1, internal = true, save_inputs = { 1 },
+    shape = function(inputs)
+        local dims = inputs[1].shape
+        return { shape = dims, width = dims[#dims] }
+    end,
+    forward = { cuda = cuda.forward_rows },
+    backward = function(gradient, node)
+        local result = tensor.empty(node.plan.shape, "cuda", "float32")
+        cuda.backward_rows(tensor.state(result), node.plan, tensor.state(node.arguments[1]), tensor.state(gradient))
+        return result
+    end,
 }
 
 return function(input, axis)
+    local state = tensor.state(input)
+    if state and state.buffer.device == "cuda" and state.buffer.dtype == "float32" and not capture.current() then
+        local rank = #state.shape
+        if rank >= 1 and rank <= 4 and (axis == nil or axis == rank) and state.count > 0
+            and state.shape[rank] <= 256 and layout.is_contiguous(state) then
+            return registry.call("softmax_rows", input)
+        end
+    end
     return registry.call("softmax", input, axis)
 end

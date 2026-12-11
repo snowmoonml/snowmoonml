@@ -1,13 +1,20 @@
 local Module = require("snowmoon.nn.module")
+local normalize = require("snowmoon.ops.composites.layer_norm")
+local layout = require("snowmoon.core.layout")
 local parameter = require("snowmoon.nn.parameter")
+local tensor = require("snowmoon.core.tensor")
 
 local function forward(self, input)
     local shape = input:shape()
     local axis, width = #shape, self._width
     assert(shape[axis] == width, "LayerNorm expects its width on the last axis")
-    local centered = input - input:sum(axis, true) / width
-    local variance = (centered * centered):sum(axis, true) / width
-    return centered / (variance + self._epsilon):sqrt() * self.weight + self.bias
+    local flatten = axis > 2 and input:device() == "cuda" and layout.is_contiguous(tensor.state(input))
+    if flatten then
+        -- Each row normalizes independently. The view lets CUDA use its matrix kernels.
+        input, axis = input:reshape({ input:numel() / width, width }), 2
+    end
+    local output = normalize(input, axis, width, self._epsilon) * self.weight + self.bias
+    return flatten and output:reshape(shape) or output
 end
 
 return function(width, epsilon, device)

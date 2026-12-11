@@ -51,4 +51,31 @@ return function(device)
         goal:backward()
         assert(repeated.weight.grad:get(1, 1) == 1, "embedding gradients must accumulate in token order")
     end
+
+    local width, count = 129, 128
+    local small = sm.nn.Embedding(2, width, 1729, device)
+    local padded_ids, values, expected = {}, {}, {}
+    for i = 1, count do
+        padded_ids[2 * i - 1], padded_ids[2 * i] = 0, 1
+        values[i] = sequence[(i - 1) % 4 + 1]
+    end
+    for col = 1, width do
+        expected[col], expected[width + col] = 1, 0
+    end
+    local strided_ids = tokens(padded_ids, { count, 2 }):select(2, 2)
+    local broadcast_seed = tokens(values, { count, 1 }):expand({ count, width })
+    small(strided_ids):backward(broadcast_seed)
+    check.tensor(small.weight.grad:to("cpu"), { 2, width }, expected)
+
+    for _, rank in ipairs({ 8, 9 }) do
+        local id_shape, result_shape = { 2 }, { 2 }
+        for axis = 2, rank do id_shape[axis], result_shape[axis] = 1, 1 end
+        result_shape[rank + 1] = 2
+        local shaped_ids = tokens({ 2, 1 }, id_shape)
+        layer.weight:zero_grad()
+        local selected = layer(shaped_ids)
+        check.tensor(selected:to("cpu"), result_shape, { 2, 20, 1, 10 })
+        selected:backward(tokens({ 3, 4, 5, 6 }, result_shape))
+        check.tensor(layer.weight.grad:to("cpu"), { 3, 2 }, { 5, 6, 3, 4, 0, 0 })
+    end
 end

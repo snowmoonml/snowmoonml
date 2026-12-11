@@ -9,7 +9,7 @@ registry.define{
         assert(target ~= nil, "cast requires a dtype")
         return { shape = inputs[1].shape, dtype = dtype.resolve(target).name }
     end,
-    forward = { cpu = cpu, cuda = cuda },
+    forward = { cpu = cpu, cuda = cuda.forward },
     -- Casts use a straight-through gradient, in float32.
     backward = function(g) return g end,
 }

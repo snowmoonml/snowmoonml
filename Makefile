@@ -86,6 +86,7 @@ test-ml: luajit
 	"$(LUAJIT)" tests/core/tensor_test.lua
 	"$(LUAJIT)" tests/ops.lua
 	"$(LUAJIT)" tests/autograd.lua
+	"$(LUAJIT)" tests/autograd_graph.lua cpu
 	"$(LUAJIT)" tests/saved_versions.lua
 	"$(LUAJIT)" tests/gradient_reference.lua
 	"$(LUAJIT)" tests/dtype_reference.lua cpu
@@ -104,6 +105,7 @@ test-ml: luajit
 
 test-cuda: luajit
 	"$(LUAJIT)" tests/cuda.lua
+	"$(LUAJIT)" tests/autograd_graph.lua cuda
 	"$(LUAJIT)" tests/backend/cuda/allocator_integration_test.lua
 	"$(LUAJIT)" tests/dtype_reference.lua cuda
 	"$(LUAJIT)" tests/fuzz.lua 4 16 9137 cuda

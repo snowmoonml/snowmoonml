@@ -13,6 +13,22 @@ local function parity(input, axis)
     assert(fused:numel() == eager:numel() and (fused - eager):abs():max():get() == 0)
 end
 
+local function row_gradient(width)
+    local values, direction = {}, {}
+    for i = 1, 3 * width do values[i] = i % 7 end
+    for i = 1, 2 * width do direction[i] = ((i * 17) % 13) - 6 end
+    values[width + 2] = -math.huge
+    local input = sm.tensor(values, { 3, width }, { device = "cuda" }):slice(1, 2, 3):requires_grad_()
+    local seed = sm.tensor(direction, { width, 2 }, { device = "cuda" }):transpose(1, 2)
+    local output, expected = sm.nn.softmax(input), reference(input, 2)
+    assert((output - expected):abs():max():get() <= 1e-7, "softmax row output differs from composition")
+    output:backward(seed)
+    local actual = input.grad
+    input:zero_grad()
+    expected:backward(seed)
+    assert((actual - input.grad):abs():max():get() <= 2e-7, "softmax row gradient differs from composition")
+end
+
 return function(device)
     local function tensor(values, shape, tracked)
         return sm.tensor(values, shape, { device = device, requires_grad = tracked })
@@ -50,12 +66,28 @@ return function(device)
 
     local tracked = tensor({ 0, 0 }, nil, true)
     local probabilities, count = check.allocations(sm.nn.softmax, tracked)
-    assert(probabilities:requires_grad() and count == 5)
+    assert(probabilities:requires_grad() and count == (device == "cuda" and 1 or 5))
     local untracked, inference_count = check.allocations(function() return sm.no_grad(sm.nn.softmax, tracked) end)
     assert(not untracked:requires_grad() and inference_count == 1)
     sm.no_grad(function() probabilities:set_(9, 1) end)
     local objective = (probabilities * tensor({ 2, 4 })):sum()
     objective:backward()
     check.tensor(tracked.grad, { 2 }, { -0.5, 0.5 })
+
+    if device == "cuda" then
+        for _, width in ipairs({ 33, 128, 129, 256, 257 }) do row_gradient(width) end
+        local mutated = tensor({ 1, 2 }, nil, true)
+        local before = sm.nn.softmax(mutated)
+        sm.no_grad(function() mutated:set_(9, 1) end)
+        check.fails("saved input 1 was modified in place", function() before:sum():backward() end)
+
+        local masked = tensor({ 0, -inf, -inf, -inf }, { 2, 2 }, true)
+        sm.nn.softmax(masked):sum():backward()
+        assert(masked.grad:get(1, 1) == 0 and masked.grad:get(1, 2) == 0)
+        for col = 1, 2 do
+            local value = masked.grad:get(2, col)
+            assert(value ~= value, "softmax gradient should propagate an all-masked row's NaNs")
+        end
+    end
     print("PASS " .. device .. " fused softmax, float32 parity, and tracked replay")
 end

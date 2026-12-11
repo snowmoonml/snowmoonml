@@ -27,7 +27,7 @@ function memory.allocate(count, dtype, device)
     return ffi.gc(ffi.cast(dtype.pointer, pointer), ffi.C.free)
 end
 
-function memory.copy(destination, destination_device, source, source_device, bytes)
+function memory.copy(destination, destination_device, source, source_device, bytes, source_owner)
     if bytes == 0 then
         return
     end
@@ -35,6 +35,16 @@ function memory.copy(destination, destination_device, source, source_device, byt
         ffi.copy(destination, source, bytes)
     else
         cuda.copy(destination, destination_device, source, source_device, bytes)
+    end
+    -- A pointer with an offset does not keep its allocation alive.
+    return source_owner
+end
+
+function memory.zero(destination, device, bytes)
+    if device == "cpu" then
+        ffi.fill(destination, bytes)
+    else
+        cuda.zero(destination, bytes)
     end
 end
 
