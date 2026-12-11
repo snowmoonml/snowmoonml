@@ -15,7 +15,7 @@ local function head(components, component)
     return components:select(3, component):permute({ 1, 3, 2, 4 })
 end
 
-local function forward(self, input)
+local function forward(self, input, dropout)
     local shape = input:shape()
     local batch, time = shape[1], shape[2]
     local width, heads, depth, context = self._width, self._heads, self._depth, self._context
@@ -27,6 +27,7 @@ local function forward(self, input)
     local causal = self._causal
     local mask = time == context and causal or causal:slice(1, 1, time):slice(2, 1, time)
     local weights = softmax(op("where", mask, scores, -math.huge), 4)
+    if dropout then weights = dropout(weights) end
     local merged = weights:matmul(value):permute({ 1, 3, 2, 4 })
     return self._project(packed(merged, { batch * time, width })):reshape(shape)
 end
@@ -47,9 +48,9 @@ return function(width, options)
         end
     end
     local causal = tensor.new(values, { context, context }, { device = options.device })
-    local qkv = Linear(width, 3 * width, options.seed, options.device)
+    local qkv = Linear(width, 3 * width, options.seed, options.device, options.bias)
     local projection_seed = options.seed and options.seed % 2147483646 + 1
-    local project = Linear(width, width, projection_seed, options.device)
+    local project = Linear(width, width, projection_seed, options.device, options.bias)
 
     local layer = Module(forward, nil, { qkv, project })
     layer._width, layer._heads, layer._depth, layer._context = width, heads, depth, context

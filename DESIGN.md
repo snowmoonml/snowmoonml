@@ -197,6 +197,13 @@ nanoGPT reports 1.4697 on Shakespeare using six layers, width 384, and a
 256-character context. Snowmoon uses one layer, width 32, and a 32-character
 context. [nanoGPT Shakespeare benchmark](https://github.com/karpathy/nanoGPT#quick-start)
 
+A separate Shakespeare-char example follows the six-layer architecture and
+training schedule with seeded dropout, tied token weights, bias-free layers,
+gradient clipping, and an effective batch of 64. It uses float32 and accumulates
+microbatches in Lua. A 32-update A10G pilot moved held-out loss from 4.30397 to
+2.56769 over two fixed evaluation batches. The 5,000-update run with the full
+validation sample remains open.
+
 Milestone C uses the official Speech Commands v0.02 split lists and the
 published 12-class test archive. Its initial target is the dataset paper's
 88.2% top-1 result on 4,890 clips. [Speech Commands evaluation protocol](https://arxiv.org/html/1804.03209#S7.SS1)

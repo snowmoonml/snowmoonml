@@ -16,6 +16,7 @@ local Attention = require("snowmoon.nn.attention")
 local cross_entropy = require("snowmoon.ops.composites.cross_entropy")
 local ctc_loss = require("snowmoon.ops.composites.ctc")
 local ctc_decode = require("snowmoon.nn.ctc_decode")
+local dropout = require("snowmoon.ops.composites.dropout")
 local gelu = require("snowmoon.ops.composites.gelu")
 local softmax = require("snowmoon.ops.composites.softmax")
 local SGD = require("snowmoon.optim.sgd")
@@ -75,7 +76,7 @@ end
 return registry.export({
     tensor = new, grad = grad, no_grad = tape.no_grad, jit = compile,
     nn = {
-        Module = Module, Linear = Linear, Conv1d = Conv1d, ReLU = ReLU, cross_entropy = cross_entropy,
+        Module = Module, Linear = Linear, Conv1d = Conv1d, ReLU = ReLU, cross_entropy = cross_entropy, dropout = dropout,
         Embedding = Embedding, LayerNorm = LayerNorm, Attention = Attention, gelu = gelu, softmax = softmax,
         ctc_loss = ctc_loss, ctc_decode = ctc_decode,
     },

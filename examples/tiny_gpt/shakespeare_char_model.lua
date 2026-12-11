@@ -1,0 +1,79 @@
+local sm = require("snowmoon")
+local random = require("snowmoon.core.random")
+local nn = sm.nn
+
+local sqrt_two = math.sqrt(2)
+
+local function normal_(parameter, deviation, draw)
+    local values = {}
+    local count = parameter:numel()
+    for i = 1, count, 2 do
+        local radius = deviation * math.sqrt(-2 * math.log(draw()))
+        local angle = 2 * math.pi * draw()
+        values[i] = radius * math.cos(angle)
+        if i < count then values[i + 1] = radius * math.sin(angle) end
+    end
+    parameter:copy_(sm.tensor(values, parameter:shape(), { device = parameter:device() }))
+end
+
+local function block_forward(self, hidden, drop)
+    local shape = hidden:shape()
+    local attention = self.attention(self.attention_norm(hidden), drop)
+    hidden = hidden + (drop and drop(attention) or attention)
+    local projection = self.expand(self.feed_norm(hidden):reshape({ shape[1] * shape[2], shape[3] }))
+    local activated = projection * (0.5 + 0.5 * (projection / sqrt_two):erf())
+    local residual = self.contract(activated):reshape(shape)
+    return hidden + (drop and drop(residual) or residual)
+end
+
+local function model_forward(self, tokens, draw)
+    local drop
+    if draw and self.dropout > 0 then
+        drop = function(value) return nn.dropout(value, self.dropout, math.floor(draw() * 2^32)) end
+    end
+    local batch, time = unpack(tokens:shape())
+    local position = time == self.context and self.ids or self.ids:slice(1, 1, time)
+    local hidden = self.tokens(tokens) + self.positions(position)
+    if drop then hidden = drop(hidden) end
+    for _, block in ipairs(self.blocks) do hidden = block(hidden, drop) end
+    return self.final_norm(hidden):reshape({ batch * time, self.width }):matmul(self.tokens.weight:transpose(1, 2))
+end
+
+return function(vocabulary, config, device)
+    local width, context = config.width, config.context
+    local tokens = nn.Embedding(vocabulary, width, 1337, device)
+    local positions = nn.Embedding(context, width, 1338, device)
+    local final = nn.LayerNorm(width, nil, device, false)
+    local blocks, children = {}, { tokens, positions, final }
+    local initialize = random(config.seed or 1337)
+    local residual_std = 0.02 / math.sqrt(2 * config.layers)
+    sm.no_grad(function()
+        normal_(tokens.weight, 0.02, initialize)
+        normal_(positions.weight, 0.02, initialize)
+        for layer = 1, config.layers do
+            local norm1 = nn.LayerNorm(width, nil, device, false)
+            local norm2 = nn.LayerNorm(width, nil, device, false)
+            local attention = nn.Attention(width, { heads = config.heads, context = context, bias = false,
+                seed = 1338 + layer * 4, device = device })
+            local expand = nn.Linear(width, 4 * width, 1340 + layer * 4, device, false)
+            local contract = nn.Linear(4 * width, width, 1341 + layer * 4, device, false)
+            local qkv_weight, project_weight = unpack(attention:parameters())
+            normal_(qkv_weight, 0.02, initialize)
+            normal_(project_weight, residual_std, initialize)
+            normal_(expand.weight, 0.02, initialize)
+            normal_(contract.weight, residual_std, initialize)
+
+            local block = nn.Module(block_forward, nil, { norm1, attention, norm2, expand, contract })
+            block.attention_norm, block.attention = norm1, attention
+            block.feed_norm, block.expand, block.contract = norm2, expand, contract
+            blocks[layer], children[#children + 1] = block, block
+        end
+    end)
+    local positions_list = {}
+    for i = 1, context do positions_list[i] = i end
+    local model = nn.Module(model_forward, nil, children)
+    model.tokens, model.positions, model.final_norm, model.blocks = tokens, positions, final, blocks
+    model.context, model.width, model.dropout = context, width, config.dropout
+    model.ids = sm.tensor(positions_list, nil, { device = device })
+    return model
+end

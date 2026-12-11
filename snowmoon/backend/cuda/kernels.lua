@@ -1,5 +1,5 @@
 local operations = { "identity", "add", "sub", "mul", "div", "pow", "maximum", "minimum",
-    "neg", "exp", "log", "sqrt", "abs", "tanh", "eq", "lt", "le", "where" }
+    "neg", "exp", "log", "sqrt", "abs", "tanh", "eq", "lt", "le", "where", "erf" }
 local codes, names = {}, {}
 for index, name in ipairs(operations) do
     codes[name], names[index] = index - 1, "op_" .. name
@@ -100,6 +100,15 @@ typedef struct {
 } sm_copy;
 typedef struct {
     float *output;
+    const float *input;
+    const sm_index *metadata;
+    sm_index count, rank;
+    unsigned int threshold, seed;
+    float scale;
+    sm_index inline_metadata[16];
+} sm_dropout;
+typedef struct {
+    float *output;
     const void *left, *right;
     const sm_index *metadata;
     sm_index count, rank, rows, inner, columns;
@@ -153,6 +162,7 @@ __device__ double calculate(int operation, double a, double b)
     case op_sqrt: return sqrt(a);
     case op_abs: return fabs(a);
     case op_tanh: return tanh(a);
+    case op_erf: return erf(a);
     case op_eq: return a == b;
     case op_lt: return a < b;
     case op_le: return a <= b;
@@ -373,6 +383,19 @@ extern "C" __global__ void sm_copy_kernel(const __grid_constant__ sm_copy args)
                 ((float *)args.output)[destination] = value;
             }
         }
+    }
+}
+
+extern "C" __global__ void sm_dropout_kernel(const __grid_constant__ sm_dropout args)
+{
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    SM_GRID_LOOP(i, args.count) {
+        unsigned int value = (unsigned int)i + args.seed;
+        value = (value ^ (value >> 16)) * 0x9e37u;
+        value = (value ^ (value >> 15)) * 0x85ebu;
+        value ^= value >> 16;
+        const sm_index offset = args.rank == 0 ? i : position(i, shape, shape + args.rank, args.rank);
+        args.output[i] = value < args.threshold ? 0.0f : args.input[offset] * args.scale;
     }
 }
 

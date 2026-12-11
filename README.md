@@ -235,6 +235,22 @@ verifies the corpus before the GPU sandbox starts. Set
 `SNOWMOON_GPT_VERIFY_STEPS` with `--verify-gpt IMAGE_ID` to run a longer
 experiment on the prepared image.
 
+### Train the Shakespeare-char recipe
+
+The six-layer example uses width 384, six heads, 256-character contexts,
+tied token weights, and 20% dropout. It trains in float32 with an effective
+batch of 64 and uses microbatches to control activation memory. The default
+schedule runs for 5,000 updates and evaluates 200 batches every 250 updates.
+
+```sh
+make luajit
+"build/luajit/$(cat third-party/luajit.commit)/install/bin/luajit" \
+  examples/tiny_gpt/shakespeare_char.lua build/tiny-shakespeare.txt 32 cuda 8 2
+```
+
+This runs a short pilot with eight examples per microbatch and two full
+validation batches. It expects the same local corpus as `make tiny-gpt`.
+
 ### Train a keyword spotter
 
 The Speech Commands v0.02 example trains a temporal Conv1d classifier on

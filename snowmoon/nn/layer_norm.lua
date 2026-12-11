@@ -13,19 +13,24 @@ local function forward(self, input)
         -- Each row normalizes independently. The view lets CUDA use its matrix kernels.
         input, axis = input:reshape({ input:numel() / width, width }), 2
     end
-    local output = normalize(input, axis, width, self._epsilon) * self.weight + self.bias
+    local output = normalize(input, axis, width, self._epsilon) * self.weight
+    if self.bias then output = output + self.bias end
     return flatten and output:reshape(shape) or output
 end
 
-return function(width, epsilon, device)
+return function(width, epsilon, device, use_bias)
     assert(type(width) == "number" and width >= 1 and width % 1 == 0, "LayerNorm width must be a positive integer")
     epsilon = epsilon == nil and 1e-5 or epsilon
     assert(type(epsilon) == "number" and epsilon > 0 and epsilon < math.huge, "LayerNorm epsilon must be positive and finite")
     local ones, zeros = {}, {}
     for index = 1, width do
-        ones[index], zeros[index] = 1, 0
+        ones[index] = 1
     end
-    local gain, bias = parameter(ones, nil, device), parameter(zeros, nil, device)
+    local gain, bias = parameter(ones, nil, device), nil
+    if use_bias ~= false then
+        for index = 1, width do zeros[index] = 0 end
+        bias = parameter(zeros, nil, device)
+    end
     local layer = Module(forward, { gain, bias })
     layer.weight, layer.bias = gain, bias
     layer._width, layer._epsilon = width, epsilon

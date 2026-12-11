@@ -1,3 +1,4 @@
+local ffi = require("ffi")
 local broadcast = require("snowmoon.ops.broadcast")
 local cpu = require("snowmoon.backend.cpu.elementwise")
 local cuda = require("snowmoon.backend.cuda.elementwise")
@@ -5,6 +6,7 @@ local dtype = require("snowmoon.core.dtype")
 local gradients = require("snowmoon.ops.gradients")
 local registry = require("snowmoon.ops.registry")
 local op = registry.call
+ffi.cdef "double erf(double x);"
 
 local function register(name, arity, forward, options)
     options = options or {}
@@ -102,6 +104,13 @@ unary("exp", math.exp, { save_output = true, backward = function(g, _, output) r
 unary("log", math.log, { save_inputs = { 1 }, backward = function(g, node) return g / node.arguments[1] end })
 unary("sqrt", math.sqrt, { save_output = true, backward = function(g, _, output) return g / (2 * output) end })
 unary("tanh", math.tanh, { save_output = true, backward = function(g, _, output) return g * (1 - output * output) end })
+unary("erf", function(value) return ffi.C.erf(value) end, {
+    save_inputs = { 1 },
+    backward = function(g, node)
+        local x = node.arguments[1]
+        return g * (2 / math.sqrt(math.pi)) * (-(x * x)):exp()
+    end,
+})
 unary("abs", math.abs, {
     save_inputs = { 1 },
     backward = function(g, node)

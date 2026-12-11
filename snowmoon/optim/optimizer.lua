@@ -106,11 +106,11 @@ function methods:zero_grad()
     end
 end
 
-local function apply_updates(self, active)
-    if self._try_fused and self._try_fused(active, self._state, self._settings) then return end
+local function apply_updates(self, active, settings)
+    if self._try_fused and self._try_fused(active, self._state, settings) then return end
     for _, entry in ipairs(active) do
         local parameter = entry.parameter
-        entry.delta, entry.state = self._update(parameter, entry.gradient, self._state[parameter], self._settings)
+        entry.delta, entry.state = self._update(parameter, entry.gradient, self._state[parameter], settings)
     end
     for _, entry in ipairs(active) do
         entry.parameter:sub_(entry.delta)
@@ -118,7 +118,9 @@ local function apply_updates(self, active)
     end
 end
 
-function methods:step()
+function methods:step(learning_rate)
+    local settings = self._settings
+    if learning_rate ~= nil then settings = optimizer.options(settings, { lr = learning_rate }) end
     local active = {}
     for _, parameter in ipairs(self._parameters) do
         local grad = rawget(parameter, "grad")
@@ -133,7 +135,7 @@ function methods:step()
         end
     end
 
-    tape.no_grad(apply_updates, self, active)
+    tape.no_grad(apply_updates, self, active, settings)
 end
 
 return optimizer

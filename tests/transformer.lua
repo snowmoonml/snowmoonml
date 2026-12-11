@@ -6,6 +6,7 @@ require("tests.nn.embedding_test")(device)
 require("tests.nn.layer_norm_test")(device)
 require("tests.nn.attention_test")(device)
 require("tests.ops.composites.softmax_test")(device)
+require("tests.nn.dropout_test")(device)
 require("tests.ops.composites.gelu_test")(device)
 require("tests.data.shakespeare")
 

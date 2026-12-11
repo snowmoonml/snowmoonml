@@ -19,7 +19,7 @@ for _, name in ipairs({ "mul", "div", "pow", "minimum", "maximum", "matmul" }) d
     assert_stale(name, sm[name], 1)
     assert_stale(name, sm[name], 2)
 end
-for _, name in ipairs({ "log", "abs" }) do
+for _, name in ipairs({ "log", "abs", "erf" }) do
     assert_stale(name, function(a) return sm[name](a) end, 1)
 end
 for _, name in ipairs({ "exp", "sqrt", "tanh" }) do
