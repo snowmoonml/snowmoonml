@@ -97,6 +97,7 @@ test-ml: luajit
 	"$(LUAJIT)" tests/transformer.lua
 	"$(LUAJIT)" tests/gpt_reference.lua cpu
 	"$(LUAJIT)" tests/checkpoint.lua cpu
+	sh tests/training/shakespeare_char.sh "$(LUAJIT)" cpu
 	"$(LUAJIT)" tests/audio.lua
 	"$(LUAJIT)" -e 'require("tests.jit.compile_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.jit.fusion_test")("cpu")'
@@ -112,6 +113,7 @@ test-cuda: luajit
 	"$(LUAJIT)" tests/cuda_gpt.lua
 	"$(LUAJIT)" tests/gpt_reference.lua cuda
 	"$(LUAJIT)" tests/checkpoint.lua cuda
+	sh tests/training/shakespeare_char.sh "$(LUAJIT)" cuda
 	"$(LUAJIT)" tests/stability.lua cuda
 
 test-cuda-compile: luajit

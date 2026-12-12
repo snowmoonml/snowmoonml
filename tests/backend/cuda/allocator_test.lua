@@ -152,6 +152,7 @@ assert(synchronizations == before_sync and trim.stats().allocated_bytes == 1536,
 memory.collect()
 local before = trim.stats()
 assert(before.cached_bytes == 512 and before.allocated_bytes == 1024)
+assert(before.peak_reserved_bytes == 1536)
 local before_freed = freed
 fail_synchronization = true
 assert(not pcall(trim.empty_cache))
@@ -164,6 +165,7 @@ local after = trim.stats()
 assert(synchronizations == before_sync + 1 and synchronized_at_free == synchronizations)
 assert(after.allocated_bytes == before.allocated_bytes and after.reserved_bytes == before.allocated_bytes)
 assert(after.cached_bytes == 0 and after.peak_allocated_bytes == before.peak_allocated_bytes)
+assert(after.peak_reserved_bytes == before.peak_reserved_bytes)
 assert(after.pressure_retries == before.pressure_retries and live[12] == 42)
 local trim_blocks = trim.block_stats()
 assert(trim_blocks[512].fresh_allocations == 1 and trim_blocks[512].cached_blocks == 0

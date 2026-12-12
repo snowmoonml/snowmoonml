@@ -4,7 +4,7 @@ local memory = require("snowmoon.core.memory")
 return function(api)
     local bins = {}
     local malloc = api.cudart.cudaMalloc
-    local allocated, reserved, peak, retries = 0, 0, 0, 0
+    local allocated, reserved, peak, peak_reserved, retries = 0, 0, 0, 0, 0
     local allocator = {}
 
     function allocator.empty_cache()
@@ -46,6 +46,7 @@ return function(api)
             end
             if status ~= 0 then api.check(status, "cudaMalloc") end
             reserved = reserved + capacity
+            peak_reserved = math.max(peak_reserved, reserved)
             bin.fresh_allocations = bin.fresh_allocations + 1
         end
 
@@ -66,7 +67,7 @@ return function(api)
 
     function allocator.stats()
         return { allocated_bytes = allocated, reserved_bytes = reserved, cached_bytes = reserved - allocated,
-            peak_allocated_bytes = peak, pressure_retries = retries }
+            peak_allocated_bytes = peak, peak_reserved_bytes = peak_reserved, pressure_retries = retries }
     end
 
     function allocator.block_stats()

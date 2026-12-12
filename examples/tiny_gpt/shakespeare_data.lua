@@ -27,6 +27,16 @@ return function(path)
     end)
 
     local dataset = { vocabulary = vocabulary, training_bytes = boundary, validation_bytes = #encoded - boundary }
+    function dataset:fingerprint()
+        local a, b = 0, 0
+        for i = 1, #content do
+            local byte = content:byte(i)
+            a = (a * 257 + byte) % 2147483647
+            b = (b * 65599 + byte) % 2147483629
+        end
+        return ("%d-%d-%d"):format(#content, a, b)
+    end
+
     function dataset:bigram()
         local totals, transitions = {}, {}
         for token = 1, vocabulary do totals[token], transitions[token] = 0, {} end

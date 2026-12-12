@@ -250,6 +250,13 @@ make luajit
 
 This runs a short pilot with eight examples per microbatch and two full
 validation batches. It expects the same local corpus as `make tiny-gpt`.
+Append a checkpoint path to save every 250 updates and at the final update.
+To resume, pass the output path followed by the existing checkpoint path.
+The same path can serve both roles. An eighth argument sets the checkpoint
+interval. Keep the corpus, device, and microbatch size fixed for exact replay.
+
+See the [six-layer benchmark](benchmarks/shakespeare_char/README.md) for the
+matched LibTorch run, GPU profiling commands, and acceptance criteria.
 
 ### Train a keyword spotter
 
@@ -352,12 +359,12 @@ print(sm.memory.stats().allocated_bytes)
 ```
 
 `to(device)` copies tensor values and keeps the gradient path across the
-transfer. `sm.memory.stats()` reports CUDA block allocations, cached and
-reserved bytes, peak allocation, and allocation-pressure retries.
+transfer. `sm.memory.stats()` reports allocated, cached, and reserved CUDA
+bytes, peak allocated and reserved bytes, and allocation-pressure retries.
 
 `sm.memory.empty_cache()` synchronizes CUDA and returns cached blocks to
 the driver. Each block backs one allocation, so a live view keeps its
-entire backing block allocated. Live bytes, the allocation peak, and the
+entire backing block allocated. Live bytes, peak values, and the
 retry count are preserved. The call is a no-op before CUDA allocation.
 Collection is explicit. Complete the model's `sm.memory.scope(...)` before
 trimming, or run `collectgarbage("collect")` twice after dropping its Lua
