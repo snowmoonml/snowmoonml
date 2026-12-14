@@ -80,14 +80,14 @@ rock: luajit
 		mv "$(notdir $(ROCK))" "$(ROCK)"
 
 check-install:
-	@sh scripts/install-from-source.sh --check-build "$(MAKE)" "$(LUAROCKS)" $(CC)
+	@./install --check-build "$(MAKE)" "$(LUAROCKS)" $(CC)
 
 install: check-install
 	$(MAKE) rock
 	"$(LUAROCKS)" --lua-dir="$(LUAJIT_PREFIX)" --lua-version=5.1 --tree="$(PREFIX)" \
 		install --force --keep --deps-mode=one "$(ROCK)"
-	install -d "$(PREFIX)/libexec/snowmoon"
-	install -m 755 "$(LUAJIT)" "$(PREFIX)/libexec/snowmoon/luajit"
+	command -p install -d "$(PREFIX)/libexec/snowmoon"
+	command -p install -m 755 "$(LUAJIT)" "$(PREFIX)/libexec/snowmoon/luajit"
 
 test-rock: rock
 	sh tests/release/check.sh "$(LUAROCKS)" "$(LUAJIT_PREFIX)" "$(ROCK)" "$(CURDIR)" "$(ROCK_DEVICE)"

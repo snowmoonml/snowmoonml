@@ -67,8 +67,10 @@ replay the CUDA baseline and run the standard CUDA suite on the same card.
 - Run a Lua file with `snowmoon run [launcher flags] SCRIPT [script flags]`.
   The launcher selects the pinned LuaJIT and locates the installed modules.
   It forwards arguments after `SCRIPT` unchanged. From the checkout, use
-  `bin/snowmoon`. Run `make install` to put the launcher in `$HOME/.local/bin`.
-  Set `PREFIX` to choose another install directory.
+  `bin/snowmoon`. Run `./install` to put the launcher in `$HOME/.local/bin`.
+  Use `./install --check` to check prerequisites or `./install PREFIX=/path/to/prefix`
+  for a custom install location. `make install` runs the same build checks
+  and install steps when GNU Make is already available.
 - Run `snowmoon doctor` to check LuaJIT, CPU execution, and CUDA when available.
   `--require-cuda` makes CUDA readiness mandatory. Add `--json` for one
   machine-readable report with `format = 1` and a status for each check.

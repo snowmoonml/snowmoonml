@@ -40,7 +40,7 @@ show_install_commands() {
                     need_git= need_make=
                 elif [ -n "$need_cc" ]; then
                     printf '%s\n' 'Retry with the Apple compiler.' \
-                        '  sh scripts/install-from-source.sh CC=/usr/bin/clang'
+                        '  ./install CC=/usr/bin/clang'
                 fi
             fi
             set -- $need_git $need_make $need_rocks
@@ -99,14 +99,14 @@ case "${1:-}" in
         printf '%s\n' 'Snowmoon build prerequisites are ready.'
         exit ;;
     -h|--help)
-        printf '%s\n' 'Usage: scripts/install-from-source.sh [--check] [PREFIX=DIR]' \
+        printf '%s\n' 'Usage: ./install [--check] [PREFIX=DIR]' \
             'Checks build prerequisites and installs Snowmoon under $HOME/.local by default.'
         exit ;;
 esac
 
 target=install
 if [ "${1:-}" = --check ]; then target=check-install; shift; fi
-source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 for make_command in make gmake; do
     if gnu_make_available "$make_command"; then
         exec "$make_command" -C "$source_dir" "$target" "$@"

@@ -5,19 +5,15 @@ differentiation, neural network layers, and optimizers for CPU and NVIDIA GPUs.
 
 ## Install
 
-Run the installer from the checkout on 64-bit macOS or Linux.
+Run this from the checkout.
 
 ```sh
-sh scripts/install-from-source.sh
+./install
 ```
 
-The installer checks Git, GNU Make, the C compiler, and LuaRocks before
-building. If tools are missing, it shows how to install them. Add
-`$HOME/.local/bin` to `PATH` if needed.
-
-Use `make install` directly when GNU Make is available. Both commands
-accept `PREFIX=/path/to/prefix`. For CUDA setup, see the
-[engine guide](docs/guide.md#cuda-verification).
+Works on 64-bit macOS and Linux. The installer checks build tools and shows
+how to install anything missing. Add `~/.local/bin` to `PATH` if needed.
+See the [CUDA setup guide](docs/guide.md#cuda-verification) for GPU use.
 
 ## Usage
 
