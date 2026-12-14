@@ -39,7 +39,7 @@ endif
 
 .PHONY: luajit test test-ml test-cuda test-cuda-compile fuzz stability milestones cuda-bundle mnist tiny-gpt kws-fetch kws-features kws
 .PHONY: asr-features asr-train asr-evaluate asr-overfit asr-diagnose ctc-native
-.PHONY: quickstart rock install test-rock test-release
+.PHONY: quickstart rock check-install install test-rock test-release
 .PHONY: performance
 .PHONY: test-cuda-allocator test-cuda-lifetime test-cuda-soak test-cuda-trim test-cuda-slow
 luajit: $(LUAJIT_BUILD)/install/.ready
@@ -50,8 +50,8 @@ $(LUAJIT_BUILD)/install/.ready:
 	git -C "$(LUAJIT_SOURCE)" cat-file -e "$(LUAJIT_REVISION)^{commit}" 2>/dev/null || \
 		git -C "$(LUAJIT_SOURCE)" fetch --no-tags https://luajit.org/git/luajit.git refs/heads/v2.1
 	git -C "$(LUAJIT_SOURCE)" checkout --quiet --detach "$(LUAJIT_REVISION)"
-	$(MAKE) -C "$(LUAJIT_SOURCE)" PREFIX="$(LUAJIT_PREFIX)"
-	$(MAKE) -C "$(LUAJIT_SOURCE)" PREFIX="$(LUAJIT_PREFIX)" install
+	$(MAKE) -C "$(LUAJIT_SOURCE)" CC="$(CC)" PREFIX="$(LUAJIT_PREFIX)"
+	$(MAKE) -C "$(LUAJIT_SOURCE)" CC="$(CC)" PREFIX="$(LUAJIT_PREFIX)" install
 	"$(LUAJIT)" -e 'assert(require("ffi").abi("gc64"), "Snowmoon requires GC64")'
 	touch "$@"
 
@@ -79,7 +79,11 @@ rock: luajit
 			make --deps-mode=one --pack-binary-rock "$(ROCKSPEC)"; \
 		mv "$(notdir $(ROCK))" "$(ROCK)"
 
-install: rock
+check-install:
+	@sh scripts/install-from-source.sh --check-build "$(MAKE)" "$(LUAROCKS)" $(CC)
+
+install: check-install
+	$(MAKE) rock
 	"$(LUAROCKS)" --lua-dir="$(LUAJIT_PREFIX)" --lua-version=5.1 --tree="$(PREFIX)" \
 		install --force --keep --deps-mode=one "$(ROCK)"
 	install -d "$(PREFIX)/libexec/snowmoon"

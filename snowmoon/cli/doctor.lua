@@ -64,27 +64,55 @@ local function problem_message(problem)
     return message:match("^[^\n]-%.lua:%d+: (.*)$") or message
 end
 
-local function human(checks)
+local function cuda_remedy(message)
+    if ffi.os ~= "Linux" then
+        return "Run this check on a Linux host with an NVIDIA GPU (compute capability 7.5 or newer)."
+    end
+    if message:match("^CUDA could not load libcuda%.so%.1") or message:match("^cuInit:") then
+        return "Run 'nvidia-smi' to check the NVIDIA driver and GPU visibility."
+    end
+    if message:match("^CUDA could not load") then
+        return "Install CUDA 12 runtime libraries, or point --cuda-lib-dir at their directory."
+    end
+    if message:find("compute capability 7.5", 1, true) then
+        return "Select an NVIDIA GPU with compute capability 7.5 or newer."
+    end
+    return "Check GPU visibility with 'nvidia-smi' and verify that the driver supports your CUDA 12 libraries."
+end
+
+local function human(checks, status)
     local runtime, cpu, cuda, cache = checks.runtime, checks.cpu, checks.cuda, checks.cuda_cache
     if runtime.status == "ok" then
-        print("LuaJIT: " .. runtime.version .. " (GC64) at " .. runtime.path)
+        local version = runtime.version:gsub("^LuaJIT ", "")
+        print("LuaJIT  " .. version .. " (GC64)")
     else
-        print("LuaJIT: " .. runtime.message)
+        print("LuaJIT  " .. runtime.message)
     end
     if cpu.status == "ok" then
-        print("Snowmoon " .. cpu.version .. ": " .. cpu.path)
-        print("CPU tensor check: OK")
+        print("CPU     Ready (Snowmoon " .. cpu.version .. ")")
     elseif cpu.status == "error" then
-        print("CPU tensor check: " .. cpu.message)
+        print("CPU     " .. cpu.message)
     end
-    if cuda and cuda.gpu then
-        print(("CUDA: %s, compute capability %s, driver API %s, runtime %s, NVRTC %s, target %s")
-            :format(cuda.gpu, cuda.capability, cuda.driver_api, cuda.runtime, cuda.nvrtc, cuda.target))
+    if cuda.status == "ok" then
+        print(("CUDA    Ready (%s, compute %s)"):format(cuda.gpu, cuda.capability))
+    elseif cuda.status == "error" then
+        print("CUDA    " .. cuda.message)
+    elseif cuda.status == "warning" then
+        print("CUDA    Unavailable")
     end
-    if cache then print("CUDA JIT cache: " .. cache.message .. (cache.path and " (" .. cache.path .. ")" or "")) end
-    if cuda then
-        if cuda.status == "ok" then print("CUDA kernel compile and driver load: OK")
-        elseif cuda.status ~= "skipped" then print("CUDA unavailable: " .. cuda.message) end
+    if cache.status == "warning" then
+        print("Cache   " .. cache.message .. (cache.path and " (" .. cache.path .. ")" or ""))
+    end
+
+    print("")
+    if status == 1 then
+        print("Snowmoon could not start. Run 'make install' from the engine checkout.")
+    elseif status == 2 then
+        print("Snowmoon is ready for CPU use. " .. cuda_remedy(cuda.message))
+    elseif cuda.status == "ok" then
+        print("Snowmoon is ready for CPU and CUDA use.")
+    else
+        print("Snowmoon is ready for CPU use. CUDA is optional.")
     end
 end
 
@@ -121,8 +149,7 @@ return function()
     if os.getenv("SNOWMOON_DOCTOR_JSON") == "1" then
         print(encode{ format = 1, ok = status == 0, checks = checks })
     else
-        if checks.cuda_cache.status == "skipped" and not checks.cuda_cache.message then checks.cuda_cache = nil end
-        human(checks)
+        human(checks, status)
     end
     return status
 end

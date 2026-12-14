@@ -62,6 +62,8 @@ replay the CUDA baseline and run the standard CUDA suite on the same card.
   owns its training and evaluation loop.
 - Use Make for checkout tasks such as `make quickstart`, `make test`, and
   `make rock`.
+- Run `snowmoon help` to list commands, `snowmoon help run` for an example,
+  and `snowmoon --version` for the installed engine version.
 - Run a Lua file with `snowmoon run [launcher flags] SCRIPT [script flags]`.
   The launcher selects the pinned LuaJIT and locates the installed modules.
   It forwards arguments after `SCRIPT` unchanged. From the checkout, use

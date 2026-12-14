@@ -5,16 +5,18 @@ differentiation, neural network layers, and optimizers for CPU and NVIDIA GPUs.
 
 ## Install
 
-On 64-bit macOS or Linux, install Git, GNU Make, a C compiler, and LuaRocks.
-Run this from the checkout to build the pinned LuaJIT and install Snowmoon
-in your user directory.
+Run the installer from the checkout on 64-bit macOS or Linux.
 
 ```sh
-make install
+sh scripts/install-from-source.sh
 ```
 
-Add `$HOME/.local/bin` to `PATH` if needed. Use `make install PREFIX=/path/to/prefix`
-for a custom install directory. For CUDA setup, see the
+The installer checks Git, GNU Make, the C compiler, and LuaRocks before
+building. If tools are missing, it shows how to install them. Add
+`$HOME/.local/bin` to `PATH` if needed.
+
+Use `make install` directly when GNU Make is available. Both commands
+accept `PREFIX=/path/to/prefix`. For CUDA setup, see the
 [engine guide](docs/guide.md#cuda-verification).
 
 ## Usage
@@ -40,8 +42,10 @@ loss:backward()
 print(x.grad:get(3)) -- 6
 ```
 
-Use `snowmoon doctor` to check LuaJIT and CUDA availability. For launcher
-flags and JSON diagnostics, see the [command guide](docs/guide.md#command-conventions).
+Use `snowmoon help` to see the commands, `snowmoon --version` to check the
+installed version, and `snowmoon doctor` to check CPU and CUDA readiness.
+See the [command guide](docs/guide.md#command-conventions) for launcher flags
+and JSON diagnostics.
 
 ## Training examples
 

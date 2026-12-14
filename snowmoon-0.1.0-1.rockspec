@@ -2,12 +2,12 @@ rockspec_format = "3.0"
 package = "snowmoon"
 version = "0.1.0-1"
 source = {
-    url = "git+https://github.com/snowmoonml/snowmoon-engine.git",
+    url = "git+https://github.com/snowmoonml/snowmoonml.git",
 }
 description = {
     summary = "Machine learning framework for LuaJIT",
     detailed = "Snowmoon provides tensors, automatic differentiation, and CPU and CUDA backends. It requires LuaJIT 2.1 with GC64.",
-    homepage = "https://github.com/snowmoonml/snowmoon-engine",
+    homepage = "https://github.com/snowmoonml/snowmoonml",
     license = "BSD-3-Clause",
 }
 dependencies = { "lua == 5.1" }

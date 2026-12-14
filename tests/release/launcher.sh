@@ -5,12 +5,35 @@ device=$2
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
+help=$(SNOWMOON_LUAJIT="$scratch/missing" "$launcher" help)
+test "$help" = "$("$launcher")"
+test "$help" = "$("$launcher" --help)"
+printf '%s\n' "$help" | grep -Fq 'notebook  Open Snowmoon Notebook'
+test "$("$launcher" help run)" = "$("$launcher" run --help)"
+test "$("$launcher" help doctor)" = "$("$launcher" doctor --help)"
+
+status=0
+"$launcher" docotr > "$scratch/typo.out" 2> "$scratch/typo.log" || status=$?
+test "$status" -eq 64
+test ! -s "$scratch/typo.out"
+grep -Fq "Did you mean 'snowmoon doctor'?" "$scratch/typo.log"
+
+status=0
+PATH="$scratch" "$launcher" notebook > "$scratch/notebook.out" 2> "$scratch/notebook.log" || status=$?
+test "$status" -eq 127
+test ! -s "$scratch/notebook.out"
+grep -Fq 'https://github.com/snowmoonml/notebook#install' "$scratch/notebook.log"
+
 status=0
 "$launcher" doctor --json > "$scratch/doctor.json" || status=$?
 test "$status" -eq 0
 grep -Fq '"format":1,"ok":true' "$scratch/doctor.json"
 grep -Fq '"gc64":true' "$scratch/doctor.json"
 grep -Fq 'installed tree/share/lua/5.1/snowmoon.lua' "$scratch/doctor.json"
+version=$("$launcher" --version)
+test "${version#snowmoon }" != "$version"
+grep -Fq "\"version\":\"${version#snowmoon }\"" "$scratch/doctor.json"
+"$launcher" doctor | grep -Fq 'Snowmoon is ready for CPU'
 status=0
 "$launcher" doctor --require-cuda --json > "$scratch/required.json" || status=$?
 case "$status" in
@@ -41,6 +64,10 @@ test "$status" -eq 37
 
 cat > "$scratch/snowmoon-notebook" <<'EOF'
 #!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = --help ]; then
+    printf '%s\n' 'Notebook extension help'
+    exit 0
+fi
 test "$#" -eq 3 && test "$1" = --workspace && test "$2" = 'a b' && test "$3" = --help || exit 1
 exit 38
 EOF
@@ -48,4 +75,5 @@ chmod +x "$scratch/snowmoon-notebook"
 status=0
 PATH="$scratch:$PATH" SNOWMOON_LUAJIT="$scratch/missing" "$launcher" notebook --workspace 'a b' --help || status=$?
 test "$status" -eq 38
-printf '%s\n' 'PASS installed launcher: doctor reports and exit codes, script arguments, and PATH extension delegation'
+test "$(PATH="$scratch:$PATH" "$launcher" help notebook)" = 'Notebook extension help'
+printf '%s\n' 'PASS installed launcher: help, version, errors, doctor, script arguments, and extensions'
