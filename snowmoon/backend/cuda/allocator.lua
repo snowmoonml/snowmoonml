@@ -1,10 +1,11 @@
 local ffi = require("ffi")
 local memory = require("snowmoon.core.memory")
 
-return function(api)
+return function(api, observer)
     local bins = {}
     local malloc = api.cudart.cudaMalloc
     local allocated, reserved, peak, peak_reserved, retries = 0, 0, 0, 0, 0
+    local requested, peak_requested = 0, 0
     local allocator = {}
 
     function allocator.empty_cache()
@@ -23,6 +24,11 @@ return function(api)
         local capacity = 256
         while capacity < bytes do
             capacity = capacity * 2
+        end
+        if capacity > 1048576 then
+            -- Keep four size classes per doubling for large buffers.
+            local quantum = capacity / 8
+            capacity = math.ceil(bytes / quantum) * quantum
         end
         local bin = bins[capacity]
         if not bin then
@@ -54,6 +60,10 @@ return function(api)
         bin.peak_live_blocks = math.max(bin.peak_live_blocks, bin.live_blocks)
         allocated = allocated + capacity
         peak = math.max(peak, allocated)
+        requested = requested + bytes
+        peak_requested = math.max(peak_requested, requested)
+        local origin
+        if observer then origin = observer.allocate(bytes, capacity, requested, allocated, reserved) end
         -- Account for the block before boxing the result pointer can run LuaJIT's collector.
         if raw == nil then raw = result[0] end
         -- All GPU users of a recycled block are ordered on the default stream.
@@ -62,11 +72,14 @@ return function(api)
             bin[#bin + 1] = raw
             bin.live_blocks = bin.live_blocks - 1
             allocated = allocated - capacity
+            requested = requested - bytes
+            if observer then observer.release(origin, bytes, capacity) end
         end)
     end
 
     function allocator.stats()
         return { allocated_bytes = allocated, reserved_bytes = reserved, cached_bytes = reserved - allocated,
+            requested_bytes = requested, peak_requested_bytes = peak_requested,
             peak_allocated_bytes = peak, peak_reserved_bytes = peak_reserved, pressure_retries = retries }
     end
 

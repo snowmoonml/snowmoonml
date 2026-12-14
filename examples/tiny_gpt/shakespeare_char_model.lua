@@ -1,8 +1,11 @@
 local sm = require("snowmoon")
 local random = require("snowmoon.core.random")
+local tensor = require("snowmoon.core.tensor")
 local nn = sm.nn
 
-local sqrt_two = math.sqrt(2)
+local function exact_gelu(x)
+    return nn.gelu(x, "none")
+end
 
 local function normal_(parameter, deviation, draw)
     local values = {}
@@ -16,26 +19,30 @@ local function normal_(parameter, deviation, draw)
     parameter:copy_(sm.tensor(values, parameter:shape(), { device = parameter:device() }))
 end
 
-local function block_forward(self, hidden, drop)
+local function block_forward(self, hidden, drop, probability, dropout_seed)
     local shape = hidden:shape()
-    local attention = self.attention(self.attention_norm(hidden), drop)
+    local attention = self.attention(self.attention_norm(hidden), probability, dropout_seed)
     hidden = hidden + (drop and drop(attention) or attention)
     local projection = self.expand(self.feed_norm(hidden):reshape({ shape[1] * shape[2], shape[3] }))
-    local activated = projection * (0.5 + 0.5 * (projection / sqrt_two):erf())
+    local activated = self.activate(projection)
     local residual = self.contract(activated):reshape(shape)
     return hidden + (drop and drop(residual) or residual)
 end
 
 local function model_forward(self, tokens, draw)
-    local drop
+    local drop, draw_seed
     if draw and self.dropout > 0 then
-        drop = function(value) return nn.dropout(value, self.dropout, math.floor(draw() * 2^32)) end
+        draw_seed = function() return math.floor(draw() * 2^32) end
+        drop = function(value) return nn.dropout(value, self.dropout, draw_seed()) end
     end
     local batch, time = unpack(tokens:shape())
     local position = time == self.context and self.ids or self.ids:slice(1, 1, time)
     local hidden = self.tokens(tokens) + self.positions(position)
     if drop then hidden = drop(hidden) end
-    for _, block in ipairs(self.blocks) do hidden = block(hidden, drop) end
+    local probability = draw_seed and self.dropout
+    for _, block in ipairs(self.blocks) do
+        hidden = block(hidden, drop, probability, draw_seed and draw_seed())
+    end
     return self.final_norm(hidden):reshape({ batch * time, self.width }):matmul(self.tokens.weight:transpose(1, 2))
 end
 
@@ -44,6 +51,8 @@ return function(vocabulary, config, device)
     local tokens = nn.Embedding(vocabulary, width, 1337, device)
     local positions = nn.Embedding(context, width, 1338, device)
     local final = nn.LayerNorm(width, nil, device, false)
+    local activate = config.profile and config.profile.wrap("gelu", exact_gelu) or exact_gelu
+    if config.profile then final.forward = config.profile.wrap("layer_norm", final.forward) end
     local blocks, children = {}, { tokens, positions, final }
     local initialize = random(config.seed or 1337)
     local residual_std = 0.02 / math.sqrt(2 * config.layers)
@@ -54,9 +63,16 @@ return function(vocabulary, config, device)
             local norm1 = nn.LayerNorm(width, nil, device, false)
             local norm2 = nn.LayerNorm(width, nil, device, false)
             local attention = nn.Attention(width, { heads = config.heads, context = context, bias = false,
-                seed = 1338 + layer * 4, device = device })
+                seed = 1338 + layer * 4, device = device, tiled_attention = config.attention_kernel == "tiled" })
             local expand = nn.Linear(width, 4 * width, 1340 + layer * 4, device, false)
             local contract = nn.Linear(4 * width, width, 1341 + layer * 4, device, false)
+            if config.profile then
+                norm1.forward = config.profile.wrap("layer_norm", norm1.forward)
+                norm2.forward = config.profile.wrap("layer_norm", norm2.forward)
+                attention.forward = config.profile.wrap("attention", attention.forward)
+                expand.forward = config.profile.wrap("feedforward_linear", expand.forward)
+                contract.forward = config.profile.wrap("feedforward_linear", contract.forward)
+            end
             local qkv_weight, project_weight = unpack(attention:parameters())
             normal_(qkv_weight, 0.02, initialize)
             normal_(project_weight, residual_std, initialize)
@@ -66,6 +82,7 @@ return function(vocabulary, config, device)
             local block = nn.Module(block_forward, nil, { norm1, attention, norm2, expand, contract })
             block.attention_norm, block.attention = norm1, attention
             block.feed_norm, block.expand, block.contract = norm2, expand, contract
+            block.activate = activate
             blocks[layer], children[#children + 1] = block, block
         end
     end)
@@ -74,6 +91,6 @@ return function(vocabulary, config, device)
     local model = nn.Module(model_forward, nil, children)
     model.tokens, model.positions, model.final_norm, model.blocks = tokens, positions, final, blocks
     model.context, model.width, model.dropout = context, width, config.dropout
-    model.ids = sm.tensor(positions_list, nil, { device = device })
+    model.ids = tensor.indices(positions_list, nil, device, context)
     return model
 end

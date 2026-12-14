@@ -80,7 +80,20 @@ local function normalize(values, frames)
         local scale = 1 / math.sqrt(math.max(squares / frames - mean ^ 2, 1e-4))
         for index = band, #values, bands do result[index - 1] = (values[index] - mean) * scale end
     end
-    return ffi.string(result, #values * float_bytes)
+    return result
+end
+
+local function wav_transform()
+    return sm.data.log_mel(rate, frame_size, hop, speech.bands)
+end
+
+function speech.wav_input(path, device)
+    local samples, sample_rate = sm.data.wav.load(path)
+    assert(sample_rate == rate, "expected a 16 kHz WAV in " .. path)
+    local values, frames = wav_transform()(samples)
+    local normalized = normalize(values, frames)
+    for i = 1, #values do values[i] = normalized[i - 1] end
+    return sm.tensor(values, { 1, frames, speech.bands }, { device = device }), frames
 end
 
 function speech.prepare(root, output, manifest_path)
@@ -98,7 +111,7 @@ function speech.prepare(root, output, manifest_path)
         .. " -protocol_whitelist file,pipe -i " .. quote(manifest_path)
         .. " -map 0:a:0 -f s16le -acodec pcm_s16le -", "r"))
     local file = assert(io.open(output, "wb"))
-    local transform = sm.data.log_mel(rate, frame_size, hop, speech.bands)
+    local transform = wav_transform()
     local ok, problem = pcall(function()
         assert(file:write(header))
         for index, item in ipairs(records) do
@@ -109,7 +122,8 @@ function speech.prepare(root, output, manifest_path)
             local samples = {}
             for i = 1, item.samples do samples[i] = pcm[i - 1] / 32768 end
             local values, frames = transform(samples)
-            assert(file:write(("%s\t%d\t%s\n"):format(item.id, frames, item.text), normalize(values, frames)))
+            local bytes = ffi.string(normalize(values, frames), #values * float_bytes)
+            assert(file:write(("%s\t%d\t%s\n"):format(item.id, frames, item.text), bytes))
             if index % 256 == 0 or index == #records then
                 print(("Prepared %d/%d utterances"):format(index, #records))
             end

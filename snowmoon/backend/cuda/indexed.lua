@@ -1,9 +1,9 @@
 local ffi = require("ffi")
 local compiler = require("snowmoon.backend.cuda.compiler")
+local index_check = require("snowmoon.backend.cuda.index_check")
 local memory = require("snowmoon.core.memory")
 
 local indexed = {}
-local status_type = { bytes = ffi.sizeof("int"), pointer = ffi.typeof("int *") }
 local index_type = { bytes = ffi.sizeof("sm_index"), pointer = ffi.typeof("sm_index *") }
 
 local function arguments(output, plan, indices, values, columns, row_stride, column_stride, ...)
@@ -27,14 +27,10 @@ function indexed.forward(output, plan, inputs)
     if output.count == 0 then return end
     local matrix, indices = inputs[1], inputs[2]
     local args, metadata = arguments(output, plan, indices, matrix, matrix.shape[2], matrix.strides[1], matrix.strides[2])
-    local host = ffi.new("int[1]")
-    local invalid = memory.allocate(1, status_type, "cuda")
-    memory.zero(invalid, "cuda", status_type.bytes)
+    local invalid = index_check.status(indices, plan.classes)
     args[0].invalid = invalid
     compiler.enqueue("sm_indexed_read_kernel", output.count, args, output, { inputs, metadata })
-    -- The status read waits for the kernel on the default stream.
-    memory.copy(host, "cpu", invalid, "cuda", status_type.bytes)
-    assert(host[0] == 0, plan.label .. " class out of range")
+    index_check.verify(invalid, plan.label)
 end
 
 function indexed.backward(output, plan, indices, gradient)

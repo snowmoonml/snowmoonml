@@ -89,3 +89,61 @@ end
 check_strided_groups(false)
 check_strided_groups(true)
 print("PASS CUDA batched cuBLAS submission and ordered input allocation reuse")
+
+local fast_matmul = require("snowmoon.backend.cuda.matmul")
+if not fast_matmul.supports_fast_bfloat16() then
+    check.fails("CUDA compute capability 8.0 or newer", function()
+        fast_matmul.with_fast_bfloat16(function() end)
+    end)
+    print("PASS CUDA BF16 training scope rejects devices without native BF16 support")
+else
+    local width = 16
+    local shape = { 2, width, width }
+    local identity, values, seed_values = {}, {}, {}
+    for i = 1, 2 * width * width do
+        identity[i] = ((i - 1) % (width * width)) % (width + 1) == 0 and 1 or 0
+        values[i], seed_values[i] = (i % 11) / 8, (i % 13) / 8
+    end
+    local a, b = tensor(values, shape):requires_grad_(), tensor(identity, shape)
+    local seed = tensor(seed_values, shape)
+    local api = runtime.load()
+    local library, batched, single, decline = api.cublas, 0, 0, false
+    api.cublas = setmetatable({
+        cublasGemmStridedBatchedEx = function(...)
+            assert(select(22, ...) == 75, "unexpected batched cuBLAS compute precision")
+            batched = batched + 1
+            if decline then return 15 end
+            return library.cublasGemmStridedBatchedEx(...)
+        end,
+        cublasGemmEx = function(...)
+            assert(select(18, ...) == 75, "unexpected cuBLAS compute precision")
+            single = single + 1
+            return library.cublasGemmEx(...)
+        end,
+    }, { __index = function(_, name) return library[name] end })
+    local ok, problem = pcall(function()
+        local from_other_thread = coroutine.wrap(function() return sm.matmul(a, b) end)
+        local result = fast_matmul.with_fast_bfloat16(function()
+            from_other_thread()
+            assert(batched == 0, "BF16 precision scope leaked to another coroutine")
+            local output = sm.matmul(a, b)
+            output:backward(seed)
+            fast_matmul.with_fast_bfloat16(function() return a:select(1, 1):matmul(b:select(1, 1)) end)
+            return output
+        end)
+        assert(batched == 2 and single == 1, "expected BF16 GEMMs in forward and backward")
+        assert(result:dtype() == "float32" and a.grad:dtype() == "float32")
+        check.tensor(result:to("cpu"), shape, values)
+        check.tensor(a.grad:to("cpu"), shape, seed_values)
+
+        check.fails("scope error", function() fast_matmul.with_fast_bfloat16(function() error("scope error") end) end)
+        check.tensor(sm.matmul(a, b):to("cpu"), shape, values)
+        assert(batched == 2, "BF16 precision scope survived an error")
+        decline = true
+        check.tensor(fast_matmul.with_fast_bfloat16(sm.matmul, a, b):to("cpu"), shape, values)
+        assert(batched == 3, "unsupported BF16 GEMM should fall back to FP32")
+    end)
+    api.cublas = library
+    assert(ok, problem)
+    print("PASS CUDA BF16 compute routing, FP32 gradients, scope restoration, and FP32 fallback")
+end

@@ -29,21 +29,26 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 mkdir "$scratch/consumer"
 checksum "$rock"
-"$rocks" --lua-dir="$prefix" --lua-version=5.1 --tree="$scratch/tree" \
+tree="$scratch/installed tree"
+"$rocks" --lua-dir="$prefix" --lua-version=5.1 --tree="$tree" \
     install --deps-mode=one "$rock"
 
-installed="$scratch/tree/share/lua/5.1"
+installed="$tree/share/lua/5.1"
 diff -r "$source/snowmoon" "$installed/snowmoon"
 cmp "$source/snowmoon.lua" "$installed/snowmoon.lua"
 
 cp "$source/examples/quickstart.lua" "$scratch/consumer/"
 unset LUA_INIT LUA_INIT_5_1
-export LUA_PATH="$installed/?.lua" LUA_CPATH=
 (
     cd "$scratch/consumer"
-    output=$("$runner" quickstart.lua "$device")
+    unset LUA_PATH LUA_CPATH SNOWMOON_LUAJIT
+    install -d "$tree/libexec/snowmoon"
+    install -m 755 "$runner" "$tree/libexec/snowmoon/luajit"
+    launcher="$tree/bin/snowmoon"
+    output=$("$launcher" run quickstart.lua "$device")
     printf '%s\n' "$output"
     test "$output" = "$device | loss 0.693147 -> 0.021477 | 2/2 correct"
+    sh "$source/tests/release/launcher.sh" "$launcher" "$device"
 )
 if [ -z "$corpus" ]; then exit 0; fi
 
@@ -60,7 +65,7 @@ fi
 mkdir "$scratch/suite"
 cp -R "$source/tests" "$source/examples" "$scratch/suite/"
 cd "$scratch/suite"
-export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua"
+export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH=
 "$runner" tests/checkpoint.lua "$device"
 TEST_DEVICE="$device" "$runner" -e 'require("tests.asr")(os.getenv("TEST_DEVICE"))'
 

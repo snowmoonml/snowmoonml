@@ -2,6 +2,7 @@ local ffi = require("ffi")
 
 ffi.cdef[[
 int cudaGetDeviceCount(int *count);
+int cudaRuntimeGetVersion(int *version);
 int cudaGetDevice(int *device);
 int cudaSetDevice(int device);
 int cudaMalloc(void **pointer, size_t bytes);
@@ -14,6 +15,8 @@ int cudaDeviceSynchronize(void);
 const char *cudaGetErrorString(int status);
 
 int cuInit(unsigned int flags);
+int cuDeviceGetName(char *name, int length, int device);
+int cuDriverGetVersion(int *version);
 int cuDeviceGetAttribute(int *value, int attribute, int device);
 int cuCtxGetCurrent(void **context);
 int cuGetErrorString(int status, const char **message);
@@ -23,6 +26,8 @@ int cuModuleGetFunction(void **function, void *module, const char *name);
 int cuLaunchKernel(void *function, unsigned int gx, unsigned int gy, unsigned int gz,
     unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared_bytes,
     void *stream, void **arguments, void **extra);
+int nvrtcVersion(int *major, int *minor);
+const char *nvrtcGetErrorString(int status);
 ]]
 
 local runtime = {}
@@ -77,8 +82,30 @@ function runtime.load()
     assert(context[0] ~= nil, "CUDA did not initialize a primary context")
 
     instance = { driver = driver, cudart = cudart, nvrtc = nvrtc, cublas = cublas,
-        capability = capability, check = check, check_driver = check_driver }
+        device = device, capability = capability, check = check, check_driver = check_driver }
     return instance
+end
+
+function runtime.describe(api)
+    local name = ffi.new("char[256]")
+    api.check_driver(api.driver.cuDeviceGetName(name, ffi.sizeof(name), api.device), "cuDeviceGetName")
+    local version = ffi.new("int[1]")
+    api.check_driver(api.driver.cuDriverGetVersion(version), "cuDriverGetVersion")
+    local driver = tonumber(version[0])
+    api.check(api.cudart.cudaRuntimeGetVersion(version), "cudaRuntimeGetVersion")
+    local function cuda_version(raw)
+        return ("%d.%d"):format(math.floor(raw / 1000), math.floor(raw % 1000 / 10))
+    end
+    local major, minor = ffi.new("int[1]"), ffi.new("int[1]")
+    local status = api.nvrtc.nvrtcVersion(major, minor)
+    if status ~= 0 then error("nvrtcVersion: " .. ffi.string(api.nvrtc.nvrtcGetErrorString(status)), 2) end
+    return {
+        gpu = ffi.string(name),
+        capability = ("%d.%d"):format(math.floor(api.capability / 10), api.capability % 10),
+        driver = cuda_version(driver),
+        runtime = cuda_version(tonumber(version[0])),
+        nvrtc = ("%d.%d"):format(tonumber(major[0]), tonumber(minor[0])),
+    }
 end
 
 function runtime.is_available()

@@ -13,17 +13,16 @@ local function character_tokens(text)
     return (text:gsub(".", function(character) return character:byte() .. " " end))
 end
 
-local function blank_frames(logits, row, length, classes)
-    local blanks = 0
-    for frame = 1, length do
-        local chosen, best = 1, logits:get(row, frame, 1)
-        for class = 2, classes do
-            local value = logits:get(row, frame, class)
-            if value > best then chosen, best = class, value end
-        end
-        if chosen == speech.blank then blanks = blanks + 1 end
-    end
-    return blanks
+function metrics.add_text(total, reference, hypothesis, blanks, frames, empty)
+    local word_errors, words = sm.data.word_errors(reference, hypothesis)
+    local char_errors, characters = sm.data.word_errors(character_tokens(reference), character_tokens(hypothesis))
+    total.word_errors, total.words = total.word_errors + word_errors, total.words + words
+    total.char_errors, total.characters = total.char_errors + char_errors, total.characters + characters
+    total.decoded_characters = total.decoded_characters + #hypothesis
+    total.blanks, total.frames = total.blanks + blanks, total.frames + frames
+    total.utterances = total.utterances + 1
+    if empty then total.empty = total.empty + 1 end
+    return word_errors, words, char_errors, characters
 end
 
 function metrics.preview(count)
@@ -35,9 +34,9 @@ function metrics.preview(count)
     return positions
 end
 
-function metrics.add(total, logits, lengths, targets, records, preview)
+function metrics.add(total, logits, lengths, targets, records, preview, inspect)
     if logits:device() ~= "cpu" then logits = logits:to("cpu") end
-    local decoded = sm.nn.ctc_decode(logits, lengths, speech.blank)
+    local decoded, blank_counts = sm.nn.ctc_decode(logits, lengths, speech.blank, true)
     local classes = logits:shape()[3]
     for index, record in ipairs(records) do
         local target = targets[index]
@@ -51,19 +50,13 @@ function metrics.add(total, logits, lengths, targets, records, preview)
         assert(speech.text(target) == record.text, "label mapping mismatch in " .. record.id)
 
         local hypothesis = speech.text(decoded[index])
-        local word_errors, words = sm.data.word_errors(record.text, hypothesis)
-        local char_errors, characters = sm.data.word_errors(character_tokens(record.text), character_tokens(hypothesis))
-        local blanks = blank_frames(logits, index, frames, classes)
-        total.word_errors, total.words = total.word_errors + word_errors, total.words + words
-        total.char_errors, total.characters = total.char_errors + char_errors, total.characters + characters
-        total.decoded_characters = total.decoded_characters + #hypothesis
-        total.blanks, total.frames = total.blanks + blanks, total.frames + frames
-        total.utterances = total.utterances + 1
-        if #decoded[index] == 0 then total.empty = total.empty + 1 end
+        local blanks = blank_counts[index]
+        metrics.add_text(total, record.text, hypothesis, blanks, frames, #decoded[index] == 0)
         if preview and preview[total.utterances] then
             print(("%s | reference %q | hypothesis %q | chars %d/%d | blank frames %d/%d")
                 :format(record.id, record.text, hypothesis, #hypothesis, #record.text, blanks, frames))
         end
+        if inspect then inspect(total.utterances, index, record, hypothesis, blanks, frames) end
     end
 end
 

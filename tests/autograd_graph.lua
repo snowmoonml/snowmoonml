@@ -1,9 +1,103 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
+local memory = require("snowmoon.core.memory")
 local random = require("snowmoon.core.random")
+local tape = require("snowmoon.autograd.tape")
+local backward = require("snowmoon.autograd.backward")
 
 local device = arg[1] or "cpu"
 assert(device == "cpu" or device == "cuda", "expected cpu or cuda")
+
+local function check_single_use_graph()
+    local input = sm.tensor({ 2 }, {}, { device = device, requires_grad = true })
+    local shared = input * input
+    local saved = shared + input
+    local function intermediates_count(values)
+        local count = 0
+        for _ in pairs(values) do count = count + 1 end
+        return count
+    end
+    tape.single_use({ input }, function()
+        local weak = setmetatable({}, { __mode = "k" })
+        local function build()
+            local value = input * input
+            weak[value] = true
+            for _ = 1, 12 do
+                value = value + input
+                weak[value] = true
+            end
+            return value * 3
+        end
+        local result = build()
+        assert(intermediates_count(weak) == 13)
+        backward.apply_with_midpoint(result, nil, function()
+            memory.collect()
+            local remaining = intermediates_count(weak)
+            assert(remaining > 0 and remaining < 13, "backward did not release any finished activations")
+        end)
+        memory.collect()
+        assert(next(weak) == nil and result:get() == 84)
+        assert(input.grad:get() == 48)
+        check.fails("already consumed", function() result:backward() end)
+    end)
+    tape.single_use({ input }, function()
+        local factor = sm.tensor({ 3 }, {}, { device = device })
+        local loss = input * factor
+        factor:set_(4)
+        check.fails("saved input 2 was modified in place", function() loss:backward() end)
+        assert(input.grad:get() == 48)
+    end)
+    saved:backward()
+    saved:backward()
+    assert(input.grad:get() == 58 and shared:requires_grad())
+    tape.single_use({ input }, function()
+        local result = ((input + 1) * 2 + input) * 3
+        local collections = 0
+        backward.apply_with_collections(result, nil, function()
+            collections = collections + 1
+            memory.collect()
+        end, { 1 / 3, 2 / 3 })
+        assert(collections == 2 and input.grad:get() == 67)
+    end)
+end
+
+local function check_select_gradients()
+    local base = sm.tensor({ 0, 0, 1, 2, 3, 4, 5, 6 }, { 4, 2 }, { device = device })
+    local input = base:slice(1, 2, 4):requires_grad_()
+    local seed_base = sm.tensor({ 9, 2, 8, 4 }, { 2, 2 }, { device = device })
+    local seed = seed_base:select(2, 2)
+    local output = input:select(1, 1) + input:select(1, 1) + input:select(1, 3)
+    local _, allocations = check.allocations(function() output:backward(seed) end)
+    check.tensor(input.grad:to("cpu"), { 3, 2 }, { 4, 8, 0, 0, 2, 4 })
+    local first_grad = input.grad
+    output:backward(seed)
+    check.tensor(input.grad:to("cpu"), { 3, 2 }, { 8, 16, 0, 0, 4, 8 })
+    check.tensor(first_grad:to("cpu"), { 3, 2 }, { 4, 8, 0, 0, 2, 4 })
+
+    local mixed = base:slice(1, 2, 4):requires_grad_()
+    local row, total = mixed:select(1, 1), mixed:sum(1)
+    local row_first, total_first = row + total, total + row
+    row_first:backward(seed)
+    total_first:backward(seed)
+    check.tensor(mixed.grad:to("cpu"), { 3, 2 }, { 8, 16, 4, 8, 4, 8 })
+    check.tensor(seed_base:to("cpu"), { 2, 2 }, { 9, 2, 8, 4 })
+    assert(seed_base:version() == 0, "backward modified the caller's seed storage")
+    local limit = device == "cuda" and 2 or 5
+    assert(allocations <= limit, ("three selections requested %d tensors, expected at most %d"):format(allocations, limit))
+
+    local packed_seed = sm.tensor({ 9, 8, 2, 4 }, { 2, 2 }, { device = device }):select(1, 2)
+    for _, shape in ipairs({ { 2, 2, 1, 1, 2 }, { 2, 2, 1, 1, 1, 2 } }) do
+        local packed = base:reshape(shape):requires_grad_()
+        local view = packed:select(2, 2)
+        local incoming_shape = view:shape()
+        incoming_shape[1] = 1
+        local incoming = packed_seed:reshape(incoming_shape):expand(view:shape())
+        local _, requests = check.allocations(function() view:backward(incoming) end)
+        check.tensor(packed.grad:to("cpu"), shape, { 0, 0, 2, 4, 0, 0, 2, 4 })
+        local budget = device == "cuda" and #shape == 5 and 2 or 3
+        assert(requests <= budget, "selection used an unexpected gradient temporary")
+    end
+end
 
 local left_shape, right_shape, output_shape = { 3, 4 }, { 1, 3 }, { 2, 3 }
 local weights = { 0.25, -0.5, 0.75, -1, 0.625, 0.125 }
@@ -97,3 +191,7 @@ for seed = start, start + count - 1 do
     assert(ok, ("%s autograd graph seed %d: %s"):format(device, seed, tostring(problem)))
 end
 print(("PASS %s %d composed autograd graphs against plain Lua finite differences (seed %d)"):format(device, count, start))
+check_select_gradients()
+print(("PASS %s select gradients accumulate with shared seeds, offset views, and repeated backward"):format(device))
+check_single_use_graph()
+print(("PASS %s single-use backward releases activations and preserves other tapes"):format(device))

@@ -1,6 +1,7 @@
 local cpu = require("snowmoon.backend.cpu.softmax")
 local cuda = require("snowmoon.backend.cuda.softmax")
 local capture = require("snowmoon.core.capture")
+local dropout_plan = require("snowmoon.ops.dropout_plan")
 local layout = require("snowmoon.core.layout")
 local reduction = require("snowmoon.ops.reduction")
 local registry = require("snowmoon.ops.registry")
@@ -38,10 +39,16 @@ registry.define{
 }
 
 registry.define{
-    name = "softmax_rows", arity = 1, internal = true, save_inputs = { 1 },
-    shape = function(inputs)
+    name = "softmax_rows", arity = 1, parameters = 3, internal = true, save_inputs = { 1 },
+    shape = function(inputs, divisor, probability, seed)
         local dims = inputs[1].shape
-        return { shape = dims, width = dims[#dims] }
+        if probability ~= nil then
+            assert(divisor, "softmax dropout requires causal rows")
+            local plan = dropout_plan(dims, probability, seed)
+            plan.width, plan.divisor = dims[#dims], divisor
+            return plan
+        end
+        return { shape = dims, width = dims[#dims], divisor = divisor }
     end,
     forward = { cuda = cuda.forward_rows },
     backward = function(gradient, node)

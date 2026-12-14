@@ -1,9 +1,11 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
+local memory = require("snowmoon.core.memory")
+local tape = require("snowmoon.autograd.tape")
 
-local function compare_with_cpu(width)
+local function compare_with_cpu(width, offset)
     local values, seed = {}, {}
-    for i = 1, 3 * width do values[i] = ((i * 17) % 29 - 14) / 8 end
+    for i = 1, 3 * width do values[i] = (offset or 0) + ((i * 17) % 29 - 14) / 8 end
     for i = 1, 2 * width do seed[i] = ((i * 11) % 19 - 9) / 4 end
 
     local function run(device)
@@ -23,6 +25,50 @@ local function compare_with_cpu(width)
         assert((cuda[i] - expected):abs():max():get() <= 3e-6,
             ("LayerNorm width %d CPU/CUDA mismatch in output or gradient %d"):format(width, i))
     end
+end
+
+local function check_recomputed_rows()
+    local width, rows = 384, 2
+    local values, seeds = {}, {}
+    for i = 1, (rows + 1) * width do values[i] = 2^18 + ((i * 17) % 29 - 14) / 8 end
+    for i = 1, rows * width do seeds[i] = ((i * 11) % 19 - 9) / 4 end
+    local gradient = sm.tensor(seeds, { width, rows }, { device = "cuda" }):transpose(1, 2)
+
+    local function run(single_use)
+        local layer = sm.nn.LayerNorm(width, 1e-3, "cuda", false)
+        local source = sm.tensor(values, { rows + 1, width }, { device = "cuda" })
+        local input = source:slice(1, 2, rows + 1):requires_grad_()
+        local function evaluate()
+            memory.collect()
+            local before = sm.memory.stats().requested_bytes
+            local result = layer(input)
+            memory.collect()
+            local retained = sm.memory.stats().requested_bytes - before
+            result:backward(gradient)
+            return { result, input.grad, layer.weight.grad }, retained
+        end
+        if single_use then return tape.single_use({ input, layer.weight }, evaluate) end
+        return evaluate()
+    end
+
+    local expected, snapshot_bytes = run(false)
+    local actual, row_bytes = run(true)
+    assert(snapshot_bytes - row_bytes == rows * (width - 1) * 4, "LayerNorm must retain two floats per row")
+    for i, value in ipairs(expected) do assert((value - actual[i]):abs():max():get() == 0) end
+
+    local source = sm.tensor(values, { rows + 1, width }, { device = "cuda" })
+    local input = source:slice(1, 2, rows + 1):requires_grad_()
+    local layer = sm.nn.LayerNorm(width, 1e-3, "cuda", false)
+    local retained = layer(input)
+    tape.single_use({ input, layer.weight }, function()
+        local result = layer(input)
+        sm.no_grad(source.set_, source, 0, 2, 1)
+        check.fails("layer_norm_recompute_rows saved input 1 was modified in place", function()
+            result:backward(gradient)
+        end)
+    end)
+    retained:backward(gradient)
+    assert((expected[2] - input.grad):abs():max():get() == 0)
 end
 
 return function(device)
@@ -47,7 +93,16 @@ return function(device)
     check.tensor(norm(empty), { 0, 2, 2 }, {})
 
     if device == "cuda" then
-        for _, width in ipairs({ 1, 33, 128, 129 }) do compare_with_cpu(width) end
+        for _, width in ipairs({ 1, 33, 128, 129, 383, 384, 512, 513 }) do compare_with_cpu(width) end
+        compare_with_cpu(384, 2^18)
+        local wide = sm.nn.LayerNorm(384, nil, device)
+        local values = {}
+        for i = 1, 384 do values[i] = i / 128 end
+        local wide_input = sm.tensor(values, { 1, 1, 384 }, { device = device })
+        local _, allocations = check.allocations(wide, wide_input)
+        assert(allocations == 3, "contiguous wide LayerNorm should use one normalization, one gain, and one bias tensor")
+        check_recomputed_rows()
         print("PASS CUDA LayerNorm output and gradients, offset rows, and wide-row fallback")
+        print("PASS CUDA LayerNorm row statistics, saved input versions, and retained snapshots")
     end
 end

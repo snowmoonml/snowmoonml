@@ -1,10 +1,31 @@
 local ffi = require("ffi")
 local compiler = require("snowmoon.backend.cuda.compiler")
 local layout = require("snowmoon.core.layout")
+local memory = require("snowmoon.core.memory")
+
+local double = { bytes = ffi.sizeof("double"), pointer = ffi.typeof("double *") }
+local tile_rows = 128
+
+local function sum_columns(output, input)
+    local rows, columns = input.shape[1], input.shape[2]
+    local row_tiles, column_tiles = math.ceil(rows / tile_rows), math.ceil(columns / 32)
+    local partials = memory.allocate(row_tiles * columns, double, "cuda")
+    local args = ffi.new("sm_column_sum[1]", {{
+        output = output.buffer.data, input = input.buffer.data + input.offset, partials = partials,
+        rows = rows, columns = columns, row_tiles = row_tiles, column_tiles = column_tiles, tile_rows = tile_rows,
+    }})
+    local keepalive = { input, partials }
+    compiler.enqueue("sm_column_sum_partials", row_tiles * column_tiles * 128, args, output, keepalive)
+    compiler.enqueue("sm_column_sum_finish", columns, args, output, keepalive)
+end
 
 local function reduce_contiguous(output, plan, inputs, maximum)
     local input = inputs[1]
     local axis = plan.axis
+    if maximum == 0 and axis == 1 and #input.shape == 2
+        and plan.reduction_count >= 512 and output.count >= 32 then
+        return sum_columns(output, input)
+    end
     local output_stride = axis and #input.shape == 2 and input.strides[3 - axis] or 0
     local reduction_stride = axis and input.strides[axis] or 1
     local args = ffi.new("sm_contiguous_reduction[1]", {{

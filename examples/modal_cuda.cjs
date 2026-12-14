@@ -1,5 +1,5 @@
 const { spawnSync } = require("node:child_process");
-const { readFileSync } = require("node:fs");
+const { mkdirSync, readFileSync } = require("node:fs");
 const { createRequire } = require("node:module");
 const path = require("node:path");
 
@@ -43,6 +43,7 @@ async function main() {
   const gpt = mode.endsWith("-gpt");
   const kws = mode.endsWith("-kws");
   const benchmark = mode === "--run-kws-benchmark";
+  const projectKws = mode === "--run-kws-project";
   const verify = mode === "--verify-cuda";
   const verifyGpt = mode === "--verify-gpt";
   const gptSteps = process.env.SNOWMOON_GPT_VERIFY_STEPS || "4096";
@@ -54,21 +55,45 @@ async function main() {
   const verifyTrim = mode === "--verify-trim";
   const verifyClean = mode === "--verify-clean";
   const verifyPerformance = mode === "--verify-performance";
+  const verifyAsr = mode === "--verify-asr";
+  const asrCheck = verifyAsr ? process.argv[5] ?? "verify" : "";
+  const asrDeviceProfile = asrCheck === "device-profile";
+  const asrProfile = asrCheck === "profile" || asrDeviceProfile;
+  const asrPackedReplay = asrCheck === "packed-replay";
+  const asrAlignmentReplay = asrCheck === "split-replay" || asrPackedReplay;
+  const asrReplay = asrCheck === "device-replay" || asrAlignmentReplay;
+  const alignmentVariants = asrPackedReplay ? ["split-1", "packed-1", "packed-2", "split-2"]
+    : ["fused-1", "split-1", "split-2", "fused-2"];
+  const asrVariants = asrDeviceProfile ? ["threaded-1", "device-1", "device-2", "threaded-2"]
+    : ["lua-1", "native-1", "threaded-1", "threaded-2", "native-2", "lua-2"];
   const useArchive = verify || verifyGpt || verifyAllocator || verifyLifetime || verifyLongLifetime
     || verifySoak || verifyTrim || verifyClean || verifyPerformance;
-  const reuse = benchmark || useArchive;
+  const reuse = benchmark || projectKws || useArchive || verifyAsr;
   const imageId = process.argv[3];
   const action = reuse ? "--run" : gpt || kws ? mode.slice(0, -4) : mode;
   const extended = verifyGpt || verifySoak || verifyLongLifetime || verifyClean;
   const lifetimeMs = extended ? 300_000 : reuse ? 120_000 : 90_000;
   const commandTimeout = extended ? "275s" : reuse ? "105s" : "75s";
   if (!["L4", "T4", "A10G"].includes(gpu)) throw new Error("Expected L4, T4, or A10G for SNOWMOON_MODAL_GPU");
-  if (reuse ? process.argv.length !== 4 || !/^im-[A-Za-z0-9]+$/.test(imageId)
+  const expectedArguments = verifyAsr && process.argv[5] ? 6 : verifyAsr ? 5 : 4;
+  if (reuse ? process.argv.length !== expectedArguments || !/^im-[A-Za-z0-9]+$/.test(imageId)
+      || (verifyAsr && !["verify", "batch-split", "native", "profile", "device-profile", "device-replay", "split-replay", "packed-replay"].includes(asrCheck))
                 : process.argv.length > 3 || !["--plan", "--prepare", "--run"].includes(action)) {
-    throw new Error("Usage: node examples/modal_cuda.cjs [--plan|--prepare|--run][-gpt|-kws] or [--run-kws-benchmark|--verify-cuda|--verify-gpt|--verify-allocator|--verify-lifetime|--verify-long-lifetime|--verify-soak|--verify-trim|--verify-clean|--verify-performance] IMAGE_ID");
+    throw new Error("Usage: node examples/modal_cuda.cjs [--plan|--prepare|--run][-gpt|-kws] or [--run-kws-benchmark|--run-kws-project|--verify-cuda|--verify-gpt|--verify-allocator|--verify-lifetime|--verify-long-lifetime|--verify-soak|--verify-trim|--verify-clean|--verify-performance] IMAGE_ID or --verify-asr IMAGE_ID FIXTURE_DIRECTORY [batch-split|native|profile|device-profile|device-replay|split-replay|packed-replay]");
   }
   let archive;
-  if (!benchmark) {
+  if (verifyAsr || projectKws) {
+    const fixture = asrReplay ? ["train.cache", "dev.cache", "initial.chk"] : ["batch.cache", "initial.chk"];
+    const sources = verifyAsr ? ["Makefile", "native/cpu/ctc.c", "examples/asr", "benchmarks/asr",
+      "tests/reference.lua", "tests/check.lua", "tests/asr.lua", "-C",
+      path.resolve(process.argv[4]), ...fixture] : ["examples/cli.lua", "examples/kws"];
+    const bundle = spawnSync("tar", ["--no-xattrs", "-czf", "-", "snowmoon.lua", "snowmoon", "third-party/luajit.commit",
+      "examples/training_checkpoint.lua", ...sources],
+    { cwd: root, maxBuffer: (asrReplay ? 96 : 8) * 1024 * 1024, env: { ...process.env, COPYFILE_DISABLE: "1" } });
+    if (bundle.error) throw bundle.error;
+    if (bundle.status !== 0) throw new Error(bundle.stderr.toString().trim());
+    archive = bundle.stdout;
+  } else if (!benchmark) {
     const preflight = spawnSync("make", ["-s", "test-ml", "cuda-bundle"], { cwd: root, stdio: "inherit" });
     if (preflight.error) throw preflight.error;
     if (preflight.status !== 0) throw new Error("Local CPU preflight failed");
@@ -106,6 +131,117 @@ async function main() {
     if (cancelled) throw new Error("Cancelled before GPU allocation");
     console.log(`${reuse ? "Reusing prepared image" : "CPU image ready"}: ${image.imageId}`);
     if (action === "--prepare") return;
+
+    if (verifyAsr || projectKws) {
+      const asrReport = asrPackedReplay ? "asr-ctc-packed" : asrAlignmentReplay ? "asr-ctc-split" : asrReplay ? "asr-cuda-replay"
+        : asrDeviceProfile ? "asr-device-ctc" : "asr-gpu-profile";
+      const output = path.join(root, "build/release-checks", asrProfile || asrReplay ? `${asrReport}/${gpu.toLowerCase()}` : "kws-project");
+      if (projectKws || asrProfile || asrReplay) mkdirSync(output, { recursive: true });
+      sandbox = await modal.sandboxes.create(app, image, {
+        ...(asrProfile || asrReplay ? { cpu: 4, cpuLimit: 4 } : {}),
+        gpu, runtime: "gvisor", blockNetwork: true, timeoutMs: lifetimeMs, command: ["sleep", "120"],
+      });
+      console.log(`Modal sandbox: ${sandbox.sandboxId}`);
+      if (cancelled) return;
+      await sandbox.filesystem.writeBytes(archive, "/tmp/snowmoon-project.tar.gz");
+      if (cancelled) return;
+      const run = await sandbox.exec(["timeout", "--kill-after=5s", verifyAsr ? "75s" : commandTimeout, "sh", "-eu", "-c", `
+        export NVIDIA_TF32_OVERRIDE=0
+        scratch=$(mktemp -d)
+        cd "$scratch"
+        tar -xzf /tmp/snowmoon-project.tar.gz
+        runner="/opt/snowmoon/build/luajit/$(cat third-party/luajit.commit)/install/bin/luajit"
+        if [ "$1" = --verify-asr ]; then
+          check=$2
+          if [ "$check" = device-replay ] || [ "$check" = split-replay ] || [ "$check" = packed-replay ]; then
+            make -s ctc-native
+            export SNOWMOON_CTC_CUDA=1 SNOWMOON_CTC_THREADS=4 SNOWMOON_CTC_LIB="$PWD/build/libsnowmoon_ctc.so"
+            if [ "$check" != device-replay ]; then
+              packed=0
+              if [ "$check" = packed-replay ]; then packed=1; fi
+              SNOWMOON_CTC_CUDA_SPLIT=1 SNOWMOON_CTC_CUDA_PACKED="$packed" "$runner" benchmarks/asr/verify_cuda_ctc.lua
+              shift 2
+              baseline=$1
+              for variant do
+                unset SNOWMOON_CTC_CUDA_SPLIT SNOWMOON_CTC_CUDA_PACKED
+                case "$variant" in
+                  split-*) export SNOWMOON_CTC_CUDA_SPLIT=1 ;;
+                  packed-*) export SNOWMOON_CTC_CUDA_SPLIT=1 SNOWMOON_CTC_CUDA_PACKED=1 ;;
+                esac
+                printf 'Replay %s\n' "$variant"
+                mkdir -p "/tmp/$variant"
+                "$runner" benchmarks/asr/replay_cuda_ctc.lua . "/tmp/$variant"
+                cmp "/tmp/$baseline/asr-cuda-validation.tsv" "/tmp/$variant/asr-cuda-validation.tsv"
+              done
+            else
+              "$runner" benchmarks/asr/replay_cuda_ctc.lua . /tmp
+            fi
+            exit 0
+          fi
+          if [ "$check" = profile ] || [ "$check" = device-profile ]; then
+            make -s ctc-native
+            if [ "$check" = device-profile ]; then
+              SNOWMOON_CTC_CUDA=1 "$runner" benchmarks/asr/verify_cuda_ctc.lua
+              SNOWMOON_CTC_CUDA=1 "$runner" -e 'require("tests.asr")("cuda")'
+              SNOWMOON_CTC_CUDA=1 "$runner" benchmarks/asr/frozen_step.lua verify . cuda device-alignment
+            fi
+            shift 2
+            for variant do
+              unset SNOWMOON_CTC_THREADS SNOWMOON_CTC_CUDA
+              case "$variant" in
+                native-*) export SNOWMOON_CTC_LIB="$PWD/build/libsnowmoon_ctc.so" ;;
+                threaded-*) export SNOWMOON_CTC_LIB="$PWD/build/libsnowmoon_ctc.so" SNOWMOON_CTC_THREADS=4 ;;
+                device-*) export SNOWMOON_CTC_CUDA=1; unset SNOWMOON_CTC_LIB ;;
+                *) unset SNOWMOON_CTC_LIB ;;
+              esac
+              printf 'Profile %s\n' "$variant"
+              "$runner" benchmarks/asr/profile_step.lua . "/tmp/$variant-stages.tsv" "/tmp/$variant-kernels.tsv" cuda "/tmp/$variant-step.tsv"
+            done
+            exit 0
+          fi
+          if [ "$check" = native ]; then
+            make -s ctc-native
+            export SNOWMOON_CTC_LIB="$PWD/build/libsnowmoon_ctc.so"
+            check=verify
+          fi
+          "$runner" benchmarks/asr/frozen_step.lua "$check" . cuda
+        else
+          "$runner" examples/kws/kws.lua --data /opt/snowmoon/build/speech-commands/features-v1 \
+            --steps 3072 --device cuda --eval-split test \
+            --checkpoint /tmp/kws.chk --logits-out /tmp/kws-test-logits.f32
+        fi
+      `, "sh", mode, asrCheck, ...(asrAlignmentReplay ? alignmentVariants : asrVariants)]);
+      const [status] = await Promise.all([run.wait(),
+        run.stdout.pipeTo(new WritableStream({ write: chunk => process.stdout.write(chunk) })),
+        run.stderr.pipeTo(new WritableStream({ write: chunk => process.stderr.write(chunk) }))]);
+      if (status !== 0) throw new Error(`${mode} exited with status ${status}`);
+      if (asrReplay) {
+        for (const variant of asrAlignmentReplay ? alignmentVariants : [""]) {
+          const target = path.join(output, variant);
+          mkdirSync(target, { recursive: true });
+          for (const file of ["asr-cuda-updates.tsv", "asr-cuda-validation.tsv", "asr-cuda-memory.tsv"]) {
+            await sandbox.filesystem.copyToLocal(path.posix.join("/tmp", variant, file), path.join(target, file));
+          }
+        }
+        console.log(`Saved CUDA replay reports: ${output}`);
+      }
+      if (asrProfile) {
+        for (const variant of asrVariants) {
+          for (const kind of ["stages", "kernels", "step"]) {
+            const file = `${variant}-${kind}.tsv`;
+            await sandbox.filesystem.copyToLocal(`/tmp/${file}`, path.join(output, file));
+          }
+        }
+        console.log(`Saved speech step timings: ${output}`);
+      }
+      if (projectKws) {
+        for (const file of ["kws.chk", "kws-test-logits.f32"]) {
+          await sandbox.filesystem.copyToLocal(`/tmp/${file}`, path.join(output, file));
+        }
+        console.log(`Saved checkpoint and test logits: ${output}`);
+      }
+      return;
+    }
 
     const workload = benchmark ? ["kws", "KWS_STEPS=3072", "KWS_DEVICE=cuda", "KWS_EVAL=test"]
       : kws ? ["test-cuda", "kws", "KWS_STEPS=128", "KWS_DEVICE=cuda", "KWS_EVAL=validation"]
@@ -190,6 +326,7 @@ async function main() {
   } finally {
     try {
       await stop();
+      if ((verifyAsr || projectKws) && sandbox) console.log(`Stopped sandbox: ${sandbox.sandboxId}`);
     } finally {
       process.off("SIGINT", interrupt);
       process.off("SIGTERM", interrupt);

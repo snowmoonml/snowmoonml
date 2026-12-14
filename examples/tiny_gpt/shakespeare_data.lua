@@ -1,5 +1,6 @@
 local random = require("snowmoon.core.random")
-local sm = require("snowmoon")
+local tensor = require("snowmoon.core.tensor")
+require("snowmoon")
 
 return function(path)
     local file = assert(io.open(path, "rb"))
@@ -26,15 +27,19 @@ return function(path)
         return string.char(token)
     end)
 
-    local dataset = { vocabulary = vocabulary, training_bytes = boundary, validation_bytes = #encoded - boundary }
+    local fingerprint
+    local dataset = { vocabulary = vocabulary, training_bytes = boundary, validation_bytes = #encoded - boundary,
+        tokenizer = "sorted-training-byte-v1", split = "floor-90-percent-v1" }
     function dataset:fingerprint()
+        if fingerprint then return fingerprint end
         local a, b = 0, 0
         for i = 1, #content do
             local byte = content:byte(i)
             a = (a * 257 + byte) % 2147483647
             b = (b * 65599 + byte) % 2147483629
         end
-        return ("%d-%d-%d"):format(#content, a, b)
+        fingerprint = ("%d-%d-%d"):format(#content, a, b)
+        return fingerprint
     end
 
     function dataset:bigram()
@@ -75,7 +80,7 @@ return function(path)
                 end
             end
             local shape = { batch_size, context }
-            return sm.tensor(inputs, shape, { device = device }), sm.tensor(targets, shape, { device = device })
+            return tensor.indices(inputs, shape, device, vocabulary), tensor.indices(targets, shape, device, vocabulary)
         end
     end
     return dataset

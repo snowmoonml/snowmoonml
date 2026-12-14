@@ -1,0 +1,11 @@
+--- base
++++ candidate
+@@ -65,6 +65,8 @@
+ function methods:update(observe)
+     for _, optimizer in ipairs(self.optimizers) do optimizer:zero_grad() end
++    -- Recycle the previous update's gradients before building the first microbatch graph.
++    if self.device == "cuda" then memory.collect() end
+     local mean = 0
+     for _ = 1, self.accumulation do
+         mean = mean + self.microbatch_scope(self.train_microbatch, self, observe)
+     end

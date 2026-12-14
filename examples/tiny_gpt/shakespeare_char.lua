@@ -1,29 +1,137 @@
+local cli = require("examples.cli")("shakespeare_char", [[
+Usage: luajit examples/tiny_gpt/shakespeare_char.lua [options]
+
+Train the six-layer Shakespeare character model on a local corpus.
+
+  --data PATH               Corpus file (default: build/tiny-shakespeare.txt)
+  --config PATH             Read a versioned Lua settings table
+  --device cpu|cuda         Training device (default: cpu)
+  --steps N                 Total update target, including resumed updates (default: 1)
+  --microbatch N            Examples per microbatch, a divisor of 64 (default: 4)
+  --validation-batches N    Batches per validation pass (default: 1)
+  --context N               Tokens per example (default: 256)
+  --dropout P               Dropout probability (default: 0.2)
+  --seed N                  Model initialization seed (default: 1337)
+  --matmul-precision TYPE   float32 or bfloat16 (default: float32)
+  --attention MODE          eager or tiled (default: eager)
+  --checkpoint PATH         Save the latest training state to this file
+  --resume PATH             Continue from this checkpoint using the same recipe
+  --export-settings PATH    Regenerate the readable settings from a checkpoint
+  --checkpoint-every N      Save every N updates and at the end (default: 250)
+  --best-checkpoint PATH    Save the best validation checkpoint to a separate file
+  --overwrite               Allow replacement of existing output files
+  -h, --help                Show this help and exit
+]], {
+    "data", "steps", "device", "microbatch", "validation-batches",
+    "checkpoint", "resume", "checkpoint-every",
+}, { "best-checkpoint", "config", "context", "dropout", "seed", "matmul-precision", "attention", "export-settings" },
+    { overwrite = true })
+
+local settings = require("examples.run_settings")
+local recipe = { recipe = "shakespeare-char-v1", width = 384, heads = 6, layers = 6, batch = 64 }
+local setting_names = { "data", "steps", "device", "microbatch", "validation-batches", "checkpoint-every", "context",
+    "dropout", "seed", "matmul-precision", "attention" }
+local options, positional = cli.read(arg)
+local checkpoint = require("examples.training_checkpoint")
+local function parent(path) return path:match("^(.*[/])[^/]+$") or "./" end
+
+local resume = options.resume ~= "" and options.resume or nil -- Positional benchmark placeholder.
+local embedded_source, embedded, config_path
+local function read_settings()
+    if options["export-settings"] then
+        for key in pairs(options) do
+            assert(key == "export-settings" or key == "overwrite", "--export-settings is a separate action")
+        end
+        local path = checkpoint.absolute(options["export-settings"])
+        local source = assert(checkpoint.embedded_settings(path), "checkpoint has no embedded settings")
+        settings.decode(source, path)
+        settings.export(path, source, true)
+        os.exit(0)
+    end
+    if resume then
+        resume = checkpoint.absolute(resume)
+        embedded_source = checkpoint.embedded_settings(resume)
+        if embedded_source then embedded = settings.decode(embedded_source, resume) end
+    end
+    config_path = options.config and checkpoint.absolute(options.config)
+    local explicit = config_path and settings.read(config_path)
+    if embedded and explicit then settings.require_matching(embedded, explicit) end
+    local sources, saved = {}, embedded or explicit
+    for _, key in ipairs(setting_names) do
+        if options[key] ~= nil then sources[key] = positional and "positional" or "flag"
+        elseif saved and saved[key] ~= nil then sources[key] = embedded and "checkpoint" or "config"
+        else sources[key] = "default" end
+    end
+    local overrides = settings.merge(nil, options, setting_names, recipe, saved)
+    if embedded and not options.data then error("checkpoint has no portable corpus path; pass --data", 0) end
+    if sources.data ~= "flag" and sources.data ~= "positional" and saved and saved["data-base"] == "checkpoint" then
+        assert(type(options.data) == "string", "invalid checkpoint corpus path")
+        options.data = parent(embedded and resume or config_path) .. options.data
+    end
+    return overrides, saved, sources
+end
+local ok, overrides, recorded, sources = pcall(read_settings)
+if not ok then cli.fail(overrides) end
+local steps = cli.integer(options, "steps", positional and 5000 or 1, 5000)
+local device = cli.device(options.device, positional and "cuda" or "cpu")
+local microbatch = cli.integer(options, "microbatch", 4)
+local eval_batches = cli.integer(options, "validation-batches", positional and 200 or 1)
+local batch = recipe.batch
+if batch % microbatch ~= 0 then cli.fail("--microbatch must divide 64") end
+local save = options.checkpoint
+local best = options["best-checkpoint"] or os.getenv("SNOWMOON_CHAR_BEST_CHECKPOINT")
+local interval = cli.integer(options, "checkpoint-every", 250)
+local config = { width = recipe.width, heads = recipe.heads, layers = recipe.layers,
+    context = cli.integer(options, "context", tonumber(os.getenv("SNOWMOON_CHAR_CONTEXT") or "256")),
+    dropout = tonumber(options.dropout or os.getenv("SNOWMOON_CHAR_DROPOUT") or "0.2"),
+    seed = cli.integer(options, "seed", 1337, 2147483646),
+    matmul_precision = options["matmul-precision"] or os.getenv("SNOWMOON_CHAR_MATMUL") or "float32",
+    attention_kernel = options.attention or os.getenv("SNOWMOON_CHAR_ATTENTION") or "eager" }
+if not config.dropout or config.dropout ~= config.dropout or config.dropout < 0 or config.dropout >= 1 then
+    cli.fail("--dropout must be a number in [0, 1)")
+end
+
 local sm = require("snowmoon")
 local shakespeare = require("examples.tiny_gpt.shakespeare_data")
 local training = require("examples.tiny_gpt.shakespeare_char_training")
 local ffi = require("ffi")
 
-local corpus = arg[1] or "build/tiny-shakespeare.txt"
-local steps = assert(tonumber(arg[2] or "5000"), "expected update count")
-local device = arg[3] or "cuda"
-local microbatch = assert(tonumber(arg[4] or "4"), "expected microbatch size")
-local eval_batches = assert(tonumber(arg[5] or "200"), "expected validation batch count")
-local batch = 64
-local config = { context = 256, width = 384, heads = 6, layers = 6, dropout = 0.2, seed = 1337 }
-assert(steps % 1 == 0 and steps >= 1 and steps <= 5000, "expected 1–5,000 updates")
-assert(microbatch % 1 == 0 and microbatch > 0 and batch % microbatch == 0, "microbatch must divide 64")
-assert(eval_batches % 1 == 0 and eval_batches > 0, "validation batch count must be positive")
+local save_replace, best_replace = options.overwrite == true, options.overwrite == true
+local function check_paths()
+    local corpus = checkpoint.absolute(options.data or "build/tiny-shakespeare.txt")
+    if save then save = checkpoint.destination(save) end
+    if best then best = checkpoint.destination(best) end
+    local outputs = {}
+    for _, path in pairs({ latest = save, best = best }) do
+        for _, target in ipairs({ path, path .. ".settings.lua" }) do
+            assert(not outputs[target] and target ~= corpus and (target ~= resume or (target == save and save_replace)),
+                "checkpoint outputs must be separate from inputs and other outputs (use --overwrite to replace --resume): " .. target)
+            assert(target ~= config_path or (save_replace and target == path .. ".settings.lua"),
+                "checkpoint output would replace the input settings: " .. target)
+            outputs[target] = true
+            if not options.overwrite then checkpoint.require_new(target) end
+        end
+    end
+    return corpus
+end
+local paths_ok, corpus = pcall(check_paths)
+if not paths_ok then cli.fail(corpus) end
 
+local operation_profile = os.getenv("SNOWMOON_CHAR_OP_PROFILE")
+if operation_profile then
+    config.profile = require("benchmarks.shakespeare_char.operation_profile")(operation_profile)
+end
 io.stdout:setvbuf("line")
 local data = shakespeare(corpus)
-local save, resume = arg[6], arg[7]
-local interval = tonumber(arg[8] or "250")
-assert(interval and interval >= 1 and interval % 1 == 0, "expected positive checkpoint interval")
-local dropout = os.getenv("SNOWMOON_CHAR_DROPOUT")
-if dropout then config.dropout = assert(tonumber(dropout), "expected dropout probability") end
-assert(config.dropout >= 0 and config.dropout < 1, "expected dropout probability in [0, 1)")
+local fingerprint = { algo = "polynomial-257-65599", version = 1, value = data:fingerprint() }
+if embedded then
+    assert(#settings.differences(embedded["data-fingerprint"], fingerprint) == 0, "checkpoint corpus fingerprint mismatch")
+end
 local run = training(data, config, device, batch, microbatch)
-if resume then run:load(resume, steps) end
+if embedded then
+    assert(#settings.differences(embedded.compatibility, run.compatibility) == 0, "checkpoint compatibility settings mismatch")
+end
+if resume then run:load(resume, steps, embedded_source) end
 
 ffi.cdef[[
 struct sm_char_time { long sec, nsec; };
@@ -38,40 +146,117 @@ local function now()
     return tonumber(clock[0].sec) + tonumber(clock[0].nsec) / 1e9
 end
 local cuda = device == "cuda" and require("snowmoon.backend.cuda.runtime").load()
+local resolved, environment, previous_segments, changes, start_update
+if save or best or recorded then
+    resolved = { format = 1, steps = steps, device = device, microbatch = microbatch,
+        ["validation-batches"] = eval_batches, ["checkpoint-every"] = interval, context = config.context,
+        dropout = config.dropout, seed = config.seed, ["matmul-precision"] = config.matmul_precision,
+        attention = config.attention_kernel, ["data-fingerprint"] = fingerprint, overrides = overrides,
+        compatibility = run.compatibility, sources = sources }
+    for name, value in pairs(recipe) do resolved[name] = value end
+    for key, variable in pairs({ context = "SNOWMOON_CHAR_CONTEXT", dropout = "SNOWMOON_CHAR_DROPOUT",
+        ["matmul-precision"] = "SNOWMOON_CHAR_MATMUL", attention = "SNOWMOON_CHAR_ATTENTION" }) do
+        if sources[key] == "default" and os.getenv(variable) then sources[key] = "environment" end
+    end
+    environment = settings.environment(cuda)
+    environment.device, environment.compute_precision = device, config.matmul_precision
+    if sources.data == "flag" or sources.data == "positional" then resolved.data = options.data end
+    settings.report(recorded, resolved, environment, overrides)
+    previous_segments = embedded and embedded.runtime_segments or {}
+    changes, start_update = {}, run.step
+    if embedded then
+        for _, key in ipairs(setting_names) do
+            if key ~= "data" and embedded[key] ~= resolved[key] then
+                changes[#changes + 1] = { field = key, old = embedded[key], new = resolved[key], source = sources[key] }
+            end
+        end
+    end
+end
+
+local function snapshot(path)
+    local directory = parent(path)
+    resolved.data = corpus:sub(1, #directory) == directory and corpus:sub(#directory + 1) or nil
+    resolved["data-base"] = resolved.data and "checkpoint" or nil
+    if not resolved.data then
+        local working = checkpoint.absolute(".") .. "/"
+        if corpus:sub(1, #working) == working then
+            resolved.data, resolved["data-base"] = corpus:sub(#working + 1), "cwd"
+        end
+    end
+    resolved["completed-update"] = run.step
+    local segments = { unpack(previous_segments) }
+    if run.step > start_update then
+        segments[#segments + 1] = { from_update = start_update, to_update = run.step,
+            environment = environment, changes = changes }
+    end
+    resolved.runtime_segments = segments
+    return settings.encode(resolved)
+end
 local profile = os.getenv("SNOWMOON_CHAR_PROFILE") == "1"
-if profile then assert(cuda and steps - run.step >= 3, "profiling needs three CUDA updates") end
+local profile_step = tonumber(os.getenv("SNOWMOON_CHAR_PROFILE_STEP") or "2")
+if profile then
+    assert(cuda and profile_step and profile_step % 1 == 0 and profile_step >= 2 and profile_step <= steps - run.step,
+        "expected a CUDA profile update after the first update")
+end
+assert(not config.profile or profile, "operation annotations require CUDA profiling")
 local function sync()
     if cuda then cuda.check(cuda.cudart.cudaDeviceSynchronize(), "finish training updates") end
 end
 
 print(("Shakespeare char | %s float32 | %d parameters | %d layers | width %d | context %d | batch %d (%d × %d) | dropout %.2f")
     :format(device, run.parameter_count, config.layers, config.width, config.context, batch, run.accumulation, microbatch, config.dropout))
+if config.matmul_precision == "bfloat16" then print("Training matmul | BF16 compute | FP32 storage and validation") end
+if config.attention_kernel == "tiled" then print("Training attention | native tiled CUDA | direct softmax row sum") end
 local function report_validation()
     sync()
     local start = now()
     local loss = run:validation(eval_batches)
     print(("Validation %d | loss %.8f | %.3f s | %d batches of %d"):format(run.step, loss, now() - start, eval_batches, batch))
+    return loss
 end
 
-report_validation()
+local function save_best(loss)
+    if not best or run.step == 0 then return end
+    local source = snapshot(best)
+    if run:save_best(best, loss, eval_batches, best_replace, source) then
+        settings.export(best, source, best_replace)
+        best_replace = true
+        print(("Best checkpoint | update %d | loss %.8f | %s"):format(run.step, loss, best))
+    end
+end
+
+local initial_loss = report_validation()
+local expected_loss = os.getenv("SNOWMOON_CHAR_RESUME_LOSS")
+if expected_loss then
+    assert(resume and ("%.8f"):format(initial_loss) == expected_loss, "resumed validation loss differs from checkpoint log")
+    print(("PASS checkpoint replay at update %d | validation loss %s"):format(run.step, expected_loss))
+end
+save_best(initial_loss)
+if run.step == steps then return end
 local elapsed, start_step = 0, run.step
 for step = start_step + 1, steps do
-    -- Capture the second update after kernels and optimizer state have warmed up.
-    if profile and step == start_step + 2 then
+    if profile and step == start_step + profile_step then
         cuda.check(cuda.cudart.cudaProfilerStart(), "start Shakespeare profile")
+        if config.profile then config.profile.active = true end
     end
     local start = now()
     local mean, norm, lr = run:update()
     sync()
     elapsed = elapsed + now() - start
-    if profile and step == start_step + 2 then
+    if profile and step == start_step + profile_step then
+        if config.profile then config.profile.active = false end
         cuda.check(cuda.cudart.cudaProfilerStop(), "stop Shakespeare profile")
     end
     if step == start_step + 1 or step % 10 == 0 or step == steps or os.getenv("SNOWMOON_CHAR_REPORT_EACH") then
         print(("Step %d/%d | train %.8f | grad norm %.7f | lr %.8g"):format(step, steps, mean, norm, lr))
     end
-    if save and (step % interval == 0 or step == steps) then run:save(save) end
-    if step % 250 == 0 or step == steps then report_validation() end
+    if save and (step % interval == 0 or step == steps) then
+        local source = snapshot(save)
+        run:save(save, nil, save_replace, source)
+        settings.export(save, source, save_replace)
+        save_replace = true
+    end
+    if step % 250 == 0 or step == steps then save_best(report_validation()) end
 end
 local tokens = (steps - start_step) * batch * config.context
 local memory = cuda and sm.memory.stats()

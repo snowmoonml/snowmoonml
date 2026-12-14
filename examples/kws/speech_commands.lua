@@ -59,6 +59,27 @@ local function feature_path(root, split, class)
     return ("%s/%s.%s.f32"):format(root, split, speech.classes[class])
 end
 
+function speech.test_paths(root)
+    return split_paths(root).test
+end
+
+local function feature_extractor()
+    local transform = sm.data.log_mel(rate, 400, 160, speech.bands)
+    return function(samples)
+        for i = #samples, rate + 1, -1 do samples[i] = nil end
+        local values, frames = transform(samples, rate)
+        assert(frames == speech.frames)
+        for i, value in ipairs(values) do values[i] = (value + 10) / 5 end
+        return values
+    end
+end
+
+function speech.wav_features(path)
+    local samples, sample_rate = sm.data.wav.load(path)
+    assert(sample_rate == rate, "unexpected sample rate in " .. path)
+    return feature_extractor()(samples)
+end
+
 local function cached_count(file)
     if file:read(#header) ~= header then return nil end
     local size = file:seek("end")
@@ -71,7 +92,7 @@ function speech.prepare(root, output, split)
     assert(ffi.abi("le"), "Speech Commands feature cache requires a little-endian host")
     assert(split == "train" or split == "validation" or split == "test", "invalid Speech Commands split")
     local paths = split_paths(root)[split]
-    local transform = sm.data.log_mel(rate, 400, 160, speech.bands)
+    local extract = feature_extractor()
     local buffer = record(feature_count)
 
     for class, files in ipairs(paths) do
@@ -86,9 +107,9 @@ function speech.prepare(root, output, split)
             assert(file:write(header))
             count = 0
             local function write(samples)
-                local values = transform(samples, rate)
+                local values = extract(samples)
                 for i = 1, feature_count do
-                    buffer[i - 1] = (values[i] + 10) / 5
+                    buffer[i - 1] = values[i]
                 end
                 assert(file:write(ffi.string(buffer, record_bytes)))
                 count = count + 1
@@ -103,7 +124,6 @@ function speech.prepare(root, output, split)
                         write(clip)
                     end
                 else
-                    for i = #samples, rate + 1, -1 do samples[i] = nil end
                     write(samples)
                 end
             end

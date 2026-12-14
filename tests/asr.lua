@@ -2,6 +2,7 @@ local sm = require("snowmoon")
 local check = require("tests.check")
 local speech = require("examples.asr.librispeech_data")
 local metrics = require("examples.asr.metrics")
+local acoustic_model = require("examples.asr.asr_model")
 
 return function(device)
     local function tensor(values, shape)
@@ -20,8 +21,51 @@ return function(device)
     sm.nn.ctc_loss(padded, { { 2 } }, { 2 }):backward()
     check.tensor(padded.grad, { 1, 3, 3 }, { 0, -1 / 3, 1 / 3, 0, -1 / 3, 1 / 3, 0, 0, 0 }, 1e-6)
     check.fails("cannot contain blanks", function() sm.nn.ctc_loss(padded, { { 1 } }) end)
+
+    local exact = tensor({ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, { 1, 5, 3 }):requires_grad_()
+    local unique = sm.nn.ctc_loss(exact, { { 2, 2, 3 } }, { 4 })
+    assert(math.abs(unique:get() - 4 * math.log(3) / 3) < 1e-6)
+    unique:backward()
+    check.tensor(exact.grad, { 1, 5, 3 }, {
+        1 / 9, -2 / 9, 1 / 9, -2 / 9, 1 / 9, 1 / 9,
+        1 / 9, -2 / 9, 1 / 9, 1 / 9, 1 / 9, -2 / 9, 0, 0, 0,
+    }, 1e-6)
+    local first_gradient = exact.grad
+    exact:zero_grad()
+    local seeded = unique * -2.5
+    seeded:backward()
+    assert((exact.grad - first_gradient * -2.5):abs():max():get() < 1e-6)
+    local evaluated = sm.no_grad(sm.nn.ctc_loss, exact, { { 2, 2, 3 } }, { 4 })
+    assert(not evaluated:requires_grad() and evaluated:get() == unique:get())
+    if device == "cpu" then
+        sm.no_grad(exact.set_, exact, 1, 1, 1, 1)
+        check.fails("modified in place", function() unique:backward() end)
+    end
     local empty = tensor({}, { 1, 0, 3 })
     assert(sm.nn.ctc_loss(empty, { {} }):get() == 0)
+
+    local forced = tensor({ -math.huge, 0, -math.huge, 0, -math.huge, 0 }, { 1, 3, 2 }):requires_grad_()
+    check.fails("no finite alignment", function() sm.nn.ctc_loss(forced, { { 2, 2 } }) end)
+    check.fails("no finite alignment", function() sm.no_grad(sm.nn.ctc_loss, forced, { { 2, 2 } }) end)
+    local sole = sm.nn.ctc_loss(forced, { { 2 } })
+    assert(sole:get() == 0)
+    sole:backward()
+    check.tensor(forced.grad, { 1, 3, 2 }, { 0, 0, 0, 0, 0, 0 })
+
+    local samples, labels, lengths, expected = {}, {}, {}, {}
+    local frame_gradient = { 0, -1 / 27, 1 / 27 }
+    for i = 1, 9 do
+        labels[i], lengths[i] = i == 5 and {} or { 2 }, i == 5 and 0 or 2
+        for j = 1, 6 do
+            samples[#samples + 1] = 0
+            expected[#expected + 1] = i == 5 and 0 or frame_gradient[(j - 1) % 3 + 1]
+        end
+    end
+    local mixed = tensor(samples, { 9, 2, 3 }):requires_grad_()
+    local mixed_loss = sm.nn.ctc_loss(mixed, labels, lengths)
+    assert(math.abs(mixed_loss:get() - 8 * math.log(3) / 9) < 1e-6)
+    mixed_loss:backward()
+    check.tensor(mixed.grad, { 9, 2, 3 }, expected, 1e-6)
 
     local values = {}
     for i = 1, 24 do values[i] = math.sin(i) end
@@ -40,6 +84,10 @@ return function(device)
 
     local decoded = tensor({ 0, 3, 0, 0, 2, 0, 3, 0, 0, 0, 3, 0, 0, 0, 3, 0, 3, 0 }, { 1, 6, 3 })
     assert(table.concat(sm.nn.ctc_decode(decoded, { 5 })[1], ",") == "2,2,3")
+    local tokens, blanks = sm.nn.ctc_decode(decoded, { 5 }, 2, true)
+    assert(table.concat(tokens[1], ",") == "1,3" and blanks[1] == 3)
+    local _, empty_blanks = sm.nn.ctc_decode(empty, nil, nil, true)
+    assert(empty_blanks[1] == 0)
     assert(#sm.nn.ctc_decode(empty)[1] == 0)
     local edits, words = sm.data.word_errors("THE RED FROG", "THE BLUE SMALL FROG")
     assert(edits == 2 and words == 3)
@@ -55,5 +103,15 @@ return function(device)
     assert(total.frames == 8 and total.blanks == 5 and total.empty == 1)
     assert(total.char_errors == 2 and total.characters == 4 and total.decoded_characters == 3)
     assert(total.word_errors == 3 and total.words == 3 and total.utterances == 2)
+
+    local model = acoustic_model(1, 3, device)
+    local clean = tensor({ 1, 2, 0, 0, 5, 4, 3, 2 }, { 2, 4, 1 })
+    local noisy = tensor({ 1, 2, 20, -20, 5, 4, 3, 2 }, { 2, 4, 1 }):requires_grad_()
+    local valid = { 2, 4 }
+    local expected = sm.no_grad(model.forward, model, clean, valid)
+    local prediction, encoded = model(noisy, valid)
+    assert((prediction - expected):abs():max():get() == 0, "padded features changed the encoder output")
+    sm.nn.ctc_loss(prediction, { { 2 }, { 3 } }, encoded):backward()
+    assert(noisy.grad:get(1, 3, 1) == 0 and noisy.grad:get(1, 4, 1) == 0, "padded features received a gradient")
     print("PASS " .. device .. " CTC alignments, numerical gradients, decoding, and word errors")
 end

@@ -1,9 +1,11 @@
 local Linear = require("snowmoon.nn.linear")
 local Module = require("snowmoon.nn.module")
+local causal_softmax = require("snowmoon.ops.composites.causal_softmax")
+local tiled_attention = require("snowmoon.ops.composites.tiled_attention")
+local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
-local op = require("snowmoon.ops.registry").call
-local softmax = require("snowmoon.ops.composites.softmax")
 local tensor = require("snowmoon.core.tensor")
+local tape = require("snowmoon.autograd.tape")
 
 local function packed(value, shape)
     local state = tensor.state(value)
@@ -15,7 +17,26 @@ local function head(components, component)
     return components:select(3, component):permute({ 1, 3, 2, 4 })
 end
 
-local function forward(self, input, dropout)
+local function scaled_attention(query, key, value, causal, divisor, dropout, seed)
+    local scores = query:matmul(key:transpose(3, 4))
+    local weights
+    if type(dropout) == "number" then
+        weights = causal_softmax(scores, divisor, causal, dropout, seed)
+    else
+        weights = causal_softmax(scores, divisor, causal)
+        if dropout then weights = dropout(weights) end
+    end
+    return weights:matmul(value)
+end
+
+local function scaled_attention_tiled(query, key, value, causal, divisor, dropout, seed)
+    if not capture.current() and tape.recording() and (dropout == nil or type(dropout) == "number") then
+        return tiled_attention.call(query, key, value, divisor, dropout, seed, true, true)
+    end
+    return scaled_attention(query, key, value, causal, divisor, dropout, seed)
+end
+
+local function forward(self, input, dropout, seed)
     local shape = input:shape()
     local batch, time = shape[1], shape[2]
     local width, heads, depth, context = self._width, self._heads, self._depth, self._context
@@ -23,12 +44,8 @@ local function forward(self, input, dropout)
         "Attention expects [batch, time, width] within its context")
     local components = self._qkv(packed(input, { batch * time, width })):reshape({ batch, time, 3, heads, depth })
     local query, key, value = head(components, 1), head(components, 2), head(components, 3)
-    local scores = query:matmul(key:transpose(3, 4)) / math.sqrt(depth)
-    local causal = self._causal
-    local mask = time == context and causal or causal:slice(1, 1, time):slice(2, 1, time)
-    local weights = softmax(op("where", mask, scores, -math.huge), 4)
-    if dropout then weights = dropout(weights) end
-    local merged = weights:matmul(value):permute({ 1, 3, 2, 4 })
+    local output = self._scaled_attention(query, key, value, self._causal, math.sqrt(depth), dropout, seed)
+    local merged = output:permute({ 1, 3, 2, 4 })
     return self._project(packed(merged, { batch * time, width })):reshape(shape)
 end
 
@@ -41,6 +58,10 @@ return function(width, options)
     assert(type(context) == "number" and context >= 1 and context % 1 == 0, "Attention context must be a positive integer")
 
     local depth = width / heads
+    if options.tiled_attention then
+        assert(options.device == "cuda" and depth == 64, "tiled attention requires CUDA and head width 64")
+        assert(tiled_attention.supported(), "tiled attention requires an Ampere or newer CUDA target")
+    end
     local values = {}
     for row = 1, context do
         for column = 1, context do
@@ -55,5 +76,6 @@ return function(width, options)
     local layer = Module(forward, nil, { qkv, project })
     layer._width, layer._heads, layer._depth, layer._context = width, heads, depth, context
     layer._qkv, layer._project, layer._causal = qkv, project, causal
+    layer._scaled_attention = options.tiled_attention and scaled_attention_tiled or scaled_attention
     return layer
 end

@@ -1,6 +1,47 @@
-local scale = math.sqrt(2 / math.pi)
+local cuda = require("snowmoon.backend.cuda.gelu")
+local capture = require("snowmoon.core.capture")
+local layout = require("snowmoon.core.layout")
+local registry = require("snowmoon.ops.registry")
+local tensor = require("snowmoon.core.tensor")
 
-return function(input)
+local scale = math.sqrt(2 / math.pi)
+local sqrt_two = math.sqrt(2)
+
+local function approximate(input)
     local inner = scale * input * (1 + 0.044715 * input * input)
     return 0.5 * input * (1 + inner:tanh())
+end
+
+local function exact(input)
+    return input * (0.5 + 0.5 * (input / sqrt_two):erf())
+end
+
+registry.define{
+    name = "gelu_exact", arity = 1, internal = true, save_inputs = { 1 },
+    shape = function(inputs) return { shape = inputs[1].shape } end,
+    forward = { cuda = cuda.forward },
+    backward = function(gradient, node)
+        local input = node.arguments[1]
+        local gradient_state = tensor.state(gradient)
+        if layout.is_contiguous(gradient_state) then
+            local result = tensor.empty(node.plan.shape, "cuda", "float32")
+            cuda.backward(tensor.state(result), tensor.state(input), gradient_state)
+            return result
+        end
+        local z = input / sqrt_two
+        local direct = gradient * (0.5 + 0.5 * z:erf())
+        local through_erf = (gradient * input) * 0.5 * (2 / math.sqrt(math.pi))
+        return direct + through_erf * (-(z * z)):exp() / sqrt_two
+    end,
+}
+
+return function(input, approximation)
+    if approximation == nil or approximation == "tanh" then return approximate(input) end
+    assert(approximation == "none", "GELU approximation must be 'tanh' or 'none'")
+    local state = tensor.state(input)
+    if state and state.buffer.device == "cuda" and state.buffer.dtype == "float32" and state.count > 0
+        and layout.is_contiguous(state) and not capture.current() then
+        return registry.call("gelu_exact", input)
+    end
+    return exact(input)
 end

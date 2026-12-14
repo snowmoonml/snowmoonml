@@ -1,0 +1,143 @@
+#!/bin/sh
+set -eu
+
+usage() {
+    cat <<'EOF'
+Usage: snowmoon <command> [arguments]
+
+  run [options] SCRIPT [args...]  Run a Lua file with Snowmoon's LuaJIT environment
+  doctor [options]               Check the runtime and available CUDA libraries
+
+Other commands resolve to an executable named snowmoon-<command> on PATH.
+For example, snowmoon notebook --help runs snowmoon-notebook --help.
+EOF
+}
+
+command_name=${1:-}
+json=0
+if [ "$command_name" = doctor ]; then
+    for option do
+        [ "$option" != --json ] || json=1
+    done
+fi
+
+fail() {
+    status=${2:-64}
+    printf 'snowmoon: %s\n' "$1" >&2
+    if [ "$json" -eq 1 ]; then
+        # This path can run before LuaJIT is available.
+        if [ "$status" -eq 64 ]; then
+            printf '%s\n' '{"format":1,"ok":false,"checks":{"arguments":{"status":"error","message":"Invalid doctor arguments"}}}'
+        else
+            printf '%s\n' '{"format":1,"ok":false,"checks":{"runtime":{"status":"error","message":"Could not start Snowmoon diagnostics"}}}'
+        fi
+    fi
+    exit "$status"
+}
+
+case "$command_name" in
+    ''|-h|--help) usage; exit 0 ;;
+    run|doctor) shift ;;
+    *)
+        case "$command_name" in
+            [!a-z]*|*[!a-z0-9-]*) fail "Invalid command '$command_name'" ;;
+        esac
+        shift
+        extension="snowmoon-$command_name"
+        command -v "$extension" >/dev/null 2>&1 ||
+            fail "Command '$command_name' requires '$extension' on PATH" 127
+        exec "$extension" "$@"
+        ;;
+esac
+
+cuda_lib=
+require_cuda=0
+seen_json=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            if [ "$command_name" = run ]; then
+                printf '%s\n' 'Usage: snowmoon run [--cuda-lib-dir DIR] [--] SCRIPT [args...]' \
+                    'Arguments after SCRIPT go to the script unchanged.'
+            else
+                printf '%s\n' 'Usage: snowmoon doctor [--cuda-lib-dir DIR] [--require-cuda] [--json]' \
+                    'Checks CPU readiness and reports whether CUDA is usable.' \
+                    'Use --json for a versioned report. Exit codes are 0 (ready), 1 (core failure),' \
+                    '2 (required CUDA unavailable), and 64 (invalid arguments).'
+            fi
+            exit 0
+            ;;
+        --cuda-lib-dir)
+            [ "$#" -ge 2 ] && [ -n "$2" ] && [ -d "$2" ] ||
+                fail '--cuda-lib-dir requires an existing directory'
+            cuda_lib=$(CDPATH='' cd -- "$2" && pwd -P)
+            shift 2
+            ;;
+        --require-cuda)
+            [ "$command_name" = doctor ] || fail "--require-cuda belongs to doctor"
+            require_cuda=1
+            shift
+            ;;
+        --json)
+            [ "$command_name" = doctor ] && [ "$seen_json" -eq 0 ] || fail 'Unexpected --json'
+            seen_json=1
+            shift
+            ;;
+        --) shift; break ;;
+        -*) fail "Unknown $command_name option '$1'" ;;
+        *) break ;;
+    esac
+done
+
+case "$command_name" in
+    run) [ "$#" -gt 0 ] || fail 'Provide a Lua script. See snowmoon run --help.' ;;
+    doctor) [ "$#" -eq 0 ] || fail 'Unexpected argument to doctor. See snowmoon doctor --help.' ;;
+esac
+
+bin=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+prefix=$(CDPATH='' cd -- "$bin/.." && pwd -P)
+if [ -f "$prefix/snowmoon.lua" ] && [ -f "$prefix/third-party/luajit.commit" ]; then
+    revision=$(cat "$prefix/third-party/luajit.commit")
+    runtime="$prefix/build/luajit/$revision/install/bin/luajit"
+    modules="$prefix"
+else
+    runtime="$prefix/libexec/snowmoon/luajit"
+    modules="$prefix/share/lua/5.1"
+    export LUA_CPATH="$prefix/lib/lua/5.1/?.so;${LUA_CPATH:-;}"
+fi
+runner=${SNOWMOON_LUAJIT:-$runtime}
+if [ ! -x "$runner" ]; then
+    fail "LuaJIT unavailable at $runner. Build it with make luajit, install with make install, or set SNOWMOON_LUAJIT." 1
+fi
+export LUA_PATH="$modules/?.lua;$modules/?/init.lua;${LUA_PATH:-;}"
+
+if [ "$(uname -s)" = Linux ]; then
+    if [ -z "$cuda_lib" ]; then
+        toolkit=${CUDA_HOME:-${CUDA_PATH:-/usr/local/cuda}}
+        for candidate in "$toolkit/lib64" "$toolkit/targets/$(uname -m)-linux/lib"; do
+            if [ -r "$candidate/libcudart.so.12" ] && [ -r "$candidate/libnvrtc.so.12" ] &&
+                [ -r "$candidate/libcublas.so.12" ]; then
+                cuda_lib=$candidate
+                break
+            fi
+        done
+        if [ -n "$cuda_lib" ]; then
+            export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$cuda_lib"
+        fi
+    else
+        export LD_LIBRARY_PATH="$cuda_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
+elif [ -n "$cuda_lib" ]; then
+    fail '--cuda-lib-dir requires a Linux host'
+fi
+
+if [ "$command_name" = run ]; then
+    exec "$runner" -e 'assert(require("ffi").abi("gc64"), "Snowmoon requires LuaJIT with GC64")' -- "$@"
+fi
+unset LUA_INIT LUA_INIT_5_1
+export SNOWMOON_DOCTOR_LUAJIT="$runner" SNOWMOON_DOCTOR_REQUIRE_CUDA="$require_cuda" SNOWMOON_DOCTOR_JSON="$seen_json"
+status=0
+report=$("$runner" -e 'os.exit(require("snowmoon.cli.doctor")())') || status=$?
+[ -n "$report" ] || fail 'Could not start Snowmoon diagnostics' 1
+printf '%s\n' "$report"
+exit "$status"

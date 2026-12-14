@@ -8,13 +8,14 @@ local function alias(input, plan)
     return tensor.alias(input, plan.shape, plan.strides, plan.offset, plan.count)
 end
 
-local function register(name, parameters, shape, backward)
+local function register(name, parameters, shape, backward, accumulate_gradient)
     registry.define{
         name = name,
         arity = 1,
         parameters = parameters,
         shape = shape,
         backward = backward,
+        accumulate_gradient = accumulate_gradient,
         forward = { cpu = alias, cuda = alias },
         view = true,
         bfloat16 = true,
@@ -67,6 +68,12 @@ register("transpose", 2, function(inputs, first, second)
     return permutation(input, axes)
 end, undo_permutation)
 
+local function add_selected_gradient(g, node, destination)
+    local result = destination or tensor.full_like(node.arguments[1], 0, g:dtype())
+    registry.add_gradient_slice(result:select(node.plan.axis, node.plan.index), g)
+    return result
+end
+
 register("select", 2, function(inputs, axis, index)
     local input = inputs[1]
     layout.index(axis, #input.shape, "dimension")
@@ -78,10 +85,8 @@ register("select", 2, function(inputs, axis, index)
     local offset = input.offset + (index - 1) * input.strides[axis]
     return { shape = shape, strides = strides, offset = offset, count = input.count / extent, axis = axis, index = index }
 end, function(g, node)
-    local result = tensor.full_like(node.arguments[1], 0, g:dtype())
-    result:select(node.plan.axis, node.plan.index):add_(g)
-    return result
-end)
+    return add_selected_gradient(g, node)
+end, add_selected_gradient)
 
 register("slice", 4, function(inputs, axis, first, last, step)
     local input = inputs[1]

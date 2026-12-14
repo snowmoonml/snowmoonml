@@ -9,22 +9,24 @@ end
 
 local function expect(shape, values, kernel, forward)
     local metadata, enqueue = compiler.metadata, compiler.enqueue
+    local kernels = type(kernel) == "table" and kernel or { kernel }
     local uploads, launches = 0, 0
     compiler.metadata = function(...)
         uploads = uploads + 1
         return metadata(...)
     end
     compiler.enqueue = function(name, ...)
-        assert(name == kernel, "unexpected reduction kernel")
         launches = launches + 1
+        assert(name == kernels[launches], "unexpected reduction kernel")
         return enqueue(name, ...)
     end
     local ok, output = pcall(forward)
     compiler.metadata, compiler.enqueue = metadata, enqueue
     assert(ok, output)
-    assert(launches == (kernel and 1 or 0) and uploads == (kernel and 0 or 1),
+    assert(launches == #kernels and uploads == (kernel and 0 or 1),
         "unexpected CUDA reduction launch path")
     check.tensor(output:to("cpu"), shape, values)
+    return output
 end
 
 local matrix = tensor({ 99, 99, 99, 1, -2, 3, 4, 2, 4 }, { 3, 3 }):slice(1, 2, 3)
@@ -58,6 +60,28 @@ check.gradient(function(x) return x:sum(2) end, { blocks })
 local alias = tensor({ 1, 2 }, { 1, 2, 1, 1 }):expand({ 2, 2, 3, 2 })
 expect({ 1, 1, 1, 1 }, { 36 }, strided, function() return alias:sum(nil, true) end)
 
+local function tiled_column_sum()
+    local rows, columns = 643, 37
+    local data, expected = {}, {}
+    for row = 0, rows do
+        for col = 1, columns do data[#data + 1] = row * col / 1024 end
+    end
+    for col = 1, columns do expected[col] = rows * (rows + 1) / 2 * col / 1024 end
+    local input = tensor(data, { rows + 1, columns }):slice(1, 2, rows + 1):requires_grad_()
+    local kernels = { "sm_column_sum_partials", "sm_column_sum_finish" }
+    expect({ columns }, expected, kernels, function() return input:sum(1) end)
+    local result = expect({ 1, columns }, expected, kernels, function() return input:sum(1, true) end)
+    local seed = {}
+    for col = 1, columns do seed[col] = col / 16 end
+    result:backward(tensor(seed, { 1, columns }))
+    assert(input.grad:get(1, 1) == seed[1] and input.grad:get(rows, columns) == seed[columns])
+    sm.no_grad(function() input:set_(math.huge, 1, 1):set_(-math.huge, rows, 1) end)
+    local nonfinite = input:sum(1):get(1)
+    assert(nonfinite ~= nonfinite, "sum of opposite infinities must propagate NaN")
+end
+
+tiled_column_sum()
+
 local function reuse_reduction_input()
     local width = 257
     local shape = { 2, 1, 1, width }
@@ -79,4 +103,4 @@ local function reuse_reduction_input()
 end
 
 reuse_reduction_input()
-print("PASS CUDA reductions with inline metadata, offsets, broadcast views, gradients, empty inputs, and fallback")
+print("PASS CUDA reductions with tiled column sums, offsets, broadcast views, gradients, empty inputs, and fallback")

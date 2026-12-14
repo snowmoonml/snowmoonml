@@ -38,12 +38,25 @@ local function prepare(definition, tracing, ...)
     return inputs, plan, device or "cpu", dtype or "float32"
 end
 
+local function tracks_inputs(arity, ...)
+    if observer and observer.recording() then
+        for index = 1, arity do
+            if observer.requires_grad(select(index, ...)) then return true end
+        end
+    end
+    return false
+end
+
 local function execute(definition, inplace, ...)
     local inputs, plan, device, dtype = prepare(definition, false, ...)
     local output_device = plan.device or device
     local output_dtype = plan.dtype or dtype
     local backend = device == "cuda" and device or output_device
     local forward = assert(definition.forward[backend], definition.name .. " is unavailable on " .. backend)
+    local tracked = definition.forward_tracked
+    if tracked and not inplace and tracks_inputs(definition.arity, ...) then
+        forward = tracked[backend] or forward
+    end
     if definition.view then
         return forward(inputs[1], plan), plan
     end
@@ -65,15 +78,6 @@ local function execute(definition, inplace, ...)
         return (select(1, ...))
     end
     return result, plan
-end
-
-local function tracks_inputs(arity, ...)
-    if observer and observer.recording() then
-        for index = 1, arity do
-            if observer.requires_grad(select(index, ...)) then return true end
-        end
-    end
-    return false
 end
 
 function registry.define(definition)
@@ -116,6 +120,19 @@ end
 
 function registry.call(name, ...)
     return operations[name](...)
+end
+
+-- Backward passes a selection from its own dense gradient as the destination.
+function registry.add_gradient_slice(destination, source)
+    local target, input = tensor.state(destination), tensor.state(source)
+    if target.buffer.device == "cuda" and input.buffer.device == "cuda"
+        and target.buffer.dtype == "float32" and input.buffer.dtype == "float32"
+        and target.buffer ~= input.buffer and #target.shape <= 4 and layout.same_shape(target.shape, input.shape) then
+        cuda.add_gradient_slice(target, input)
+        tensor.bump(target)
+    else
+        registry.call("add_", destination, source)
+    end
 end
 
 function registry.copy_into(destination, source)

@@ -4,6 +4,7 @@ LUAJIT_SOURCE := $(LUAJIT_BUILD)/source
 LUAJIT_PREFIX := $(CURDIR)/$(LUAJIT_BUILD)/install
 LUAJIT := $(LUAJIT_PREFIX)/bin/luajit
 LUAROCKS ?= luarocks
+PREFIX ?= $(HOME)/.local
 ROCKSPEC := snowmoon-0.1.0-1.rockspec
 ROCK := $(abspath build/rocks/$(basename $(ROCKSPEC)).all.rock)
 ROCK_DEVICE ?= cpu
@@ -37,8 +38,8 @@ export MACOSX_DEPLOYMENT_TARGET ?= 11.0
 endif
 
 .PHONY: luajit test test-ml test-cuda test-cuda-compile fuzz stability milestones cuda-bundle mnist tiny-gpt kws-fetch kws-features kws
-.PHONY: asr-features asr-train asr-evaluate asr-overfit asr-diagnose
-.PHONY: rock test-rock test-release
+.PHONY: asr-features asr-train asr-evaluate asr-overfit asr-diagnose ctc-native
+.PHONY: quickstart rock install test-rock test-release
 .PHONY: performance
 .PHONY: test-cuda-allocator test-cuda-lifetime test-cuda-soak test-cuda-trim test-cuda-slow
 luajit: $(LUAJIT_BUILD)/install/.ready
@@ -57,17 +58,32 @@ $(LUAJIT_BUILD)/install/.ready:
 test: test-ml
 	"$(LUAJIT)" tests/overfit.lua
 
+quickstart: luajit
+	"$(LUAJIT)" examples/quickstart.lua
+
+ctc-native: build/libsnowmoon_ctc.so
+
+build/libsnowmoon_ctc.so: native/cpu/ctc.c
+	mkdir -p "$(@D)"
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c99 -O3 -fPIC -fno-fast-math -pthread -shared $(LDFLAGS) "$<" -lm -o "$@"
+
 rock: luajit
 	mkdir -p build/rocks
 	@set -eu; \
 		staging=$$(mktemp -d); \
 		trap 'rm -rf "$$staging"' EXIT; \
 		cp "$(ROCKSPEC)" LICENSE snowmoon.lua "$$staging"; \
-		cp -R snowmoon "$$staging"; \
+		cp -R bin snowmoon "$$staging"; \
 		cd "$$staging"; \
-		"$(LUAROCKS)" --lua-dir="$(LUAJIT_PREFIX)" --lua-version=5.1 --tree="$$staging/tree" \
+		TMPDIR="$$staging" "$(LUAROCKS)" --lua-dir="$(LUAJIT_PREFIX)" --lua-version=5.1 --tree="$$staging/tree" \
 			make --deps-mode=one --pack-binary-rock "$(ROCKSPEC)"; \
 		mv "$(notdir $(ROCK))" "$(ROCK)"
+
+install: rock
+	"$(LUAROCKS)" --lua-dir="$(LUAJIT_PREFIX)" --lua-version=5.1 --tree="$(PREFIX)" \
+		install --force --keep --deps-mode=one "$(ROCK)"
+	install -d "$(PREFIX)/libexec/snowmoon"
+	install -m 755 "$(LUAJIT)" "$(PREFIX)/libexec/snowmoon/luajit"
 
 test-rock: rock
 	sh tests/release/check.sh "$(LUAROCKS)" "$(LUAJIT_PREFIX)" "$(ROCK)" "$(CURDIR)" "$(ROCK_DEVICE)"
@@ -98,6 +114,7 @@ test-ml: luajit
 	"$(LUAJIT)" tests/gpt_reference.lua cpu
 	"$(LUAJIT)" tests/checkpoint.lua cpu
 	sh tests/training/shakespeare_char.sh "$(LUAJIT)" cpu
+	sh tests/training/shakespeare_cli.sh "$(LUAJIT)"
 	"$(LUAJIT)" tests/audio.lua
 	"$(LUAJIT)" -e 'require("tests.jit.compile_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.jit.fusion_test")("cpu")'
@@ -143,7 +160,7 @@ cuda-bundle:
 		scratch=$$(mktemp -d build/.cuda-bundle.XXXXXX); \
 		trap 'rm -rf "$$scratch"' EXIT; \
 		COPYFILE_DISABLE=1 tar --no-xattrs -cf "$$scratch/source.tar" Makefile LICENSE third-party/luajit.commit snowmoon.lua snowmoon tests \
-		examples/mnist examples/tiny_gpt examples/kws examples/asr examples/training_checkpoint.lua examples/quickstart.lua; \
+		examples/mnist examples/tiny_gpt examples/kws examples/asr examples/cli.lua examples/run_settings.lua examples/training_checkpoint.lua examples/quickstart.lua; \
 		gzip -n -c "$$scratch/source.tar" > "$$scratch/source.tar.gz"; \
 		mv "$$scratch/source.tar.gz" build/snowmoon-cuda.tar.gz
 
@@ -185,7 +202,8 @@ kws-features: luajit kws-fetch
 	"$(LUAJIT)" examples/kws/prepare_kws.lua "$(KWS_DATA)" "$(KWS_FEATURES)" test
 
 kws: luajit
-	"$(LUAJIT)" examples/kws/kws.lua "$(KWS_FEATURES)" "$(KWS_STEPS)" "$(KWS_DEVICE)" "$(KWS_EVAL)"
+	"$(LUAJIT)" examples/kws/kws.lua --data "$(KWS_FEATURES)" --steps "$(KWS_STEPS)" \
+		--device "$(KWS_DEVICE)" --eval-split "$(KWS_EVAL)"
 
 asr-features: luajit
 	sh examples/asr/fetch_librispeech.sh "$(ASR_DATA)"

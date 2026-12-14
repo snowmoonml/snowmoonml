@@ -45,11 +45,42 @@ end)
 local rank_five = volume:reshape({ 1, 2, 1, 1, 2 })
 expect({ 1, 2, 1, 1, 2 }, { 103, 204, 105, 206 }, 0, function() return rank_five + row end)
 
+local enqueue, launches = compiler.enqueue, {}
+compiler.enqueue = function(name, ...)
+    if name:find("pointwise_kernel", 1, true) then launches[#launches + 1] = name end
+    return enqueue(name, ...)
+end
+local routed, problem = pcall(function()
+    local dense = volume:reshape({ 2, 2 })
+    expect({ 2, 2 }, { 9, 12, 15, 18 }, 0, function() return dense * 3 end)
+    expect({ 2, 2 }, { 103, 204, 105, 206 }, 0, function() return dense + row end)
+    expect({ 2, 1, 2 }, { 6, 8, 10, 12 }, 0, function() return volume + volume end)
+    local rank_four = volume:reshape({ 1, 2, 1, 2 })
+    expect({ 1, 2, 1, 2 }, { 0, 4, 5, 6 }, 0, function() return sm.where(rank_four:le(3), 0, rank_four) end)
+    local shape = { 1, 2, 1, 1, 2 }
+    expect(shape, { 6, 8, 10, 12 }, 0, function() return rank_five + rank_five end)
+    expect(shape, { -3, -4, 5, 6 }, 0, function() return sm.where(rank_five:lt(5), -rank_five, rank_five) end)
+    expect(shape, { 103, 204, 105, 206 }, 0, function() return rank_five + row end)
+    assert(table.concat(launches, " ") == table.concat({
+        "sm_flat_pointwise_kernel", "sm_matrix_pointwise_kernel", "sm_flat_pointwise_kernel",
+        "sm_flat_pointwise_kernel", "sm_flat_pointwise_kernel", "sm_flat_pointwise_kernel",
+        "sm_flat_pointwise_kernel", "sm_flat_pointwise_kernel", "sm_flat_pointwise_kernel", "sm_pointwise_kernel",
+    }, " "), "CUDA pointwise dispatch did not match the input strides")
+end)
+compiler.enqueue = enqueue
+assert(routed, problem)
+
+local packed = tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }, { 2, 1, 3, 1, 2 }):requires_grad_()
+local query, key, value = packed:select(3, 1), packed:select(3, 2), packed:select(3, 3)
+local loss = query:sum() + key:sum() * 2 + value:sum() * 3
+loss:backward()
+check.tensor(packed.grad:to("cpu"), { 2, 1, 3, 1, 2 }, { 1, 1, 2, 2, 3, 3, 1, 1, 2, 2, 3, 3 })
+
 for _, rank in ipairs({ 8, 9 }) do
     local shape = { 2, 2 }
     for axis = 3, rank do shape[axis] = 1 end
     local transposed = matrix:slice(1, 1, 2):to("cuda"):reshape(shape):transpose(1, 2)
-    expect(shape, { 2, 4, 0, 0 }, rank == 9 and 3 or 0, function()
+    expect(shape, { 2, 4, 0, 0 }, rank == 9 and 2 or 0, function()
         return sm.where(transposed:le(2), transposed * 2, 0)
     end)
 end

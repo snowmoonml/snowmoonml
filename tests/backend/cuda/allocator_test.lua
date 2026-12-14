@@ -34,12 +34,13 @@ local cache = make_allocator(api)
 local format = ffi.typeof("float *")
 local first = cache.allocate(64, format)
 local address = tostring(first)
-assert(cache.stats().allocated_bytes == 256)
+assert(cache.stats().allocated_bytes == 256 and cache.stats().requested_bytes == 64)
 first = nil
 collectgarbage("collect")
-assert(cache.stats().allocated_bytes == 0 and cache.stats().cached_bytes == 256)
+assert(cache.stats().allocated_bytes == 0 and cache.stats().requested_bytes == 0 and cache.stats().cached_bytes == 256)
 local reused = cache.allocate(100, format)
 assert(tostring(reused) == address and cache.stats().reserved_bytes == 256)
+assert(cache.stats().requested_bytes == 100 and cache.stats().peak_requested_bytes == 100)
 reused = nil
 
 fail_once = true
@@ -47,6 +48,7 @@ local large = cache.allocate(2000, format)
 local stats = cache.stats()
 assert(large ~= nil and freed == 1 and stats.pressure_retries == 1)
 assert(stats.allocated_bytes == 2048 and stats.reserved_bytes == 2048 and stats.cached_bytes == 0)
+assert(stats.requested_bytes == 2000 and stats.peak_requested_bytes == 2000)
 
 -- Moving a collection changes how many blocks overlap even when both
 -- iterations request the same sizes and finish with zero live bytes.
@@ -165,6 +167,7 @@ local after = trim.stats()
 assert(synchronizations == before_sync + 1 and synchronized_at_free == synchronizations)
 assert(after.allocated_bytes == before.allocated_bytes and after.reserved_bytes == before.allocated_bytes)
 assert(after.cached_bytes == 0 and after.peak_allocated_bytes == before.peak_allocated_bytes)
+assert(after.requested_bytes == 700 and after.peak_requested_bytes == before.peak_requested_bytes)
 assert(after.peak_reserved_bytes == before.peak_reserved_bytes)
 assert(after.pressure_retries == before.pressure_retries and live[12] == 42)
 local trim_blocks = trim.block_stats()
@@ -177,4 +180,48 @@ live = nil
 memory.collect()
 trim.empty_cache()
 assert(trim.stats().reserved_bytes == 0 and trim.stats().peak_allocated_bytes == before.peak_allocated_bytes)
+
+local large_bins = make_allocator(api)
+local mib = 1024 * 1024
+local function recycle_large_block()
+    local block = large_bins.allocate(3 * mib, format)
+    block[0] = 42
+    return tostring(block)
+end
+local large_address = recycle_large_block()
+memory.collect()
+local reused_large = large_bins.allocate(3 * mib - 4, format)
+local next_large = large_bins.allocate(3 * mib + 4, format)
+assert(tostring(reused_large) == large_address and reused_large[0] == 42)
+assert(large_bins.stats().allocated_bytes == 6.5 * mib)
+assert(large_bins.stats().requested_bytes == 6 * mib)
+assert(large_bins.block_stats()[3 * mib].fresh_allocations == 1)
+reused_large, next_large = nil, nil
+memory.collect()
+large_bins.empty_cache()
+assert(large_bins.stats().reserved_bytes == 0)
+
+local allocations, releases = {}, {}
+local observed = make_allocator(api, {
+    allocate = function(bytes, capacity, requested, allocated, reserved)
+        allocations[#allocations + 1] = { bytes, capacity, requested, allocated, reserved }
+        return #allocations
+    end,
+    release = function(origin, bytes, capacity)
+        releases[#releases + 1] = { origin, bytes, capacity }
+    end,
+})
+local function observe_request(bytes)
+    return tostring(observed.allocate(bytes, format))
+end
+local original_address = observe_request(64)
+memory.collect()
+assert(observe_request(100) == original_address)
+memory.collect()
+assert(#allocations == 2 and #releases == 2)
+assert(table.concat(allocations[1], ",") == "64,256,64,256,256")
+assert(table.concat(allocations[2], ",") == "100,256,100,256,256")
+assert(table.concat(releases[1], ",") == "1,64,256" and table.concat(releases[2], ",") == "2,100,256")
+observed.empty_cache()
+assert(observed.stats().reserved_bytes == 0)
 print("PASS CUDA allocator reuse, pressure recovery, GC timing, accounting, and synchronized cache trim (mock runtime)")

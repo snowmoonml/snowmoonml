@@ -52,13 +52,30 @@ local function seed_gradient(value, seed)
     return seed
 end
 
-function backward.run(graph, result, seed)
+local function collection_indices(size, fractions)
+    local indices = {}
+    for _, fraction in ipairs(fractions) do
+        assert(fraction > 0 and fraction < 1, "backward collection fraction must be between zero and one")
+        indices[size + 1 - math.max(1, math.floor(size * fraction))] = true
+    end
+    return indices
+end
+
+function backward.run(graph, result, seed, collect, fractions)
     local accumulated = { [result] = seed_gradient(result, seed) }
+    local owned = {}
     local order = topological_order(graph, result)
+    local scheduled = collect and fractions and collection_indices(#order, fractions)
+    local midpoint = collect and not scheduled and math.floor(#order / 2)
+    local single_use = graph.single_use
+    if single_use then graph.consumed = true end
     for index = #order, 1, -1 do
         local value = order[index]
         local node, gradient = tape.node(graph, value), accumulated[value]
         if node and gradient then
+            -- All consumers have run. Keep the gradient alive only through this rule.
+            accumulated[value] = nil
+            owned[value] = nil
             local definition = node.definition
             for slot, expected in pairs(node.saved) do
                 verify_version(definition.name, "input " .. slot, node.arguments[slot], expected)
@@ -66,23 +83,37 @@ function backward.run(graph, result, seed)
             if node.output_version then
                 verify_version(definition.name, "output", value, node.output_version)
             end
-            local partials = { definition.backward(gradient, node, value) }
-            for slot = 1, definition.arity do
-                local parent = node.parents[slot]
-                if parent then
-                    local partial = assert(partials[slot], "missing backward result for " .. definition.name)
-                    partial = gradients.to_shape(partial, tensor.state(parent).shape)
-                    local previous = accumulated[parent]
-                    accumulated[parent] = previous and previous + partial or partial
+            local accumulate = definition.accumulate_gradient
+            local input = accumulate and node.parents[1]
+            if input and (owned[input] or not accumulated[input]) then
+                -- A unary scatter rule can write into a buffer only it has created.
+                accumulated[input] = accumulate(gradient, node, accumulated[input])
+                owned[input] = true
+            else
+                local partials = { definition.backward(gradient, node, value) }
+                for slot = 1, definition.arity do
+                    local parent = node.parents[slot]
+                    if parent then
+                        local partial = assert(partials[slot], "missing backward result for " .. definition.name)
+                        partial = gradients.to_shape(partial, tensor.state(parent).shape)
+                        local previous = accumulated[parent]
+                        accumulated[parent] = previous and previous + partial or partial
+                        owned[parent] = nil
+                    end
                 end
             end
         end
+        if single_use then
+            if node then tape.discard_node(graph, value) end
+            order[index] = nil
+        end
+        if index == midpoint or (scheduled and scheduled[index]) then collect() end
     end
     return accumulated
 end
 
-local function publish(graph, result, seed)
-    local accumulated = backward.run(graph, result, seed)
+local function publish(graph, result, seed, collect, fractions)
+    local accumulated = backward.run(graph, result, seed, collect, fractions)
     local updates = {}
     for value, gradient in pairs(accumulated) do
         if tape.is_leaf(graph, value) then
@@ -102,10 +133,19 @@ local function publish(graph, result, seed)
     end
 end
 
-function backward.apply(result, seed)
-    assert(tape.requires_grad(result), "backward requires a result that tracks gradients")
+function backward.apply_with_collections(result, seed, collect, fractions)
     local graph = tape.graph()
-    tape.scope(graph, false, publish, graph, result, seed)
+    assert(not graph.consumed, "single-use graph was already consumed")
+    assert(tape.requires_grad(result), "backward requires a result that tracks gradients")
+    tape.scope(graph, false, publish, graph, result, seed, collect, fractions)
+end
+
+function backward.apply_with_midpoint(result, seed, collect)
+    backward.apply_with_collections(result, seed, collect)
+end
+
+function backward.apply(result, seed)
+    backward.apply_with_midpoint(result, seed)
 end
 
 return backward

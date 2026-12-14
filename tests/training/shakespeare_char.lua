@@ -3,12 +3,14 @@ local training = require("examples.tiny_gpt.shakespeare_char_training")
 
 local mode, device, root = assert(arg[1]), arg[2] or "cpu", assert(arg[3])
 local data = data_from(root .. "/corpus.txt")
-local config = { layers = 6, width = 8, heads = 2, context = 4, dropout = 0.2 }
+local config = { layers = 6, width = 8, heads = 2, context = 4, dropout = 0.2,
+    matmul_precision = os.getenv("SNOWMOON_CHAR_MATMUL") }
 local function make(microbatch)
     return training(data, config, device, 4, microbatch)
 end
 
 if mode == "accumulation" then
+    config.matmul_precision = "float32"
     config.dropout = 0
     local full, split = make(4), make(1)
     local a, an = full:update()
@@ -33,7 +35,9 @@ end
 
 local run = make(2)
 local filename = root .. "/restart.chk"
-if mode == "resumed" then run:load(filename, 4) end
+local split, last = 2, 4
+if device == "cpu" or arg[4] == "--schedule-boundary" then split, last = 98, 102 end
+if mode == "resumed" then run:load(filename, last) end
 local function print_batch(inputs, targets)
     for _, tensor in ipairs({ inputs, targets }) do
         local host = tensor:to("cpu"):reshape({ tensor:numel() })
@@ -41,9 +45,37 @@ local function print_batch(inputs, targets)
     end
     io.write("\n")
 end
-local final = mode == "first" and 2 or 4
+local final = mode == "first" and split or last
 for step = run.step + 1, final do
-    local loss, norm = run:update(step > 2 and print_batch or nil)
-    if step > 2 then print(("%d %.17g %.17g"):format(step, loss, norm)) end
+    local loss, norm, lr = run:update(step > split and print_batch or nil)
+    if step == 101 then assert(lr == 1e-3, "did not reach the cosine schedule") end
+    if step > split then print(("%d %.17g %.17g %.17g"):format(step, loss, norm, lr)) end
 end
-run:save(mode == "first" and filename or root .. "/" .. mode .. ".chk")
+local destination = mode == "first" and filename or root .. "/" .. mode .. ".chk"
+run:save(destination)
+local best = root .. "/best.chk"
+if mode == "first" then
+    assert(run:save_best(best, 0.2, 1))
+elseif mode == "resumed" then
+    assert(not run:save_best(best, 0.3, 1), "a worse validation overwrote the best checkpoint")
+    local restored = make(2)
+    restored:load(best, last)
+    assert(restored.step == split, "best checkpoint did not survive the process restart")
+    assert(run:save_best(best, 0.1, 1))
+    restored:load(best, last)
+    assert(restored.step == last and not run:save_best(best, 0.1, 1))
+    local ok, problem = pcall(run.save_best, run, best, 0.01, 2)
+    assert(not ok and problem:find("validation setup mismatch", 1, true))
+end
+if mode == "full" then
+    local restored = make(2)
+    restored:load(destination, final)
+    assert(restored.step == final and restored:validation(1) == run:validation(1),
+        "checkpoint at the requested update must allow validation")
+    if config.matmul_precision == "bfloat16" then
+        config.matmul_precision = "float32"
+        local incompatible = make(2)
+        local ok, message = pcall(incompatible.load, incompatible, destination, final)
+        assert(not ok and message:find("checkpoint recipe mismatch", 1, true), "checkpoint lost BF16 recipe identity")
+    end
+end

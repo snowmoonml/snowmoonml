@@ -66,15 +66,22 @@ Gradients and optimizer master parameters stay float32.
 
 Route allocation through `snowmoon/core/memory.lua`. CPU allocations are
 released by `ffi.gc`. The CUDA allocator caches size-class blocks after
-collection. On allocation pressure, it runs the Lua GC, purges the cache,
+collection. Requests through 1 MiB round up to powers of two with a 256-byte
+minimum. Larger requests use four size classes per doubling to reduce padding.
+On allocation pressure, it runs the Lua GC, purges the cache,
 and retries once. CUDA pointwise kernels, contiguous vector
 and matrix reductions, rank-three and rank-four reductions, indexed
 gradients, fused LayerNorm and softmax rows, successful cuBLAS calls, and fused
 CUDA AdamW updates return after submission on the legacy default stream. CUDA
 zero fills, casts, and device-to-device copies use the same stream. Pointwise
 ops, indexed ops, and view copies up to rank eight pass shapes and strides
-through kernel arguments. Indexed reads and cross-entropy still read a status
-flag before returning so invalid labels fail at the call site.
+through kernel arguments. Pointwise ops of rank two and above use flat indexing
+when the broadcast strides describe contiguous inputs and any scalar inputs are constants.
+Indexed reads and cross-entropy read a status flag
+before returning so invalid labels fail at the call site. The Shakespeare
+loader uses a private host-validated constructor for integer IDs. CUDA can skip
+the status read while the validated range fits the operation and the storage
+version is unchanged.
 Cached blocks stay allocated on the device, and work submitted later on the
 same stream can reuse them in order. Host reads wait for the transfer to
 finish. `memory.stats()` exposes allocator accounting. `memory.scope(fn, ...)`
@@ -84,6 +91,22 @@ views, and graphs through Lua reachability.
 does not run the Lua collector.
 CPU kernels start with Lua loops. Set `SNOWMOON_OPENBLAS` to a shared library
 with the standard 32-bit BLAS integer ABI to use SGEMM for dense CPU matmul.
+CTC also has an opt-in C alignment kernel built with `make ctc-native`.
+Lua owns logit validation, allocations, and autograd state. The C kernel
+consumes host buffers through the versioned FFI interface and runs the same
+log-space recurrence as the Lua aligner.
+Optional native CTC workers align distinct utterances in groups. Each job has
+its own workspace, and Lua applies the loss reduction in the original batch
+order after all jobs in the group complete.
+
+`SNOWMOON_CTC_CUDA=1` selects the opt-in NVRTC aligner for CUDA tensors.
+One CUDA block advances each utterance's log-space trellis, with threads
+working across its active states. Float64 intermediates keep the same loss
+reduction and preserve small gradients. The runtime uploads target metadata
+and checks a scalar error status on the host. Logits and gradients stay on CUDA.
+The optional split path runs the independent prefix and suffix trellises in
+separate blocks and distributes posterior work across frames. It holds both
+trellises in scratch and keeps the original reduction order within each class.
 
 ## Eager execution and gradients
 
@@ -107,6 +130,12 @@ uses register-local values and warp shuffles for pairwise reductions. The backwa
 uses private exponentials and row statistics, and the tape checks the input's
 storage version for the max gradient. Other layouts use the composition for
 training and a fused kernel for inference.
+
+Wide CUDA LayerNorm saves row means and deviations on single-use tapes
+and subtracts the saved means from the original input during backward.
+The tape validates the saved input's storage version. Retained tapes use
+centered snapshots and can differentiate through those snapshots after
+the input changes.
 
 ```lua
 registry.define{
@@ -136,10 +165,22 @@ gradient recording and a policy for backward rules that use in-place writes
 or dedicated kernels, including CTC.
 Most backward rules use registered ops. The engine sums broadcast gradients to the
 input shape and accumulates every edge when a value is used multiple times.
+The traversal drops each intermediate gradient from its accumulation table
+after its last consumer so Lua can collect it during the backward pass.
+`select` can accumulate into slices of one buffer owned by the current
+backward traversal. Existing contributions that may share storage use the
+ordinary merge path.
+The Shakespeare CUDA example collects at one-third and two-thirds of the
+backward traversal so the allocator can reuse released blocks before building
+the remaining gradients.
 Nodes record versions only for the values read by their backward rule. Saved
 versions are checked before leaf gradients are published. `no_grad(fn)` suspends
-recording in the current coroutine, including during parameter updates. A result
-keeps its graph alive while it is reachable.
+recording in the current coroutine, including during parameter updates. Ordinary
+`backward()` keeps the graph alive while its result is reachable. The CUDA
+Shakespeare example builds each microbatch on a private, single-use tape.
+Backward removes a node and its traversal reference after its consumers and
+gradient rule finish, so collection can release its forward buffers in the
+same pass. The tape tracks the same parameter leaves for gradient publication.
 Forward tests use hand-worked expected values or known fixtures. Every
 differentiable op needs a numerical gradient check before merge.
 
@@ -201,8 +242,10 @@ A separate Shakespeare-char example follows the six-layer architecture and
 training schedule with seeded dropout, tied token weights, bias-free layers,
 gradient clipping, and an effective batch of 64. It uses float32 and accumulates
 microbatches in Lua. A 32-update A10G pilot moved held-out loss from 4.30397 to
-2.56769 over two fixed evaluation batches. The 5,000-update run with the full
-validation sample remains open.
+2.56769 over two fixed evaluation batches. The subsequent 5,000-update run
+resumed in a fresh sandbox and reached 1.46584 held-out loss at update 1,750.
+Its final held-out loss was 1.68354. Each evaluation used the configured 200
+batches. [Six-layer benchmark](benchmarks/shakespeare_char/README.md#5000-update-result)
 
 Milestone C uses the official Speech Commands v0.02 split lists and the
 published 12-class test archive. Its initial target is the dataset paper's

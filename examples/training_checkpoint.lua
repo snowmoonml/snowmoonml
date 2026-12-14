@@ -2,11 +2,26 @@ local ffi = require("ffi")
 local sm = require("snowmoon")
 local tensor_state = require("snowmoon.core.tensor")
 
-ffi.cdef[[int getpid(void);]]
+ffi.cdef[[
+int mkstemp(char *path);
+int open(const char *path, int flags, ...);
+int close(int fd);
+int fsync(int fd);
+int link(const char *from, const char *to);
+int access(const char *path, int mode);
+long readlink(const char *path, char *buffer, size_t size);
+char *realpath(const char *path, char *resolved);
+void free(void *pointer);
+char *strerror(int error);
+]]
 local checkpoint = {}
 local header = "SNOWMOON TRAINING CHECKPOINT V1"
 local grouped_header = "SNOWMOON GROUPED TRAINING CHECKPOINT V1"
-local nonce = 0
+local validation_header = "SNOWMOON GROUPED TRAINING CHECKPOINT V2"
+local versioned_header = "SNOWMOON GROUPED TRAINING CHECKPOINT V3"
+local settings_header = "SNOWMOON CHECKPOINT WITH SETTINGS V4"
+local max_settings_bytes = 65536
+local file_missing, file_exists = 2, 17 -- POSIX errno values on Linux and macOS.
 
 local function line(file)
     local value = assert(file:read("*l"), "truncated checkpoint")
@@ -48,8 +63,9 @@ local function read_tensor(file, target, device)
 end
 
 local function write_optimizer(file, data, write)
+    local tag = write and data.kind .. "/1" or data.kind
     write = write or write_tensor
-    assert(file:write(data.kind, "\n", #data.states, "\n"))
+    assert(file:write(tag, "\n", #data.states, "\n"))
     local keys = {}
     for name in pairs(data.settings) do keys[#keys + 1] = name end
     table.sort(keys)
@@ -64,8 +80,15 @@ local function write_optimizer(file, data, write)
     end
 end
 
-local function read_optimizer(file, kind, parameters, optimizer, read)
+local function read_optimizer(file, kind, parameters, optimizer, read, versioned)
     read = read or read_tensor
+    local name, version = kind:match("^(%w+)/(%d+)$")
+    if name then
+        assert(version == "1", "unsupported checkpoint optimizer format: " .. kind)
+        kind = name
+    else
+        assert(not versioned, "missing checkpoint optimizer format: " .. kind)
+    end
     assert(kind == "SGD" or kind == "AdamW", "invalid checkpoint optimizer kind")
     local count = integer(tonumber(line(file)), "optimizer parameter count")
     assert(count == #parameters, "optimizer parameter count mismatch")
@@ -84,8 +107,8 @@ local function read_optimizer(file, kind, parameters, optimizer, read)
             assert(kind == "AdamW", "unexpected moments for stateless optimizer")
             local parameter = parameters[index]
             local device = optimizer and parameter:device() or "cpu"
-            data.states[index] = { step = step, first = read(file, parameter, device),
-                second = read(file, parameter, device) }
+            data.states[index] = { step = step, first = read(file, parameter, device, index, "first moment"),
+                second = read(file, parameter, device, index, "second moment") }
         end
     end
     return data
@@ -100,8 +123,7 @@ local function check_parameters(optimizer, parameters)
     end
 end
 
-function checkpoint.with_file(path, mode, operation)
-    local file = assert(io.open(path, mode))
+local function with_open_file(file, operation)
     local ok, result = pcall(operation, file)
     local closed, problem = file:close()
     if not ok then error(result, 0) end
@@ -109,14 +131,79 @@ function checkpoint.with_file(path, mode, operation)
     return result
 end
 
-local function atomic_write(path, write)
-    nonce = nonce + 1
-    local temporary = ("%s.%d.%d.partial"):format(path, ffi.C.getpid(), nonce)
+function checkpoint.with_file(path, mode, operation)
+    return with_open_file(assert(io.open(path, mode)), operation)
+end
+
+function checkpoint.absolute(path)
+    assert(type(path) == "string" and not path:find("\0", 1, true), "invalid path")
+    local resolved = ffi.C.realpath(path, nil)
+    assert(resolved ~= nil, "cannot resolve path: " .. path)
+    local full = ffi.string(resolved)
+    ffi.C.free(resolved)
+    return full
+end
+
+function checkpoint.destination(path)
+    local parent, name = path:match("^(.*)/([^/]+)$")
+    name = name or path
+    assert(name ~= "" and name ~= "." and name ~= ".." and not name:find("/", 1, true)
+        and not name:find("\0", 1, true), "expected a checkpoint file path")
+    local directory = checkpoint.absolute(parent == "" and "/" or parent or ".")
+    return directory:gsub("/$", "") .. "/" .. name
+end
+
+function checkpoint.require_new(path)
+    local byte = ffi.new("char[1]")
+    if ffi.C.readlink(path, byte, 1) >= 0 or ffi.C.access(path, 0) == 0 then
+        error(path .. " already exists; pass --overwrite to replace it", 0)
+    end
+    local reason = ffi.errno()
+    assert(reason == file_missing, path .. ": " .. ffi.string(ffi.C.strerror(reason)))
+end
+
+local function sync(fd, path)
+    if ffi.C.fsync(fd) ~= 0 then error("cannot sync " .. path .. ": " .. ffi.string(ffi.C.strerror(ffi.errno())), 0) end
+end
+
+local function sync_directory(path)
+    local parent = path:match("^(.*)/[^/]+$") or "."
+    if parent == "" then parent = "/" end
+    local fd = ffi.C.open(parent, 0)
+    assert(fd >= 0, "cannot open checkpoint directory " .. parent)
+    local ok, problem = pcall(sync, fd, parent)
+    local closed = ffi.C.close(fd)
+    if not ok then error(problem, 0) end
+    assert(closed == 0, "cannot close checkpoint directory " .. parent)
+end
+
+function checkpoint.atomic_write(path, write, replace, durable)
+    local template = path .. ".partial.XXXXXX"
+    local name = ffi.new("char[?]", #template + 1, template)
+    local fd = ffi.C.mkstemp(name)
+    assert(fd >= 0, "cannot create temporary file for " .. path .. ": " .. ffi.string(ffi.C.strerror(ffi.errno())))
+    local temporary = ffi.string(name)
     local ok, problem = pcall(function()
         checkpoint.with_file(temporary, "wb", write)
-        assert(os.rename(temporary, path))
+        if durable then sync(fd, temporary) end
+        local closed = ffi.C.close(fd)
+        fd = -1
+        assert(closed == 0, "cannot close temporary file " .. temporary)
+        if replace == false then
+            -- Publishing with a link fails atomically if another process got here first.
+            if ffi.C.link(temporary, path) ~= 0 then
+                local reason = ffi.errno()
+                if reason == file_exists then error(path .. " already exists; pass --overwrite to replace it", 0) end
+                error(path .. ": " .. ffi.string(ffi.C.strerror(reason)), 0)
+            end
+            assert(os.remove(temporary))
+        else
+            assert(os.rename(temporary, path))
+        end
+        if durable then sync_directory(path) end
     end)
     if not ok then
+        if fd >= 0 then ffi.C.close(fd) end
         os.remove(temporary)
         error(problem, 0)
     end
@@ -125,7 +212,7 @@ end
 function checkpoint.save(path, parameters, optimizer, step)
     check_parameters(optimizer, parameters)
     step = integer(step or 0, "step")
-    atomic_write(path, function(file)
+    checkpoint.atomic_write(path, function(file)
         assert(file:write(header, "\n", step, "\n", #parameters, "\n"))
         sm.no_grad(function()
             for _, parameter in ipairs(parameters) do write_tensor(file, parameter) end
@@ -177,8 +264,24 @@ local function write_binary_tensor(file, value)
     assert(file:write("\n"))
 end
 
-local function read_binary_tensor(file, value, target)
-    assert(line(file) == signature(value), "checkpoint shape mismatch or wrong dtype")
+local function read_binary_tensor(file, value, target, label, mismatches)
+    local actual, expected = line(file), signature(value)
+    if actual ~= expected then
+        -- Each grouped tensor stores one four-byte float per element. Use the
+        -- saved shape to skip this payload and inspect the rest of the group.
+        local dtype, shape = actual:match("^(%w+) ([%d,]*)$")
+        assert(dtype == "float32" or dtype == "bfloat16", "invalid checkpoint tensor signature for " .. label)
+        local count, extents = 1, {}
+        for extent in shape:gmatch("%d+") do
+            extents[#extents + 1] = extent
+            count = integer(count * integer(tonumber(extent), "extent"), "tensor size")
+        end
+        assert(shape == table.concat(extents, ","), "invalid checkpoint shape for " .. label)
+        mismatches[#mismatches + 1] = ("%s: expected %s, found %s"):format(label, expected, actual)
+        assert(file:seek("cur", integer(count * 4, "tensor byte count")))
+        assert(file:read(1) == "\n", "invalid checkpoint tensor terminator for " .. label)
+        return nil
+    end
     local tensor = tensor_state.empty(value:shape(), "cpu", "float32")
     local state = tensor_state.state(tensor)
     if state.count > 0 then
@@ -205,13 +308,78 @@ local function grouped_parameters(optimizers)
     return groups
 end
 
-function checkpoint.save_grouped(path, optimizers, recipe, step, position, rng)
+local function check_validation(loss, batches)
+    assert(finite(loss) and loss >= 0, "invalid checkpoint validation loss")
+    assert(integer(batches, "validation batch count") > 0, "invalid checkpoint validation batch count")
+end
+
+local function read_envelope(file)
+    local kind = line(file)
+    if kind ~= settings_header then return kind end
+    local size = integer(tonumber(line(file)), "settings size")
+    assert(size > 0 and size <= max_settings_bytes, "invalid embedded settings size")
+    local source = file:read(size)
+    assert(source and #source == size, "truncated embedded settings")
+    return line(file), source
+end
+
+function checkpoint.embedded_settings(path)
+    return checkpoint.with_file(path, "rb", function(file)
+        local kind, source = read_envelope(file)
+        assert(kind == grouped_header or kind == validation_header or kind == versioned_header,
+            "unsupported grouped checkpoint format: " .. kind)
+        return source
+    end)
+end
+
+local function read_grouped_header(file, recipe, expected_settings)
+    local kind, source = read_envelope(file)
+    if expected_settings then assert(source == expected_settings, "checkpoint settings changed while opening the resume file") end
+    assert(kind == grouped_header or kind == validation_header or kind == versioned_header,
+        "unsupported grouped checkpoint format: " .. kind)
+    assert(line(file) == recipe, "checkpoint recipe mismatch")
+    local step = integer(tonumber(line(file)), "step")
+    local position = integer(tonumber(line(file)), "position")
+    local rng = integer(tonumber(line(file)), "RNG state")
+    local validation
+    if kind ~= grouped_header then
+        local record = line(file)
+        if kind == validation_header or record ~= "-" then
+            local loss, batches = record:match("^(%S+) (%d+)$")
+            loss, batches = tonumber(loss), tonumber(batches)
+            check_validation(loss, batches)
+            validation = { loss = loss, batches = batches }
+        end
+    end
+    return step, position, rng, validation, kind == versioned_header
+end
+
+function checkpoint.best_validation(path, recipe, batches)
+    local file, problem, code = io.open(path, "rb")
+    if not file then
+        assert(code == 2, problem)
+        return nil
+    end
+    return with_open_file(file, function(input)
+        local _, _, _, validation = read_grouped_header(input, recipe)
+        assert(validation and validation.batches == batches, "best checkpoint validation setup mismatch")
+        return validation.loss
+    end)
+end
+
+function checkpoint.save_grouped(path, optimizers, recipe, step, position, rng, validation, replace, settings_source)
     assert(ffi.abi("le") and type(recipe) == "string" and not recipe:find("[\r\n]"), "invalid checkpoint recipe")
+    if validation then check_validation(validation.loss, validation.batches) end
     local groups = grouped_parameters(optimizers)
-    atomic_write(path, function(file)
-        assert(file:write(grouped_header, "\n", recipe, "\n",
-            integer(step, "step"), "\n", integer(position, "position"), "\n", integer(rng, "RNG state"), "\n",
-            #groups, "\n"))
+    checkpoint.atomic_write(path, function(file)
+        if settings_source then
+            assert(#settings_source > 0 and #settings_source <= max_settings_bytes, "invalid embedded settings size")
+            assert(file:write(settings_header, "\n", #settings_source, "\n", settings_source))
+        end
+        assert(file:write(versioned_header, "\n", recipe, "\n",
+            integer(step, "step"), "\n", integer(position, "position"), "\n", integer(rng, "RNG state"), "\n"))
+        assert(file:write(validation and ("%.17g %d\n"):format(validation.loss, validation.batches) or "-\n"))
+        assert(file:write(#groups, "\n"))
         sm.no_grad(function()
             for index, parameters in ipairs(groups) do
                 assert(file:write(#parameters, "\n"))
@@ -219,28 +387,28 @@ function checkpoint.save_grouped(path, optimizers, recipe, step, position, rng)
                 write_optimizer(file, optimizers[index]:state_dict(), write_binary_tensor)
             end
         end)
-    end)
+    end, replace, settings_source ~= nil)
 end
 
-function checkpoint.load_grouped(path, optimizers, recipe, validate)
+function checkpoint.load_grouped(path, optimizers, recipe, validate, expected_settings)
     assert(ffi.abi("le"), "grouped checkpoints require a little-endian host")
     local groups = grouped_parameters(optimizers)
     return sm.no_grad(function()
         local pack = checkpoint.with_file(path, "rb", function(file)
-            assert(line(file) == grouped_header, "invalid grouped checkpoint")
-            assert(line(file) == recipe, "checkpoint recipe mismatch")
-            local step = integer(tonumber(line(file)), "step")
-            local position = integer(tonumber(line(file)), "position")
-            local rng = integer(tonumber(line(file)), "RNG state")
+            local step, position, rng, _, versioned = read_grouped_header(file, recipe, expected_settings)
             validate(step, position, rng)
             assert(tonumber(line(file)) == #groups, "checkpoint group count mismatch")
-            local weights, states = {}, {}
+            local weights, states, mismatches = {}, {}, {}
             for index, parameters in ipairs(groups) do
                 assert(tonumber(line(file)) == #parameters, "checkpoint parameter count mismatch")
-                for _, parameter in ipairs(parameters) do
-                    weights[parameter] = read_binary_tensor(file, parameter, parameter:device())
+                local function read(input, parameter, device, slot, field)
+                    local label = ("group %d parameter %d %s"):format(index, slot, field)
+                    return read_binary_tensor(input, parameter, device, label, mismatches)
                 end
-                local state = read_optimizer(file, line(file), parameters, optimizers[index], read_binary_tensor)
+                for slot, parameter in ipairs(parameters) do
+                    weights[parameter] = read(file, parameter, parameter:device(), slot, "weight")
+                end
+                local state = read_optimizer(file, line(file), parameters, optimizers[index], read, versioned)
                 local expected = optimizers[index]:state_dict()
                 assert(state.kind == expected.kind, "optimizer kind mismatch")
                 for name, value in pairs(expected.settings) do
@@ -255,6 +423,7 @@ function checkpoint.load_grouped(path, optimizers, recipe, validate)
                 states[index] = state
             end
             assert(file:read(1) == nil, "unexpected data in checkpoint")
+            assert(#mismatches == 0, "checkpoint shape or dtype mismatch:\n  " .. table.concat(mismatches, "\n  "))
             return { step, position, rng, weights = weights, states = states }
         end)
         for index, optimizer in ipairs(optimizers) do optimizer:load_state_dict(pack.states[index]) end

@@ -15,10 +15,11 @@ int nvrtcGetPTX(void *program, char *ptx);
 int nvrtcDestroyProgram(void **program);
 int nvrtcGetNumSupportedArchs(int *count);
 int nvrtcGetSupportedArchs(int *architectures);
-const char *nvrtcGetErrorString(int status);
 ]]
 
 local compiler = {}
+local block_threads = 128
+compiler.block_threads = block_threads
 local module, functions = nil, {}
 local byte = { bytes = 1, pointer = ffi.typeof("char *") }
 local index = { bytes = ffi.sizeof("sm_index"), pointer = ffi.typeof("sm_index *") }
@@ -116,7 +117,7 @@ function compiler.metadata(...)
 end
 
 local function enqueue(api, handle, name, count, args)
-    local threads = 128
+    local threads = block_threads
     local blocks = math.min(65535, math.ceil(count / threads))
     local parameters = ffi.new("void *[1]", args)
     api.check_driver(api.driver.cuLaunchKernel(handle, blocks, 1, 1, threads, 1, 1,
@@ -157,6 +158,16 @@ function compiler.specialize(name, source)
     return function(count, args, keepalive)
         launch(api, handle, name, count, args, keepalive)
         return owner
+    end
+end
+
+function compiler.specialized_enqueue(source)
+    local api = runtime.load()
+    local owner, handles = load_module(api, source), {}
+    return function(name, count, args, output, inputs)
+        handles[name] = handles[name] or find_kernel(api, owner, name)
+        enqueue(api, handles[name], name, count, args)
+        return output, inputs
     end
 end
 

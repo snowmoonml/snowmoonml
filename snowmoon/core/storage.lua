@@ -8,7 +8,7 @@ function storage.new(count, dtype, device)
     return { data = data, dtype = dtype.name, device = device, version = 0 }
 end
 
-function storage.populate(buffer, count, values, fill)
+function storage.populate(buffer, count, values, fill, index_limit)
     if count == 0 then
         return
     end
@@ -19,7 +19,13 @@ function storage.populate(buffer, count, values, fill)
     end
     local encode = format.encode
     local data = buffer.device == "cpu" and buffer.data or memory.allocate(count, format, "cpu")
-    if values then
+    if index_limit then
+        for index = 1, count do
+            local value = values[index]
+            assert(value >= 1 and value <= index_limit and value % 1 == 0, "host index class out of range")
+            data[index - 1] = value
+        end
+    elseif values then
         for index = 1, count do
             data[index - 1] = encode(values[index])
         end
@@ -32,6 +38,13 @@ function storage.populate(buffer, count, values, fill)
     if buffer.device ~= "cpu" then
         memory.copy(buffer.data, buffer.device, data, "cpu", count * format.bytes)
     end
+    if index_limit then
+        buffer.index_limit, buffer.index_version = index_limit, buffer.version
+    end
+end
+
+function storage.indices_valid(buffer, classes)
+    return buffer.index_limit ~= nil and buffer.index_version == buffer.version and buffer.index_limit <= classes
 end
 
 function storage.get(buffer, index)

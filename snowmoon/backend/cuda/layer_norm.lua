@@ -3,15 +3,19 @@ local compiler = require("snowmoon.backend.cuda.compiler")
 local dtype = require("snowmoon.core.dtype")
 local memory = require("snowmoon.core.memory")
 
-local layer_norm = {}
+local layer_norm = { max_width = 512 }
 local float32 = dtype.resolve("float32")
 
-local function arguments(output, plan, input)
+local function arguments(output, plan, input, original)
     local width, rank = plan.width, #input.shape
+    local rows = output.count / width
     return ffi.new("sm_layer_norm[1]", {{
         output = output.buffer.data, input = input.buffer.data + input.offset,
-        centered = plan.centered, deviation = plan.centered + output.count,
-        rows = output.count / width, width = width,
+        centered = not plan.recompute and plan.statistics or nil,
+        mean = plan.recompute and plan.statistics or nil,
+        deviation = plan.statistics + (plan.recompute and rows or output.count),
+        original = original and original.buffer.data + original.offset or nil,
+        rows = rows, width = width,
         row_stride = rank == 2 and input.strides[1] or 0,
         column_stride = input.strides[rank], epsilon = plan.epsilon,
     }})
@@ -19,13 +23,15 @@ end
 
 function layer_norm.forward(output, plan, inputs)
     local rows = output.count / plan.width
-    plan.centered = memory.allocate(output.count + rows, float32, "cuda")
-    compiler.enqueue("sm_layer_norm_forward", rows * 32, arguments(output, plan, inputs[1]), output, { inputs, plan })
+    plan.statistics = memory.allocate((plan.recompute and rows or output.count) + rows, float32, "cuda")
+    local kernel = plan.width <= 128 and "sm_layer_norm_forward" or "sm_layer_norm_wide_forward"
+    compiler.enqueue(kernel, rows * 32, arguments(output, plan, inputs[1]), output, { inputs, plan })
 end
 
-function layer_norm.backward(output, plan, gradient)
+function layer_norm.backward(output, plan, gradient, original)
     local rows = output.count / plan.width
-    compiler.enqueue("sm_layer_norm_backward", rows * 32, arguments(output, plan, gradient), output, { gradient, plan })
+    local kernel = plan.width <= 128 and "sm_layer_norm_backward" or "sm_layer_norm_wide_backward"
+    compiler.enqueue(kernel, rows * 32, arguments(output, plan, gradient, original), output, { gradient, plan, original })
 end
 
 return layer_norm

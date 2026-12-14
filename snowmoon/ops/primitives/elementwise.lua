@@ -130,6 +130,6 @@ register("where", 3, cpu.where, {
     mask_argument = 1, save_inputs = { 1 },
     backward = function(g, node)
         local mask = node.arguments[1]
-        return nil, op("where", mask, g, 0), op("where", mask, 0, g)
+        return nil, node.parents[2] and op("where", mask, g, 0), node.parents[3] and op("where", mask, 0, g)
     end,
 })

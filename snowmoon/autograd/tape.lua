@@ -50,11 +50,26 @@ local function attach(graph, value, state)
     entries[graph] = state
 end
 
+function tape.single_use(inputs, fn, ...)
+    local scope = current()
+    local graph = { single_use = true }
+    for _, input in ipairs(inputs) do
+        local tracked = entry(scope.graph, input)
+        assert(tracked == nil or tracked == leaf, "single-use graph inputs must be leaves")
+        if tracked then attach(graph, input, leaf) end
+    end
+    return tape.scope(graph, scope.recording, fn, ...)
+end
+
 function tape.node(graph, value)
     local tracked = entry(graph, value)
     if tracked ~= leaf then
         return tracked
     end
+end
+
+function tape.discard_node(graph, value)
+    rawget(value, attachment)[graph] = nil
 end
 
 function tape.is_leaf(graph, value)

@@ -4,7 +4,18 @@ local model = require("examples.tiny_gpt.shakespeare_char_model")
 local tensor = require("snowmoon.core.tensor")
 local steps, evaluations = assert(tonumber(arg[3])), assert(tonumber(arg[4]))
 assert(data.vocabulary == 65, "expected the Tiny Shakespeare corpus")
-local network = model(65, { layers = 6, heads = 6, width = 384, context = 256, dropout = 0 }, "cpu")
+local config = { layers = 6, heads = 6, width = 384, context = 256, dropout = 0.2 }
+local network
+if arg[5] then
+    assert(steps == 0, "checkpoint export requires a validation-only fixture")
+    local training = require("examples.tiny_gpt.shakespeare_char_training")
+    local run = training(data, config, "cpu", 64, 8)
+    run:load(arg[5], 5000)
+    assert(run.step == 5000, "expected the completed checkpoint")
+    network = run.model
+else
+    network = model(65, config, "cpu")
+end
 local file = assert(io.open(assert(arg[2]), "wb"))
 
 local function write(value)

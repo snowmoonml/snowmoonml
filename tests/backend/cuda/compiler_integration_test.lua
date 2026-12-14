@@ -12,7 +12,7 @@ for _, architecture in ipairs({ 75, 86, 89 }) do
     assert(compiler.target(nvrtc, architecture) == architecture)
     local ptx = ffi.string(compiler.compile(nvrtc, architecture))
     assert(ptx:match("%.target%s+sm_(%d+)") == tostring(architecture), "wrong PTX target")
-    for _, name in ipairs({ "sm_pointwise_kernel", "sm_reduce_kernel", "sm_copy_kernel", "sm_softmax_kernel",
+    for _, name in ipairs({ "sm_pointwise_kernel", "sm_reduce_kernel", "sm_copy_kernel", "sm_add_gradient_slice", "sm_softmax_kernel",
                             "sm_matmul_kernel", "sm_indexed_read_kernel", "sm_indexed_add_kernel",
                             "sm_embedding_group_kernel", "sm_embedding_order_kernel", "sm_embedding_gradient_kernel",
                             "sm_embedding_small_gradient_kernel" }) do

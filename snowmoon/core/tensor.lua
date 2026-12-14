@@ -71,7 +71,7 @@ function tensor.bump(state)
     state.buffer.version = state.buffer.version + 1
 end
 
-function tensor.new(values, shape, options)
+local function new(values, shape, options, index_limit)
     capture.require_eager("tensor construction")
     local length = layout.dense_length(values, "values")
     if shape == nil then
@@ -91,8 +91,18 @@ function tensor.new(values, shape, options)
         assert(key == "dtype" or key == "device", "unknown tensor option: " .. tostring(key))
     end
     local buffer = storage.new(count, dtype.resolve(options.dtype), device.normalize(options.device))
-    storage.populate(buffer, count, values)
+    storage.populate(buffer, count, values, nil, index_limit)
     return view(buffer, shape, strides, 0, count)
+end
+
+function tensor.new(values, shape, options)
+    return new(values, shape, options)
+end
+
+function tensor.indices(values, shape, device_name, classes)
+    assert(type(classes) == "number" and classes >= 1 and classes <= 2^24 and classes % 1 == 0,
+        "expected an exact float32 class limit")
+    return new(values, shape, { device = device_name }, classes)
 end
 
 local function position(state, ...)

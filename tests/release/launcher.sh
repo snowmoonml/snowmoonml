@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+launcher=$1
+device=$2
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+status=0
+"$launcher" doctor --json > "$scratch/doctor.json" || status=$?
+test "$status" -eq 0
+grep -Fq '"format":1,"ok":true' "$scratch/doctor.json"
+grep -Fq '"gc64":true' "$scratch/doctor.json"
+grep -Fq 'installed tree/share/lua/5.1/snowmoon.lua' "$scratch/doctor.json"
+status=0
+"$launcher" doctor --require-cuda --json > "$scratch/required.json" || status=$?
+case "$status" in
+    0) grep -Fq '"format":1,"ok":true' "$scratch/required.json" ;;
+    2)
+        test "$device" = cpu
+        grep -Fq '"required":true,"status":"error"' "$scratch/required.json"
+        grep -Fq '"format":1,"ok":false' "$scratch/required.json" ;;
+    *) cat "$scratch/required.json" >&2; exit 1 ;;
+esac
+status=0
+"$launcher" doctor --json --unknown > "$scratch/usage.json" 2> "$scratch/usage.log" || status=$?
+test "$status" -eq 64
+grep -Fq '"arguments":{"status":"error"' "$scratch/usage.json"
+status=0
+SNOWMOON_LUAJIT="$scratch/missing" "$launcher" doctor --json > "$scratch/runtime.json" 2> "$scratch/runtime.log" || status=$?
+test "$status" -eq 1
+grep -Fq '"runtime":{"status":"error"' "$scratch/runtime.json"
+
+cat > "$scratch/print args.lua" <<'EOF'
+assert(#arg == 4)
+assert(arg[1] == "--help" and arg[2] == "--require-cuda" and arg[3] == "a b" and arg[4] == "")
+os.exit(37)
+EOF
+status=0
+"$launcher" run "$scratch/print args.lua" --help --require-cuda 'a b' '' || status=$?
+test "$status" -eq 37
+
+cat > "$scratch/snowmoon-notebook" <<'EOF'
+#!/bin/sh
+test "$#" -eq 3 && test "$1" = --workspace && test "$2" = 'a b' && test "$3" = --help || exit 1
+exit 38
+EOF
+chmod +x "$scratch/snowmoon-notebook"
+status=0
+PATH="$scratch:$PATH" SNOWMOON_LUAJIT="$scratch/missing" "$launcher" notebook --workspace 'a b' --help || status=$?
+test "$status" -eq 38
+printf '%s\n' 'PASS installed launcher: doctor reports and exit codes, script arguments, and PATH extension delegation'

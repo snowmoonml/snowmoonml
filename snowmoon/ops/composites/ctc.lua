@@ -4,6 +4,7 @@ local ctc_shape = require("snowmoon.ops.ctc_shape")
 local layout = require("snowmoon.core.layout")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
+local cuda = os.getenv("SNOWMOON_CTC_CUDA") == "1" and require("snowmoon.backend.cuda.ctc") or nil
 
 local function shape(inputs, targets, lengths, blank)
     local plan = ctc_shape(inputs[1], lengths, blank)
@@ -31,11 +32,17 @@ end
 
 registry.define{
     name = "ctc_loss", arity = 1, parameters = 3, internal = true,
-    shape = shape, forward = { cpu = cpu.forward }, save_inputs = { 1 },
+    shape = shape, forward = { cpu = cpu.forward, cuda = cuda and cuda.forward }, save_inputs = { 1 },
+    forward_tracked = { cpu = cpu.forward_tracked, cuda = cuda and cuda.forward_tracked },
     backward = function(g, node)
         local input = node.arguments[1]
+        if input:device() == "cuda" then
+            local gradient = tensor.empty(input:shape(), "cuda", "float32")
+            cuda.gradient(tensor.state(gradient), node.plan, tensor.state(g))
+            return gradient
+        end
         local gradient = tensor.full_like(input, 0)
-        cpu.gradient(tensor.state(gradient), node.plan, tensor.state(input), g:get())
+        cpu.gradient(tensor.state(gradient), node.plan, g:get())
         return gradient
     end,
 }
@@ -44,6 +51,9 @@ return function(logits, targets, lengths, blank)
     capture.require_eager("CTC loss with dynamic targets")
     local state = assert(tensor.state(logits), "CTC expects a logits tensor")
     local device = state.buffer.device
+    if device == "cuda" and cuda and (state.shape[1] or 0) <= 65535 then
+        return registry.call("ctc_loss", logits, targets, lengths, blank)
+    end
     local host = device == "cpu" and logits or logits:to("cpu")
     local result = registry.call("ctc_loss", host, targets, lengths, blank)
     return device == "cpu" and result or result:to(device)

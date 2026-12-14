@@ -11,9 +11,22 @@ end
 
 cpu.read = read
 
+local function flat(input, count)
+    -- A nonempty broadcast with the same element count cannot repeat values.
+    if input.buffer and input.count == count and layout.is_contiguous(input) then
+        return input.buffer.data + input.offset
+    end
+end
+
 function cpu.unary(operation)
     return function(output, plan, inputs)
         local data = output.buffer.data
+        if output.count == 0 then return end
+        local source = flat(inputs[1], output.count)
+        if source then
+            for index = 0, output.count - 1 do data[index] = operation(source[index]) end
+            return
+        end
         for index = 0, output.count - 1 do
             data[index] = operation(read(inputs[1], plan.input_strides[1], plan.shape, index))
         end
@@ -23,19 +36,91 @@ end
 function cpu.binary(operation)
     return function(output, plan, inputs)
         local data = output.buffer.data
+        if output.count == 0 then return end
+        local a, b = inputs[1], inputs[2]
+        local left, right = flat(a, output.count), flat(b, output.count)
+        if left and right then
+            for index = 0, output.count - 1 do data[index] = operation(left[index], right[index]) end
+            return
+        end
+        if left and not b.buffer then
+            local scalar = b.scalar
+            for index = 0, output.count - 1 do data[index] = operation(left[index], scalar) end
+            return
+        end
+        if right and not a.buffer then
+            local scalar = a.scalar
+            for index = 0, output.count - 1 do data[index] = operation(scalar, right[index]) end
+            return
+        end
+        local axis = #plan.shape
+        local width = plan.shape[axis]
+        if width and width > 1 then
+            local row = left and plan.input_strides[2][axis] == 1 and flat(b, width)
+            if row then
+                for start = 0, output.count - 1, width do
+                    for column = 0, width - 1 do
+                        local index = start + column
+                        data[index] = operation(left[index], row[column])
+                    end
+                end
+                return
+            end
+            row = right and plan.input_strides[1][axis] == 1 and flat(a, width)
+            if row then
+                for start = 0, output.count - 1, width do
+                    for column = 0, width - 1 do
+                        local index = start + column
+                        data[index] = operation(row[column], right[index])
+                    end
+                end
+                return
+            end
+        end
         for index = 0, output.count - 1 do
-            local left = read(inputs[1], plan.input_strides[1], plan.shape, index)
-            local right = read(inputs[2], plan.input_strides[2], plan.shape, index)
-            data[index] = operation(left, right)
+            local x = read(a, plan.input_strides[1], plan.shape, index)
+            local y = read(b, plan.input_strides[2], plan.shape, index)
+            data[index] = operation(x, y)
         end
     end
 end
 
 function cpu.where(output, plan, inputs)
     local data = output.buffer.data
+    if output.count == 0 then return end
+    local condition, yes, no = inputs[1], inputs[2], inputs[3]
+    local choose_nonzero = yes.buffer ~= nil
+    local value, scalar = yes, no
+    if not choose_nonzero then value, scalar = no, yes end
+    local source = not scalar.buffer and flat(value, output.count)
+    if source then
+        local axis = #plan.shape
+        -- Common for frame and token masks with one value per contiguous row.
+        local width = plan.input_strides[1][axis] == 0 and plan.shape[axis] or 1
+        local rows = output.count / width
+        local mask = flat(condition, rows)
+        if mask then
+            local fallback = scalar.scalar
+            if width == 1 then
+                for index = 0, rows - 1 do
+                    data[index] = ((mask[index] ~= 0) == choose_nonzero) and source[index] or fallback
+                end
+            else
+                for row = 0, rows - 1 do
+                    local first, last = row * width, (row + 1) * width - 1
+                    if (mask[row] ~= 0) == choose_nonzero then
+                        for index = first, last do data[index] = source[index] end
+                    else
+                        for index = first, last do data[index] = fallback end
+                    end
+                end
+            end
+            return
+        end
+    end
     for index = 0, output.count - 1 do
-        local condition = read(inputs[1], plan.input_strides[1], plan.shape, index)
-        local branch = condition ~= 0 and 2 or 3
+        local selected = read(condition, plan.input_strides[1], plan.shape, index)
+        local branch = selected ~= 0 and 2 or 3
         data[index] = read(inputs[branch], plan.input_strides[branch], plan.shape, index)
     end
 end

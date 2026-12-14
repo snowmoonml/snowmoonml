@@ -1,6 +1,57 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
 local op = require("snowmoon.ops.registry").call
+local ffi = require("ffi")
+local random = require("snowmoon.core.random")
+local tensor = require("snowmoon.core.tensor")
+
+local function check_collision_sums(device)
+    local rows, count = 65, 16384
+    local embedding = sm.nn.Embedding(rows, 1, 1729, device)
+    local ids, values, expected = {}, {}, {}
+    local function gradient()
+        embedding.weight:zero_grad()
+        local indices = sm.tensor(ids, { count }, { device = device })
+        local seed = sm.tensor(values, { count, 1 }, { device = device })
+        embedding(indices):backward(seed)
+        return embedding.weight.grad:to("cpu")
+    end
+    for i = 1, count do ids[i], values[i] = 2, 1 end
+    for row = 1, rows do expected[row] = row == 2 and count or 0 end
+    check.tensor(gradient(), { rows, 1 }, expected)
+
+    local reference, magnitude, contributions = {}, {}, {}
+    local draw, rounded = random(9137), ffi.new("float[1]")
+    for row = 1, rows do reference[row], magnitude[row], contributions[row] = 0, 0, 0 end
+    for i = 1, count do
+        -- Row 1 cancels exactly in fp64, with the signs grouped apart.
+        -- Row 2 mixes a large term and many much smaller contributions.
+        local row, value
+        if i <= 512 then row, value = 1, i <= 256 and 0.1 or -0.1
+        elseif i <= 1024 then row, value = 2, i == 513 and 1e4 or 1e-3
+        else row, value = 3 + math.floor(draw() * 62), draw() - 0.5 end
+        rounded[0] = value
+        values[i], ids[i] = tonumber(rounded[0]), row
+        reference[row] = reference[row] + values[i]
+        magnitude[row] = magnitude[row] + math.abs(values[i])
+        contributions[row] = contributions[row] + 1
+    end
+    assert(reference[1] == 0)
+    local actual, replay = gradient(), gradient()
+    local function bytes(value)
+        return ffi.string(tensor.state(value).buffer.data, rows * ffi.sizeof("float"))
+    end
+    assert(bytes(actual) == bytes(replay), device .. " embedding gradients changed bytes with identical inputs")
+    for row = 1, rows do
+        local scaled = contributions[row] * 2^-24
+        local bound = scaled / (1 - scaled) * magnitude[row]
+        local value = actual:get(row, 1)
+        assert(math.abs(value - reference[row]) <= bound,
+            ("%s embedding row %d: expected %.17g, got %.17g (bound %.6g)"):format(device, row, reference[row], value, bound))
+    end
+    print("PASS " .. device .. " embedding: exact 16384-way sum, unused rows, cancellation, mixed magnitudes and byte replay")
+    return bytes(actual)
+end
 
 return function(device)
     local layer = sm.nn.Embedding(3, 2, 1729, device)
@@ -78,4 +129,5 @@ return function(device)
         selected:backward(tokens({ 3, 4, 5, 6 }, result_shape))
         check.tensor(layer.weight.grad:to("cpu"), { 3, 2 }, { 5, 6, 3, 4, 0, 0 })
     end
+    return check_collision_sums(device)
 end

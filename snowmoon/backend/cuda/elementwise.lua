@@ -14,6 +14,19 @@ end
 
 cuda.input = input
 
+function cuda.add_gradient_slice(destination, source)
+    if destination.count == 0 then return end
+    local args = ffi.new("sm_gradient_slice[1]")
+    local params = args[0]
+    params.destination = destination.buffer.data + destination.offset
+    params.source = source.buffer.data + source.offset
+    params.count, params.rank = destination.count, #destination.shape
+    compiler.pack_metadata(params.shape, destination.shape)
+    compiler.pack_metadata(params.destination_strides, destination.strides)
+    compiler.pack_metadata(params.source_strides, source.strides)
+    compiler.enqueue("sm_add_gradient_slice", destination.count, args, destination, source)
+end
+
 local function matrix_input(descriptor, state, strides, rank)
     input(descriptor.value, state)
     descriptor.row_stride = rank == 2 and strides[1] or 0
@@ -51,6 +64,30 @@ local function launch_tensor(output, plan, inputs, code)
     compiler.enqueue("sm_tensor_pointwise_kernel", output.count, args, output, inputs)
 end
 
+local function flat_inputs(plan, inputs)
+    for index, state in ipairs(inputs) do
+        if state.buffer then
+            local expected, strides = 1, plan.input_strides[index]
+            for axis = #plan.shape, 1, -1 do
+                local extent = plan.shape[axis]
+                if extent > 1 and strides[axis] ~= expected then return false end
+                expected = expected * extent
+            end
+        end
+    end
+    return true
+end
+
+local function launch_flat(output, inputs, code)
+    local args = ffi.new("sm_flat_pointwise[1]")
+    local params = args[0]
+    params.output, params.count, params.operation = output.buffer.data, output.count, code
+    input(params.a, inputs[1])
+    if inputs[2] then input(params.b, inputs[2]) end
+    if inputs[3] then input(params.c, inputs[3]) end
+    compiler.enqueue("sm_flat_pointwise_kernel", output.count, args, output, inputs)
+end
+
 function cuda.operation(name)
     local code = assert(kernels.codes[name], "unknown CUDA operation: " .. tostring(name))
     return function(output, plan, inputs)
@@ -58,6 +95,9 @@ function cuda.operation(name)
             return
         end
         local rank = #plan.shape
+        if rank >= 2 and flat_inputs(plan, inputs) then
+            return launch_flat(output, inputs, code)
+        end
         if rank <= 2 then
             return launch_matrix(output, plan, inputs, code)
         end
