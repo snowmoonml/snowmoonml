@@ -6,6 +6,9 @@ matches the published reference under a comparable Speech Commands evaluation
 protocol. That result is the v1 acceptance criterion. The first model on the
 usable framework is speech-to-text on LibriSpeech, evaluated by word error rate.
 
+The [1.0 roadmap](docs/v1.md) tracks release validation and competitive
+performance separately from the implementation milestones below.
+
 ## Runtime and hardware
 
 - [The LuaJIT pin](third-party/luajit.commit) specifies one upstream v2.1 commit.

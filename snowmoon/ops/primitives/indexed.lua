@@ -1,3 +1,4 @@
+local broadcast = require("snowmoon.ops.broadcast")
 local cpu = require("snowmoon.backend.cpu.indexed")
 local cuda = require("snowmoon.backend.cuda.indexed")
 local layout = require("snowmoon.core.layout")
@@ -6,8 +7,8 @@ local tensor = require("snowmoon.core.tensor")
 
 local function define(name, label, by_row)
     registry.define{
-        name = name, arity = 2, internal = true, mask_argument = 2, save_inputs = { 2 },
-        shape = function(inputs)
+        name = name, arity = 2, parameters = by_row and 0 or 1, internal = true, mask_argument = 2, save_inputs = { 2 },
+        shape = function(inputs, zero_padding)
             local matrix, indices = inputs[1], inputs[2]
             assert(#matrix.shape == 2, label .. " expects a matrix")
             local rows, columns = unpack(matrix.shape)
@@ -17,7 +18,7 @@ local function define(name, label, by_row)
             else
                 shape[#shape + 1] = columns
             end
-            return { shape = shape, by_row = by_row, label = label,
+            return { shape = shape, by_row = by_row, label = label, zero_padding = zero_padding,
                 classes = by_row and columns or rows, width = by_row and 1 or columns }
         end,
         forward = { cpu = cpu.forward, cuda = cuda.forward },
@@ -34,3 +35,122 @@ end
 
 define("embedding_lookup", "Embedding index", false)
 define("select_class", "cross_entropy target", true)
+
+local function index_plan(name, values, indices, axis, strides)
+    local rank = #values.shape
+    layout.index(axis, rank, name .. " axis")
+    assert(#indices.shape == rank, name .. " expects input and indices with the same rank")
+    for dimension = 1, rank do
+        assert(dimension == axis or indices.shape[dimension] <= values.shape[dimension],
+            name .. " index shape exceeds input shape outside the selected axis")
+    end
+    local extent = values.shape[axis]
+    local plan = { axis = axis, extent = extent, axis_stride = strides[axis], outer_strides = layout.copy(strides),
+        error = ("%s index out of bounds on axis %d (expected 1..%.0f)"):format(name, axis, extent) }
+    assert(extent > 0 or indices.count == 0, plan.error)
+    plan.outer_strides[axis] = 0
+    return plan
+end
+
+registry.define{
+    name = "gather", arity = 2, parameters = 1, internal = true, index_argument = 2, mask_argument = 2,
+    save_inputs = { 2 }, bfloat16 = true, integer = true,
+    shape = function(inputs, axis)
+        local source, indices = inputs[1], inputs[2]
+        local plan = index_plan("gather", source, indices, axis, source.strides)
+        plan.shape = indices.shape
+        return plan
+    end,
+    forward = { cpu = cpu.gather, cuda = cuda.gather },
+    backward = function(g, node)
+        local source, indices = node.arguments[1], tensor.state(node.arguments[2])
+        local result = tensor.full_like(source, 0, "float32")
+        local backend = source:device() == "cuda" and cuda or cpu
+        local state = tensor.state(result)
+        local plan = index_plan("gather", state, indices, node.plan.axis, state.strides)
+        backend.gather_backward(state, plan, indices, tensor.state(g))
+        return result
+    end,
+}
+
+local function gather(input, axis, indices)
+    return registry.call("gather", input, indices, axis)
+end
+
+local function scatter_backward(gradient, node)
+    local indices, source = node.arguments[2], node.arguments[3]
+    local plan = node.plan
+    local input_gradient, source_gradient
+    if node.parents[1] then
+        input_gradient = gradient
+        if not plan.add then
+            input_gradient = tensor.empty(plan.shape, gradient:device(), "float32")
+            local zeros = tensor.full_like(source, 0, "float32")
+            local backend = gradient:device() == "cuda" and cuda or cpu
+            backend.scatter(tensor.state(input_gradient), plan,
+                { tensor.state(gradient), tensor.state(indices), tensor.state(zeros) }, true)
+        end
+    end
+    if node.parents[3] then source_gradient = gather(gradient, plan.axis, indices) end
+    return input_gradient, nil, source_gradient
+end
+
+local function define_scatter(name, add)
+    registry.define{
+        name = name, arity = 3, parameters = 1, internal = true, index_argument = 2, mask_argument = 2,
+        save_inputs = { 2 }, bfloat16 = not add, integer = not add,
+        shape = function(inputs, axis)
+            local target, indices, source = inputs[1], inputs[2], inputs[3]
+            assert(layout.same_shape(indices.shape, source.shape), name .. " requires matching source and index shapes")
+            local plan = index_plan(name, target, indices, axis, layout.contiguous(target.shape))
+            plan.shape, plan.add = target.shape, add
+            return plan
+        end,
+        forward = { cpu = cpu.scatter, cuda = cuda.scatter },
+        backward = scatter_backward,
+    }
+end
+
+define_scatter("scatter", false)
+define_scatter("scatter_add", true)
+
+local function scatter(input, axis, indices, source)
+    return registry.call("scatter", input, indices, source, axis)
+end
+
+local function scatter_add(input, axis, indices, source)
+    local target = tensor.state(input)
+    if target and target.buffer.dtype == "bfloat16" then
+        local updates = tensor.state(source)
+        assert(updates and updates.buffer.dtype == "bfloat16", "tensor dtypes must match")
+        local result = registry.call("scatter_add", input:cast("float32"), indices, source:cast("float32"), axis)
+        return result:cast("bfloat16")
+    end
+    return registry.call("scatter_add", input, indices, source, axis)
+end
+
+local function expand_if_needed(input, current, target)
+    if layout.same_shape(current, target) then return input end
+    return registry.call("expand", input, target)
+end
+
+local function take_along_axis(input, axis, indices)
+    local source = assert(tensor.state(input), "take_along_axis expects an input tensor")
+    local index = assert(tensor.state(indices), "take_along_axis expects an index tensor")
+    local rank = #source.shape
+    layout.index(axis, rank, "take_along_axis axis")
+    assert(#index.shape == rank, "take_along_axis expects input and indices with the same rank")
+
+    local source_shape, index_shape = layout.copy(source.shape), layout.copy(index.shape)
+    for dimension = 1, rank do
+        if dimension ~= axis then
+            local extent = broadcast.extent(source_shape[dimension], index_shape[dimension], dimension)
+            source_shape[dimension], index_shape[dimension] = extent, extent
+        end
+    end
+
+    return gather(expand_if_needed(input, source.shape, source_shape), axis,
+        expand_if_needed(indices, index.shape, index_shape))
+end
+
+return { gather = gather, take_along_axis = take_along_axis, scatter = scatter, scatter_add = scatter_add }

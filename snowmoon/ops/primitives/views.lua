@@ -19,6 +19,7 @@ local function register(name, parameters, shape, backward, accumulate_gradient)
         forward = { cpu = alias, cuda = alias },
         view = true,
         bfloat16 = true,
+        integer = true,
     }
 end
 

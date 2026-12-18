@@ -28,3 +28,10 @@ registry.define{
         return mask * gradients.reduced_shape(g, plan) / mask:sum(plan.axis, true)
     end,
 }
+registry.define{
+    name = "mul_sum_gradient", arity = 2, parameters = 3, internal = true,
+    shape = function(_, axis, target, operand_strides)
+        return { shape = target, axis = axis, operand_strides = operand_strides }
+    end,
+    forward = { cuda = cuda.mul_sum },
+}

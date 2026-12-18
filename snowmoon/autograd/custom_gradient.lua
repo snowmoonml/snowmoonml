@@ -1,0 +1,116 @@
+local capture = require("snowmoon.core.capture")
+local dtype = require("snowmoon.core.dtype")
+local layout = require("snowmoon.core.layout")
+local tape = require("snowmoon.autograd.tape")
+local tensor = require("snowmoon.core.tensor")
+
+local custom = {}
+
+local function pack(...)
+    return { count = select("#", ...), ... }
+end
+
+local function scalar(value)
+    local kind = type(value)
+    return kind == "number" or kind == "boolean" or kind == "string"
+end
+
+local function validate_saved(name, saved)
+    assert(saved == nil or (type(saved) == "table" and getmetatable(saved) == nil),
+        name .. " forward must return a plain saved table or nil")
+end
+
+local function save_values(name, saved)
+    local values, versions = {}, {}
+    for key, value in next, saved or {} do
+        assert(type(key) == "number" or type(key) == "string", name .. " saved keys must be numbers or strings")
+        local state = tensor.state(value)
+        assert(state or scalar(value), name .. " can save tensors and scalar values in a flat table")
+        values[key] = value
+        if state then versions[key] = state.buffer.version end
+    end
+    return { values = values, versions = versions }
+end
+
+local function protect(buffers, value)
+    local state = tensor.state(value)
+    if state then buffers[state.buffer] = true end
+    return state
+end
+
+local function run_backward(name, callback, gradient, node, output)
+    local buffers, saved = {}, {}
+    protect(buffers, gradient)
+    protect(buffers, output)
+    for index = 1, node.arity do protect(buffers, node.arguments[index]) end
+    for key, value in pairs(node.plan.values) do
+        local version = node.plan.versions[key]
+        if version ~= nil then
+            tape.verify_version(name, "value " .. tostring(key), value, version)
+            protect(buffers, value)
+        end
+        saved[key] = value
+    end
+
+    local results = pack(tape.custom_callback(buffers, callback, saved, gradient))
+    assert(results.count == node.arity, name .. " backward must return one result per forward argument")
+    for index = 1, node.arity do
+        local partial = results[index]
+        if partial ~= nil then
+            local label = name .. " backward result " .. index
+            local input = tensor.state(node.arguments[index])
+            assert(input and not dtype.is_integer(input.buffer.dtype), label .. " must be nil for a nondifferentiable input")
+            local state = assert(tensor.state(partial), label .. " must be a tensor or nil")
+            assert(layout.same_shape(state.shape, input.shape), label .. " must match the input shape")
+            assert(state.buffer.dtype == "float32" and state.buffer.device == input.buffer.device,
+                label .. " must be float32 on the input device")
+        end
+    end
+    return unpack(results, 1, results.count)
+end
+
+function custom.rule(name, backward)
+    return { name = name, allow_nil_gradient = true,
+        backward = function(gradient, node, output) return run_backward(name, backward, gradient, node, output) end }
+end
+
+function custom.record(definition, state, saved, ...)
+    local plan = save_values(definition.name, saved)
+    -- A distinct tensor handle lets each call own its node.
+    local output = tensor.alias(state, state.shape, state.strides, state.offset, state.count)
+    tape.record(definition, select("#", ...), output, plan, ...)
+    return output
+end
+
+function custom.validate_forward(name, results)
+    local state = assert(tensor.state(results[1]), name .. " forward must return a tensor")
+    assert(results.count <= 2, name .. " forward returns one tensor and an optional saved table")
+    validate_saved(name, results[2])
+    return state
+end
+
+function custom.wrap(forward, backward)
+    assert(type(forward) == "function" and type(backward) == "function",
+        "custom_gradient expects forward and backward functions")
+    local definition = custom.rule("custom_gradient", backward)
+    return function(...)
+        capture.require_eager("custom_gradient")
+        local arity, buffers = select("#", ...), {}
+        for index = 1, arity do
+            local value = select(index, ...)
+            assert(protect(buffers, value) or value == nil or scalar(value),
+                "custom_gradient arguments must be tensors, scalar values, or nil")
+        end
+
+        local results = pack(tape.custom_callback(buffers, forward, ...))
+        local state = custom.validate_forward(definition.name, results)
+        assert(not dtype.is_integer(state.buffer.dtype), "custom_gradient forward output must be a floating-point tensor")
+        assert(not buffers[state.buffer], "custom_gradient forward output must not alias an input")
+        return custom.record(definition, state, results[2], ...)
+    end
+end
+
+custom.pack = pack
+custom.is_scalar = scalar
+
+return custom

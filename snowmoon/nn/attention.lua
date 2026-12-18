@@ -1,5 +1,6 @@
 local Linear = require("snowmoon.nn.linear")
 local Module = require("snowmoon.nn.module")
+local inference = require("snowmoon.ops.composites.attention_inference")
 local causal_softmax = require("snowmoon.ops.composites.causal_softmax")
 local tiled_attention = require("snowmoon.ops.composites.tiled_attention")
 local capture = require("snowmoon.core.capture")
@@ -18,6 +19,9 @@ local function head(components, component)
 end
 
 local function scaled_attention(query, key, value, causal, divisor, dropout, seed)
+    if dropout == nil and not capture.current() and not tape.recording() and inference.supported(query) then
+        return inference.call(query, key, value, divisor)
+    end
     local scores = query:matmul(key:transpose(3, 4))
     local weights
     if type(dropout) == "number" then

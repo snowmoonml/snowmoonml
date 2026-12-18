@@ -82,6 +82,25 @@ end
 
 tiled_column_sum()
 
+local function parallel_full_sum()
+    local height, width, channels = 31, 29, 7
+    local count = height * width * channels
+    local values = { -1024 }
+    for i = 1, count do values[i + 1] = i % 2 == 0 and -1 or 2 end
+    local input = tensor(values):slice(1, 2, count + 1):reshape({ 1, height, width, channels }):requires_grad_()
+    local expected = 2 * math.ceil(count / 2) - math.floor(count / 2)
+    local kernels = { "sm_sum_all_partials", "sm_sum_all_finish" }
+    expect({}, { expected }, kernels, function() return input:sum() end)
+    local total = expect({ 1, 1, 1, 1 }, { expected }, kernels, function() return input:sum(nil, true) end)
+    total:backward(tensor({ 2 }, { 1, 1, 1, 1 }))
+    assert(input.grad:get(1, 1, 1, 1) == 2 and input.grad:get(1, height, width, channels) == 2)
+    sm.no_grad(function() input:set_(math.huge, 1, 1, 1, 1):set_(-math.huge, 1, height, width, channels) end)
+    local nonfinite = input:sum():get()
+    assert(nonfinite ~= nonfinite, "full sum of opposite infinities must propagate NaN")
+end
+
+parallel_full_sum()
+
 local function reuse_reduction_input()
     local width = 257
     local shape = { 2, 1, 1, width }
@@ -103,4 +122,4 @@ local function reuse_reduction_input()
 end
 
 reuse_reduction_input()
-print("PASS CUDA reductions with tiled column sums, offsets, broadcast views, gradients, empty inputs, and fallback")
+print("PASS CUDA reductions with parallel full sums, tiled column sums, offsets, broadcast views, gradients, and fallback")

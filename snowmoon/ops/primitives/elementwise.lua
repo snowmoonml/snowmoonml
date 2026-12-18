@@ -5,6 +5,7 @@ local cuda = require("snowmoon.backend.cuda.elementwise")
 local dtype = require("snowmoon.core.dtype")
 local gradients = require("snowmoon.ops.gradients")
 local registry = require("snowmoon.ops.registry")
+local tensor = require("snowmoon.core.tensor")
 local op = registry.call
 ffi.cdef "double erf(double x);"
 
@@ -36,6 +37,26 @@ local function unary(name, operation, options)
     register(name, 1, cpu.unary(operation), options)
 end
 
+local function mul_partial(gradient, state, node, slot)
+    local parent = node.parents[slot]
+    if not parent then return end
+    local other = 3 - slot
+    local source = node.arguments[other]
+    local rows, columns = state.shape[1], state.shape[2]
+    local target = tensor.state(parent).shape
+    local axis
+    if #target == 1 and target[1] == columns then
+        axis = 1
+    elseif #target == 2 then
+        if target[1] == 1 and target[2] == columns then axis = 1
+        elseif target[1] == rows and target[2] == 1 then axis = 2 end
+    end
+    if axis and state.shape[axis] > 1 and tensor.state(source) then
+        return op("mul_sum_gradient", gradient, source, axis, target, node.plan.input_strides[other])
+    end
+    return gradient * source
+end
+
 binary("add", function(a, b) return a + b end, {
     metamethod = "__add", backward = function(g) return g, g end,
 })
@@ -45,6 +66,11 @@ binary("sub", function(a, b) return a - b end, {
 binary("mul", function(a, b) return a * b end, {
     metamethod = "__mul", save_inputs = gradients.save_other,
     backward = function(g, node)
+        local state = tensor.state(g)
+        if state.buffer.device == "cuda" and state.buffer.dtype == "float32" and #state.shape == 2
+            and state.shape[1] > 0 and state.shape[2] > 0 and state.shape[1] <= 128 and state.shape[2] <= 128 then
+            return mul_partial(g, state, node, 1), mul_partial(g, state, node, 2)
+        end
         local a, b = unpack(node.arguments)
         return node.parents[1] and g * b, node.parents[2] and g * a
     end,

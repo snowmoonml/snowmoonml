@@ -1,10 +1,11 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
+local attention_inference = require("snowmoon.ops.composites.attention_inference")
 local causal_softmax = require("snowmoon.ops.composites.causal_softmax")
 local op = require("snowmoon.ops.registry").call
 
-local function wide_causal_softmax()
-    local time, context, divisor = 129, 130, math.sqrt(7)
+local function wide_causal_softmax(time)
+    local context, divisor = time + 1, math.sqrt(7)
     local values, directions, mask_values = {}, {}, {}
     for i = 1, 3 * time * time do values[i] = ((i * 11) % 31 - 15) / 4 end
     for i = 1, 2 * time * time do directions[i] = ((i * 17) % 29 - 14) / 8 end
@@ -51,6 +52,30 @@ local function wide_causal_softmax()
     scores:zero_grad()
     dropped_reference:backward(gradient)
     assert((dropped_gradient - scores.grad):abs():max():get() == 0)
+end
+
+local function long_attention_inference()
+    local time, depth = 545, 7
+    local values, mask_values = {}, {}
+    for i = 1, 2 * (time + 2) * 3 * 2 * depth do values[i] = ((i * 17) % 37 - 18) / 19 end
+    for row = 1, time do
+        for column = 1, time do mask_values[#mask_values + 1] = column <= row and 1 or 0 end
+    end
+    local options = { device = "cuda" }
+    local qkv = sm.tensor(values, { 2, time + 2, 3, 2, depth }, options):slice(2, 2, time + 1)
+    local q = qkv:select(3, 1):permute({ 1, 3, 2, 4 })
+    local k = qkv:select(3, 2):permute({ 1, 3, 2, 4 })
+    local v = qkv:select(3, 3):permute({ 1, 3, 2, 4 })
+    local mask = sm.tensor(mask_values, { time, time }, options)
+    local divisor = math.sqrt(depth)
+    assert(attention_inference.supported(q) and not attention_inference.supported(q:to("cpu")))
+    sm.no_grad(function()
+        local output = attention_inference.call(q, k, v, divisor)
+        local scores = q:matmul(k:transpose(3, 4))
+        local reference = op("softmax", op("where", mask, scores / divisor, -math.huge), 4):matmul(v)
+        assert((output - reference):abs():max():get() <= 2e-6, "long inference differs from FP32 attention")
+        assert(output:get(2, 2, 1, 1) == v:get(2, 2, 1, 1), "first query can only attend to its own value")
+    end)
 end
 
 local function tiled_training_attention(device)
@@ -115,8 +140,10 @@ return function(device)
     check.gradient(function(x) return attention(x) end,
         { input({ 0.5, -0.3, 0.2, 0.1, -0.2, 0.7, 0.3, 0.4 }, { 1, 2, 4 }) })
     if device == "cuda" then
-        wide_causal_softmax()
-        print("PASS CUDA causal softmax with scaling, mask, offset scores, and strided upstream gradients")
+        for _, time in ipairs({ 129, 257, 512, 1024 }) do wide_causal_softmax(time) end
+        print("PASS CUDA causal softmax at widths 129, 257, 512 and 1024 with mask, dropout, offsets and strided gradients")
+        long_attention_inference()
+        print("PASS CUDA long FP32 causal inference with offset, non-contiguous QKV")
     end
     tiled_training_attention(device)
 end

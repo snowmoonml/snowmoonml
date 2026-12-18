@@ -62,6 +62,31 @@ status=0
 "$launcher" run "$scratch/print args.lua" --help --require-cuda 'a b' '' || status=$?
 test "$status" -eq 37
 
+mkdir -p "$scratch/tools" "$scratch/cuda toolkit/lib"
+cat > "$scratch/tools/uname" <<'EOF'
+#!/bin/sh
+case "$1" in
+    -s) echo Linux ;;
+    -m) echo x86_64 ;;
+    *) exit 1 ;;
+esac
+EOF
+cat > "$scratch/tools/runtime" <<'EOF'
+#!/bin/sh
+printf '%s\n' "${LD_LIBRARY_PATH:-}" "${SNOWMOON_CUDA_LIB_DIR:-}"
+EOF
+chmod +x "$scratch/tools/uname" "$scratch/tools/runtime"
+for library in libcudart libnvrtc libcublas; do
+    touch "$scratch/cuda toolkit/lib/$library.so.13"
+done
+reported=$(PATH="$scratch/tools:$PATH" SNOWMOON_LUAJIT="$scratch/tools/runtime" \
+    CUDA_HOME="$scratch/cuda toolkit" LD_LIBRARY_PATH= SNOWMOON_CUDA_LIB_DIR= "$launcher" run quickstart.lua)
+test "$reported" = "$scratch/cuda toolkit/lib"
+library_dir=$(CDPATH='' cd -- "$scratch/cuda toolkit/lib" && pwd -P)
+reported=$(PATH="$scratch/tools:$PATH" SNOWMOON_LUAJIT="$scratch/tools/runtime" \
+    LD_LIBRARY_PATH= "$launcher" run --cuda-lib-dir "$scratch/cuda toolkit/lib" quickstart.lua)
+test "$reported" = "$(printf '%s\n' "$library_dir" "$library_dir")"
+
 cat > "$scratch/snowmoon-notebook" <<'EOF'
 #!/bin/sh
 if [ "$#" -eq 1 ] && [ "$1" = --help ]; then

@@ -5,6 +5,60 @@ local ffi = require("ffi")
 local random = require("snowmoon.core.random")
 local tensor = require("snowmoon.core.tensor")
 
+local function check_padding(device)
+    local plain = sm.nn.Embedding(3, 1, 1729, device)
+    local padded = sm.nn.Embedding(3, 1, 1729, device, { padding_index = 0 })
+    local function tokens(values, shape)
+        return sm.tensor(values, shape, { device = device })
+    end
+    sm.no_grad(function()
+        padded.weight:copy_(tokens({ 2, 3, 5 }, { 3, 1 }))
+    end)
+    local large, ids, seed = {}, {}, {}
+    local sequence, size = { 2^24, 1, -2^24, 1 }, 384
+    for i = 1, size do
+        local active = i % 2 == 1
+        large[i] = active and 2 or 0
+        seed[i] = active and sequence[math.floor((i - 1) / 2) % 4 + 1] or 0 / 0
+    end
+    for i = 1, 8 do ids[i] = large[i] end
+    for _, values in ipairs({ ids, large }) do
+        local count = #values
+        local indexed = tensor.indices(values, { 2, count / 2 }, device, 3, true):transpose(1, 2)
+        local host_seed = {}
+        for i = 1, count / 2 do
+            host_seed[2 * i - 1], host_seed[2 * i] = seed[i], seed[i + count / 2]
+        end
+        for _ = 1, 2 do
+            padded.weight:zero_grad()
+            padded(indexed):backward(tokens(host_seed, { count / 2, 2, 1 }))
+            local accumulator = ffi.new("float[1]")
+            for _, value in ipairs(host_seed) do if value == value then accumulator[0] = accumulator[0] + value end end
+            check.tensor(padded.weight.grad:to("cpu"), { 3, 1 }, { 0, tonumber(accumulator[0]), 0 })
+        end
+        check.fails("class out of range", function() plain(indexed) end)
+    end
+
+    local lookup = sm.jit(function(w, indices) return op("embedding_lookup", w, indices, true) end)
+    local indices = tokens({ 0, 3, 0, 2 }, { 2, 2 }):transpose(1, 2)
+    check.tensor(lookup(padded.weight, indices):to("cpu"), { 2, 2, 1 }, { 0, 0, 5, 3 })
+    padded.weight:zero_grad()
+    padded(tokens({ 0, 0 })):sum():backward()
+    check.tensor(padded.weight.grad:to("cpu"), { 3, 1 }, { 0, 0, 0 })
+    for _, invalid in ipairs({ -1, 0.5, 4, math.huge, 0 / 0 }) do
+        check.fails("class out of range", function() padded(tokens({ 0, invalid })) end)
+    end
+    local mutable = tensor.indices({ 0, 2 }, nil, device, 3, true)
+    local saved = padded(mutable):sum()
+    mutable:set_(4, 2)
+    check.fails("saved input 2 was modified in place", function() saved:backward() end)
+    check.fails("class out of range", function() padded(mutable) end)
+    check.fails("padding_index must be 0", function()
+        sm.nn.Embedding(3, 1, 1729, device, { padding_index = 1 })
+    end)
+    print("PASS " .. device .. " embedding: zero padding, token order, index validation and saved versions")
+end
+
 local function check_collision_sums(device)
     local rows, count = 65, 16384
     local embedding = sm.nn.Embedding(rows, 1, 1729, device)
@@ -129,5 +183,6 @@ return function(device)
         selected:backward(tokens({ 3, 4, 5, 6 }, result_shape))
         check.tensor(layer.weight.grad:to("cpu"), { 3, 2 }, { 5, 6, 3, 4, 0, 0 })
     end
+    check_padding(device)
     return check_collision_sums(device)
 end

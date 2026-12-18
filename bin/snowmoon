@@ -194,18 +194,21 @@ fi
 if [ "$(uname -s)" = Linux ]; then
     if [ -z "$cuda_lib" ]; then
         toolkit=${CUDA_HOME:-${CUDA_PATH:-/usr/local/cuda}}
-        for candidate in "$toolkit/lib64" "$toolkit/targets/$(uname -m)-linux/lib"; do
-            if [ -r "$candidate/libcudart.so.12" ] && [ -r "$candidate/libnvrtc.so.12" ] &&
-                [ -r "$candidate/libcublas.so.12" ]; then
-                cuda_lib=$candidate
-                break
-            fi
+        for candidate in "$toolkit/lib64" "$toolkit/targets/$(uname -m)-linux/lib" "$toolkit/lib"; do
+            for abi in 13 12; do
+                if [ -r "$candidate/libcudart.so.$abi" ] && [ -r "$candidate/libnvrtc.so.$abi" ] &&
+                    [ -r "$candidate/libcublas.so.$abi" ]; then
+                    cuda_lib=$candidate
+                    break 2
+                fi
+            done
         done
         if [ -n "$cuda_lib" ]; then
             export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$cuda_lib"
         fi
     else
         export LD_LIBRARY_PATH="$cuda_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export SNOWMOON_CUDA_LIB_DIR="$cuda_lib"
     fi
 elif [ -n "$cuda_lib" ]; then
     fail '--cuda-lib-dir requires a Linux host'

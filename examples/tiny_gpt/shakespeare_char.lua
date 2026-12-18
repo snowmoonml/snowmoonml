@@ -13,6 +13,7 @@ Train the six-layer Shakespeare character model on a local corpus.
   --dropout P               Dropout probability (default: 0.2)
   --seed N                  Model initialization seed (default: 1337)
   --matmul-precision TYPE   float32 or bfloat16 (default: float32)
+  --activation-precision TYPE  float32 or bfloat16 (default: float32)
   --attention MODE          eager or tiled (default: eager)
   --checkpoint PATH         Save the latest training state to this file
   --resume PATH             Continue from this checkpoint using the same recipe
@@ -24,13 +25,14 @@ Train the six-layer Shakespeare character model on a local corpus.
 ]], {
     "data", "steps", "device", "microbatch", "validation-batches",
     "checkpoint", "resume", "checkpoint-every",
-}, { "best-checkpoint", "config", "context", "dropout", "seed", "matmul-precision", "attention", "export-settings" },
+}, { "best-checkpoint", "config", "context", "dropout", "seed", "matmul-precision", "activation-precision", "attention",
+    "export-settings" },
     { overwrite = true })
 
 local settings = require("examples.run_settings")
 local recipe = { recipe = "shakespeare-char-v1", width = 384, heads = 6, layers = 6, batch = 64 }
 local setting_names = { "data", "steps", "device", "microbatch", "validation-batches", "checkpoint-every", "context",
-    "dropout", "seed", "matmul-precision", "attention" }
+    "dropout", "seed", "matmul-precision", "activation-precision", "attention" }
 local options, positional = cli.read(arg)
 local checkpoint = require("examples.training_checkpoint")
 local function parent(path) return path:match("^(.*[/])[^/]+$") or "./" end
@@ -86,6 +88,7 @@ local config = { width = recipe.width, heads = recipe.heads, layers = recipe.lay
     dropout = tonumber(options.dropout or os.getenv("SNOWMOON_CHAR_DROPOUT") or "0.2"),
     seed = cli.integer(options, "seed", 1337, 2147483646),
     matmul_precision = options["matmul-precision"] or os.getenv("SNOWMOON_CHAR_MATMUL") or "float32",
+    activation_precision = options["activation-precision"] or "float32",
     attention_kernel = options.attention or os.getenv("SNOWMOON_CHAR_ATTENTION") or "eager" }
 if not config.dropout or config.dropout ~= config.dropout or config.dropout < 0 or config.dropout >= 1 then
     cli.fail("--dropout must be a number in [0, 1)")
@@ -119,7 +122,8 @@ if not paths_ok then cli.fail(corpus) end
 
 local operation_profile = os.getenv("SNOWMOON_CHAR_OP_PROFILE")
 if operation_profile then
-    config.profile = require("benchmarks.shakespeare_char.operation_profile")(operation_profile)
+    config.profile = require("benchmarks.shakespeare_char.operation_profile")(
+        operation_profile, os.getenv("SNOWMOON_CHAR_HOST_PROFILE") == "1")
 end
 io.stdout:setvbuf("line")
 local data = shakespeare(corpus)
@@ -151,6 +155,7 @@ if save or best or recorded then
     resolved = { format = 1, steps = steps, device = device, microbatch = microbatch,
         ["validation-batches"] = eval_batches, ["checkpoint-every"] = interval, context = config.context,
         dropout = config.dropout, seed = config.seed, ["matmul-precision"] = config.matmul_precision,
+        ["activation-precision"] = config.activation_precision,
         attention = config.attention_kernel, ["data-fingerprint"] = fingerprint, overrides = overrides,
         compatibility = run.compatibility, sources = sources }
     for name, value in pairs(recipe) do resolved[name] = value end
@@ -205,7 +210,10 @@ end
 
 print(("Shakespeare char | %s float32 | %d parameters | %d layers | width %d | context %d | batch %d (%d × %d) | dropout %.2f")
     :format(device, run.parameter_count, config.layers, config.width, config.context, batch, run.accumulation, microbatch, config.dropout))
-if config.matmul_precision == "bfloat16" then print("Training matmul | BF16 compute | FP32 storage and validation") end
+if config.matmul_precision == "bfloat16" then print("Training matmul | BF16 compute | FP32 output") end
+if config.activation_precision == "bfloat16" then
+    print("Training activations | BF16 GELU and fused causal attention probabilities | FP32 validation")
+end
 if config.attention_kernel == "tiled" then print("Training attention | native tiled CUDA | direct softmax row sum") end
 local function report_validation()
     sync()

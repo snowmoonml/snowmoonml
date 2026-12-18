@@ -18,6 +18,7 @@ end
 
 registry.define{
     name = "gelu_exact", arity = 1, internal = true, save_inputs = { 1 },
+    autocast_output = function() return true end,
     shape = function(inputs) return { shape = inputs[1].shape } end,
     forward = { cuda = cuda.forward },
     backward = function(gradient, node)

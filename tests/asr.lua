@@ -25,7 +25,7 @@ return function(device)
     local exact = tensor({ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, { 1, 5, 3 }):requires_grad_()
     local unique = sm.nn.ctc_loss(exact, { { 2, 2, 3 } }, { 4 })
     assert(math.abs(unique:get() - 4 * math.log(3) / 3) < 1e-6)
-    unique:backward()
+    unique:backward(nil, { retain_graph = true })
     check.tensor(exact.grad, { 1, 5, 3 }, {
         1 / 9, -2 / 9, 1 / 9, -2 / 9, 1 / 9, 1 / 9,
         1 / 9, -2 / 9, 1 / 9, 1 / 9, 1 / 9, -2 / 9, 0, 0, 0,
@@ -33,7 +33,7 @@ return function(device)
     local first_gradient = exact.grad
     exact:zero_grad()
     local seeded = unique * -2.5
-    seeded:backward()
+    seeded:backward(nil, { retain_graph = device == "cpu" })
     assert((exact.grad - first_gradient * -2.5):abs():max():get() < 1e-6)
     local evaluated = sm.no_grad(sm.nn.ctc_loss, exact, { { 2, 2, 3 } }, { 4 })
     assert(not evaluated:requires_grad() and evaluated:get() == unique:get())
@@ -66,6 +66,34 @@ return function(device)
     assert(math.abs(mixed_loss:get() - 8 * math.log(3) / 9) < 1e-6)
     mixed_loss:backward()
     check.tensor(mixed.grad, { 9, 2, 3 }, expected, 1e-6)
+
+    local function padded_batch(time, padding)
+        local active, data = { 4, 2, 0 }, {}
+        for row, length in ipairs(active) do
+            for frame = 1, time do
+                for class = 1, 3 do
+                    data[#data + 1] = frame <= length and math.sin(row + frame * class) or padding
+                end
+            end
+        end
+        local input = tensor(data, { 3, time, 3 }):requires_grad_()
+        local score = sm.nn.ctc_loss(input, { { 2, 2, 3 }, { 3 }, {} }, active)
+        score:backward()
+        return score:get(), input.grad:to("cpu"), active
+    end
+
+    local original, original_gradient = padded_batch(4, 0)
+    local extended, extended_gradient, active = padded_batch(7, 0 / 0)
+    assert(original == extended, "extra padded logits changed the mixed CTC loss")
+    for row, length in ipairs(active) do
+        for frame = 1, 7 do
+            for class = 1, 3 do
+                local expected_value = frame <= length and original_gradient:get(row, frame, class) or 0
+                assert(extended_gradient:get(row, frame, class) == expected_value,
+                    "extra padded logits changed a CTC gradient")
+            end
+        end
+    end
 
     local values = {}
     for i = 1, 24 do values[i] = math.sin(i) end

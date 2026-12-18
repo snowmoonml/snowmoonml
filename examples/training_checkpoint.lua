@@ -2,26 +2,18 @@ local ffi = require("ffi")
 local sm = require("snowmoon")
 local tensor_state = require("snowmoon.core.tensor")
 
-ffi.cdef[[
-int mkstemp(char *path);
-int open(const char *path, int flags, ...);
-int close(int fd);
-int fsync(int fd);
-int link(const char *from, const char *to);
-int access(const char *path, int mode);
-long readlink(const char *path, char *buffer, size_t size);
-char *realpath(const char *path, char *resolved);
-void free(void *pointer);
-char *strerror(int error);
-]]
+local checkpoint_file = require("snowmoon.core.checkpoint_file")
+local checkpoint_codec = require("snowmoon.checkpoint.codec")
+local checkpoint_components = require("snowmoon.checkpoint.components")
+
 local checkpoint = {}
 local header = "SNOWMOON TRAINING CHECKPOINT V1"
 local grouped_header = "SNOWMOON GROUPED TRAINING CHECKPOINT V1"
 local validation_header = "SNOWMOON GROUPED TRAINING CHECKPOINT V2"
 local versioned_header = "SNOWMOON GROUPED TRAINING CHECKPOINT V3"
+local named_header = "SNOWMOON GROUPED TRAINING CHECKPOINT WITH NAMED STATE V1"
 local settings_header = "SNOWMOON CHECKPOINT WITH SETTINGS V4"
 local max_settings_bytes = 65536
-local file_missing, file_exists = 2, 17 -- POSIX errno values on Linux and macOS.
 
 local function line(file)
     local value = assert(file:read("*l"), "truncated checkpoint")
@@ -123,91 +115,11 @@ local function check_parameters(optimizer, parameters)
     end
 end
 
-local function with_open_file(file, operation)
-    local ok, result = pcall(operation, file)
-    local closed, problem = file:close()
-    if not ok then error(result, 0) end
-    assert(closed, problem)
-    return result
-end
-
-function checkpoint.with_file(path, mode, operation)
-    return with_open_file(assert(io.open(path, mode)), operation)
-end
-
-function checkpoint.absolute(path)
-    assert(type(path) == "string" and not path:find("\0", 1, true), "invalid path")
-    local resolved = ffi.C.realpath(path, nil)
-    assert(resolved ~= nil, "cannot resolve path: " .. path)
-    local full = ffi.string(resolved)
-    ffi.C.free(resolved)
-    return full
-end
-
-function checkpoint.destination(path)
-    local parent, name = path:match("^(.*)/([^/]+)$")
-    name = name or path
-    assert(name ~= "" and name ~= "." and name ~= ".." and not name:find("/", 1, true)
-        and not name:find("\0", 1, true), "expected a checkpoint file path")
-    local directory = checkpoint.absolute(parent == "" and "/" or parent or ".")
-    return directory:gsub("/$", "") .. "/" .. name
-end
-
-function checkpoint.require_new(path)
-    local byte = ffi.new("char[1]")
-    if ffi.C.readlink(path, byte, 1) >= 0 or ffi.C.access(path, 0) == 0 then
-        error(path .. " already exists; pass --overwrite to replace it", 0)
-    end
-    local reason = ffi.errno()
-    assert(reason == file_missing, path .. ": " .. ffi.string(ffi.C.strerror(reason)))
-end
-
-local function sync(fd, path)
-    if ffi.C.fsync(fd) ~= 0 then error("cannot sync " .. path .. ": " .. ffi.string(ffi.C.strerror(ffi.errno())), 0) end
-end
-
-local function sync_directory(path)
-    local parent = path:match("^(.*)/[^/]+$") or "."
-    if parent == "" then parent = "/" end
-    local fd = ffi.C.open(parent, 0)
-    assert(fd >= 0, "cannot open checkpoint directory " .. parent)
-    local ok, problem = pcall(sync, fd, parent)
-    local closed = ffi.C.close(fd)
-    if not ok then error(problem, 0) end
-    assert(closed == 0, "cannot close checkpoint directory " .. parent)
-end
-
-function checkpoint.atomic_write(path, write, replace, durable)
-    local template = path .. ".partial.XXXXXX"
-    local name = ffi.new("char[?]", #template + 1, template)
-    local fd = ffi.C.mkstemp(name)
-    assert(fd >= 0, "cannot create temporary file for " .. path .. ": " .. ffi.string(ffi.C.strerror(ffi.errno())))
-    local temporary = ffi.string(name)
-    local ok, problem = pcall(function()
-        checkpoint.with_file(temporary, "wb", write)
-        if durable then sync(fd, temporary) end
-        local closed = ffi.C.close(fd)
-        fd = -1
-        assert(closed == 0, "cannot close temporary file " .. temporary)
-        if replace == false then
-            -- Publishing with a link fails atomically if another process got here first.
-            if ffi.C.link(temporary, path) ~= 0 then
-                local reason = ffi.errno()
-                if reason == file_exists then error(path .. " already exists; pass --overwrite to replace it", 0) end
-                error(path .. ": " .. ffi.string(ffi.C.strerror(reason)), 0)
-            end
-            assert(os.remove(temporary))
-        else
-            assert(os.rename(temporary, path))
-        end
-        if durable then sync_directory(path) end
-    end)
-    if not ok then
-        if fd >= 0 then ffi.C.close(fd) end
-        os.remove(temporary)
-        error(problem, 0)
-    end
-end
+checkpoint.with_file = checkpoint_file.with_file
+checkpoint.absolute = checkpoint_file.absolute
+checkpoint.destination = checkpoint_file.destination
+checkpoint.require_new = checkpoint_file.require_new
+checkpoint.atomic_write = checkpoint_file.atomic_write
 
 function checkpoint.save(path, parameters, optimizer, step)
     check_parameters(optimizer, parameters)
@@ -323,11 +235,15 @@ local function read_envelope(file)
     return line(file), source
 end
 
+local function check_grouped_format(kind)
+    assert(kind == grouped_header or kind == validation_header or kind == versioned_header or kind == named_header,
+        "unsupported grouped checkpoint format: " .. kind)
+end
+
 function checkpoint.embedded_settings(path)
     return checkpoint.with_file(path, "rb", function(file)
         local kind, source = read_envelope(file)
-        assert(kind == grouped_header or kind == validation_header or kind == versioned_header,
-            "unsupported grouped checkpoint format: " .. kind)
+        check_grouped_format(kind)
         return source
     end)
 end
@@ -335,12 +251,14 @@ end
 local function read_grouped_header(file, recipe, expected_settings)
     local kind, source = read_envelope(file)
     if expected_settings then assert(source == expected_settings, "checkpoint settings changed while opening the resume file") end
-    assert(kind == grouped_header or kind == validation_header or kind == versioned_header,
-        "unsupported grouped checkpoint format: " .. kind)
+    check_grouped_format(kind)
     assert(line(file) == recipe, "checkpoint recipe mismatch")
-    local step = integer(tonumber(line(file)), "step")
-    local position = integer(tonumber(line(file)), "position")
-    local rng = integer(tonumber(line(file)), "RNG state")
+    local step, position, rng
+    if kind ~= named_header then
+        step = integer(tonumber(line(file)), "step")
+        position = integer(tonumber(line(file)), "position")
+        rng = integer(tonumber(line(file)), "RNG state")
+    end
     local validation
     if kind ~= grouped_header then
         local record = line(file)
@@ -351,7 +269,7 @@ local function read_grouped_header(file, recipe, expected_settings)
             validation = { loss = loss, batches = batches }
         end
     end
-    return step, position, rng, validation, kind == versioned_header
+    return step, position, rng, validation, kind
 end
 
 function checkpoint.best_validation(path, recipe, batches)
@@ -360,14 +278,48 @@ function checkpoint.best_validation(path, recipe, batches)
         assert(code == 2, problem)
         return nil
     end
-    return with_open_file(file, function(input)
+    return checkpoint_file.with_open_file(file, function(input)
         local _, _, _, validation = read_grouped_header(input, recipe)
         assert(validation and validation.batches == batches, "best checkpoint validation setup mismatch")
         return validation.loss
     end)
 end
 
-function checkpoint.save_grouped(path, optimizers, recipe, step, position, rng, validation, replace, settings_source)
+local function named_components(optimizers, groups, progress)
+    local components = { progress = progress }
+    for index, parameters in ipairs(groups) do
+        local optimizer = optimizers[index]
+        components["optimizer." .. index] = {
+            state_dict = function() return optimizer:state_dict() end,
+            prepare_load_state_dict = function(_, state)
+                local commit = optimizer:prepare_load_state_dict(state)
+                for _, entry in ipairs(state.states) do
+                    assert((entry and entry.step or 0) == progress.step, "optimizer and training steps differ")
+                end
+                return commit
+            end,
+        }
+        for slot, parameter in ipairs(parameters) do
+            components[("group.%d.parameter.%d.weight"):format(index, slot)] = parameter
+        end
+    end
+    return components
+end
+
+local progress_methods = {}
+function progress_methods:state_dict()
+    return { step = self.step, position = self.position, dropout_rng = self.dropout_rng }
+end
+
+function progress_methods:prepare_load_state_dict(state)
+    local step = integer(state.step, "step")
+    local position = integer(state.position, "position")
+    local rng = integer(state.dropout_rng, "RNG state")
+    self.validate(step, position, rng)
+    return function() self.step, self.position, self.dropout_rng = step, position, rng end
+end
+
+local function save_grouped(path, optimizers, recipe, step, position, rng, validation, replace, settings_source, named)
     assert(ffi.abi("le") and type(recipe) == "string" and not recipe:find("[\r\n]"), "invalid checkpoint recipe")
     if validation then check_validation(validation.loss, validation.batches) end
     local groups = grouped_parameters(optimizers)
@@ -376,9 +328,16 @@ function checkpoint.save_grouped(path, optimizers, recipe, step, position, rng, 
             assert(#settings_source > 0 and #settings_source <= max_settings_bytes, "invalid embedded settings size")
             assert(file:write(settings_header, "\n", #settings_source, "\n", settings_source))
         end
-        assert(file:write(versioned_header, "\n", recipe, "\n",
-            integer(step, "step"), "\n", integer(position, "position"), "\n", integer(rng, "RNG state"), "\n"))
+        assert(file:write(named and named_header or versioned_header, "\n", recipe, "\n"))
+        step, position, rng = integer(step, "step"), integer(position, "position"), integer(rng, "RNG state")
+        if not named then assert(file:write(step, "\n", position, "\n", rng, "\n")) end
         assert(file:write(validation and ("%.17g %d\n"):format(validation.loss, validation.batches) or "-\n"))
+        if named then
+            local progress = setmetatable({ step = step, position = position, dropout_rng = rng },
+                { __index = progress_methods })
+            local snapshot = checkpoint_components.snapshot(named_components(optimizers, groups, progress))
+            return checkpoint_components.write(file, snapshot)
+        end
         assert(file:write(#groups, "\n"))
         sm.no_grad(function()
             for index, parameters in ipairs(groups) do
@@ -390,12 +349,23 @@ function checkpoint.save_grouped(path, optimizers, recipe, step, position, rng, 
     end, replace, settings_source ~= nil)
 end
 
+function checkpoint.save_grouped(path, optimizers, recipe, step, position, rng, validation, replace, settings_source)
+    return save_grouped(path, optimizers, recipe, step, position, rng, validation, replace, settings_source, false)
+end
+
+function checkpoint.save_named(path, optimizers, recipe, step, position, rng, validation, replace, settings_source)
+    return save_grouped(path, optimizers, recipe, step, position, rng, validation, replace, settings_source, true)
+end
+
 function checkpoint.load_grouped(path, optimizers, recipe, validate, expected_settings)
     assert(ffi.abi("le"), "grouped checkpoints require a little-endian host")
     local groups = grouped_parameters(optimizers)
     return sm.no_grad(function()
         local pack = checkpoint.with_file(path, "rb", function(file)
-            local step, position, rng, _, versioned = read_grouped_header(file, recipe, expected_settings)
+            local step, position, rng, _, kind = read_grouped_header(file, recipe, expected_settings)
+            if kind == named_header then
+                return { named = checkpoint_codec.read(file) }
+            end
             validate(step, position, rng)
             assert(tonumber(line(file)) == #groups, "checkpoint group count mismatch")
             local weights, states, mismatches = {}, {}, {}
@@ -408,7 +378,7 @@ function checkpoint.load_grouped(path, optimizers, recipe, validate, expected_se
                 for slot, parameter in ipairs(parameters) do
                     weights[parameter] = read(file, parameter, parameter:device(), slot, "weight")
                 end
-                local state = read_optimizer(file, line(file), parameters, optimizers[index], read, versioned)
+                local state = read_optimizer(file, line(file), parameters, optimizers[index], read, kind == versioned_header)
                 local expected = optimizers[index]:state_dict()
                 assert(state.kind == expected.kind, "optimizer kind mismatch")
                 for name, value in pairs(expected.settings) do
@@ -426,6 +396,13 @@ function checkpoint.load_grouped(path, optimizers, recipe, validate, expected_se
             assert(#mismatches == 0, "checkpoint shape or dtype mismatch:\n  " .. table.concat(mismatches, "\n  "))
             return { step, position, rng, weights = weights, states = states }
         end)
+        if pack.named ~= nil then
+            assert(type(pack.named) == "table" and type(pack.named.progress) == "table", "missing checkpoint progress")
+            local progress = setmetatable({ step = pack.named.progress.step, validate = validate },
+                { __index = progress_methods })
+            checkpoint_components.restore(named_components(optimizers, groups, progress), pack.named)
+            return progress.step, progress.position, progress.dropout_rng
+        end
         for index, optimizer in ipairs(optimizers) do optimizer:load_state_dict(pack.states[index]) end
         for _, parameters in ipairs(groups) do
             for _, parameter in ipairs(parameters) do parameter:copy_(pack.weights[parameter]) end

@@ -50,6 +50,12 @@ unset LUA_INIT LUA_INIT_5_1
     test "$output" = "$device | loss 0.693147 -> 0.021477 | 2/2 correct"
     sh "$source/tests/release/launcher.sh" "$launcher" "$device"
 )
+cp -R "$source/tests/release/consumer" "$scratch/training project"
+(
+    cd "$scratch/training project"
+    unset LUA_PATH LUA_CPATH SNOWMOON_LUAJIT
+    sh check.sh "$tree/bin/snowmoon" "$device"
+)
 if [ -z "$corpus" ]; then exit 0; fi
 
 case "$corpus" in

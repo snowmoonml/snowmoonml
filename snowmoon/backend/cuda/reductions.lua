@@ -6,6 +6,16 @@ local memory = require("snowmoon.core.memory")
 local double = { bytes = ffi.sizeof("double"), pointer = ffi.typeof("double *") }
 local tile_rows = 128
 
+local function sum_all(output, input)
+    local blocks = math.min(1024, math.ceil(input.count / 4096))
+    local partials = memory.allocate(blocks, double, "cuda")
+    local args = ffi.new("sm_sum_all[1]", {{ output = output.buffer.data, input = input.buffer.data + input.offset,
+        partials = partials, count = input.count, blocks = blocks }})
+    local keepalive = { input, partials }
+    compiler.enqueue("sm_sum_all_partials", blocks * compiler.block_threads, args, output, keepalive)
+    compiler.enqueue("sm_sum_all_finish", 1, args, output, keepalive)
+end
+
 local function sum_columns(output, input)
     local rows, columns = input.shape[1], input.shape[2]
     local row_tiles, column_tiles = math.ceil(rows / tile_rows), math.ceil(columns / 32)
@@ -44,6 +54,9 @@ local function reduce(maximum)
         end
         local input = inputs[1]
         local rank = #input.shape
+        if maximum == 0 and plan.axis == nil and input.count >= 4096 and layout.is_contiguous(input) then
+            return sum_all(output, input)
+        end
         if rank >= 1 and rank <= 2 and layout.is_contiguous(input) then
             return reduce_contiguous(output, plan, inputs, maximum)
         end
@@ -64,4 +77,20 @@ local function reduce(maximum)
     end
 end
 
-return { sum = reduce(0), max = reduce(1) }
+local function mul_sum(output, plan, inputs)
+    local gradient, operand = inputs[1], inputs[2]
+    local axis, strides = plan.axis, plan.operand_strides
+    local args = ffi.new("sm_mul_sum[1]", {{
+        output = output.buffer.data,
+        gradient = gradient.buffer.data + gradient.offset,
+        operand = operand.buffer.data + operand.offset,
+        count = output.count, extent = gradient.shape[axis],
+        gradient_output_stride = gradient.strides[3 - axis],
+        gradient_reduce_stride = gradient.strides[axis],
+        operand_output_stride = strides[3 - axis],
+        operand_reduce_stride = strides[axis],
+    }})
+    compiler.enqueue("sm_mul_sum_kernel", output.count, args, output, inputs)
+end
+
+return { sum = reduce(0), max = reduce(1), mul_sum = mul_sum }

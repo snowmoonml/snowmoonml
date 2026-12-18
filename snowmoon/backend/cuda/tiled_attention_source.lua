@@ -11,12 +11,36 @@ struct Warp {
     int pair = (lane % 4) * 2;
 };
 
+struct AttentionTile {
+    int group, start;
+};
+
+template<bool KeyValue>
+__device__ AttentionTile attention_tile(const sm_tiled_args& args, int tile) {
+    const int tiles_per_group = args.padded / tile_rows;
+    if (tile >= args.groups * tiles_per_group) return {args.groups, 0};
+    // Long query tiles visit more keys, while early key tiles visit more queries.
+    // At medium contexts, keep the existing key schedule and order only the queries.
+    constexpr int medium_tiles = 512 / tile_rows;
+    constexpr int long_tiles = 1024 / tile_rows;
+    if (tiles_per_group >= (KeyValue ? long_tiles : medium_tiles) && tiles_per_group <= long_tiles) {
+        const int position = tile / args.groups;
+        const int row = KeyValue ? position : tiles_per_group - 1 - position;
+        return {tile % args.groups, row * tile_rows};
+    }
+    return {tile / tiles_per_group, tile % tiles_per_group * tile_rows};
+}
+
 struct Fragment {
     float values[4];
 };
 
 struct LeftFragment {
     unsigned int words[4];
+};
+
+struct RightFragment {
+    unsigned int words[2];
 };
 
 struct Matrix {
@@ -32,17 +56,25 @@ __device__ unsigned int pack_pair(unsigned short first, unsigned short second) {
     return unsigned(first) | (unsigned(second) << 16);
 }
 
-__device__ Fragment multiply(LeftFragment left, Matrix right, int column, int inner, Warp warp, Fragment sum) {
+__device__ RightFragment load_right(Matrix right, int column, int inner, Warp warp) {
     const int c = column + warp.row;
     const int k = inner + warp.pair;
-    const auto b0 = pack_pair(right.at(k, c), right.at(k + 1, c));
-    const auto b1 = pack_pair(right.at(k + 8, c), right.at(k + 9, c));
+    return {{pack_pair(right.at(k, c), right.at(k + 1, c)),
+             pack_pair(right.at(k + 8, c), right.at(k + 9, c))}};
+}
+
+__device__ Fragment multiply(LeftFragment left, RightFragment right, Fragment sum) {
     auto* s = sum.values;
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(s[0]), "+f"(s[1]), "+f"(s[2]), "+f"(s[3])
-                 : "r"(left.words[0]), "r"(left.words[1]), "r"(left.words[2]), "r"(left.words[3]), "r"(b0), "r"(b1));
+                 : "r"(left.words[0]), "r"(left.words[1]), "r"(left.words[2]), "r"(left.words[3]),
+                   "r"(right.words[0]), "r"(right.words[1]));
     return sum;
+}
+
+__device__ Fragment multiply(LeftFragment left, Matrix right, int column, int inner, Warp warp, Fragment sum) {
+    return multiply(left, load_right(right, column, inner, warp), sum);
 }
 
 __device__ LeftFragment load_left(Matrix input, int inner, Warp warp) {
@@ -61,6 +93,53 @@ __device__ Fragment dot_tile(Matrix left, Matrix right_transposed, int column, W
     #pragma unroll
     for (int inner = 0; inner < head_width; inner += 16) {
         result = multiply(load_left(left, inner, warp), right_transposed, column, inner, warp, result);
+    }
+    return result;
+}
+
+struct DotInput {
+    LeftFragment block[head_width / 16];
+};
+
+__device__ DotInput prepare_dot_input(Matrix input, Warp warp) {
+    DotInput saved;
+    #pragma unroll
+    for (int block = 0; block < head_width / 16; ++block) {
+        saved.block[block] = load_left(input, 16 * block, warp);
+    }
+    return saved;
+}
+
+__device__ Fragment dot_tile(const DotInput& left, Matrix right_transposed, int column, Warp warp) {
+    Fragment result{};
+    #pragma unroll
+    for (int block = 0; block < head_width / 16; ++block) {
+        result = multiply(left.block[block], right_transposed, column, 16 * block, warp, result);
+    }
+    return result;
+}
+
+struct DotRight {
+    RightFragment block[2][head_width / 16];
+};
+
+__device__ DotRight prepare_dot_right(Matrix input, Warp warp) {
+    DotRight saved;
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        #pragma unroll
+        for (int block = 0; block < head_width / 16; ++block) {
+            saved.block[half][block] = load_right(input, 8 * half, 16 * block, warp);
+        }
+    }
+    return saved;
+}
+
+__device__ Fragment dot_tile(Matrix left, const DotRight& right, int column, Warp warp) {
+    Fragment result{};
+    #pragma unroll
+    for (int block = 0; block < head_width / 16; ++block) {
+        result = multiply(load_left(left, 16 * block, warp), right.block[column / 8][block], result);
     }
     return result;
 }
@@ -134,12 +213,12 @@ __device__ float row_sum(float a, float b) {
 extern "C" __global__ void sm_tiled_forward(const __grid_constant__ sm_tiled_args args) {
     const Warp warp;
     const int tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    const int tiles_per_group = args.padded / tile_rows;
-    const int group = tile / tiles_per_group;
+    const auto location = attention_tile<false>(args, tile);
+    const int group = location.group;
     if (group >= args.groups) return;
-    const int query_start = tile % tiles_per_group * tile_rows;
+    const int query_start = location.start;
     const int offset = group * args.padded * head_width;
-    const Matrix query{args.packed[0] + offset + query_start * head_width, head_width, 1};
+    const auto query = prepare_dot_input({args.packed[0] + offset + query_start * head_width, head_width, 1}, warp);
     const float minus_inf = -__int_as_float(0x7f800000);
     float maximum[2] = {minus_inf, minus_inf};
     float total[2]{};
@@ -249,8 +328,9 @@ struct SoftmaxGradient {
     Fragment probability, upstream, dropped;
 };
 
+template<typename Input, typename Right>
 __device__ SoftmaxGradient softmax_gradient_tile(const sm_tiled_args& args, int group, int q0, int k0,
-    int column, Matrix query, Matrix kt, Matrix dy, Matrix vt, Warp warp) {
+    int column, const Input& query, const Right& kt, const Input& dy, const Right& vt, Warp warp) {
     const Fragment score = dot_tile(query, kt, column, warp);
     const Fragment dp = dot_tile(dy, vt, column, warp);
     SoftmaxGradient result;
@@ -268,28 +348,17 @@ __device__ SoftmaxGradient softmax_gradient_tile(const sm_tiled_args& args, int 
     return result;
 }
 
-extern "C" __global__ void sm_tiled_softmax_row_sum(const __grid_constant__ sm_tiled_args args) {
-    const Warp warp;
-    const int tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    const int tiles_per_group = args.padded / tile_rows;
-    const int group = tile / tiles_per_group;
-    if (group >= args.groups) return;
-    const int q0 = tile % tiles_per_group * tile_rows;
-    const int offset = group * args.padded * head_width;
-    const Matrix query{args.packed[0] + offset + q0 * head_width, head_width, 1};
-    const Matrix dy{args.packed_gradient + offset + q0 * head_width, head_width, 1};
-    Fragment partial{};
-    // Eager reduces p * dP before BF16 rounding of probabilities used by the value matmul.
-    for (int k0 = 0; k0 <= q0; k0 += tile_rows) {
-        const Matrix kt{args.packed[1] + offset + k0 * head_width, 1, head_width};
-        const Matrix vt{args.packed[2] + offset + k0 * head_width, 1, head_width};
+__device__ void accumulate_row_sum(const sm_tiled_args& args, int group, int q0, int k0,
+    const DotInput& query, Matrix kt, const DotInput& dy, Matrix vt, Warp warp, Fragment& partial) {
+    #pragma unroll
+    for (int column = 0; column < tile_rows; column += 8) {
+        const auto gradient = softmax_gradient_tile(args, group, q0, k0, column, query, kt, dy, vt, warp);
         #pragma unroll
-        for (int column = 0; column < tile_rows; column += 8) {
-            const auto gradient = softmax_gradient_tile(args, group, q0, k0, column, query, kt, dy, vt, warp);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) partial.values[i] += gradient.probability.values[i] * gradient.upstream.values[i];
-        }
+        for (int i = 0; i < 4; ++i) partial.values[i] += gradient.probability.values[i] * gradient.upstream.values[i];
     }
+}
+
+__device__ void store_row_sum(const sm_tiled_args& args, int group, int q0, Warp warp, Fragment partial) {
     #pragma unroll
     for (int row = 0; row < 2; ++row) {
         const float sum = row_sum(partial.values[row * 2], partial.values[row * 2 + 1]);
@@ -297,18 +366,69 @@ extern "C" __global__ void sm_tiled_softmax_row_sum(const __grid_constant__ sm_t
     }
 }
 
+extern "C" __global__ void sm_tiled_softmax_row_sum(const __grid_constant__ sm_tiled_args args) {
+    const Warp warp;
+    const int tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const auto location = attention_tile<false>(args, tile);
+    const int group = location.group;
+    if (group >= args.groups) return;
+    const int q0 = location.start;
+    const int offset = group * args.padded * head_width;
+    const auto query = prepare_dot_input({args.packed[0] + offset + q0 * head_width, head_width, 1}, warp);
+    const auto dy = prepare_dot_input({args.packed_gradient + offset + q0 * head_width, head_width, 1}, warp);
+    Fragment partial{};
+    // Eager reduces p * dP before BF16 rounding of probabilities used by the value matmul.
+    for (int k0 = 0; k0 <= q0; k0 += tile_rows) {
+        const Matrix kt{args.packed[1] + offset + k0 * head_width, 1, head_width};
+        const Matrix vt{args.packed[2] + offset + k0 * head_width, 1, head_width};
+        accumulate_row_sum(args, group, q0, k0, query, kt, dy, vt, warp, partial);
+    }
+    store_row_sum(args, group, q0, warp, partial);
+}
+
+template<bool Keep>
+struct QueryOperand {
+    __device__ static Matrix prepare(Matrix input, Warp) { return input; }
+    __device__ static const Matrix& select(const Matrix& current, const Matrix&) { return current; }
+};
+
+template<>
+struct QueryOperand<true> {
+    __device__ static DotInput prepare(Matrix input, Warp warp) { return prepare_dot_input(input, warp); }
+    __device__ static const DotInput& select(const Matrix&, const DotInput& fixed) { return fixed; }
+};
+
+template<bool Keep>
+struct KeyOperand {
+    __device__ static Matrix prepare(Matrix input, Warp) { return input; }
+    __device__ static const Matrix& select(const Matrix& current, const Matrix&) { return current; }
+};
+
+template<>
+struct KeyOperand<true> {
+    __device__ static DotRight prepare(Matrix input, Warp warp) { return prepare_dot_right(input, warp); }
+    __device__ static const DotRight& select(const Matrix&, const DotRight& fixed) { return fixed; }
+};
+
 template<bool KeyValue>
 __device__ void backward_tiles(const sm_tiled_args& args) {
     const Warp warp;
     const int tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    const int tiles_per_group = args.padded / tile_rows;
-    const int group = tile / tiles_per_group;
+    const auto location = attention_tile<KeyValue>(args, tile);
+    const int group = location.group;
     if (group >= args.groups) return;
-    const int start = tile % tiles_per_group * tile_rows;
+    const int start = location.start;
     const int offset = group * args.padded * head_width;
     const int begin = KeyValue ? start : 0;
     const int end = KeyValue ? args.padded : start + tile_rows;
     Fragment first[head_width / 8]{}, second[head_width / 8]{};
+    // dQ advances the keys while dK and dV advance the queries. Load the fixed fragments once.
+    using Left = QueryOperand<!KeyValue>;
+    using Right = KeyOperand<KeyValue>;
+    const auto fixed_query = Left::prepare({args.packed[0] + offset + start * head_width, head_width, 1}, warp);
+    const auto fixed_dy = Left::prepare({args.packed_gradient + offset + start * head_width, head_width, 1}, warp);
+    const auto fixed_key = Right::prepare({args.packed[1] + offset + start * head_width, 1, head_width}, warp);
+    const auto fixed_value = Right::prepare({args.packed[2] + offset + start * head_width, 1, head_width}, warp);
     // Each warp owns its scratch rows. Read the gradient of the score tile transposed for dK and dV.
     constexpr int stride = 24;
     __shared__ unsigned short scratch[warps_per_block][2][tile_rows * stride];
@@ -325,7 +445,9 @@ __device__ void backward_tiles(const sm_tiled_args& args) {
         Fragment ds[2];
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
-            const auto gradient = softmax_gradient_tile(args, group, q0, k0, half * 8, query, kt, dy, vt, warp);
+            const auto gradient = softmax_gradient_tile(args, group, q0, k0, half * 8,
+                Left::select(query, fixed_query), Right::select(kt, fixed_key),
+                Left::select(dy, fixed_dy), Right::select(vt, fixed_value), warp);
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int row = warp.row + 8 * (i / 2);

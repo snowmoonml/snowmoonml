@@ -1,5 +1,6 @@
 local ffi = require("ffi")
 local compiler = require("snowmoon.backend.cuda.compiler")
+local dtype = require("snowmoon.core.dtype")
 
 local cast = {}
 
@@ -12,6 +13,7 @@ local function copy(output, source, view, scatter)
         count = source.count, rank = rank,
         input_bfloat16 = source.buffer.dtype == "bfloat16" and 1 or 0,
         output_bfloat16 = output.buffer.dtype == "bfloat16" and 1 or 0,
+        raw_bytes = dtype.is_integer(source.buffer.dtype) and dtype.resolve(source.buffer.dtype).bytes or 0,
         scatter = scatter,
     }})
     local metadata

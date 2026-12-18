@@ -8,7 +8,7 @@ function storage.new(count, dtype, device)
     return { data = data, dtype = dtype.name, device = device, version = 0 }
 end
 
-function storage.populate(buffer, count, values, fill, index_limit)
+function storage.populate(buffer, count, values, fill, index_limit, zero_padding)
     if count == 0 then
         return
     end
@@ -20,10 +20,23 @@ function storage.populate(buffer, count, values, fill, index_limit)
     local encode = format.encode
     local data = buffer.device == "cpu" and buffer.data or memory.allocate(count, format, "cpu")
     if index_limit then
+        local minimum = zero_padding and 0 or 1
         for index = 1, count do
             local value = values[index]
-            assert(value >= 1 and value <= index_limit and value % 1 == 0, "host index class out of range")
+            assert(value >= minimum and value <= index_limit and value % 1 == 0, "host index class out of range")
+            if value == 0 then buffer.has_padding = true end
             data[index - 1] = value
+        end
+    elseif values and format.integer then
+        local minimum, maximum = nil, nil
+        for index = 1, count do
+            local value = encode(values[index])
+            if minimum == nil or value < minimum then minimum = value end
+            if maximum == nil or value > maximum then maximum = value end
+            data[index - 1] = value
+        end
+        if minimum >= 1 and maximum < 2^53 then
+            buffer.index_limit, buffer.index_version = tonumber(maximum), buffer.version
         end
     elseif values then
         for index = 1, count do
@@ -43,8 +56,9 @@ function storage.populate(buffer, count, values, fill, index_limit)
     end
 end
 
-function storage.indices_valid(buffer, classes)
+function storage.indices_valid(buffer, classes, zero_padding)
     return buffer.index_limit ~= nil and buffer.index_version == buffer.version and buffer.index_limit <= classes
+        and (zero_padding or not buffer.has_padding)
 end
 
 function storage.get(buffer, index)

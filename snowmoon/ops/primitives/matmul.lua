@@ -86,6 +86,9 @@ local function backward(g, node)
 end
 
 registry.define{
-    name = "matmul", arity = 2, bfloat16 = true, shape = shape, forward = { cpu = forward, cuda = cuda.forward },
+    name = "matmul", arity = 2, bfloat16 = true, autocast_matmul = true,
+    shape = shape, forward = { cpu = forward, cuda = cuda.forward },
     save_inputs = gradients.save_other, backward = backward,
 }
+
+return shape

@@ -17,6 +17,8 @@ GPT_STEPS ?= 128
 GPT_DEVICE ?= cpu
 GPT_VALIDATION_BATCHES ?= 32
 PERF_DEVICE ?= cpu
+BENCH_DEVICE ?= cpu
+BENCH_MODE ?= both
 FUZZ_SEEDS ?= 32
 FUZZ_ROUNDS ?= 24
 FUZZ_START ?= 9137
@@ -40,7 +42,7 @@ endif
 .PHONY: luajit test test-ml test-cuda test-cuda-compile fuzz stability milestones cuda-bundle mnist tiny-gpt kws-fetch kws-features kws
 .PHONY: asr-features asr-train asr-evaluate asr-overfit asr-diagnose ctc-native
 .PHONY: quickstart rock check-install install test-rock test-release
-.PHONY: performance
+.PHONY: performance bench
 .PHONY: test-cuda-allocator test-cuda-lifetime test-cuda-soak test-cuda-trim test-cuda-slow
 luajit: $(LUAJIT_BUILD)/install/.ready
 
@@ -104,16 +106,26 @@ test-ml: luajit
 	"$(LUAJIT)" tests/runtime.lua
 	"$(LUAJIT)" tests/layers.lua
 	"$(LUAJIT)" tests/core/tensor_test.lua
+	"$(LUAJIT)" tests/core/prng_test.lua cpu
+	sh tests/training/random_resume.sh "$(LUAJIT)" cpu
+	"$(LUAJIT)" tests/ops/primitives/concat_test.lua cpu
+	"$(LUAJIT)" tests/ops/primitives/indexed_test.lua cpu
 	"$(LUAJIT)" tests/ops.lua
 	"$(LUAJIT)" tests/autograd.lua
+	"$(LUAJIT)" tests/autograd/custom_gradient_test.lua cpu
+	"$(LUAJIT)" tests/autograd/custom_operator_test.lua cpu
 	"$(LUAJIT)" tests/autograd_graph.lua cpu
 	"$(LUAJIT)" tests/saved_versions.lua
 	"$(LUAJIT)" tests/gradient_reference.lua
 	"$(LUAJIT)" tests/dtype_reference.lua cpu
+	"$(LUAJIT)" tests/precision.lua cpu
 	"$(LUAJIT)" tests/module_lifetime.lua
+	"$(LUAJIT)" -e 'require("tests.nn.conv2d_test")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.nn.pool2d_test")("cpu")'
 	"$(LUAJIT)" tests/training.lua
 	"$(LUAJIT)" tests/backend/cuda/allocator_test.lua
 	"$(LUAJIT)" tests/backend/cuda/compiler_test.lua
+	"$(LUAJIT)" tests/backend/cuda/runtime_test.lua
 	"$(LUAJIT)" tests/transformer.lua
 	"$(LUAJIT)" tests/gpt_reference.lua cpu
 	"$(LUAJIT)" tests/checkpoint.lua cpu
@@ -127,9 +139,18 @@ test-ml: luajit
 
 test-cuda: luajit
 	"$(LUAJIT)" tests/cuda.lua
+	"$(LUAJIT)" tests/core/prng_test.lua cuda
+	sh tests/training/random_resume.sh "$(LUAJIT)" cuda
+	"$(LUAJIT)" tests/ops/primitives/concat_test.lua cuda
+	"$(LUAJIT)" tests/ops/primitives/indexed_test.lua cuda
 	"$(LUAJIT)" tests/autograd_graph.lua cuda
+	"$(LUAJIT)" tests/autograd/custom_gradient_test.lua cuda
+	"$(LUAJIT)" tests/autograd/custom_operator_test.lua cuda
+	"$(LUAJIT)" -e 'require("tests.nn.conv2d_test")("cuda")'
+	"$(LUAJIT)" -e 'require("tests.nn.pool2d_test")("cuda")'
 	"$(LUAJIT)" tests/backend/cuda/allocator_integration_test.lua
 	"$(LUAJIT)" tests/dtype_reference.lua cuda
+	"$(LUAJIT)" tests/precision.lua cuda
 	"$(LUAJIT)" tests/fuzz.lua 4 16 9137 cuda
 	"$(LUAJIT)" tests/cuda_gpt.lua
 	"$(LUAJIT)" tests/gpt_reference.lua cuda
@@ -164,6 +185,7 @@ cuda-bundle:
 		scratch=$$(mktemp -d build/.cuda-bundle.XXXXXX); \
 		trap 'rm -rf "$$scratch"' EXIT; \
 		COPYFILE_DISABLE=1 tar --no-xattrs -cf "$$scratch/source.tar" Makefile LICENSE third-party/luajit.commit snowmoon.lua snowmoon tests \
+		benchmarks/clock.lua benchmarks/train_steps.lua benchmarks/train_steps.sh benchmarks/dlrm/workload.lua \
 		examples/mnist examples/tiny_gpt examples/kws examples/asr examples/cli.lua examples/run_settings.lua examples/training_checkpoint.lua examples/quickstart.lua; \
 		gzip -n -c "$$scratch/source.tar" > "$$scratch/source.tar.gz"; \
 		mv "$$scratch/source.tar.gz" build/snowmoon-cuda.tar.gz
@@ -177,6 +199,9 @@ stability: luajit
 
 performance: luajit
 	"$(LUAJIT)" tests/performance.lua "$(PERF_BASELINE)" "$(PERF_DEVICE)"
+
+bench: luajit
+	sh benchmarks/train_steps.sh "$(LUAJIT)" "$(BENCH_DEVICE)" "$(BENCH_MODE)" "$(BENCH_CASE)"
 
 milestones:
 	$(MAKE) mnist MNIST_EPOCHS=10 MNIST_OPTIMIZER=adamw

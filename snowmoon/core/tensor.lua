@@ -1,3 +1,4 @@
+local ffi = require("ffi")
 local capture = require("snowmoon.core.capture")
 local device = require("snowmoon.core.device")
 local dtype = require("snowmoon.core.dtype")
@@ -71,9 +72,14 @@ function tensor.bump(state)
     state.buffer.version = state.buffer.version + 1
 end
 
-local function new(values, shape, options, index_limit)
+local function accepts_int64(value)
+    return ffi.istype("int64_t", value)
+end
+
+local function new(values, shape, options, index_limit, zero_padding)
     capture.require_eager("tensor construction")
-    local length = layout.dense_length(values, "values")
+    local dtype_name = type(options) == "table" and options.dtype
+    local length = layout.dense_length(values, "values", dtype_name == "int64" and accepts_int64 or nil)
     if shape == nil then
         shape = { length }
     else
@@ -91,7 +97,7 @@ local function new(values, shape, options, index_limit)
         assert(key == "dtype" or key == "device", "unknown tensor option: " .. tostring(key))
     end
     local buffer = storage.new(count, dtype.resolve(options.dtype), device.normalize(options.device))
-    storage.populate(buffer, count, values, nil, index_limit)
+    storage.populate(buffer, count, values, nil, index_limit, zero_padding)
     return view(buffer, shape, strides, 0, count)
 end
 
@@ -99,10 +105,21 @@ function tensor.new(values, shape, options)
     return new(values, shape, options)
 end
 
-function tensor.indices(values, shape, device_name, classes)
+function tensor.indices(values, shape, device_name, classes, zero_padding)
     assert(type(classes) == "number" and classes >= 1 and classes <= 2^24 and classes % 1 == 0,
         "expected an exact float32 class limit")
-    return new(values, shape, { device = device_name }, classes)
+    return new(values, shape, { device = device_name }, classes, zero_padding)
+end
+
+function tensor.new_indices(values, shape, options)
+    assert(options == nil or type(options) == "table", "index tensor options must be a table")
+    options = options or {}
+    for key in pairs(options) do
+        assert(key == "dtype" or key == "device", "unknown index tensor option: " .. tostring(key))
+    end
+    local name = options.dtype == nil and "int32" or options.dtype
+    assert(dtype.is_integer(name), "index tensors require int32 or int64")
+    return new(values, shape, { dtype = name, device = options.device })
 end
 
 local function position(state, ...)
@@ -124,8 +141,9 @@ end
 
 function tensor.set(self, value, ...)
     capture.require_eager("in-place tensor writes")
-    assert(type(value) == "number", "value must be a number")
     local state = views[self]
+    assert(type(value) == "number" or (state.buffer.dtype == "int64" and accepts_int64(value)),
+        "value must be a number or an exact int64 for an int64 tensor")
     assert(not state.buffer.symbolic, "cannot write a symbolic tensor")
     tensor.assert_writable(state)
     storage.set(state.buffer, position(state, ...), value)

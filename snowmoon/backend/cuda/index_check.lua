@@ -5,18 +5,27 @@ local storage = require("snowmoon.core.storage")
 local check = {}
 local status_type = { bytes = ffi.sizeof("int"), pointer = ffi.typeof("int *") }
 
-function check.status(indices, classes)
-    if storage.indices_valid(indices.buffer, classes) then return nil end
+function check.allocate_status()
     local status = memory.allocate(1, status_type, "cuda")
     memory.zero(status, "cuda", status_type.bytes)
     return status
 end
 
-function check.verify(status, label)
-    if status == nil then return end
+function check.status(indices, classes, zero_padding)
+    if storage.indices_valid(indices.buffer, classes, zero_padding) then return nil end
+    return check.allocate_status()
+end
+
+function check.read(status)
+    if status == nil then return 0 end
     local host = ffi.new("int[1]")
     memory.copy(host, "cpu", status, "cuda", status_type.bytes)
-    assert(host[0] == 0, label .. " class out of range")
+    return host[0]
+end
+
+function check.verify(status, label, message)
+    if status == nil then return end
+    assert(check.read(status) == 0, message or (label .. " class out of range"))
 end
 
 return check

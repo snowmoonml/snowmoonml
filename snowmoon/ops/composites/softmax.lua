@@ -40,6 +40,7 @@ registry.define{
 
 registry.define{
     name = "softmax_rows", arity = 1, parameters = 3, internal = true, save_inputs = { 1 },
+    autocast_output = function(plan) return plan.divisor ~= nil end,
     shape = function(inputs, divisor, probability, seed)
         local dims = inputs[1].shape
         if probability ~= nil then

@@ -1,0 +1,30 @@
+local capture = require("snowmoon.core.capture")
+
+local precision = {}
+local scopes = setmetatable({}, { __mode = "k" })
+local main_thread = {}
+
+function precision.get(kind)
+    local scope = scopes[coroutine.running() or main_thread]
+    return scope and scope[kind] or "float32"
+end
+
+local function restore(thread, previous, ok, ...)
+    scopes[thread] = previous
+    if not ok then error((...), 0) end
+    return ...
+end
+
+function precision.scope(kind, dtype, fn, ...)
+    capture.require_eager("changing precision")
+    assert(dtype == "float32" or dtype == "bfloat16", "expected float32 or bfloat16 precision")
+    assert(type(fn) == "function", "precision scope expects a function")
+    local thread = coroutine.running() or main_thread
+    local previous = scopes[thread]
+    local next_scope = { matmul = precision.get("matmul"), autocast = precision.get("autocast") }
+    next_scope[kind] = dtype
+    scopes[thread] = next_scope
+    return restore(thread, previous, pcall(fn, ...))
+end
+
+return precision

@@ -25,7 +25,21 @@ local function row_arguments(output, plan, input)
         weights = plan.weights, stats = plan.stats,
         rows = output.count / plan.width, width = plan.width, divisor = plan.divisor or 1,
         dropout_seed = plan.seed or 0, dropout_threshold = plan.threshold or 0, dropout_scale = plan.scale or 1,
+        output_bfloat16 = output.buffer.dtype == "bfloat16" and 1 or 0,
     }})
+end
+
+local function causal_kernel(plan, direction)
+    local prefix = plan.seed and "sm_causal_softmax_dropout_" or "sm_causal_softmax_"
+    local suffix = plan.width > 512 and "_1024" or plan.width > 256 and "_512" or ""
+    return prefix .. direction .. suffix
+end
+
+function softmax.normalize_causal_scratch(scratch, width, divisor)
+    local plan = { width = width, divisor = divisor }
+    -- Each warp reads its whole row before writing. The score buffer is private to this attention call.
+    compiler.enqueue(causal_kernel(plan, "forward"), (scratch.count / width) * 32,
+        row_arguments(scratch, plan, scratch), scratch)
 end
 
 function softmax.forward_rows(output, plan, inputs)
@@ -33,7 +47,7 @@ function softmax.forward_rows(output, plan, inputs)
     local kernel = plan.width <= 128 and "sm_softmax_rows_forward" or "sm_softmax_wide_forward"
     if plan.divisor then
         plan.stats = memory.allocate(2 * rows, float32, "cuda")
-        kernel = plan.seed and "sm_causal_softmax_dropout_forward" or "sm_causal_softmax_forward"
+        kernel = causal_kernel(plan, "forward")
     else
         plan.weights = memory.allocate(output.count + 2 * rows, float32, "cuda")
         plan.stats = plan.weights + output.count
@@ -53,7 +67,7 @@ function softmax.backward_rows(output, plan, input, gradient)
     end
     local kernel = plan.width <= 128 and "sm_softmax_rows_backward" or "sm_softmax_wide_backward"
     if plan.divisor then
-        kernel = plan.seed and "sm_causal_softmax_dropout_backward" or "sm_causal_softmax_backward"
+        kernel = causal_kernel(plan, "backward")
     end
     compiler.enqueue(kernel, (output.count / plan.width) * 32, args,
         output, { input, gradient, plan })

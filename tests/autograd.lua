@@ -9,7 +9,7 @@ local a = sm.tensor({ 2 }, {}, { requires_grad = true })
 local b = scalar(3):requires_grad_()
 local loss = a * b + a
 assert(loss:get() == 8 and loss:requires_grad())
-loss:backward()
+loss:backward(nil, { retain_graph = true })
 assert(a.grad:get() == 4 and b.grad:get() == 2 and loss.grad == nil)
 loss:backward()
 assert(a.grad:get() == 8 and b.grad:get() == 4)

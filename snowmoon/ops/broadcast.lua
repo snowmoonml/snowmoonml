@@ -2,6 +2,11 @@ local layout = require("snowmoon.core.layout")
 
 local broadcast = {}
 
+function broadcast.extent(left, right, axis)
+    assert(left == right or left == 1 or right == 1, "shapes cannot broadcast at dimension " .. axis)
+    return left == 1 and right or left
+end
+
 function broadcast.shape(inputs)
     local rank = 0
     for _, input in ipairs(inputs) do
@@ -17,11 +22,7 @@ function broadcast.shape(inputs)
         for index, input in ipairs(inputs) do
             local input_axis = axis - (rank - #input.shape)
             local size = input.shape[input_axis] or 1
-            assert(extent == size or extent == 1 or size == 1,
-                "shapes cannot broadcast at dimension " .. axis)
-            if extent == 1 then
-                extent = size
-            end
+            extent = broadcast.extent(extent, size, axis)
             strides[index][axis] = size == 1 and 0 or input.strides[input_axis]
         end
         shape[axis] = extent

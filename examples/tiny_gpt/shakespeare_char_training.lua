@@ -87,7 +87,7 @@ function methods:validation(batches)
 end
 
 function methods:save(path, validation, replace, settings_source)
-    checkpoint.save_grouped(path, self.optimizers, self.recipe, self.step, self.position, self.dropout_state(),
+    checkpoint.save_named(path, self.optimizers, self.recipe, self.step, self.position, self.dropout_state(),
         validation, replace, settings_source)
 end
 
@@ -98,6 +98,13 @@ function methods:save_best(path, loss, batches, replace, settings_source)
     return true
 end
 
+local function training_batches(data, config, microbatch, device, position)
+    local draw = data:batches("train", microbatch, config.context, train_seed, device, position)
+    local profile = config.profile
+    if profile and profile.host then return profile.host("input_staging", draw) end
+    return draw
+end
+
 function methods:load(path, updates, settings_source)
     local step, position, rng = checkpoint.load_grouped(path, self.optimizers, self.recipe, function(saved, batches, state)
         assert(saved <= updates, "checkpoint is beyond the requested step count")
@@ -106,7 +113,7 @@ function methods:load(path, updates, settings_source)
     end, settings_source)
     self.step, self.position = step, position
     self.dropout_draw, self.dropout_state = random(rng)
-    self.training = self.data:batches("train", self.microbatch, self.config.context, train_seed, self.device, position)
+    self.training = training_batches(self.data, self.config, self.microbatch, self.device, position)
 end
 
 return function(data, config, device, batch, microbatch)
@@ -121,7 +128,14 @@ return function(data, config, device, batch, microbatch)
         local cuda_matmul = require("snowmoon.backend.cuda.matmul")
         assert(device == "cuda" and cuda_matmul.supports_fast_bfloat16(),
             "BF16 matmul training requires CUDA compute capability 8.0 or newer")
-        train = function(...) return cuda_matmul.with_fast_bfloat16(train_cuda_microbatch, ...) end
+        train = function(...) return sm.matmul_precision("bfloat16", train_cuda_microbatch, ...) end
+    end
+    local activation_precision = config.activation_precision or "float32"
+    assert(activation_precision == "float32" or activation_precision == "bfloat16", "expected float32 or bfloat16 activation precision")
+    if activation_precision == "bfloat16" then
+        assert(device == "cuda", "BF16 activation precision requires CUDA")
+        local train_step = train
+        train = function(...) return sm.autocast("bfloat16", train_step, ...) end
     end
     local model = model_from(data.vocabulary, config, device)
     local parameters, decay, no_decay, count = model:parameters(), {}, {}, 0
@@ -135,6 +149,7 @@ return function(data, config, device, batch, microbatch)
     local recipe = table.concat({ "shakespeare-char-v1", data:fingerprint(), config.layers, config.width,
         config.heads, config.context, config.seed or 1337, ("%.17g"):format(config.dropout), batch, microbatch }, " ")
     if precision == "bfloat16" then recipe = recipe .. " bfloat16-matmul" end
+    if activation_precision == "bfloat16" then recipe = recipe .. " bfloat16-activations-v1" end
     if attention == "tiled" then recipe = recipe .. " tiled-attention-row-sum-v1" end
     return setmetatable({
         data = data, config = config, device = device, microbatch = microbatch, accumulation = batch / microbatch,
@@ -151,6 +166,6 @@ return function(data, config, device, batch, microbatch)
         optimizers = { sm.optim.AdamW(decay, { beta2 = 0.99, weight_decay = 0.1 }),
             sm.optim.AdamW(no_decay, { beta2 = 0.99, weight_decay = 0 }) },
         recipe = recipe, step = 0, position = 0, dropout_draw = dropout_draw, dropout_state = dropout_state,
-        training = data:batches("train", microbatch, config.context, train_seed, device),
+        training = training_batches(data, config, microbatch, device),
     }, { __index = methods })
 end

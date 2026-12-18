@@ -7,6 +7,7 @@ local function launch(name, output, input, gradient)
         input = input.buffer.data + input.offset,
         gradient = gradient and gradient.buffer.data + gradient.offset or nil,
         count = output.count,
+        output_bfloat16 = output.buffer.dtype == "bfloat16" and 1 or 0,
     }})
     compiler.enqueue(name, output.count, args, output, { input, gradient })
 end

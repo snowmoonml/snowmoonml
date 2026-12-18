@@ -1,6 +1,7 @@
 local capture = require("snowmoon.core.capture")
 local fusion = require("snowmoon.jit.fusion")
 local layout = require("snowmoon.core.layout")
+local precision = require("snowmoon.core.precision")
 local registry = require("snowmoon.ops.registry")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
@@ -114,6 +115,7 @@ return function(fn)
     local cache, keys, next_slot = {}, {}, 1
     return function(...)
         capture.require_eager("calling sm.jit")
+        assert(precision.get("autocast") == "float32", "BF16 autocast is currently eager-only")
         local inputs = { ... }
         local key = signature(inputs, select("#", ...))
         local graph = cache[key]

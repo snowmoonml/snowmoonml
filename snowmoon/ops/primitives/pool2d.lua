@@ -1,0 +1,36 @@
+local cpu = require("snowmoon.backend.cpu.pool2d")
+local cuda = require("snowmoon.backend.cuda.pool2d")
+local tensor = require("snowmoon.core.tensor")
+local registry = require("snowmoon.ops.registry")
+
+local function shape(inputs, kh, kw, sh, sw, ph, pw, maximum, include_padding)
+    local input = inputs[1].shape
+    assert(#input == 4 and input[2] > 0 and input[3] > 0, "pool2d expects [batch, height, width, channels] with positive spatial extents")
+    local batch, height, width, channels = unpack(input)
+    local out_h = math.max(0, 1 + math.floor((height + 2 * ph - kh) / sh))
+    local out_w = math.max(0, 1 + math.floor((width + 2 * pw - kw) / sw))
+    return { shape = { batch, out_h, out_w, channels }, input_shape = input, kh = kh, kw = kw,
+        sh = sh, sw = sw, ph = ph, pw = pw, maximum = maximum, include_padding = include_padding }
+end
+
+local function tracked(backend)
+    return function(output, plan, inputs)
+        if plan.maximum then
+            plan.winners = tensor.state(tensor.empty(plan.shape, output.buffer.device, "int64"))
+        end
+        backend.forward(output, plan, inputs)
+    end
+end
+
+registry.define{
+    name = "pool2d", arity = 1, parameters = 8, internal = true, shape = shape,
+    forward = { cpu = cpu.forward, cuda = cuda.forward },
+    forward_tracked = { cpu = tracked(cpu), cuda = tracked(cuda) },
+    backward = function(gradient, node)
+        local device = gradient:device()
+        local result = tensor.empty(node.plan.input_shape, device, "float32")
+        local backend = device == "cuda" and cuda or cpu
+        backend.backward(tensor.state(result), node.plan, tensor.state(gradient))
+        return result
+    end,
+}

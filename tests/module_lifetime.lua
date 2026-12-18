@@ -17,6 +17,9 @@ local modules = {
     { "Module", module, matrix },
     { "Linear", function() return nn.Linear(2, 2, 17) end, matrix },
     { "Conv1d", function() return nn.Conv1d(2, 2, 2, { seed = 17 }) end, sequence },
+    { "Conv2d", function() return nn.Conv2d(1, 2, 2, { seed = 17 }) end, matrix:reshape({ 1, 2, 2, 1 }) },
+    { "MaxPool2d", function() return nn.MaxPool2d(2) end, matrix:reshape({ 1, 2, 2, 1 }) },
+    { "AvgPool2d", function() return nn.AvgPool2d(2) end, matrix:reshape({ 1, 2, 2, 1 }) },
     { "Embedding", function() return nn.Embedding(3, 2, 17) end, tensor({ 1, 2, 3 }) },
     { "LayerNorm", function() return nn.LayerNorm(2) end, matrix },
     { "Attention", function() return nn.Attention(2, { context = 2, heads = 1, seed = 17 }) end, sequence },
@@ -59,4 +62,4 @@ end
 for _, name in ipairs({ "SGD", "AdamW" }) do
     verify(name, module, matrix, sm.optim[name])
 end
-print("PASS LuaJIT lifetime and shared forwards for all 7 module constructors and both optimizers")
+print(("PASS LuaJIT lifetime and shared forwards for all %d module constructors and both optimizers"):format(#modules))

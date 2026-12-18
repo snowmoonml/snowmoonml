@@ -1,5 +1,6 @@
 local gradients = require("snowmoon.ops.gradients")
 local layout = require("snowmoon.core.layout")
+local precision = require("snowmoon.core.precision")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
@@ -17,9 +18,9 @@ local function topological_order(graph, result)
             stack[#stack] = nil
         else
             seen[value], frame.expanded = true, true
-            local node = tape.node(graph, value)
+            local node = tape.backward_node(graph, value)
             if node then
-                for index = node.definition.arity, 1, -1 do
+                for index = node.arity, 1, -1 do
                     local parent = node.parents[index]
                     if parent then
                         stack[#stack + 1] = { value = parent }
@@ -29,14 +30,6 @@ local function topological_order(graph, result)
         end
     end
     return order
-end
-
-local function verify_version(name, label, value, expected)
-    local actual = tensor.state(value).buffer.version
-    if actual ~= expected then
-        error(("%s saved %s was modified in place (expected version %s, got %s)")
-            :format(name, label, expected, actual), 0)
-    end
 end
 
 local function seed_gradient(value, seed)
@@ -61,10 +54,10 @@ local function collection_indices(size, fractions)
     return indices
 end
 
-function backward.run(graph, result, seed, collect, fractions)
+local function run(graph, result, seed, collect, fractions, release)
+    local order = topological_order(graph, result)
     local accumulated = { [result] = seed_gradient(result, seed) }
     local owned = {}
-    local order = topological_order(graph, result)
     local scheduled = collect and fractions and collection_indices(#order, fractions)
     local midpoint = collect and not scheduled and math.floor(#order / 2)
     local single_use = graph.single_use
@@ -78,10 +71,10 @@ function backward.run(graph, result, seed, collect, fractions)
             owned[value] = nil
             local definition = node.definition
             for slot, expected in pairs(node.saved) do
-                verify_version(definition.name, "input " .. slot, node.arguments[slot], expected)
+                tape.verify_version(definition.name, "input " .. slot, node.arguments[slot], expected)
             end
             if node.output_version then
-                verify_version(definition.name, "output", value, node.output_version)
+                tape.verify_version(definition.name, "output", value, node.output_version)
             end
             local accumulate = definition.accumulate_gradient
             local input = accumulate and node.parents[1]
@@ -91,19 +84,22 @@ function backward.run(graph, result, seed, collect, fractions)
                 owned[input] = true
             else
                 local partials = { definition.backward(gradient, node, value) }
-                for slot = 1, definition.arity do
+                for slot = 1, node.arity do
                     local parent = node.parents[slot]
                     if parent then
-                        local partial = assert(partials[slot], "missing backward result for " .. definition.name)
-                        partial = gradients.to_shape(partial, tensor.state(parent).shape)
-                        local previous = accumulated[parent]
-                        accumulated[parent] = previous and previous + partial or partial
-                        owned[parent] = nil
+                        local partial = partials[slot]
+                        if partial ~= nil or not definition.allow_nil_gradient then
+                            assert(partial, "missing backward result for " .. definition.name)
+                            partial = gradients.to_shape(partial, tensor.state(parent).shape)
+                            local previous = accumulated[parent]
+                            accumulated[parent] = previous and previous + partial or partial
+                            owned[parent] = nil
+                        end
                     end
                 end
             end
         end
-        if single_use then
+        if single_use or (release and node and gradient) then
             if node then tape.discard_node(graph, value) end
             order[index] = nil
         end
@@ -112,8 +108,14 @@ function backward.run(graph, result, seed, collect, fractions)
     return accumulated
 end
 
-local function publish(graph, result, seed, collect, fractions)
-    local accumulated = backward.run(graph, result, seed, collect, fractions)
+function backward.run(...)
+    if precision.get("autocast") == "bfloat16" then
+        return precision.scope("autocast", "float32", run, ...)
+    end
+    return run(...)
+end
+
+function backward.publish(graph, accumulated)
     local updates = {}
     for value, gradient in pairs(accumulated) do
         if tape.is_leaf(graph, value) then
@@ -133,19 +135,34 @@ local function publish(graph, result, seed, collect, fractions)
     end
 end
 
-function backward.apply_with_collections(result, seed, collect, fractions)
+local function apply(graph, result, seed, collect, fractions, release)
+    backward.publish(graph, backward.run(graph, result, seed, collect, fractions, release))
+end
+
+function backward.apply_with_collections(result, seed, collect, fractions, release)
     local graph = tape.graph()
     assert(not graph.consumed, "single-use graph was already consumed")
     assert(tape.requires_grad(result), "backward requires a result that tracks gradients")
-    tape.scope(graph, false, publish, graph, result, seed, collect, fractions)
+    assert(not (graph.single_use and release == false), "a single-use graph cannot be retained")
+    tape.scope(graph, false, apply, graph, result, seed, collect, fractions, release)
 end
 
 function backward.apply_with_midpoint(result, seed, collect)
     backward.apply_with_collections(result, seed, collect)
 end
 
-function backward.apply(result, seed)
-    backward.apply_with_midpoint(result, seed)
+function backward.apply(result, seed, options)
+    local retain = false
+    if options ~= nil then
+        assert(type(options) == "table", "backward options must be a table")
+        for key in pairs(options) do
+            assert(key == "retain_graph", "unknown backward option: " .. tostring(key))
+        end
+        local requested = options.retain_graph
+        assert(requested == nil or type(requested) == "boolean", "retain_graph must be a boolean")
+        retain = requested == true
+    end
+    backward.apply_with_collections(result, seed, nil, nil, not retain)
 end
 
 return backward

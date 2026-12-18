@@ -84,7 +84,7 @@ async function main() {
   let archive;
   if (verifyAsr || projectKws) {
     const fixture = asrReplay ? ["train.cache", "dev.cache", "initial.chk"] : ["batch.cache", "initial.chk"];
-    const sources = verifyAsr ? ["Makefile", "native/cpu/ctc.c", "examples/asr", "benchmarks/asr",
+    const sources = verifyAsr ? ["Makefile", "native/cpu/ctc.c", "examples/asr", "benchmarks/asr", "benchmarks/clock.lua",
       "tests/reference.lua", "tests/check.lua", "tests/asr.lua", "-C",
       path.resolve(process.argv[4]), ...fixture] : ["examples/cli.lua", "examples/kws"];
     const bundle = spawnSync("tar", ["--no-xattrs", "-czf", "-", "snowmoon.lua", "snowmoon", "third-party/luajit.commit",

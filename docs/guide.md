@@ -56,6 +56,13 @@ if both the first and repeat measurements exceed the baseline by 20%.
 Use `--verify-performance IMAGE_ID` with the Modal launcher to record and
 replay the CUDA baseline and run the standard CUDA suite on the same card.
 
+`make -s bench` checks and times training updates across MNIST, two GPT
+context sizes, Speech Commands, a padded speech-to-text batch, and a
+recommendation model. Set
+`BENCH_DEVICE=cuda` to compare CUDA with CPU. Use `BENCH_CASE` to select
+one workload and `BENCH_MODE=check` or `BENCH_MODE=time` to run one phase.
+See the [benchmark guide](../benchmarks/README.md).
+
 ## Command conventions
 
 - Use `require("snowmoon")` in Lua scripts and notebooks. The project script
@@ -138,8 +145,11 @@ With LuaRocks installed, `make rock` builds the local package at
 `build/rocks/snowmoon-0.1.0-1.all.rock`. The package contains Snowmoon's Lua
 modules and uses the pinned LuaJIT already built by this repository.
 `make test-rock` installs it into an empty LuaRocks tree and runs the
-quickstart outside the checkout. On a CUDA Linux host with the CUDA
-runtime libraries available, use `make test-rock ROCK_DEVICE=cuda`.
+quickstart and a standalone training project outside the checkout. The
+training project registers a custom activation, uses seeded dropout, and
+checks that restarting in a fresh process reproduces an uninterrupted run.
+On a CUDA Linux host with the CUDA runtime libraries available, use
+`make test-rock ROCK_DEVICE=cuda`.
 
 `make test-release` records the rock's SHA-256 and runs a clean install,
 a real Tiny Shakespeare restart check, the large-vocabulary embedding
@@ -179,6 +189,81 @@ rejects writes through overlapping expanded views.
 `destination:copy_(source)` replaces values between tensors of the same
 shape and dtype. It supports different devices and snapshots aliased inputs.
 
+`sm.indices(values, shape, options)` creates an `int32` tensor by default.
+Use `{ dtype = "int64" }` for wide indices and signed LuaJIT `LL` literals
+for integers outside Lua's safe numeric range. Reading an `int64` element
+returns a LuaJIT `int64_t` value, preserving all its bits.
+
+```lua
+local x = sm.tensor({10, 20, 30})
+local picked = x:gather(1, sm.indices({3, 1, 3})) -- {30, 10, 30}
+```
+
+`gather(x, axis, indices)` returns the index shape. The source and indices
+must share a device and have the same rank. Outside the selected axis, the
+index shape must fit inside the source shape. Index values outside `1..N`
+raise an error. Repeated reads add their gradients, using atomic accumulation
+on CUDA, where floating-point addition order can vary.
+
+`take_along_axis(x, axis, indices)` uses the same indexing rule and broadcasts
+the source and index tensors on the other axes. For example, a `{32, 128}`
+source and `{1, 2}` indices at axis `2` produce a `{32, 2}` result.
+
+`scatter(x, axis, indices, source)` returns a copy of `x` with the indexed
+elements replaced. `scatter_add` adds each source value to its destination.
+The source and index tensors must have the same shape. They follow the
+same rank, device, and bounds rules as `gather`, with `x` providing the
+destination shape. `x` and `source` must share a dtype.
+
+`scatter` raises if two writes target the same output element. `scatter_add`
+accepts repeats and supports `float32` and `bfloat16`. For `bfloat16`, additions
+accumulate in `float32` before rounding the result back to `bfloat16`. CUDA
+uses atomic additions, so floating-point accumulation order can vary.
+
+`sm.concat({a, b}, axis)` joins tensors along an existing axis. Their ranks,
+devices, and other extents must match. Equal dtypes stay unchanged.
+`bfloat16` with `float32` produces `float32`, and `int32` with `int64`
+produces `int64`. To mix integers and floats, pass an explicit output
+`dtype` or convert the inputs first.
+
+An explicit `dtype` uses `casting = "safe"` by default. Set
+`casting = "unsafe"` to allow a conversion that may lose precision.
+Float-to-integer conversion truncates toward zero. Integer outputs reject
+out-of-range values and do not track gradients.
+
+### Seeded random tensors
+
+`sm.rand` samples uniform float32 values in `[0, 1)`. `sm.randn` samples
+standard normal float32 values. Both take a shape, an explicit generator or
+key, and optional `{ device = "cuda" }`.
+
+```lua
+local rng = sm.random.generator(1337)
+local first = sm.randn({2, 3}, rng)
+local saved = rng:state_dict()
+local expected = sm.rand({4}, rng)
+
+local restored = sm.random.generator(0):load_state_dict(saved)
+local repeated = sm.rand({4}, restored) -- matches expected exactly
+
+local epoch_key = sm.random.fold_in(sm.random.key(1337), 5)
+local sample_key = sm.random.fold_in(epoch_key, 42)
+local noise = sm.randn({2, 3}, sample_key)
+```
+
+Generator state is a plain Lua table containing the algorithm, version, key,
+and next counter position. Save that table at your training checkpoint.
+Each draw reserves one Philox block per four elements, including a partial
+final block. Empty tensors leave the position unchanged. A key is immutable.
+Using the same key repeats the draw, so derive a new key with `fold_in` for
+each logical sample or step. Use LuaJIT `ULL` literals for seeds or IDs
+above the exact Lua-number range.
+
+Uniform draws match bit for bit on CPU and CUDA. Normal draws reproduce
+exactly on the same tested backend and configuration. CPU and CUDA normal
+draws can differ slightly because the transform uses device math. Sampling
+is available in eager execution.
+
 ### Gradients
 
 Set `requires_grad = true` when constructing a leaf tensor or call
@@ -209,8 +294,86 @@ result and returns them in tensor-argument order. Unused inputs return
 zeros. It leaves the input tensors' `.grad` fields alone. Use
 `sm.no_grad(fn, ...)` for parameter updates or evaluation. Backward checks
 the storage versions of values saved during forward, including writes made
-through their views. A recorded graph stays available while its result
-is live, so repeated backward calls can add to the same leaf gradients.
+through their views. `loss:backward()` releases the backward records it
+uses. If you need another backward pass through the same computation, use
+`loss:backward(nil, { retain_graph = true })` on the earlier call. Pass an
+explicit gradient in place of `nil` for a non-scalar result. A subsequent
+backward through a consumed intermediate raises an error. If a backward
+rule fails after earlier records were released, rerun the forward before
+retrying. Fresh forwards can still accumulate into the same parameter
+`.grad` fields across
+microbatches. When scalar losses share a forward and you want the sum of
+their gradients, use `(loss_a + loss_b):backward()`.
+
+### Custom backward rules
+
+`sm.custom_gradient(forward, backward)` returns an eager Lua function.
+Forward returns one floating-point tensor with fresh storage relative to
+its inputs and an optional flat table of tensors or scalar values for
+backward. Pass every differentiable tensor as a positional argument.
+
+```lua
+local cube = sm.custom_gradient(
+    function(x)
+        local squared = x * x
+        return squared * x, { squared = squared }
+    end,
+    function(saved, dy)
+        return 3 * saved.squared * dy
+    end
+)
+
+local x = sm.tensor({2}, {}, {requires_grad = true})
+cube(x):backward()
+print(x.grad:get()) -- 12
+```
+
+Backward receives the saved table and the incoming gradient. Return one
+value per forward argument, including explicit `nil` slots for arguments
+with no contribution. Gradient tensors must be float32 with the matching
+input shape and device. Treat the supplied tensors as read-only, including
+their views. Snowmoon checks stored tensor versions before running backward.
+
+### Register a named operator
+
+`sm.register_op("package::name", specification)` returns an eager callable.
+`forward` maps `cpu` or `cuda` to functions invoked as `(context, ...)`.
+Snowmoon picks the implementation from the device of the tensor arguments.
+An optional `backward(saved, dy)` uses the same saved-table and gradient
+rules as `sm.custom_gradient`.
+
+```lua
+local twice = sm.register_op("example::twice", {
+    forward = {
+        cpu = function(ctx, x)
+            local y = ctx:empty(x:shape(), "float32")
+            local input, output = ctx:read(x), ctx:write(y)
+            local stride = x:strides()[1]
+            for i = 0, x:numel() - 1 do output[i] = 2 * input[i * stride] end
+            return y
+        end,
+    },
+    backward = function(_, dy) return 2 * dy end,
+})
+local x = sm.tensor({1, 2, 3}) -- one-dimensional float32 input for this kernel
+local y = twice(x) -- {2, 4, 6}
+```
+
+For native implementations, `ctx:read` gives a read-only pointer and
+`ctx:write` gives a writable pointer to a context allocation or a declared
+mutable argument. Both point at the tensor's first logical element. Your
+kernel must honor its shape, strides, and dtype. Keep the context and raw
+pointers within the callback. With `cuda_kernels = { name = source }`, a
+CUDA callback can call `ctx:launch_cuda(name, count, args)`. `args` is a
+one-element FFI struct array matching the CUDA kernel's single by-value
+parameter. Launches use the engine's stream and 128 threads per block.
+
+Registered operators are functional by default. `mutates = {1}` permits
+writes to argument 1. If the output shares that storage, declare
+`aliases = {input = 1, kind = "view"}` or use `kind = "identity"` when
+returning the mutated tensor itself. Calls that mutate tracked inputs
+require `sm.no_grad`. Snowmoon updates the shared storage version when a
+callback takes a writable native pointer to that storage.
 
 ### Use bfloat16 matrix inputs
 
@@ -227,6 +390,64 @@ views and device transfers. Casts round to nearest with ties to even.
 Matmul accepts two bfloat16 inputs and returns float32. The optimizer
 updates float32 master parameters, and gradients flow through the casts
 in float32. Use `cast("float32")` before other arithmetic.
+
+### Choose CUDA training precision
+
+Snowmoon defaults to FP32. Use `sm.matmul_precision` to allow eligible
+FP32 matmuls to compute internally with BF16 on Ampere or newer NVIDIA
+GPUs. The input tensors and results stay FP32. Shapes or layouts that
+cannot use the faster path use FP32 arithmetic. An unsupported GPU raises
+an error before the callback runs.
+
+```lua
+sm.matmul_precision("bfloat16", function()
+    local loss = loss_fn(model(inputs), targets)
+    loss:backward()
+end)
+```
+
+Matmul precision applies while the operation runs, including gradient
+matmuls when backward runs inside the scope. An inner `"float32"` scope
+can restore full-precision arithmetic for a block. Scopes restore the
+previous state when they return or raise an error.
+
+Use `sm.autocast` separately to choose which activations use BF16 storage.
+The current eager CUDA policy covers contiguous exact GELU and fused
+causal attention probabilities. BF16 inputs are widened for built-in
+operations that require FP32. In-place operations and custom operator
+dispatch follow their usual dtype contracts. Forward
+matmul widens a BF16 activation for an FP32 weight by default. With BF16
+matmul precision also enabled, it can cast the other operand down and
+multiply the BF16 pair. Backward runs with FP32 gradient storage, and
+optimizers keep FP32 parameters and state.
+
+```lua
+sm.matmul_precision("bfloat16", function()
+    local loss = sm.autocast("bfloat16", function()
+        return loss_fn(model(inputs), targets)
+    end)
+    loss:backward()
+end)
+```
+
+An inner `sm.autocast("float32", fn, ...)` disables automatic storage and
+operand casts for that block. Use an explicit FP32 cast if the block takes
+an existing BF16 activation and needs an FP32 input. The BF16 activation
+policy currently requires Ampere or newer and eager execution.
+
+### Embedding padding
+
+```lua
+local sm = require("snowmoon")
+local embedding = sm.nn.Embedding(100, 16, 1729, "cpu", { padding_index = 0 })
+local pooled = embedding(sm.tensor({1, 3, 0, 0}, {2, 2})):sum(2)
+```
+
+Embedding rows use IDs 1 through `classes`. The optional fifth argument
+above reserves ID 0 for padding. It yields a zero vector and contributes
+zero to the weight gradient. The second pooled row in this example is zero.
+Other out-of-range IDs raise an error. CUDA excludes padded IDs before
+grouping gradients and accumulates repeated real IDs in their input order.
 
 ### Capture a tensor function
 
@@ -255,6 +476,46 @@ inference with tracked arguments.
 in both eager and JIT calls. The default axis is the last dimension.
 Tracked softmax calls use the original composite and its gradient rules.
 
+### Two-dimensional convolution
+
+`sm.nn.Conv2d(in_channels, out_channels, kernel, options)` accepts float32
+images shaped `[batch, height, width, channels]` and returns channels-last
+output. The kernel, `stride`, and `padding` can each be an integer or a
+`{height, width}` pair. Stride defaults to 1. Padding adds zeros to both
+sides of each spatial axis and defaults to 0. Set `bias = false` to omit
+bias. `seed` controls initialization and `device` places the parameters.
+
+```lua
+local conv = sm.nn.Conv2d(1, 4, {3, 5}, {stride = 2, padding = {1, 2}})
+local features = conv(images) -- [batch, 14, 14, 4] for 28 × 28 input
+```
+
+`groups` defaults to 1 and must divide both channel counts. Each group reads
+and writes only its own channels. Weights are shaped
+`[out_channels, kernel_height, kernel_width, in_channels / groups]`. Set
+`groups` to the input channel count for depthwise convolution and choose an
+output channel count that is a multiple of it. Convolution uses unit
+dilation and propagates gradients through the input, weight, and optional
+bias. CUDA uses a direct path for contiguous float32 depthwise tensors
+with a `3×3` kernel, stride 1, padding 1, and multiplier 1. For dense `1×1`
+convolution with stride 1 and no padding, contiguous input goes directly
+to matmul as a view. If backward needs that view for the weight gradient,
+keep the input and its aliases unmodified until backward completes.
+
+### Spatial pooling
+
+`sm.nn.MaxPool2d(kernel, options)` and `sm.nn.AvgPool2d(kernel, options)`
+pool float32 images shaped `[batch, height, width, channels]` on CPU and
+CUDA. The kernel, stride, and padding each take an integer or a
+`{height, width}` pair. The stride defaults to the kernel size and the
+padding defaults to zero. Padding on each axis can be at most half of that
+axis's kernel size.
+
+Max pooling ignores pad positions and routes the gradient to the first
+maximum in row-major order. Average pooling includes padded zeros in its
+divisor by default. Set `count_include_pad = false` to divide by the number
+of valid pixels. Gradients add together when pooling windows overlap.
+
 ## Training examples
 
 ### Train an MNIST MLP on the CPU
@@ -276,6 +537,54 @@ make mnist MNIST_EPOCHS=1 MNIST_OPTIMIZER=adamw
 those of its child modules. `sm.nn.cross_entropy(logits, targets)` returns the
 mean loss from `[batch, classes]` logits and a vector of one-based class
 indices. Both optimizers expose `zero_grad()` and `step()`.
+`step(rate)` overrides the learning rate for one update. Use
+`optimizer:state_dict()` to snapshot its kind, settings, and an ordered state
+entry for each tensor in `optimizer:parameters()`. For AdamW, each initialized
+entry contains `step`, `first`, and `second`. Restore the snapshot with
+`optimizer:load_state_dict(state)` on an optimizer built with the same
+parameter order and settings. Save the model weights and training progress
+alongside the optimizer state when writing your own checkpoint.
+
+### Save and resume a training run
+
+Bind stable names to model tensors, optimizers, random generators, and
+script-owned state. Save after a completed update and pass the same names
+when loading into a newly constructed run.
+
+```lua
+local progress = { update = 0, next_sample = 1 }
+
+function progress:state_dict()
+    return { update = self.update, next_sample = self.next_sample }
+end
+
+function progress:prepare_load_state_dict(saved)
+    local update, next_sample = saved.update, saved.next_sample
+    assert(type(update) == "number" and update >= 0 and update % 1 == 0)
+    assert(type(next_sample) == "number" and next_sample >= 1 and next_sample % 1 == 0)
+    return function() self.update, self.next_sample = update, next_sample end
+end
+
+local components = { weights = weights, optimizer = optimizer, rng = rng, progress = progress }
+sm.checkpoint.save("run.chk", components)
+-- In a fresh process, recreate the bindings and load before the first update.
+sm.checkpoint.load("run.chk", components)
+```
+
+The checkpoint stores plain tables, strings, finite Lua numbers, booleans,
+and tensors. Loading checks component names and tensor shapes and dtypes.
+Custom components validate and stage their state in
+`prepare_load_state_dict` without changing live state. The returned function
+should only apply the prepared state. Snowmoon runs those functions after
+all components pass validation. For a custom sampler, check the dataset
+identity and sampler settings during preparation.
+
+Each checkpoint is published atomically. Pass `{ overwrite = true }` as
+the third argument to `save` to replace an existing file. Tensor destinations
+can be on CPU or CUDA. Exact continuation depends on the training recipe and
+runtime configuration. The named checkpoint format uses little-endian tensor
+bytes. The Shakespeare CLI wraps the same state format with its embedded
+settings, recipe, and validation score.
 
 ### Train tiny GPT
 
@@ -456,13 +765,16 @@ reference word count so callers can compute corpus-level WER.
 ## CUDA verification
 
 On a Linux machine with an NVIDIA GPU of compute capability 7.5 or newer, a compatible driver,
-and CUDA 12.x runtime libraries, run `make test-cuda`. It runs the same op and
+and CUDA 12.x or 13.x libraries, run `make test-cuda`. Snowmoon selects the
+newest complete set of CUDA runtime, NVRTC, and cuBLAS libraries supported
+by the driver. To select a specific installation with the launcher, use
+`snowmoon doctor --cuda-lib-dir DIR --require-cuda`. The CUDA suite runs the same op and
 autograd suites on CUDA and checks host transfers, pointwise fusion, and
 allocator accounting.
 NVRTC selects a target for the active GPU. Bfloat16 matmul uses the CUDA
 fallback kernel on Turing and can use cuBLAS on Ampere and newer cards.
 `make test-cuda-compile` checks that NVRTC can compile the kernels on a Linux
-CPU machine with the CUDA 12.x NVRTC library installed.
+CPU machine with CUDA 12.x or 13.x NVRTC installed.
 
 For causal attention with head width 64, set `tiled_attention = true` in
 the options passed to `sm.nn.Attention`. CUDA BF16 Tensor Cores handle the

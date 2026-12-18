@@ -1,14 +1,20 @@
 local capture = require("snowmoon.core.capture")
 local tensor = require("snowmoon.core.tensor")
 local memory = require("snowmoon.core.memory")
+local precision = require("snowmoon.core.precision")
 local cuda = require("snowmoon.backend.cuda.device")
+local cuda_matmul = require("snowmoon.backend.cuda.matmul")
 local registry = require("snowmoon.ops.registry")
 local tape = require("snowmoon.autograd.tape")
 local backward = require("snowmoon.autograd.backward")
+local custom_gradient = require("snowmoon.autograd.custom_gradient").wrap
+local register_op = require("snowmoon.autograd.custom_operator")
 local grad = require("snowmoon.autograd.grad")
 local Module = require("snowmoon.nn.module")
 local Linear = require("snowmoon.nn.linear")
 local Conv1d = require("snowmoon.nn.conv1d")
+local Conv2d = require("snowmoon.nn.conv2d")
+local pooling = require("snowmoon.nn.pool2d")
 local ReLU = require("snowmoon.nn.activation")
 local Embedding = require("snowmoon.nn.embedding")
 local LayerNorm = require("snowmoon.nn.layer_norm")
@@ -25,6 +31,7 @@ local wav = require("snowmoon.data.wav")
 local log_mel = require("snowmoon.data.log_mel")
 local word_errors = require("snowmoon.data.word_errors")
 local compile = require("snowmoon.jit.compile")
+local random = require("snowmoon.ops.random")
 
 require("snowmoon.ops.primitives.elementwise")
 require("snowmoon.ops.primitives.reductions")
@@ -32,12 +39,19 @@ require("snowmoon.ops.primitives.matmul")
 require("snowmoon.ops.primitives.views")
 require("snowmoon.ops.primitives.transfer")
 require("snowmoon.ops.primitives.cast")
-require("snowmoon.ops.primitives.indexed")
+local indexed = require("snowmoon.ops.primitives.indexed")
+local concat = require("snowmoon.ops.primitives.concat")
 require("snowmoon.ops.primitives.unfold1d")
+require("snowmoon.ops.primitives.unfold2d")
+require("snowmoon.ops.primitives.pool2d")
 
 memory.register_cuda(cuda)
 registry.observe(tape)
 tensor.bind("copy_", registry.copy_into)
+tensor.bind("gather", indexed.gather)
+tensor.bind("take_along_axis", indexed.take_along_axis)
+tensor.bind("scatter", indexed.scatter)
+tensor.bind("scatter_add", indexed.scatter_add)
 tensor.bind("set_", function(value, ...)
     tape.before_write(1, value)
     return tensor.set(value, ...)
@@ -58,6 +72,13 @@ local function empty_cache()
     cuda.empty_cache()
 end
 
+local function autocast(dtype, fn, ...)
+    if dtype == "bfloat16" then
+        assert(cuda_matmul.supports_fast_bfloat16(), "BF16 autocast requires CUDA compute capability 8.0 or newer")
+    end
+    return precision.scope("autocast", dtype, fn, ...)
+end
+
 local function new(values, shape, options)
     if type(options) ~= "table" or options.requires_grad == nil then
         return tensor.new(values, shape, options)
@@ -74,9 +95,17 @@ local function new(values, shape, options)
 end
 
 return registry.export({
-    tensor = new, grad = grad, no_grad = tape.no_grad, jit = compile,
+    tensor = new, indices = tensor.new_indices, gather = indexed.gather, take_along_axis = indexed.take_along_axis,
+    scatter = indexed.scatter, scatter_add = indexed.scatter_add, concat = concat,
+    rand = random.rand, randn = random.randn,
+    random = { generator = random.generator, key = random.key, fold_in = random.fold_in },
+    grad = grad, no_grad = tape.no_grad, custom_gradient = custom_gradient, register_op = register_op, jit = compile,
+    matmul_precision = cuda_matmul.with_precision, autocast = autocast,
+    checkpoint = require("snowmoon.checkpoint.init"),
     nn = {
-        Module = Module, Linear = Linear, Conv1d = Conv1d, ReLU = ReLU, cross_entropy = cross_entropy, dropout = dropout,
+        Module = Module, Linear = Linear, Conv1d = Conv1d, Conv2d = Conv2d, ReLU = ReLU,
+        MaxPool2d = pooling.MaxPool2d, AvgPool2d = pooling.AvgPool2d,
+        cross_entropy = cross_entropy, dropout = dropout,
         Embedding = Embedding, LayerNorm = LayerNorm, Attention = Attention, gelu = gelu, softmax = softmax,
         ctc_loss = ctc_loss, ctc_decode = ctc_decode,
     },

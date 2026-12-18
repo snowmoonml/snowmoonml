@@ -72,12 +72,12 @@ local function cuda_remedy(message)
         return "Run 'nvidia-smi' to check the NVIDIA driver and GPU visibility."
     end
     if message:match("^CUDA could not load") then
-        return "Install CUDA 12 runtime libraries, or point --cuda-lib-dir at their directory."
+        return "Install the CUDA 12 or 13 runtime, NVRTC, and cuBLAS libraries for this driver, or use --cuda-lib-dir."
     end
     if message:find("compute capability 7.5", 1, true) then
         return "Select an NVIDIA GPU with compute capability 7.5 or newer."
     end
-    return "Check GPU visibility with 'nvidia-smi' and verify that the driver supports your CUDA 12 libraries."
+    return "Check GPU visibility with 'nvidia-smi' and verify that the driver supports your CUDA libraries."
 end
 
 local function human(checks, status)

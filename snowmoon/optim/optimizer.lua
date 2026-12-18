@@ -76,7 +76,7 @@ function methods:parameters()
     return layout.copy(self._parameters)
 end
 
-function methods:load_state_dict(data)
+function methods:prepare_load_state_dict(data)
     assert(type(data) == "table" and data.kind == self._kind, "optimizer kind mismatch")
     assert(type(data.settings) == "table", "missing optimizer settings")
     for name, value in pairs(self._settings) do
@@ -96,7 +96,11 @@ function methods:load_state_dict(data)
         end
         return result
     end)
-    self._state = states
+    return function() self._state = states end
+end
+
+function methods:load_state_dict(data)
+    self:prepare_load_state_dict(data)()
 end
 
 function methods:zero_grad()
@@ -125,6 +129,7 @@ function methods:step(learning_rate)
     for _, parameter in ipairs(self._parameters) do
         local grad = rawget(parameter, "grad")
         if grad ~= nil then
+            tape.assert_writes_allowed(parameter)
             local target = tensor.state(parameter)
             local source = assert(tensor.state(grad), "optimizer gradient must be a tensor")
             assert(layout.same_shape(target.shape, source.shape), "optimizer gradient shape must match parameter")

@@ -4,6 +4,7 @@ local capture = require("snowmoon.core.capture")
 local datatype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local memory = require("snowmoon.core.memory")
+local precision = require("snowmoon.core.precision")
 local tensor = require("snowmoon.core.tensor")
 
 local registry = {}
@@ -11,20 +12,53 @@ local operations, public, pointwise = {}, {}, {}
 local copy = { cpu = cpu.copy, cuda = cuda.copy }
 local observer
 
-local function prepare(definition, tracing, ...)
+local function autocast_arguments(definition, arity, ...)
+    local target
+    for index = 1, arity do
+        local state = tensor.state(select(index, ...))
+        if state and state.buffer.device == "cuda" and state.buffer.dtype == "bfloat16" then
+            if not definition.bfloat16 then target = "float32"
+            elseif definition.autocast_matmul and precision.get("matmul") == "bfloat16" then target = "bfloat16" end
+            break
+        end
+    end
+    if not target then return ... end
+    local arguments = { ... }
+    local source = target == "bfloat16" and "float32" or "bfloat16"
+    for index = 1, arity do
+        local state = tensor.state(arguments[index])
+        if state and state.buffer.device == "cuda" and state.buffer.dtype == source then
+            assert(index ~= definition.index_argument, "indices must be integer tensors")
+            arguments[index] = operations.cast(arguments[index], target)
+        end
+    end
+    return unpack(arguments, 1, select("#", ...))
+end
+
+local function prepare(definition, arity, tracing, ...)
     local count = select("#", ...)
-    assert(count >= definition.arity and count <= definition.arity + (definition.parameters or 0),
+    assert(arity > 0 and count >= arity and count <= arity + (definition.parameters or 0),
         "wrong number of arguments for " .. definition.name)
     local inputs, device, dtype = {}, nil, nil
-    for index = 1, definition.arity do
+    for index = 1, arity do
         local value = select(index, ...)
         local state = tensor.state(value)
         if state then
             local buffer = state.buffer
             assert(tracing or not buffer.symbolic, "symbolic tensor used outside sm.jit capture")
             assert(device == nil or device == buffer.device, "tensor devices must match")
-            assert(dtype == nil or dtype == buffer.dtype, "tensor dtypes must match")
-            device, dtype = buffer.device, buffer.dtype
+            device = buffer.device
+            if index == definition.index_argument then
+                assert(datatype.is_integer(buffer.dtype), definition.name .. " expects int32 or int64 indices")
+            else
+                local matches = dtype == nil or dtype == buffer.dtype
+                local mixed_matmul = not matches and definition.autocast_matmul and device == "cuda"
+                    and precision.get("autocast") == "bfloat16"
+                    and (dtype == "float32" or dtype == "bfloat16")
+                    and (buffer.dtype == "float32" or buffer.dtype == "bfloat16")
+                assert(definition.mixed_dtypes or matches or mixed_matmul, "tensor dtypes must match")
+                dtype = dtype or buffer.dtype
+            end
             inputs[index] = state
         else
             assert(definition.scalars and type(value) == "number",
@@ -34,7 +68,9 @@ local function prepare(definition, tracing, ...)
     end
     assert(dtype ~= "bfloat16" or definition.bfloat16,
         definition.name .. " requires float32 tensors; use cast('float32')")
-    local plan = definition.shape(inputs, select(definition.arity + 1, ...))
+    assert(not datatype.is_integer(dtype) or definition.integer,
+        definition.name .. " does not support integer tensors")
+    local plan = definition.shape(inputs, select(arity + 1, ...))
     return inputs, plan, device or "cpu", dtype or "float32"
 end
 
@@ -47,14 +83,18 @@ local function tracks_inputs(arity, ...)
     return false
 end
 
-local function execute(definition, inplace, ...)
-    local inputs, plan, device, dtype = prepare(definition, false, ...)
+local function execute(definition, arity, inplace, ...)
+    local inputs, plan, device, dtype = prepare(definition, arity, false, ...)
+    if definition.autocast_output and device == "cuda" and precision.get("autocast") == "bfloat16"
+        and definition.autocast_output(plan) then
+        plan.dtype = "bfloat16"
+    end
     local output_device = plan.device or device
     local output_dtype = plan.dtype or dtype
     local backend = device == "cuda" and device or output_device
     local forward = assert(definition.forward[backend], definition.name .. " is unavailable on " .. backend)
     local tracked = definition.forward_tracked
-    if tracked and not inplace and tracks_inputs(definition.arity, ...) then
+    if tracked and not inplace and tracks_inputs(arity, ...) then
         forward = tracked[backend] or forward
     end
     if definition.view then
@@ -83,27 +123,35 @@ end
 function registry.define(definition)
     local function register(name, inplace, metamethod)
         assert(operations[name] == nil, "operation already registered: " .. name)
-        local function run(...)
+        local function apply(...)
+            local arity = definition.variadic and (select("#", ...) - definition.parameters) or definition.arity
             local record = capture.current()
             if record then
                 assert(not inplace, "in-place operators are unavailable inside sm.jit")
-                local _, plan, device, dtype = prepare(definition, true, ...)
+                local _, plan, device, dtype = prepare(definition, arity, true, ...)
                 local result = tensor.symbolic(plan.shape, plan.device or device, plan.dtype or dtype,
                     plan.strides, plan.count, plan.offset)
                 record(name, result, ...)
                 return result
             end
-            if definition.reference and tracks_inputs(definition.arity, ...) then
+            if definition.reference and tracks_inputs(arity, ...) then
                 return definition.reference(...)
             end
             if inplace and observer then
-                observer.before_write(definition.arity, ...)
+                observer.before_write(arity, ...)
             end
-            local result, plan = execute(definition, inplace, ...)
+            local result, plan = execute(definition, arity, inplace, ...)
             if not inplace and observer and definition.backward then
-                observer.record(definition, result, plan, ...)
+                observer.record(definition, arity, result, plan, ...)
             end
             return result
+        end
+        local function run(...)
+            if not inplace and not capture.current() and precision.get("autocast") == "bfloat16" then
+                local arity = definition.variadic and (select("#", ...) - definition.parameters) or definition.arity
+                return apply(autocast_arguments(definition, arity, ...))
+            end
+            return apply(...)
         end
         operations[name] = run
         if not definition.internal then
@@ -116,6 +164,12 @@ function registry.define(definition)
     if definition.inplace then
         register(definition.name .. "_", true)
     end
+end
+
+function registry.register_extension(name, handler)
+    assert(operations[name] == nil, "operation already registered: " .. name)
+    operations[name] = handler
+    return handler
 end
 
 function registry.call(name, ...)

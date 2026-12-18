@@ -6,7 +6,7 @@ void snowmoon_range_push(const char *name);
 void snowmoon_range_pop(void);
 ]]
 
-return function(library)
+return function(library, host_only)
     local nvtx = ffi.load(library)
     local profile = { active = false }
     local group
@@ -18,8 +18,7 @@ return function(library)
         return ...
     end
 
-    function profile.wrap(name, fn)
-        local label = name == "backward" and "sm.backward.other" or "sm.forward." .. name
+    local function wrap(label, name, fn)
         return function(...)
             if not profile.active then return fn(...) end
             local previous = group
@@ -27,6 +26,21 @@ return function(library)
             nvtx.snowmoon_range_push(label)
             return close_range(previous, pcall(fn, ...))
         end
+    end
+
+    if host_only then
+        local memory = require("snowmoon.core.memory")
+        local backward = require("snowmoon.autograd.backward")
+        function profile.host(name, fn) return wrap("sm.host." .. name, nil, fn) end
+        function profile.wrap(_, fn) return fn end
+        memory.collect = profile.host("lua_gc", memory.collect)
+        backward.publish = profile.host("publish_gradients", backward.publish)
+        return profile
+    end
+
+    function profile.wrap(name, fn)
+        local label = name == "backward" and "sm.backward.other" or "sm.forward." .. name
+        return wrap(label, name, fn)
     end
 
     local record = tape.record

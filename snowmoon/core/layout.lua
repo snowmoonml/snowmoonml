@@ -8,13 +8,13 @@ function layout.copy(array)
     return result
 end
 
-function layout.dense_length(array, label)
-    local message = label .. " must be a dense numeric array"
+function layout.dense_length(array, label, accepts_extra_value)
+    local message = label .. (accepts_extra_value and " must be a dense array" or " must be a dense numeric array")
     assert(type(array) == "table", message)
     local length, count = #array, 0
     for index, value in next, array do
         assert(type(index) == "number" and index >= 1 and index <= length and index % 1 == 0
-            and type(value) == "number", message)
+            and (type(value) == "number" or (accepts_extra_value and accepts_extra_value(value))), message)
         count = count + 1
     end
     assert(count == length, message)

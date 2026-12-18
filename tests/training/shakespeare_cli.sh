@@ -12,6 +12,10 @@ small_model='local name = "examples.tiny_gpt.shakespeare_char_training"
         config.width, config.heads = 8, 2
         return build(data, config, ...)
     end
+    if os.getenv("SNOWMOON_TEST_LEGACY") then
+        local checkpoint = require("examples.training_checkpoint")
+        checkpoint.save_named = checkpoint.save_grouped
+    end
     local phase = os.getenv("SNOWMOON_TEST_CRASH")
     if phase == "before" then
         local rename = os.rename
@@ -89,6 +93,8 @@ reject 'checkpoint recipe mismatch' --config "$latest.settings.lua" --resume "$l
 cmp "$latest" "$scratch/original.chk"
 cmp "$latest.settings.lua" "$scratch/original.settings.lua"
 
+SNOWMOON_TEST_LEGACY=1 train --config "$scratch/config.lua" --steps 2 \
+    --checkpoint "$scratch/old-version.chk" > "$scratch/old-version.log"
 "$runner" -e 'local checkpoint = require("examples.training_checkpoint")
     local bytes = checkpoint.with_file(arg[1], "rb", function(f) return f:read("*a") end)
     local changed = 0
@@ -107,15 +113,45 @@ cmp "$latest.settings.lua" "$scratch/original.settings.lua"
     local payload = bytes:sub(start + tonumber(size))
     local legacy = payload:gsub("^([^\n]+) V3(\n[^\n]+\n%d+\n%d+\n%d+\n)%-\n", "%1 V1%2", 1)
     write("legacy", (legacy:gsub("AdamW/1\n", "AdamW\n")))' \
-    - "$latest" "$scratch" </dev/null
-reject 'checkpoint shape or dtype mismatch' --config "$latest.settings.lua" --resume "$scratch/wrong-layout.chk" \
+    - "$scratch/old-version.chk" "$scratch" </dev/null
+reject 'checkpoint shape or dtype mismatch' --config "$scratch/old-version.chk.settings.lua" --resume "$scratch/wrong-layout.chk" \
     --checkpoint "$scratch/rejected.chk"
 grep -Fq 'group 1 parameter 1 weight: expected' "$scratch/error"
 grep -Fq 'group 1 parameter 2 weight: expected' "$scratch/error"
-reject 'unsupported checkpoint optimizer format: AdamW/99' --config "$latest.settings.lua" \
+reject 'unsupported checkpoint optimizer format: AdamW/99' --config "$scratch/old-version.chk.settings.lua" \
     --resume "$scratch/wrong-optimizer.chk" --checkpoint "$scratch/rejected.chk"
-reject 'unsupported grouped checkpoint format' --config "$latest.settings.lua" \
+reject 'unsupported grouped checkpoint format' --config "$scratch/old-version.chk.settings.lua" \
     --resume "$scratch/wrong-format.chk" --checkpoint "$scratch/rejected.chk"
+"$runner" -e 'local checkpoint = require("examples.training_checkpoint")
+    local codec = require("snowmoon.checkpoint.codec")
+    checkpoint.with_file(arg[1], "rb", function(input)
+        input:read("*l")
+        assert(input:seek("cur", tonumber(input:read("*l"))))
+        assert(input:read("*l"):match("WITH NAMED STATE V1$"))
+        input:read("*l")
+        input:read("*l")
+        local offset = assert(input:seek())
+        local states = codec.read(input)
+        assert(input:seek("set", 0))
+        local header = assert(input:read(offset))
+        local function write(name)
+            checkpoint.with_file(arg[2] .. "/" .. name .. ".chk", "wb", function(file)
+                assert(file:write(header))
+                codec.write(file, states)
+            end)
+        end
+        states["optimizer.1"].states[1].step = states.progress.step + 1
+        write("named-wrong-step")
+        states["optimizer.1"].states[1].step = states.progress.step
+        local weights = states["group.1.parameter.1.weight"]
+        states["group.1.parameter.1.weight"] = weights:reshape({ weights:numel() })
+        states["group.1.parameter.2.weight"] = states["group.1.parameter.2.weight"]:cast("bfloat16")
+        write("named-wrong-layout")
+    end)' - "$latest" "$scratch" </dev/null
+reject 'optimizer and training steps differ' --resume "$scratch/named-wrong-step.chk" --checkpoint "$scratch/rejected.chk"
+reject 'checkpoint tensor shape or dtype mismatch' --resume "$scratch/named-wrong-layout.chk" --checkpoint "$scratch/rejected.chk"
+grep -Fq 'group.1.parameter.1.weight:' "$scratch/error"
+grep -Fq 'group.1.parameter.2.weight:' "$scratch/error"
 test ! -e "$scratch/rejected.chk"
 test ! -e "$scratch/rejected.chk.settings.lua"
 printf '%s\n' 'PASS CPU Shakespeare CLI settings precedence and checkpoint rejection'
@@ -124,6 +160,8 @@ next="$scratch/next.chk"
 train --config "$latest.settings.lua" --resume "$latest" --checkpoint "$next" --steps 3 > "$scratch/next.log"
 train --config "$latest.settings.lua" --resume "$scratch/legacy.chk" --steps 2 > "$scratch/legacy.log"
 grep -Fq 'Validation 2 |' "$scratch/legacy.log"
+train --config "$latest.settings.lua" --resume "$scratch/legacy.chk" --steps 3 \
+    --checkpoint "$scratch/migrated.chk" > "$scratch/migrated.log"
 cmp "$latest" "$scratch/original.chk"
 cmp "$latest.settings.lua" "$scratch/original.settings.lua"
 train --config "$latest.settings.lua" --resume "$latest" --checkpoint "$latest" --steps 3 --overwrite \
@@ -137,13 +175,14 @@ train --config "$latest.settings.lua" --resume "$latest" --checkpoint "$latest" 
         end)
     end
     assert(payload(arg[1]) == payload(arg[2]), "merely changing the output mode changed training state")
+    assert(payload(arg[1]) == payload(arg[3]), "legacy resume changed training state")
     local settings = require("examples.run_settings").read(arg[1] .. ".settings.lua")
     local history = settings.runtime_segments
     assert(#history == 2 and history[1].from_update == 0 and history[1].to_update == 2)
     assert(history[2].from_update == 2 and history[2].to_update == 3)
     local change = history[2].changes[1]
     assert(change.field == "steps" and change.old == 2 and change.new == 3 and change.source == "flag")' \
-    - "$latest" "$next" </dev/null
+    - "$latest" "$next" "$scratch/migrated.chk" </dev/null
 printf '%s\n' 'PASS CPU Shakespeare CLI separate output and explicit in-place resume'
 
 cp "$corpus" "$scratch/relocated.txt"

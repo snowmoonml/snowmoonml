@@ -47,7 +47,7 @@ local function check_single_use_graph()
         check.fails("saved input 2 was modified in place", function() loss:backward() end)
         assert(input.grad:get() == 48)
     end)
-    saved:backward()
+    saved:backward(nil, { retain_graph = true })
     saved:backward()
     assert(input.grad:get() == 58 and shared:requires_grad())
     tape.single_use({ input }, function()
@@ -61,13 +61,64 @@ local function check_single_use_graph()
     end)
 end
 
+local function check_backward_lifetime()
+    local x = sm.tensor({ 2 }, {}, { device = device, requires_grad = true })
+    local function heads()
+        local shared = x * x
+        return shared * 3, shared * 5
+    end
+
+    local a, b = heads()
+    local total = a + b
+    total:backward()
+    local combined = x.grad:get()
+    assert(combined == 32)
+
+    x:zero_grad()
+    a, b = heads()
+    a:backward(nil, { retain_graph = true })
+    b:backward()
+    assert(x.grad:get() == combined)
+
+    x:zero_grad()
+    a, b = heads()
+    local independent = x * 7
+    local blocked = b + independent
+    a:backward()
+    local first_grad = x.grad
+    check.fails("retain_graph = true", function() blocked:backward() end)
+    check.fails("already consumed", function() a:backward() end)
+    assert(x.grad == first_grad and x.grad:get() == 12)
+    independent:backward()
+    local fresh = x * 11
+    fresh:backward()
+    assert(x.grad:get() == 30)
+
+    local weak = setmetatable({}, { __mode = "k" })
+    local function build()
+        local activation = x * x
+        weak[activation] = true
+        return activation * activation
+    end
+    local loss = build()
+    memory.collect()
+    assert(next(weak) ~= nil)
+    check.fails("retain_graph must be a boolean", function() loss:backward(nil, { retain_graph = 1 }) end)
+    loss:backward(nil, { retain_graph = true })
+    memory.collect()
+    assert(next(weak) ~= nil)
+    loss:backward(nil, { retain_graph = false })
+    memory.collect()
+    assert(next(weak) == nil and loss:get() == 16)
+end
+
 local function check_select_gradients()
     local base = sm.tensor({ 0, 0, 1, 2, 3, 4, 5, 6 }, { 4, 2 }, { device = device })
     local input = base:slice(1, 2, 4):requires_grad_()
     local seed_base = sm.tensor({ 9, 2, 8, 4 }, { 2, 2 }, { device = device })
     local seed = seed_base:select(2, 2)
     local output = input:select(1, 1) + input:select(1, 1) + input:select(1, 3)
-    local _, allocations = check.allocations(function() output:backward(seed) end)
+    local _, allocations = check.allocations(function() output:backward(seed, { retain_graph = true }) end)
     check.tensor(input.grad:to("cpu"), { 3, 2 }, { 4, 8, 0, 0, 2, 4 })
     local first_grad = input.grad
     output:backward(seed)
@@ -77,7 +128,7 @@ local function check_select_gradients()
     local mixed = base:slice(1, 2, 4):requires_grad_()
     local row, total = mixed:select(1, 1), mixed:sum(1)
     local row_first, total_first = row + total, total + row
-    row_first:backward(seed)
+    row_first:backward(seed, { retain_graph = true })
     total_first:backward(seed)
     check.tensor(mixed.grad:to("cpu"), { 3, 2 }, { 8, 16, 4, 8, 4, 8 })
     check.tensor(seed_base:to("cpu"), { 2, 2 }, { 9, 2, 8, 4 })
@@ -195,3 +246,5 @@ check_select_gradients()
 print(("PASS %s select gradients accumulate with shared seeds, offset views, and repeated backward"):format(device))
 check_single_use_graph()
 print(("PASS %s single-use backward releases activations and preserves other tapes"):format(device))
+check_backward_lifetime()
+print(("PASS %s backward lifetime, shared branches, retained activations, and fresh accumulation"):format(device))

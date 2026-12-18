@@ -33,11 +33,31 @@ const char *nvrtcGetErrorString(int status);
 local runtime = {}
 local instance
 local capability_major, capability_minor = 75, 76
+local toolkit_versions = { 13, 12 }
 
 local function library(name)
     local ok, result = pcall(ffi.load, name)
     assert(ok, "CUDA could not load " .. name .. ": " .. tostring(result))
     return result
+end
+
+function runtime.load_toolkit(driver_version, directory, load)
+    local loader = load or ffi.load
+    local prefix = directory and directory .. "/" or ""
+    local failures = {}
+    for _, version in ipairs(toolkit_versions) do
+        if driver_version >= version * 1000 then
+            local suffix = ".so." .. version
+            local ok, cudart, nvrtc, cublas = pcall(function()
+                return loader(prefix .. "libcudart" .. suffix),
+                    loader(prefix .. "libnvrtc" .. suffix), loader(prefix .. "libcublas" .. suffix)
+            end)
+            if ok then return cudart, nvrtc, cublas end
+            failures[#failures + 1] = tostring(cudart)
+        end
+    end
+    local reason = #failures > 0 and table.concat(failures, "\n") or "The driver needs CUDA 12 support or newer."
+    error("CUDA could not load a complete toolkit compatible with the driver.\n" .. reason, 0)
 end
 
 function runtime.load()
@@ -46,16 +66,6 @@ function runtime.load()
     end
     assert(ffi.os == "Linux", "CUDA requires a Linux host with an NVIDIA GPU")
     local driver = library("libcuda.so.1")
-    local cudart = library("libcudart.so.12")
-    local nvrtc = library("libnvrtc.so.12")
-    local cublas = library("libcublas.so.12")
-
-    local function check(status, operation)
-        if status ~= 0 then
-            local message = cudart.cudaGetErrorString(status)
-            error(operation .. ": " .. (message ~= nil and ffi.string(message) or tostring(status)), 2)
-        end
-    end
 
     local function check_driver(status, operation)
         if status ~= 0 then
@@ -67,6 +77,14 @@ function runtime.load()
 
     local value = ffi.new("int[1]")
     check_driver(driver.cuInit(0), "cuInit")
+    check_driver(driver.cuDriverGetVersion(value), "cuDriverGetVersion")
+    local cudart, nvrtc, cublas = runtime.load_toolkit(tonumber(value[0]), os.getenv("SNOWMOON_CUDA_LIB_DIR"))
+    local function check(status, operation)
+        if status ~= 0 then
+            local message = cudart.cudaGetErrorString(status)
+            error(operation .. ": " .. (message ~= nil and ffi.string(message) or tostring(status)), 2)
+        end
+    end
     check(cudart.cudaGetDeviceCount(value), "cudaGetDeviceCount")
     assert(value[0] > 0, "CUDA found no visible NVIDIA GPU")
     check(cudart.cudaGetDevice(value), "cudaGetDevice")

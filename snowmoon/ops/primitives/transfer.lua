@@ -4,7 +4,7 @@ local device = require("snowmoon.core.device")
 local registry = require("snowmoon.ops.registry")
 
 registry.define{
-    name = "to", arity = 1, parameters = 1, bfloat16 = true,
+    name = "to", arity = 1, parameters = 1, bfloat16 = true, integer = true,
     shape = function(inputs, target)
         assert(target ~= nil, "to requires a device")
         return { shape = inputs[1].shape, device = device.normalize(target) }

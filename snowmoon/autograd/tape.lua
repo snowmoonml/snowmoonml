@@ -1,10 +1,11 @@
 local capture = require("snowmoon.core.capture")
+local dtype = require("snowmoon.core.dtype")
 local tensor = require("snowmoon.core.tensor")
 
 local tape = {}
 local main_thread = {}
 local scopes = setmetatable({}, { __mode = "k" })
-local attachment, leaf = {}, {}
+local attachment, leaf, consumed = {}, {}, {}
 local default = { graph = {}, recording = true }
 
 local function current()
@@ -15,17 +16,25 @@ local function pack(...)
     return { count = select("#", ...), ... }
 end
 
-function tape.scope(graph, recording, fn, ...)
+local function with_scope(graph, recording, protection, fn, ...)
     capture.require_eager("changing the autograd scope")
     local thread = coroutine.running() or main_thread
     local previous = scopes[thread]
-    scopes[thread] = { graph = graph, recording = recording }
+    scopes[thread] = { graph = graph, recording = recording, protection = protection }
     local result = pack(pcall(fn, ...))
     scopes[thread] = previous
     if not result[1] then
         error(result[2], 0)
     end
     return unpack(result, 2, result.count)
+end
+
+function tape.scope(graph, recording, fn, ...)
+    return with_scope(graph, recording, current().protection, fn, ...)
+end
+
+function tape.custom_callback(buffers, fn, ...)
+    return with_scope({}, false, { buffers = buffers, parent = current().protection }, fn, ...)
 end
 
 function tape.graph()
@@ -68,8 +77,15 @@ function tape.node(graph, value)
     end
 end
 
+function tape.backward_node(graph, value)
+    local node = tape.node(graph, value)
+    assert(node ~= consumed,
+        "backward graph was already consumed; use retain_graph = true on the earlier backward call or rerun forward")
+    return node
+end
+
 function tape.discard_node(graph, value)
-    rawget(value, attachment)[graph] = nil
+    rawget(value, attachment)[graph] = consumed
 end
 
 function tape.is_leaf(graph, value)
@@ -84,9 +100,11 @@ end
 function tape.require_grad(value, enabled)
     capture.require_eager("changing autograd state")
     local graph = tape.graph()
-    assert(tensor.state(value), "requires_grad_ expects a tensor")
+    local state = assert(tensor.state(value), "requires_grad_ expects a tensor")
     assert(tape.node(graph, value) == nil, "requires_grad_ only supports leaf tensors")
     assert(type(enabled) == "boolean", "requires_grad must be a boolean")
+    assert(not enabled or not dtype.is_integer(state.buffer.dtype),
+        "integer tensors cannot require gradients")
     attach(graph, value, enabled and leaf or nil)
     return value
 end
@@ -96,8 +114,22 @@ function tape.no_grad(fn, ...)
     return tape.scope(tape.graph(), false, fn, ...)
 end
 
+local function assert_writes_allowed(protection, value)
+    local state = tensor.state(value)
+    while protection and state do
+        assert(not protection.buffers[state.buffer], "custom_gradient cannot modify its inputs or saved tensors")
+        protection = protection.parent
+    end
+end
+
+function tape.assert_writes_allowed(value)
+    local protection = current().protection
+    if protection then assert_writes_allowed(protection, value) end
+end
+
 function tape.before_write(count, ...)
     local scope = current()
+    if scope.protection then assert_writes_allowed(scope.protection, (...)) end
     if not scope.recording then
         return
     end
@@ -106,15 +138,23 @@ function tape.before_write(count, ...)
     end
 end
 
-function tape.record(definition, result, plan, ...)
+function tape.verify_version(name, label, value, expected)
+    local actual = tensor.state(value).buffer.version
+    if actual ~= expected then
+        error(("%s saved %s was modified in place (expected version %s, got %s)")
+            :format(name, label, expected, actual), 0)
+    end
+end
+
+function tape.record(definition, arity, result, plan, ...)
     local scope = current()
-    if not scope.recording then
+    if not scope.recording or plan.stop_gradient then
         return
     end
 
     local graph = scope.graph
     local parents
-    for index = 1, definition.arity do
+    for index = 1, arity do
         local value = select(index, ...)
         if index ~= definition.mask_argument and entry(graph, value) then
             parents = parents or {}
@@ -126,7 +166,7 @@ function tape.record(definition, result, plan, ...)
     end
 
     local arguments, saved = {}, {}
-    for index = 1, definition.arity do
+    for index = 1, arity do
         arguments[index] = select(index, ...)
     end
     local save = definition.save_inputs
@@ -146,7 +186,7 @@ function tape.record(definition, result, plan, ...)
 
     -- Each result owns its node, so dropping a result releases its unused predecessors together.
     attach(graph, result, {
-        definition = definition, plan = plan, parents = parents, arguments = arguments, saved = saved,
+        definition = definition, arity = arity, plan = plan, parents = parents, arguments = arguments, saved = saved,
         output_version = save_output and tensor.state(result).buffer.version or nil,
     })
 end
