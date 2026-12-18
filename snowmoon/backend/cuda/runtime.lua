@@ -7,6 +7,7 @@ int cudaGetDevice(int *device);
 int cudaSetDevice(int device);
 int cudaMalloc(void **pointer, size_t bytes);
 int cudaFree(void *pointer);
+int cudaMemGetInfo(size_t *free_bytes, size_t *total_bytes);
 int cudaMemcpy(void *destination, const void *source, size_t bytes, int kind);
 int cudaMemcpyAsync(void *destination, const void *source, size_t bytes, int kind, void *stream);
 int cudaMemsetAsync(void *destination, int value, size_t bytes, void *stream);
@@ -99,7 +100,12 @@ function runtime.load()
     check_driver(driver.cuCtxGetCurrent(context), "cuCtxGetCurrent")
     assert(context[0] ~= nil, "CUDA did not initialize a primary context")
 
-    instance = { driver = driver, cudart = cudart, nvrtc = nvrtc, cublas = cublas,
+    local free_bytes, total_bytes = ffi.new("size_t[1]"), ffi.new("size_t[1]")
+    local function memory_info()
+        check(cudart.cudaMemGetInfo(free_bytes, total_bytes), "cudaMemGetInfo")
+        return tonumber(free_bytes[0]), tonumber(total_bytes[0])
+    end
+    instance = { driver = driver, cudart = cudart, nvrtc = nvrtc, cublas = cublas, memory_info = memory_info,
         device = device, capability = capability, check = check, check_driver = check_driver }
     return instance
 end

@@ -2093,3 +2093,38 @@ same dropout rate, data, and initialization.
 
 The one-microbatch run fits with comparable early validation loss. On
 this GPU, the two-microbatch run remains the faster configuration.
+
+### Allocator recovery near capacity
+
+The pressure report adds explicit Lua collection time and per-update
+allocator counters. Use it for attribution. Run the same command without
+`-l benchmarks.shakespeare_char.memory_pressure` to measure throughput
+without instrumentation.
+
+```sh
+runner="build/luajit/$(cat third-party/luajit.commit)/install/bin/luajit"
+"$runner" -l benchmarks.shakespeare_char.memory_pressure \
+  examples/tiny_gpt/shakespeare_char.lua --device cuda --steps 8 \
+  --context 768 --microbatch 64 --matmul-precision bfloat16 \
+  --activation-precision bfloat16 --validation-batches 2
+```
+
+Two alternating A10G pairs compared the allocator from `49a8cd5` with the
+new policy, using identical trainer and kernel sources. Both variants
+reported identical training losses and gradient norms at the logged
+updates and identical held-out loss. Per eight-update run, driver OOM
+retries fell from 31 to 22. Peak reservation rose from 22,036 to 22,224 MiB.
+The new allocator still collected and trimmed under pressure. The
+instrumented runs averaged 54,533 tokens/s before and 59,844 tokens/s after.
+
+Two further alternating pairs ran ten updates without instrumentation on
+the same configuration. Mean throughput rose from 53,829 to 60,330
+tokens/s, a gain of 12.1%. The largest peak reservation increased by 189
+MiB. All per-update loss and gradient-norm logs, both validation points,
+and the final checkpoint bytes matched within each pair.
+
+Setting `SNOWMOON_BENCH_POOL_LIMIT_MIB=4250` with context 512 and
+microbatch 16 completed eight updates at 4,249.99 MiB peak pool reservation
+and zero driver OOM retries. The cap activated collection 13–14 times per
+update after warmup. This is a tight cap on Snowmoon's pool. Device-wide
+usage includes driver and library allocations outside that pool.

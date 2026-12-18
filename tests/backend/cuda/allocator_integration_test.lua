@@ -37,3 +37,36 @@ assert(released.reserved_bytes == baseline.reserved_bytes and released.allocated
 assert(released.requested_bytes == baseline.requested_bytes)
 assert(released.cached_bytes == 0 and released.peak_allocated_bytes == before.peak_allocated_bytes)
 print("PASS CUDA empty_cache preserves a live subview, releases cached blocks, and is idempotent")
+
+local function tensor(size)
+    local data = {}
+    for i = 1, size do data[i] = i end
+    return sm.tensor(data, { size }, { device = "cuda" })
+end
+
+local limited_bytes = released.reserved_bytes + 1536
+sm.memory.set_limit(limited_bytes)
+local live = sm.memory.scope(function() return tensor(200):slice(1, 2, 3) end)
+sm.memory.scope(function()
+    assert(tensor(100):get(1) == 1)
+end)
+local limited = sm.memory.snapshot()
+assert(limited.pool.limit_bytes == limited_bytes and limited.pool.reserved_bytes == limited_bytes)
+assert(limited.bins[1024].live_blocks == 1 and limited.bins[512].cached_blocks == 1)
+assert(limited.device.total_bytes > limited_bytes and limited.device.free_bytes <= limited.device.total_bytes)
+local compact = tensor(1) -- Reclaim the unused 512-byte block before allocating a different size.
+local after_trim = sm.memory.stats()
+assert(after_trim.proactive_collections == limited.pool.proactive_collections + 1)
+assert(after_trim.device_frees == limited.pool.device_frees + 1 and after_trim.reserved_bytes < limited_bytes)
+check.fails("pool limit exceeded", function() tensor(100) end)
+check.fails("below live allocations", function() sm.memory.set_limit(0) end)
+assert(sm.memory.stats().limit_bytes == limited_bytes and compact:get(1) == 1)
+check.tensor(live, { 2 }, { 2, 3 })
+assert(limited.bins[512].cached_blocks == 1, "a prior memory snapshot changed")
+sm.memory.set_limit(nil)
+assert(sm.memory.stats().limit_bytes == nil and tensor(100):get(100) == 100)
+live, compact = nil, nil
+sm.memory.scope(function() end)
+sm.memory.empty_cache()
+assert(sm.memory.stats().reserved_bytes == baseline.reserved_bytes)
+print("PASS CUDA pool cap, device and pool snapshots, pressure trimming, and cap removal")

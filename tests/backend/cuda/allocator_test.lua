@@ -224,4 +224,66 @@ assert(table.concat(allocations[2], ",") == "100,256,100,256,256")
 assert(table.concat(releases[1], ",") == "1,64,256" and table.concat(releases[2], ",") == "2,100,256")
 observed.empty_cache()
 assert(observed.stats().reserved_bytes == 0)
+
+local function recover_matching_block(proactive)
+    local polls = 0
+    if proactive then
+        api.memory_info = function()
+            polls = polls + 1
+            return 256, 4096
+        end
+    end
+    local pool = make_allocator(api)
+    collectgarbage("stop")
+    local function drop_tensor() return tostring(pool.allocate(64, format)) end
+    local original = drop_tensor()
+    local before_sync = synchronizations
+    fail_once = not proactive
+    local block = pool.allocate(60, format)
+    collectgarbage("restart")
+    local stats = pool.stats()
+    assert(tostring(block) == original and stats.device_allocations == 1 and stats.cache_hits == 1)
+    assert(synchronizations == before_sync and stats.device_frees == 0)
+    assert(stats.pressure_retries == (proactive and 0 or 1))
+    assert(stats.pressure_collections == (proactive and 0 or 1))
+    assert(stats.proactive_collections == (proactive and 1 or 0) and polls == (proactive and 1 or 0))
+    api.memory_info = nil
+    block = nil
+    memory.collect()
+    pool.empty_cache()
+end
+
+recover_matching_block(false)
+recover_matching_block(true)
+
+local limited = make_allocator(api)
+limited.set_limit(1792)
+local held = limited.allocate(700, format)
+held[0] = 42
+local small, medium = limited.allocate(64, format), limited.allocate(400, format)
+assert(small and medium)
+small, medium = nil, nil
+memory.collect()
+limited.set_limit(1536) -- Shed the 256-byte block and keep the 512-byte block.
+assert(limited.stats().released_bytes == 256 and limited.block_stats()[512].cached_blocks == 1)
+local fitting = limited.allocate(400, format)
+local before_rejection = limited.stats()
+local accepted, reason = pcall(limited.allocate, 4, format)
+assert(not accepted and tostring(reason):find("pool limit exceeded", 1, true))
+assert(limited.stats().limit_rejections == 1 and limited.stats().device_allocations == before_rejection.device_allocations)
+assert(not pcall(limited.set_limit, 0) and limited.stats().limit_bytes == 1536 and held[0] == 42)
+assert(fitting ~= nil)
+fitting = nil
+memory.collect()
+small = limited.allocate(64, format) -- A different-size cached block can make room under the cap.
+local final = limited.stats()
+assert(final.reserved_bytes == 1280 and final.peak_reserved_bytes == 1792 and final.device_frees == 2)
+limited.set_limit(nil)
+assert(limited.stats().limit_bytes == nil and small ~= nil and held[0] == 42)
+small, held = nil, nil
+memory.collect()
+limited.empty_cache()
+assert(limited.stats().reserved_bytes == 0)
+
 print("PASS CUDA allocator reuse, pressure recovery, GC timing, accounting, and synchronized cache trim (mock runtime)")
+print("PASS proactive collection, reuse after driver OOM, pool caps, and selective trimming (mock runtime)")

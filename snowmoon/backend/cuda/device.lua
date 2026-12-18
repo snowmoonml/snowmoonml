@@ -41,6 +41,16 @@ function cuda.block_stats()
     return cache().block_stats()
 end
 
+function cuda.snapshot()
+    local active = cache()
+    local free, total = runtime.load().memory_info()
+    return { pool = active.stats(), bins = active.block_stats(), device = { free_bytes = free, total_bytes = total } }
+end
+
+function cuda.set_limit(bytes)
+    return cache().set_limit(bytes)
+end
+
 function cuda.empty_cache()
     if allocator then allocator.empty_cache() end
 end

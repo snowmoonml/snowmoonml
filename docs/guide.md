@@ -799,11 +799,35 @@ rounding, and `peak_requested_bytes` records its high-water mark.
 The difference between current allocated and requested bytes is the rounding
 overhead. Reserved bytes include cached free blocks.
 
+```lua
+sm.memory.set_limit(12 * 2^30) -- Optional 12 GiB cap on Snowmoon's CUDA pool
+local report = sm.memory.snapshot()
+print(report.pool.reserved_bytes, report.device.free_bytes)
+sm.memory.set_limit(nil) -- Remove the cap
+```
+
+The cap includes live allocations, rounding, and cached blocks. Lowering
+it trims unused blocks as needed and raises an error if live allocations
+cannot fit. CUDA context memory, cuBLAS workspaces, and other allocations
+outside Snowmoon's pool are accounted for separately by the driver.
+`snapshot()` reports pool counters, cached and live block counts by size,
+and device-wide available and total bytes. `stats()` reads the pool
+counters without a driver query. Both report cache hits, device allocations
+and frees, bytes returned to the driver, pressure collections and retries,
+and requests rejected by the pool cap.
+
+Snowmoon reuses compatible cached blocks before requesting device memory.
+On a miss, it estimates headroom from a driver sample refreshed after
+256 MiB of pool growth or shrinkage. If the request would exceed that
+estimate or the pool cap, Snowmoon collects Lua garbage, checks for a
+matching block again, and trims cached blocks as needed. The driver may
+still reject an allocation, in which case Snowmoon can reclaim and retry.
+
 `sm.memory.empty_cache()` synchronizes CUDA and returns cached blocks to
 the driver. Each block backs one allocation, so a live view keeps its
 entire backing block allocated. Live bytes, peak values, and the
 retry count are preserved. The call is a no-op before CUDA allocation.
-Collection is explicit. Complete the model's `sm.memory.scope(...)` before
+For manual cleanup, complete the model's `sm.memory.scope(...)` before
 trimming, or run `collectgarbage("collect")` twice after dropping its Lua
 references so weak tensor entries and their backing storage are collected.
 

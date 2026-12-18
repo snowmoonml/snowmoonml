@@ -71,8 +71,11 @@ Route allocation through `snowmoon/core/memory.lua`. CPU allocations are
 released by `ffi.gc`. The CUDA allocator caches size-class blocks after
 collection. Requests through 1 MiB round up to powers of two with a 256-byte
 minimum. Larger requests use four size classes per doubling to reduce padding.
-On allocation pressure, it runs the Lua GC, purges the cache,
-and retries once. CUDA pointwise kernels, contiguous vector
+On a cache miss that would exceed estimated device headroom or the pool
+limit, it collects Lua objects, checks the requested size class again,
+and releases enough cached blocks to make room if needed. If the driver
+still reports out of memory, the allocator can trim the cache and retry
+once. CUDA pointwise kernels, contiguous vector
 and matrix reductions, rank-three and rank-four reductions, indexed
 gradients, fused LayerNorm and softmax rows, successful cuBLAS calls, and fused
 CUDA AdamW updates return after submission on the legacy default stream. CUDA
@@ -87,7 +90,9 @@ the status read while the validated range fits the operation and the storage
 version is unchanged.
 Cached blocks stay allocated on the device, and work submitted later on the
 same stream can reuse them in order. Host reads wait for the transfer to
-finish. `memory.stats()` exposes allocator accounting. `memory.scope(fn, ...)`
+finish. `memory.stats()` exposes allocator accounting. `memory.snapshot()`
+adds size-class and device-wide memory counters. `memory.set_limit(bytes)`
+caps the Snowmoon pool, including cached blocks. `memory.scope(fn, ...)`
 runs collection when a callback exits and preserves live tensors, shared
 views, and graphs through Lua reachability.
 `memory.empty_cache()` synchronizes before freeing cached CUDA blocks and

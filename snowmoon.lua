@@ -72,6 +72,16 @@ local function empty_cache()
     cuda.empty_cache()
 end
 
+local function set_memory_limit(bytes)
+    capture.require_eager("setting the CUDA pool limit")
+    return cuda.set_limit(bytes)
+end
+
+local function memory_snapshot()
+    capture.require_eager("reading CUDA memory usage")
+    return cuda.snapshot()
+end
+
 local function autocast(dtype, fn, ...)
     if dtype == "bfloat16" then
         assert(cuda_matmul.supports_fast_bfloat16(), "BF16 autocast requires CUDA compute capability 8.0 or newer")
@@ -112,5 +122,6 @@ return registry.export({
     optim = { SGD = SGD, AdamW = AdamW },
     data = { wav = wav, log_mel = log_mel, word_errors = word_errors },
     cuda = { is_available = cuda.is_available },
-    memory = { stats = cuda.stats, scope = memory.scope, empty_cache = empty_cache },
+    memory = { stats = cuda.stats, scope = memory.scope, empty_cache = empty_cache,
+        set_limit = set_memory_limit, snapshot = memory_snapshot },
 })
