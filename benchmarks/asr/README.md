@@ -258,10 +258,52 @@ Shifting the starting Snowmoon classifier bias by `0.1` for every class
 triggered the initial logit comparison. A uniform shift preserves the CTC loss
 and greedy output, so agreement in those metrics alone would miss the change.
 
+If a comparison fails, the log identifies the update and metric or the exact
+utterance, frame, and class for an initial logits mismatch. It prints a replay
+command using the same LibTorch library, caches, and initial checkpoint. Change
+the report and timing paths in that command if you want to keep the partial
+reports from the first run.
+
 Open `examples/librispeech-training.ipynb` from Snowmoon Notebook in a
 workspace containing `asr-training.tsv` to review the paired measurements and
 plots. The benchmark writes validation loss, WER, CER, decoded lengths, and
 blank-frame percentages to the TSV every eight updates.
+
+### Mixed-length training step and checkpoint replay
+
+The four-utterance fixture contains repeated adjacent labels and unequal
+encoded lengths. The check replaces the padded input features with large
+nonzero values and compares CTC against the clean batch. It checks the
+logits, CTC gradients, parameter gradients, and one AdamW update against
+LibTorch. It also checks that every padded input feature and output logit
+receives zero gradient. The optimizer comparison evaluates AdamW from the
+same initial parameters and moments using each engine's measured gradients.
+
+```sh
+fixture=build/release-checks/asr-frozen
+results=$(mktemp -d)
+"$runner" benchmarks/asr/mixed_length.lua reference "$fixture" "$results/reference.chk" "$PWD/$run/asr-reference.so"
+"$runner" benchmarks/asr/mixed_length.lua verify "$fixture" "$results/reference.chk" cpu
+for phase in full first resumed; do
+  "$runner" benchmarks/asr/mixed_length.lua "$phase" "$fixture" "$results" cpu > "$results/$phase.log" || exit
+done
+cmp "$results/first.chk" "$results/loaded.chk"
+cmp "$results/full.chk" "$results/resumed.chk"
+cmp "$results/full.log" "$results/resumed.log"
+```
+
+macOS CPU and an A10G with CUDA 12.6.3 matched the LibTorch 2.9.1 CPU
+reference. The CTC loss differed by `4.77e-7`, the maximum logit-gradient
+error was `4.98e-7`, and all 44 padded output frames had zero gradient on
+both devices. The maximum AdamW residual after accounting for the parameter
+gradients was `3.34e-8`. The A10G passed with both the host CTC fallback and
+`SNOWMOON_CTC_CUDA=1`.
+
+On each device, a fresh process restored the model, optimizer, and sampler
+after three updates. The next five batches and losses matched uninterrupted
+training, and the final checkpoints were byte-identical. The CUDA restart
+used native CTC. The unit tests also cover mixed alignments with exactly
+enough frames for repeated labels, an empty target, and extra NaN padding.
 
 ## CPU training step profile
 

@@ -1,6 +1,7 @@
 local ffi = require("ffi")
 local sm = require("snowmoon")
 local tensor = require("snowmoon.core.tensor")
+local replay = require("benchmarks.replay")
 local training = require("examples.tiny_gpt.shakespeare_char_training")
 local data = require("examples.tiny_gpt.shakespeare_data")(assert(arg[1]))
 
@@ -13,6 +14,7 @@ local steps = assert(tonumber(arg[5] or "1"), "expected an update count")
 assert(steps > 0 and steps % 1 == 0 and (arg[6] == nil or arg[6] == "dropout"), "invalid step replay options")
 local config = { layers = 6, heads = 6, width = 384, context = 256, dropout = arg[6] == "dropout" and 0.2 or 0 }
 local run = training(data, config, arg[7] or "cuda", batch, microbatch)
+local workload = "Shakespeare " .. run.device
 local float_bytes = ffi.sizeof("float")
 
 local function bytes(file, count)
@@ -49,7 +51,9 @@ assert(#names == #run.parameters, "snapshot parameter list differs from the mode
 
 for i, parameter in ipairs(run.parameters) do
     local contents = bytes(fixture, parameter:numel() * float_bytes)
-    assert(host_bytes(parameter) == contents, names[i] .. " starts with different weights")
+    if host_bytes(parameter) ~= contents then
+        replay.fail(workload, "initial weights differ from the fixture for " .. names[i])
+    end
 end
 -- Skip the single validation batch at the start of the fixture.
 local batch_bytes = batch * config.context * float_bytes
@@ -70,19 +74,30 @@ local function compare(metric, label, value, actual_before, expected_before)
         local actual, count = state.buffer.data, host:numel()
         local expected = float_values(bytes(snapshot, count * float_bytes))
         local squared, norm, maximum = 0, 0, 0
+        local worst, worst_reference, worst_actual = 0, 0, 0
         for i = 0, count - 1 do
             local reference = expected[i] - (expected_before and expected_before[i] or 0)
             local candidate = actual[i] - (actual_before and actual_before[i] or 0)
             local delta = candidate - reference
-            assert(math.abs(delta) < math.huge, label .. " has non-finite " .. metric.name)
+            local absolute = math.abs(delta)
+            if not (absolute < math.huge) then
+                replay.fail(workload, ("update %d | %s | %s element %d | expected %.9g, got %.9g | non-finite error")
+                    :format(steps, metric.name, label, i + 1, reference, candidate))
+            end
             squared, norm = squared + delta * delta, norm + reference * reference
-            maximum = math.max(maximum, math.abs(delta))
+            if absolute > maximum then
+                maximum, worst, worst_reference, worst_actual = absolute, i, reference, candidate
+            end
         end
         local relative = math.sqrt(norm > 0 and squared / norm or squared)
+        if not (maximum <= metric.absolute and relative <= metric.relative) then
+            replay.fail(workload, ("update %d | %s | %s element %d | expected %.9g, got %.9g"
+                .. " | max abs %.8g (limit %.8g) | relative L2 %.8g (limit %.8g)")
+                :format(steps, metric.name, label, worst + 1, worst_reference, worst_actual,
+                    maximum, metric.absolute, relative, metric.relative))
+        end
         if maximum > (metric.max_abs or -1) then metric.max_abs, metric.abs_label = maximum, label end
         if relative > (metric.max_rel or -1) then metric.max_rel, metric.rel_label = relative, label end
-        assert(maximum <= metric.absolute and relative <= metric.relative,
-            ("%s %s differs | max abs %.8g | relative L2 %.8g"):format(label, metric.name, maximum, relative))
         return expected
     end)
 end
@@ -104,9 +119,12 @@ end
 local reference = read_metrics()
 local function close(label, actual, tolerance)
     local expected = assert(reference[label], "missing LibTorch " .. label)
-    local error = math.abs(expected - actual)
-    print(("%s | Snowmoon %.9g | LibTorch %.9g | abs %.8g"):format(label, actual, expected, error))
-    assert(error <= tolerance, label .. " exceeded tolerance")
+    local difference = math.abs(expected - actual)
+    if not (difference <= tolerance) then
+        replay.fail(workload, ("%s | expected %.9g, got %.9g | absolute error %.8g (limit %.8g)")
+            :format(label, expected, actual, difference, tolerance))
+    end
+    print(("%s | Snowmoon %.9g | LibTorch %.9g | abs %.8g"):format(label, actual, expected, difference))
 end
 
 local function update(step)
@@ -114,8 +132,11 @@ local function update(step)
     local offset = 1
     local loss, norm, lr = run:update(function(x, y)
         local count = microbatch * config.context * float_bytes
-        assert(host_bytes(x) == inputs:sub(offset, offset + count - 1)
-            and host_bytes(y) == labels:sub(offset, offset + count - 1), "training batch differs from fixture")
+        if host_bytes(x) ~= inputs:sub(offset, offset + count - 1)
+            or host_bytes(y) ~= labels:sub(offset, offset + count - 1) then
+            replay.fail(workload, ("update %d | microbatch %d differs from the training fixture")
+                :format(step, (offset - 1) / count + 1))
+        end
         offset = offset + count
     end)
     assert(offset == batch_bytes + 1, "incomplete fixed update")
@@ -149,8 +170,12 @@ for _, optimizer in ipairs(run.optimizers) do
     for i, parameter in ipairs(optimizer:parameters()) do moments[parameter] = states[i] end
 end
 for i, parameter in ipairs(run.parameters) do
-    local state = assert(moments[parameter], "missing AdamW state")
-    assert(state.step == steps, "unexpected AdamW step")
+    local state = moments[parameter]
+    local step = state and state.step
+    if step ~= steps then
+        replay.fail(workload, ("update %d | AdamW step | %s | expected %d, got %s")
+            :format(steps, names[i], steps, tostring(step)))
+    end
     compare(limits[3], names[i], parameter.grad)
     compare(limits[4], names[i], parameter, before[i], reference_before[i])
     compare(limits[5], names[i], state.first)

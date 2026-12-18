@@ -9,20 +9,30 @@ const [mode, imageId, extra, label] = process.argv.slice(2);
 const gpu = process.env.SNOWMOON_MODAL_GPU || "A10G";
 const comparisons = ["compare", "compare-gelu", "compare-ops"];
 const sourceComparisons = ["compare-pointwise", "compare-size-classes", "compare-gradient-lifetime", "compare-select-accumulation",
-  "compare-attention-weights", "compare-layer-norm-stats"];
+  "compare-attention-weights", "compare-layer-norm-stats", "compare-layer-norm-host", "compare-causal-softmax-512", "compare-long-attention"];
 const trainingComparisons = ["compare-allocator", "compare-gradient-collection", "compare-select-slice", "compare-attention-dropout",
   "compare-single-use-backward", "compare-single-use-collections", "compare-attention-replay",
-  "compare-attention-replay-collect", ...sourceComparisons];
-if (!["prepare", "baseline", "matched", "matched-step", "matched-long", "matched-throughput", "project-replay", ...comparisons, ...trainingComparisons, "compare-bf16", "microbatch-sweep", "memory-attribution", "peak-memory", "flash-bridge", "tiled-attention", "verify", "pilot", "profile-ops"].includes(mode) || !/^im-[a-zA-Z0-9]+$/.test(imageId)
+  "compare-attention-replay-collect", "compare-late-collection", "compare-gelu-replay", ...sourceComparisons];
+const hostProfiles = ["compare-layer-norm-host", "compare-late-collection", "compare-gelu-replay"];
+const tiledExperiment = mode === "tiled-attention"
+  && ["gradient-tiles", "gradient-tiles-packed", "attention-operands", "attention-operands-padded", "attention-registers-verify",
+    "attention-key-value", "attention-key-value-verify", "attention-phases", "attention-warp-pairs", "attention-tile-order",
+    "attention-tile-order-1024", "attention-tile-order-verify", "attention-corrected-delta", "attention-corrected-delta-shared",
+    "attention-corrected-delta-long", "attention-compensated-online", "attention-compensated-online-long"].includes(extra);
+if (!["prepare", "baseline", "matched", "matched-step", "matched-long", "matched-throughput", "attention-reference", "project-replay", ...comparisons, ...trainingComparisons, "compare-bf16", "microbatch-sweep", "memory-attribution", "peak-memory", "flash-bridge", "tiled-attention", "verify", "pilot", "profile-ops"].includes(mode) || !/^im-[a-zA-Z0-9]+$/.test(imageId)
     || !["A10G", "T4", "L4"].includes(gpu) || ((comparisons.includes(mode) || sourceComparisons.includes(mode)) && !extra)
+    || (mode === "prepare" && extra && extra !== "reuse-toolchain")
     || (mode === "matched-long" && extra && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(extra))
     || (mode === "matched-step" && extra && extra !== "warmed")
-    || (mode === "matched-throughput" && extra && !["index-checks", "current"].includes(extra))
-    || (mode === "tiled-attention" && extra && !["verify", "row-sum", "row-sum-replay", "frozen", "context-512", "query-registers"].includes(extra))
+    || (mode === "matched-throughput" && extra && !["index-checks", "current", "context-512"].includes(extra))
+    || (mode === "attention-reference" && (gpu === "T4" || (extra && !["512", "1024", "training-1024"].includes(extra))))
+    || (mode === "compare-long-attention" && gpu === "T4")
+    || (mode === "tiled-attention" && extra && !tiledExperiment && !["verify", "row-sum", "row-sum-replay", "frozen", "context-512", "query-registers"].includes(extra))
+    || (tiledExperiment && gpu === "T4")
     || (["profile-ops", "memory-attribution"].includes(mode) && extra && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(extra))
-    || (label && (mode !== "compare-pointwise" || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(label)))
+    || (label && (!["compare-pointwise", "attention-reference"].includes(mode) || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(label)))
     || (mode === "pilot" && !["4", "8", "16"].includes(extra))) {
-  throw new Error("Usage: node benchmarks/shakespeare_char/modal.cjs MODE IMAGE_ID [BASELINE_ARCHIVE for comparisons, MICROBATCH for pilot, RUN_NAME for matched-long, LABEL for profile-ops or memory-attribution, warmed for matched-step, or index-checks/current for matched-throughput] [LABEL for compare-pointwise]");
+  throw new Error("Usage: node benchmarks/shakespeare_char/modal.cjs MODE IMAGE_ID [BASELINE_ARCHIVE for comparisons, MICROBATCH for pilot, RUN_NAME for matched-long, LABEL for profile-ops or memory-attribution, reuse-toolchain for prepare, warmed for matched-step, index-checks/current/context-512 for matched-throughput, or 512/1024/training-1024 for attention-reference on A10G or L4] [LABEL for compare-pointwise or attention-reference]");
 }
 const archiveLabel = mode === "profile-ops" && extra ? `profile-${extra}` : mode;
 
@@ -48,7 +58,7 @@ async function main() {
     if (mode === "prepare") {
       const source = ["libtorch.cpp", "reference_matmul.h", "reference_cuda.cu"].map(file =>
         `RUN printf '%s' '${readFileSync(path.join(__dirname, file)).toString("base64")}' | base64 -d > /tmp/${file}`);
-      const compilerImage = await image.dockerfileCommands([
+      const compilerImage = extra === "reuse-toolchain" ? image : await image.dockerfileCommands([
         "RUN apt-get update && apt-get install -y --no-install-recommends cuda-cudart-dev-12-6 cuda-nvcc-12-6 libcublas-dev-12-6 && rm -rf /var/lib/apt/lists/*",
       ]).build(app);
       const built = await compilerImage.dockerfileCommands([
@@ -62,15 +72,41 @@ async function main() {
     directory = mkdtempSync(path.join(tmpdir(), "snowmoon-char-"));
     const archive = path.join(directory, "candidate.tar.gz");
     const output = path.join(root, "build/release-checks");
-    const fixtures = mode === "tiled-attention" && extra === "query-registers"
+    const fixtures = mode === "tiled-attention" && ["query-registers", "attention-corrected-delta", "attention-corrected-delta-shared",
+      "attention-compensated-online"].includes(extra)
       ? path.join(output, "shakespeare-char-tiled-attention-frozen.tar.gz") : null;
     if (fixtures) shell("test", ["-s", fixtures]);
     shell("mkdir", ["-p", output]);
-    shell("tar", ["--no-xattrs", "-czf", archive, "Makefile", "snowmoon.lua", "snowmoon", "tests", "examples",
-      "third-party/luajit.commit", "benchmarks/shakespeare_char", "build/tiny-shakespeare.txt"]);
+    const sources = hostProfiles.includes(mode) ? [
+      "snowmoon.lua", "snowmoon", "third-party/luajit.commit", "build/tiny-shakespeare.txt",
+      "tests/check.lua", "tests/nn/layer_norm_test.lua", "examples/cli.lua", "examples/run_settings.lua",
+      "examples/training_checkpoint.lua", "examples/tiny_gpt/shakespeare_char.lua",
+      "examples/tiny_gpt/shakespeare_char_training.lua", "examples/tiny_gpt/shakespeare_char_model.lua",
+      "examples/tiny_gpt/shakespeare_data.lua", "benchmarks/shakespeare_char/compare_training.sh",
+      "benchmarks/shakespeare_char/operation_profile.lua", "benchmarks/shakespeare_char/nvtx.c",
+      ...(mode === "compare-gelu-replay" ? ["benchmarks/shakespeare_char/gelu_replay.lua"] : []),
+    ] : mode === "matched-throughput" && extra === "context-512" ? [
+      "snowmoon.lua", "snowmoon", "third-party/luajit.commit", "build/tiny-shakespeare.txt",
+      "examples/cli.lua", "examples/run_settings.lua", "examples/training_checkpoint.lua",
+      "examples/tiny_gpt/shakespeare_char.lua", "examples/tiny_gpt/shakespeare_char_training.lua",
+      "examples/tiny_gpt/shakespeare_char_model.lua", "examples/tiny_gpt/shakespeare_data.lua",
+      "benchmarks/shakespeare_char/matched_throughput.sh", "benchmarks/shakespeare_char/fixture.lua",
+      "benchmarks/shakespeare_char/compare_losses.lua",
+    ] : ["Makefile", "snowmoon.lua", "snowmoon", "tests", "examples", "third-party/luajit.commit",
+      "benchmarks/shakespeare_char", "benchmarks/replay.lua", "build/tiny-shakespeare.txt"];
+    shell("tar", ["--no-xattrs", "-czf", archive, ...sources]);
     if (interrupted) return;
-    const lifetime = mode === "matched-throughput" && extra === "current" ? 155
+    const lifetime = hostProfiles.includes(mode) ? 105
+      : mode === "attention-reference" ? (extra === "training-1024" ? 85 : extra === "1024" ? 160 : 145)
+      : mode === "compare-causal-softmax-512" ? 160
+      : mode === "compare-long-attention" ? 145
+      : mode === "matched-throughput" && extra === "context-512" ? 120
+      : mode === "matched-throughput" && extra === "current" ? 155
       : mode === "tiled-attention" && extra === "frozen" ? 330
+      : mode === "tiled-attention" && ["attention-corrected-delta-shared", "attention-compensated-online"].includes(extra) ? 180
+      : mode === "tiled-attention" && extra === "attention-compensated-online-long" ? 225
+      : tiledExperiment ? (extra === "attention-tile-order-1024" ? 95
+        : extra.startsWith("attention-operands") || ["attention-key-value", "attention-phases", "attention-tile-order", "attention-corrected-delta"].includes(extra) ? 185 : 145)
       : trainingComparisons.includes(mode) || (mode === "tiled-attention" && extra) ? 220
       : ({ "matched-step": 120, "peak-memory": 120, "matched-long": 360, "matched-throughput": 330,
         "compare-bf16": 230, "microbatch-sweep": 220, "project-replay": 230 })[mode] ?? 170;
@@ -99,10 +135,13 @@ async function main() {
       pinned="/opt/snowmoon/build/luajit/$(cat third-party/luajit.commit)"
       runner="$pinned/install/bin/luajit"
       run() { "$runner" examples/tiny_gpt/shakespeare_char.lua build/tiny-shakespeare.txt "$1" cuda "$2" 2; }
-      profile_operations() {
+      build_nvtx() {
         header=$(find /usr/local/cuda-12.6 -path '*/nvtx3/nvToolsExt.h' -print -quit)
         test -n "$header"
         gcc -O2 -shared -fPIC -I"$(dirname "$(dirname "$header")")" benchmarks/shakespeare_char/nvtx.c -ldl -o libsnowmoon-nvtx.so
+      }
+      profile_operations() {
+        build_nvtx
         SNOWMOON_CHAR_PROFILE=1 SNOWMOON_CHAR_OP_PROFILE="$work/libsnowmoon-nvtx.so" \
           nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --capture-range=cudaProfilerApi \
           --capture-range-end=stop -o profile "$runner" examples/tiny_gpt/shakespeare_char.lua build/tiny-shakespeare.txt 3 cuda 8 2
@@ -110,7 +149,10 @@ async function main() {
       }
       if [ "$1" = profile-ops ]; then
         profile_operations
+      elif [ "$1" = compare-long-attention ]; then
+        sh benchmarks/shakespeare_char/long_attention_benchmark.sh "$runner" /tmp/char-baseline.tar.gz
       elif [ "$3" = training-comparison ]; then
+        case "$1" in compare-layer-norm-host|compare-late-collection|compare-gelu-replay) build_nvtx ;; esac
         sh benchmarks/shakespeare_char/compare_training.sh "$runner" "$1" /tmp/char-baseline.tar.gz
       elif [ "$1" = flash-bridge ]; then
         sh benchmarks/shakespeare_char/flash_comparison.sh "$runner"
@@ -118,6 +160,8 @@ async function main() {
         sh benchmarks/shakespeare_char/tiled_attention.sh "$runner" "$2"
       elif [ "$1" = matched-throughput ]; then
         sh benchmarks/shakespeare_char/matched_throughput.sh "$runner" "$2"
+      elif [ "$1" = attention-reference ]; then
+        sh benchmarks/shakespeare_char/attention_benchmark.sh "$runner" "$2"
       elif [ "$1" = project-replay ]; then
         sh benchmarks/shakespeare_char/project_replay.sh "$runner"
       elif [ "$1" = microbatch-sweep ]; then
@@ -202,7 +246,13 @@ async function main() {
           "$runner" benchmarks/shakespeare_char/fixture.lua "$corpus" fixture.bin "$steps" 1
           SNOWMOON_CHAR_STEP_SNAPSHOT=step.bin /opt/shakespeare-char fixture.bin "$steps" 8 1 "$@" > libtorch.log
           cat libtorch.log
-          "$runner" benchmarks/shakespeare_char/compare_step.lua "$corpus" fixture.bin step.bin libtorch.log "$steps" "$@"
+          result=0
+          "$runner" benchmarks/shakespeare_char/compare_step.lua "$corpus" fixture.bin step.bin libtorch.log "$steps" "$@" > snowmoon.log 2>&1 || result=$?
+          cat snowmoon.log
+          if [ "$result" -ne 0 ]; then
+            tar -cf /tmp/char-matched-step-failure.tar "$corpus" libtorch.log snowmoon.log fixture.bin step.bin
+            return "$result"
+          fi
         }
         matched_step 1
         if [ "$2" = warmed ]; then matched_step 4 dropout; fi
@@ -273,6 +323,28 @@ async function main() {
       execution.stderr.pipeTo(new WritableStream({ write: (chunk) => process.stderr.write(chunk) })),
       execution.wait(),
     ]);
+    if (mode === "attention-reference" || mode === "compare-long-attention") {
+      const reference = mode === "attention-reference";
+      const result = reference ? `attention-reference-${extra || "512"}` : "long-attention-comparison";
+      const remote = reference ? "attention-reference" : "long-attention";
+      const suffix = label ? `-${label}` : "";
+      const results = path.join(output, `shakespeare-char-${result}${suffix}.tar.gz`);
+      try {
+        await sandbox.filesystem.copyToLocal(`/tmp/char-${remote}.tar.gz`, results);
+        console.log(`Saved comparison: ${results}`);
+      } catch (error) {
+        if (code === 0) throw error;
+      }
+    }
+    if (code !== 0 && mode === "matched-step") {
+      const results = path.join(output, `shakespeare-char-matched-step-${sandbox.sandboxId}-failure.tar`);
+      try {
+        await sandbox.filesystem.copyToLocal("/tmp/char-matched-step-failure.tar", results);
+        console.log(`Saved failing replay: ${results}`);
+      } catch (error) {
+        console.error(`Could not save failing replay: ${error.message}`);
+      }
+    }
     if (code !== 0 && mode !== "tiled-attention") throw new Error(`Benchmark exited with status ${code}`);
     if (mode === "matched-throughput") {
       const suffix = extra ? `-${extra}` : "";
@@ -312,7 +384,7 @@ async function main() {
       }
       if (code !== 0) throw new Error(`Benchmark exited with status ${code}`);
     }
-    if (trainingComparisons.includes(mode)) {
+    if (trainingComparisons.includes(mode) && mode !== "compare-long-attention") {
       const experiment = mode.slice("compare-".length);
       const suffix = label ? `-${label}` : "";
       const results = path.join(output, `shakespeare-char-${experiment}-comparison${suffix}.tar.gz`);

@@ -4,7 +4,9 @@ local model = require("examples.tiny_gpt.shakespeare_char_model")
 local tensor = require("snowmoon.core.tensor")
 local steps, evaluations = assert(tonumber(arg[3])), assert(tonumber(arg[4]))
 assert(data.vocabulary == 65, "expected the Tiny Shakespeare corpus")
-local config = { layers = 6, heads = 6, width = 384, context = 256, dropout = 0.2 }
+local context = tonumber(os.getenv("SNOWMOON_CHAR_CONTEXT") or "256")
+assert(context and context > 0 and context % 1 == 0, "expected positive integer context")
+local config = { layers = 6, heads = 6, width = 384, context = context, dropout = 0.2 }
 local network
 if arg[5] then
     assert(steps == 0, "checkpoint export requires a validation-only fixture")
@@ -26,7 +28,7 @@ end
 
 for _, parameter in ipairs(network:parameters()) do write(parameter) end
 for _, settings in ipairs({ { "validation", 1433, evaluations }, { "train", 1337, steps } }) do
-    local next_batch = data:batches(settings[1], 64, 256, settings[2], "cpu")
+    local next_batch = data:batches(settings[1], 64, context, settings[2], "cpu")
     for _ = 1, settings[3] do
         local inputs, targets = next_batch()
         write(inputs)

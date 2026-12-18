@@ -1,0 +1,156 @@
+--- a/snowmoon/backend/cuda/tiled_attention.lua
++++ b/snowmoon/backend/cuda/tiled_attention.lua
+@@ -9,7 +9,7 @@
+ typedef struct { const float *data; unsigned long long strides[4]; } sm_tiled_view;
+ typedef struct {
+     sm_tiled_view views[3];
+-    unsigned short *packed[3], *packed_gradient;
++    unsigned short *packed[3], *packed_gradient, *correction;
+     float *output, *lse, *delta, *gradients[3];
+     int time, padded, groups, heads, normalize_weights, row_sum;
+     float scale, dropout_scale;
+@@ -47,10 +47,11 @@
+     local state = arg[0]
+     state.time, state.padded, state.heads, state.groups = plan.time, plan.padded, plan.heads, plan.groups
+     state.normalize_weights = plan.normalize and 1 or 0
+-    state.row_sum = plan.row_sum and 1 or 0
++    state.row_sum = plan.row_sum and not plan.correction and 1 or 0
+     state.scale, state.dropout_scale = plan.scale, plan.dropout.scale
+     state.seed, state.threshold = plan.dropout.seed, plan.dropout.threshold
+     state.lse = plan.lse
++    state.correction = plan.correction
+     for i, buffer in ipairs(plan.packed) do state.packed[i - 1] = buffer end
+     return arg
+ end
+@@ -63,11 +64,15 @@
+         memory.allocate(rows * 64, bfloat16, "cuda"),
+     }
+     plan.lse = memory.allocate(rows, float32, "cuda")
++    if plan.corrected_delta then
++        assert(plan.normalize and plan.row_sum, "corrected attention requires normalized weights and a row-sum backward")
++        plan.correction = memory.allocate(plan.groups * plan.time * 64, bfloat16, "cuda")
++    end
+     local args = arguments(plan)
+     args[0].output = output.buffer.data
+     for i, input in ipairs(inputs) do view(args[0].views[i - 1], input) end
+     enqueue("sm_tiled_pack", rows * 64, args, plan, inputs)
+-    enqueue("sm_tiled_forward", rows * 2, args, output, plan)
++    enqueue(plan.correction and "sm_tiled_forward_corrected" or "sm_tiled_forward", rows * 2, args, output, plan)
+ end
+ 
+ function tiled.backward(outputs, plan, gradient, output)
+@@ -81,7 +86,7 @@
+     for i, result in ipairs(outputs) do args[0].gradients[i - 1] = result.buffer.data end
+     enqueue("sm_tiled_pack_gradient", rows * 32, args, { packed, delta }, { gradient, output })
+     local saved = { plan, packed, delta }
+-    if plan.row_sum then enqueue("sm_tiled_softmax_row_sum", rows * 2, args, delta, saved) end
++    if plan.row_sum and not plan.correction then enqueue("sm_tiled_softmax_row_sum", rows * 2, args, delta, saved) end
+     enqueue("sm_tiled_backward_query", rows * 2, args, outputs, saved)
+     enqueue("sm_tiled_backward_key_value", rows * 2, args, outputs, saved)
+ end
+--- a/snowmoon/backend/cuda/tiled_attention_source.lua
++++ b/snowmoon/backend/cuda/tiled_attention_source.lua
+@@ -210,7 +210,8 @@
+     return pairs + __shfl_xor_sync(full_warp, pairs, 2);
+ }
+ 
+-extern "C" __global__ void sm_tiled_forward(const __grid_constant__ sm_tiled_args args) {
++template<bool Corrected>
++__device__ void forward_tiles(const sm_tiled_args& args) {
+     const Warp warp;
+     const int tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+     const auto location = attention_tile<false>(args, tile);
+@@ -222,7 +223,7 @@
+     const float minus_inf = -__int_as_float(0x7f800000);
+     float maximum[2] = {minus_inf, minus_inf};
+     float total[2]{};
+-    Fragment result[head_width / 8]{};
++    Fragment result[head_width / 8]{}, correction[head_width / 8]{};
+ 
+     // The two-pass variant mirrors eager's BF16 rounding after normalization.
+     const int passes = args.normalize_weights ? 2 : 1;
+@@ -233,6 +234,7 @@
+             const auto* key_data = args.packed[1] + offset + key_start * head_width;
+             const Matrix key_transposed{key_data, 1, head_width};
+             Fragment weights[2] = {dot_tile(query, key_transposed, 0, warp), dot_tile(query, key_transposed, 8, warp)};
++            Fragment residual[2];
+             #pragma unroll
+             for (int row = 0; row < 2; ++row) {
+                 const int q = query_start + warp.row + row * 8;
+@@ -265,7 +267,12 @@
+                         auto& weight = weights[half].values[pair + i];
+                         const float numerator = expf(weight - maximum[row]);
+                         sums[i] += numerator;
+-                        if (output_pass) weight = numerator * normalization * dropout(args, group, q, k);
++                        if (output_pass) {
++                            weight = numerator * normalization * dropout(args, group, q, k);
++                            if (Corrected) {
++                                residual[half].values[pair + i] = weight - decode_bfloat16(encode_bfloat16(weight));
++                            }
++                        }
+                     }
+                 }
+                 if (statistics) total[row] = total[row] * rescale + row_sum(sums[0], sums[1]);
+@@ -279,7 +286,21 @@
+             }
+             if (output_pass) {
+                 const Matrix value{args.packed[2] + offset + key_start * head_width, head_width, 1};
++#ifdef SM_CORRECTED_ATTENTION_SHARE_RIGHT
++                if (Corrected) {
++                    const auto main = weights_left(weights);
++                    const auto low = weights_left(residual);
++                    #pragma unroll
++                    for (int tile = 0; tile < head_width / 8; ++tile) {
++                        const auto right = load_right(value, tile * 8, 0, warp);
++                        result[tile] = multiply(main, right, result[tile]);
++                        correction[tile] = multiply(low, right, correction[tile]);
++                    }
++                    continue;
++                }
++#endif
+                 accumulate(result, weights_left(weights), value, warp);
++                if (Corrected) accumulate(correction, weights_left(residual), value, warp);
+             }
+         }
+     }
+@@ -298,8 +319,28 @@
+         }
+     }
+     store(args.output + group * args.time * head_width, args.time, query_start, warp, result);
++    if (Corrected) {
++        auto* target = args.correction + group * args.time * head_width;
++        #pragma unroll
++        for (int tile = 0; tile < head_width / 8; ++tile) {
++            #pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const int q = query_start + warp.row + 8 * (i / 2);
++                const int feature = tile * 8 + warp.pair + i % 2;
++                if (q < args.time) target[q * head_width + feature] = encode_bfloat16(correction[tile].values[i]);
++            }
++        }
++    }
+ }
+ 
++extern "C" __global__ void sm_tiled_forward(const __grid_constant__ sm_tiled_args args) {
++    forward_tiles<false>(args);
++}
++
++extern "C" __global__ void sm_tiled_forward_corrected(const __grid_constant__ sm_tiled_args args) {
++    forward_tiles<true>(args);
++}
++
+ extern "C" __global__ void sm_tiled_pack_gradient(const __grid_constant__ sm_tiled_args args) {
+     const int lane = threadIdx.x % 32;
+     const int index = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+@@ -314,7 +355,10 @@
+         const auto packed = encode_bfloat16(grad);
+         args.packed_gradient[index * head_width + feature] = packed;
+         if (!args.row_sum && row < args.time) {
+-            delta += decode_bfloat16(packed) * args.output[(group * args.time + row) * head_width + feature];
++            const int position = (group * args.time + row) * head_width + feature;
++            float result = args.output[position];
++            if (args.correction) result += decode_bfloat16(args.correction[position]);
++            delta += decode_bfloat16(packed) * result;
+         }
+     }
+     if (!args.row_sum) {

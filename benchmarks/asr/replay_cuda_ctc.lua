@@ -3,7 +3,7 @@ local acoustic_model = require("examples.asr.asr_model")
 local checkpoint = require("examples.asr.asr_checkpoint")
 local metrics = require("examples.asr.metrics")
 local speech = require("examples.asr.librispeech_data")
-local milliseconds = require("benchmarks.asr.clock")
+local milliseconds = require("benchmarks.clock")
 local runtime = require("snowmoon.backend.cuda.runtime").load()
 
 assert(os.getenv("SNOWMOON_CTC_CUDA") == "1" and os.getenv("SNOWMOON_CTC_LIB")

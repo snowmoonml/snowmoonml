@@ -78,6 +78,13 @@ Logs for the two GPUs are `shakespeare-char-matched-step-a10g.log` and
 `shakespeare-char-matched-step-t4.log` under `build/release-checks/`. Tensor
 snapshots copy data to the host, so use the throughput benchmark for timing.
 
+On a comparison failure, the Modal launcher saves a replay archive under
+`build/release-checks/` before stopping the sandbox. The archive has the corpus,
+fixture, LibTorch snapshot, and both logs. Extract it into a separate directory
+and pass those file paths to the command in `snowmoon.log`. Run from the engine
+checkout on the same CUDA setup with the local path to the pinned LuaJIT and
+set `NVIDIA_TF32_OVERRIDE=0 OMP_NUM_THREADS=1`, as the launcher does.
+
 ### Fourth update with dropout
 
 Pass `warmed` after the image ID to include a second trial with 20% dropout.
@@ -124,6 +131,67 @@ The trace of one microbatch-8 update had 8,779 kernel launches, 401 ms of summed
 Each row uses four updates, and validation time is for the two-batch pass after update four. The loss was identical before and after the change at the printed precision. Microbatch 8 used 53% of the peak memory of microbatch 16, with about 4.5% lower training throughput in this sweep.
 
 The CPU suite and T4 CUDA suite passed. On the A10G, the full-size model stopped after update one, resumed in a fresh process, matched update-two losses, and produced a byte-identical final checkpoint.
+
+### Replay through the warmup boundary
+
+On an A10G with CUDA 12.6.3, two uninterrupted 102-update runs and a
+fresh-process restart from update 98 produced identical final checkpoint
+bytes. The traces matched for batches, losses, gradient norms, and learning
+rates at updates 99–102. All three ended at 2.48202556 validation loss. The
+run used the checksum-pinned Tiny Shakespeare corpus, six layers at width
+384, context 256, tiled attention with BF16 matmuls, batch 64, microbatch 8,
+and dropout 0.2.
+
+The split checkpoint was 128,951,369 bytes. It took 211 ms to save and
+226 ms to load, including device synchronization. The continuous run peaked
+at 939 MiB allocated and 1,081 MiB reserved across training, validation,
+and checkpointing. The allocator reported a 190 MiB peak during the fresh
+process's restore before training resumed.
+
+Run from the engine checkout on an Ampere-or-newer CUDA GPU with the corpus
+in `build/tiny-shakespeare.txt` and the pinned LuaJIT built by `make luajit`.
+
+```sh
+runner="build/luajit/$(cat third-party/luajit.commit)/install/bin/luajit"
+results=$(mktemp -d)
+export NVIDIA_TF32_OVERRIDE=0 OMP_NUM_THREADS=1
+for phase in full repeat first resumed; do
+  "$runner" benchmarks/shakespeare_char/checkpoint_replay.lua "$phase" build/tiny-shakespeare.txt "$results" || exit
+done
+for phase in repeat resumed; do
+  cmp "$results/full.trace" "$results/$phase.trace" && cmp "$results/full.chk" "$results/$phase.chk" || exit
+done
+```
+
+### Context sweep and long-context restart
+
+The sweep keeps the width, precision, attention implementation, effective
+batch, microbatch, and seed fixed. Each context runs four warmup updates
+followed by 12 timed updates. At the largest context that fits, the script
+checks that all 102 batches in the uninterrupted run are distinct, then
+compares the trace after update 98 and final checkpoint bytes against a
+fresh-process restart. Timing runs omit batch auditing.
+
+```sh
+runner="build/luajit/$(cat third-party/luajit.commit)/install/bin/luajit"
+sh benchmarks/shakespeare_char/context_replay.sh "$runner" build/tiny-shakespeare.txt "$(mktemp -d)"
+```
+
+On the A10G with CUDA 12.6.3, all three contexts completed without
+allocator pressure retries.
+
+| Context | ms/update | Tokens/sec | Peak allocated | Peak reserved |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 99.55 | 164,577 | 938.67 MiB | 939.29 MiB |
+| 512 | 191.76 | 170,878 | 1,583.16 MiB | 1,583.17 MiB |
+| 1,024 | 385.51 | 169,998 | 2,879.15 MiB | 2,880.78 MiB |
+
+At context 1,024, all 102 audited batches were distinct. Restarting at
+update 98 reproduced the remaining trace, final checkpoint bytes, and
+validation loss of 2.50677502. The 132,490,315-byte restart checkpoint took
+347 ms to save and 359 ms to load. The uninterrupted run peaked at
+3,187.05 MiB allocated and 4,214.78 MiB reserved after validation and the
+final save, with zero pressure retries throughout.
 
 The 32-update A10G pilot used microbatch 8 and the full 200-batch validation passes. Validation loss fell from `4.30730017` to `2.56359012`. The run measured 38,012 tokens/sec and 5.21 GiB peak reservation. The initial and final validation passes took 31.396 s and 30.251 s.
 
@@ -1126,6 +1194,10 @@ archive. It saves the byte-comparison logs, paired timings, and the two
 node benchmarks/shakespeare_char/modal.cjs tiled-attention im-K7Wgx1KuMGQVLLRd3XORhb query-registers
 ```
 
+The command now compares looped and unrolled MMA with the current
+register-resident query fragments. The table above describes the earlier
+global-load implementation.
+
 ### Matched BF16 throughput after attention replay
 
 The `current` mode runs 32 updates per trial with the six-layer, 256-token
@@ -1167,6 +1239,560 @@ identifying live buffers at the peak can narrow the remaining memory difference.
 
 The prepared image was `im-hW8Ax3ZwhCUkMbBDFRdt2N`. The run log is
 `build/release-checks/shakespeare-char-current-throughput-a10g.log`.
+
+### Matched LibTorch throughput at 512 tokens
+
+The 512-token comparison keeps the six-layer model, width 384, 20% dropout,
+microbatch 8, and effective batch 64. Both engines start from the same
+weights and sample the same batches and dropout masks. Snowmoon uses its
+tiled CUDA attention. The LibTorch reference uses the benchmark's eager
+attention with BF16 cuBLAS matmuls and the shared dropout implementation.
+Both store weights in FP32 and validate in FP32.
+
+The reference build runs on CPU and reuses the existing image's development
+tools. The A10G run alternates two uninstrumented timing runs per engine.
+Separate short profile runs capture update two after the first update warms
+the kernels. Throughput includes input staging and excludes validation.
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs prepare "$BENCHMARK_IMAGE" reuse-toolchain
+node benchmarks/shakespeare_char/modal.cjs matched-throughput "$UPDATED_IMAGE" context-512
+results=build/release-checks/shakespeare-char-matched-throughput-context-512
+mkdir -p "$results"
+tar -xzf "$results.tar.gz" -C "$results"
+sqlite3 -readonly "$results/snowmoon-bf16.sqlite" < benchmarks/shakespeare_char/matched_profile.sql
+```
+
+| A10G measurement | Snowmoon tiled | LibTorch 2.10.0 eager |
+| --- | ---: | ---: |
+| Mean training tokens/sec | 129,114 | 104,222 |
+| Peak allocated | 2.23 GiB | 1.38 GiB |
+| Peak reserved | 2.76 GiB | 1.44 GiB |
+| Final FP32 validation time for 8 batches | 1.882 s | 0.926 s |
+| Final validation loss in nats per character | 2.56733399 | 2.56750004 |
+| Kernel launches in update 2 | 3,075 | 5,595 |
+| Sum of kernel durations in update 2 | 218.90 ms | 280.80 ms |
+| GPU timeline span including copies in update 2 | 231.11 ms | 318.36 ms |
+
+Training throughput was 23.9% higher in the paired Snowmoon runs. Both
+comparisons passed the loss check. The largest training difference was
+0.00036481 nats and final validation differed by 0.00016605 nats. These
+measurements compare Snowmoon's tiled attention with the matched eager
+LibTorch recipe. The memory figures use each allocator's accounting and
+include validation. Prepare used image `im-ykjdnSyYseVIsfURWO6OdS` for the
+benchmark. Modal stopped the sandbox after copying the logs and profiles.
+
+Snowmoon's four main tiled attention kernels accounted for 69.83 ms of summed
+GPU time. The largest remaining difference is memory, and Snowmoon also
+took about twice as long to validate. Measure training and validation peaks
+separately to identify which phase drives the reservation before changing
+the allocator or attention backend.
+
+### Native FlashAttention reference and phase memory
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs prepare "$BENCHMARK_IMAGE" reuse-toolchain
+node benchmarks/shakespeare_char/modal.cjs attention-reference "$UPDATED_IMAGE" 512
+```
+
+Use the image ID printed by `prepare` as `UPDATED_IMAGE`. The new reference
+forces LibTorch FlashAttention through its C++ SDPA API for training. Both
+engines use the same initialization and batches in the six-layer, 32-update
+run at microbatch 8 and batch 64, with zero dropout, BF16 training matmuls,
+FP32 parameters and FP32 validation.
+The matched eager comparison above covers 20% dropout with shared masks.
+Pass `1024` for a shorter feasibility run with eight updates and four
+validation batches. Run on A10G or L4.
+
+Two alternating timing runs per engine are followed by diagnostic runs.
+Snowmoon records requested, allocated and reserved bytes from the same event
+at the allocated and reserved peaks of each phase. Its allocation totals also
+show where the live blocks originated. LibTorch reports allocator watermarks
+independently, with same-time snapshots at each phase boundary. Initial
+validation measures the model before the first optimizer update, and final
+validation runs with the gradients and optimizer state still resident.
+
+The logs and Snowmoon's final-validation Nsight trace are archived in
+`build/release-checks/shakespeare-char-attention-reference-512.tar.gz`.
+The diagnostic logs check losses against the timing runs. The timing runs
+provide the throughput and validation latency for the comparison.
+
+| A10G, 512 tokens | Snowmoon tiled | LibTorch FlashAttention SDPA |
+| --- | ---: | ---: |
+| Mean training throughput | 131,484 tokens/s | 216,374 tokens/s |
+| Mean final FP32 validation time | 2.299 s | 1.124 s |
+| Allocated peak, initial validation | 2,099 MiB | 228 MiB |
+| Allocated peak, warmed training | 1,481 MiB | 773 MiB |
+| Allocated peak, final validation | 2,282 MiB | 366 MiB |
+| Reserved peak, full process | 2,724 MiB | 894 MiB |
+
+Both paired final validation differences were below 0.002 nats. One pair
+exceeded the 0.005-nat training gate with a delta of 0.00703. The two
+uninstrumented LibTorch runs differed by up to 0.00627 nats, and comparing
+the first with its diagnostic repeat yielded up to 0.00706. Snowmoon's
+diagnostic run reproduced the timing run's losses and gradient norms exactly.
+The original shared-dropout eager comparison remains the tighter correctness
+check for this workload.
+
+Of the 2.20 s of summed GPU kernel time during Snowmoon's captured final
+validation, 0.885 s went to the generic softmax. Allocations made during
+validation accounted for 2,037 MiB of live block capacity at the peak, both
+before and after training. This pointed to extending the existing fused FP32
+causal softmax beyond its 256-token limit.
+
+### Fused FP32 causal softmax through 512 tokens
+
+The wider CUDA kernel uses one warp per row and up to 16 elements per lane.
+It applies the causal mask and scale before the warp reduction and saves
+only the per-row statistics needed for backward. The 256-token specialization
+still uses eight elements per lane. Forward and backward tests cover 129,
+257 and 512 tokens on A10G and T4.
+
+Two alternating A10G pairs used the six-layer recipe, 20% seeded dropout,
+microbatch 8 and 32 training updates. Validation used eight FP32 batches.
+
+| Mean of two runs | Before | Fused FP32 |
+| --- | ---: | ---: |
+| Final validation time | 1.889 s | 0.946 s |
+| Training throughput | 133,056 tokens/s | 133,104 tokens/s |
+| Full-process peak allocated | 2,305 MiB | 1,731 MiB |
+| Full-process peak reserved | 2,842 MiB | 2,252 MiB |
+
+The training traces matched exactly in both pairs. The first pair produced
+byte-identical checkpoints, including AdamW state. FP32 validation differed
+by at most 0.00000001 nats. In the separate four-update validation captures,
+softmax GPU time dropped from 707 to 69 ms, with the fused kernel also
+performing score scaling and masking. Warmed training peaked at the same
+allocated byte count in the two captures.
+
+The paired benchmark takes an archive containing the baseline copies of
+`snowmoon/backend/cuda/kernels.lua`, `snowmoon/backend/cuda/softmax.lua`
+and `snowmoon/ops/composites/causal_softmax.lua` at their repository paths.
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs compare-causal-softmax-512 \
+  "$BENCHMARK_IMAGE" "$BASELINE_ARCHIVE"
+results=build/release-checks/shakespeare-char-causal-softmax-512
+mkdir -p "$results"
+tar -xzf "$results-comparison.tar.gz" -C "$results"
+sqlite3 -readonly "$results/candidate-step-4.sqlite" < benchmarks/shakespeare_char/matched_profile.sql
+```
+
+### 1,024-token feasibility run
+
+The eight-update, zero-dropout A10G pairs passed the matched-loss check.
+The largest difference was 0.00002191 nats. The diagnostic Snowmoon run
+reproduced its timing run's losses and gradient norms exactly.
+
+| Measurement | Snowmoon tiled | LibTorch FlashAttention SDPA |
+| --- | ---: | ---: |
+| Mean training throughput | 104,093 tokens/s | 222,123 tokens/s |
+| Mean final FP32 validation time, four batches | 9.282 s | 1.577 s |
+| Allocated peak, warmed training | 2.61 GiB | 1.32 GiB |
+| Allocated peak, final validation | 6.53 GiB | 0.81 GiB |
+| Reserved peak, full process | 7.29 GiB | 1.55 GiB |
+
+In this baseline, Snowmoon's FP32 validation used generic softmax. It took
+7.62 of 9.21 seconds of summed GPU kernel time. The comparison below isolates
+the two changes made to that path. Training throughput is tracked separately
+against the fused reference.
+The logs and trace are in
+`build/release-checks/shakespeare-char-attention-reference-1024.tar.gz`.
+
+### Fused FP32 validation at 1,024 tokens
+
+This A10G check used eight six-layer training updates, 20% seeded dropout,
+microbatch 8, effective batch 64, and four FP32 validation batches. One
+time-limited sandbox compared the baseline, the wider fused softmax, and
+two repeats with private score-buffer reuse enabled.
+
+| Measurement | Baseline | Fused softmax | Fused softmax with buffer reuse |
+| --- | ---: | ---: | ---: |
+| Final FP32 validation | 8.321 s | 1.005 s | 1.010 s |
+| Peak allocated | 6.53 GiB | 4.29 GiB | 3.16 GiB |
+| Peak reserved | 7.49 GiB | 5.24 GiB | 4.12 GiB |
+| Training throughput | 112,578 tokens/s | 112,559 tokens/s | 112,208 tokens/s |
+
+The wider warp reduction combines masking, scaling and softmax. In FP32
+evaluation without dropout, it writes probabilities into the private score
+buffer, which the second matmul reads on the same stream. Tracked attention
+uses the fused kernel with separate score and probability buffers so backward
+can read the saved scores. The benchmark checks identical training traces,
+matching FP32 validation, and byte-identical baseline and integrated
+checkpoints. Both integrated repeats met the three-second validation and
+4 GiB allocated targets.
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs compare-long-attention \
+  "$BENCHMARK_IMAGE" "$BASELINE_ARCHIVE"
+```
+
+Use an archive containing the baseline `kernels.lua`, `softmax.lua`, and
+`causal_softmax.lua` at the repository paths shown in the 512-token comparison.
+The four timing logs and CUDA attention test log are saved to
+`build/release-checks/shakespeare-char-long-attention-comparison.tar.gz`.
+
+### Training profile at 1,024 tokens
+
+Capture update two of the same six-layer, zero-dropout fixture on A10G.
+LibTorch forces native FlashAttention SDPA. Both engines use BF16 training
+matmuls and FP32 parameter storage.
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs attention-reference "$BENCHMARK_IMAGE" training-1024
+results=build/release-checks/shakespeare-char-attention-reference-training-1024
+mkdir -p "$results"
+tar -xzf "$results.tar.gz" -C "$results"
+for engine in snowmoon libtorch; do
+  sqlite3 -readonly "$results/$engine.sqlite" < benchmarks/shakespeare_char/matched_profile.sql
+done
+```
+
+| Traced update on A10G | Snowmoon | LibTorch |
+| --- | ---: | ---: |
+| GPU kernel and copy timeline span | 490.35 ms | 300.25 ms |
+| Summed GPU kernel durations | 474.35 ms | 285.63 ms |
+| BF16 cuBLAS GEMMs | 110.87 ms | 111.01 ms |
+| Gaps between recorded kernels and copies | 13.65 ms | 14.57 ms |
+
+Snowmoon's tiled attention spent 62.30 ms on key/value gradients, 56.08 ms
+on forward, 50.22 ms on query gradients, and 44.61 ms on the softmax row
+sum. Those four kernels accounted for 213.22 ms of the traced update.
+The largest difference across the four training losses and the two
+validation measurements was 0.00000637 nats.
+
+### Reusing gradient tiles in backward
+
+The prototype saves the BF16-rounded score gradients and dropped probabilities
+from query backward. Key/value backward reads the saved causal tiles instead
+of repeating the score and upstream-gradient products. We measured transposed
+stores and a packed layout that lets neighboring lanes write contiguous words.
+Each layout was measured against its own baseline in alternating A10G runs at
+1,024 tokens with eight updates and 20% seeded dropout.
+
+| Layout | Baseline training | With tile reuse | Extra peak reserved |
+| --- | ---: | ---: | ---: |
+| Transposed | 108,363 tokens/s | 111,522 tokens/s (+2.9%) | 234 MiB |
+| Packed | 102,628 tokens/s | 106,942 tokens/s (+4.2%) | 224 MiB |
+
+In the packed trace, key/value backward fell from 62.47 to 19.06 ms, while
+query backward rose from 50.18 to 67.45 ms. The full device timeline fell
+from 499.66 to 472.27 ms. Allocated peaks matched within each pair, and
+both layouts produced byte-identical synthetic attention outputs, gradients,
+and eight-update checkpoints. The modest throughput gain and extra reservation
+keep both variants in the benchmark. A larger gain will require reusing tiles
+closer to where they are computed, with less traffic through global memory.
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" gradient-tiles
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" gradient-tiles-packed
+```
+
+### Reusing query operands in registers
+
+Each query warp uses the same query fragment for successive key tiles. The
+forward kernel now loads it before both score passes. The row sum and query
+backward hold both the query and upstream gradient fragments while walking
+the key tiles. The Tensor Core instructions keep their original order.
+
+The 1,024-token A10G sweep used eight six-layer updates and 20% seeded
+dropout. It tested operand reuse alone, shared-memory key/value staging
+alone, and their combinations. Every variant produced byte-identical
+attention outputs, gradients and full-model checkpoints. In the follow-up
+sweep, extending register reuse through query backward improved the paired
+training comparison from 112,246 to 122,184 tokens/s. The allocator's
+allocated peak was 3.16 GiB in both runs.
+
+| Kernel across one warmed update | Baseline | Register reuse through query backward |
+| --- | ---: | ---: |
+| Forward | 55.84 ms | 32.71 ms |
+| Softmax row sum | 44.77 ms | 26.86 ms |
+| Query backward | 50.04 ms | 30.20 ms |
+| Key/value backward | 62.01 ms | 62.19 ms |
+
+Padding the shared-memory row stride from 64 to 72 BF16 elements changed
+how the transposed loads map to memory banks. When combined with register
+reuse, the padded row-sum kernel ran in 20.60 ms. The combined variant gave
+roughly another 1% in timed training over registers alone. The production
+path uses register reuse, which adds no shared-memory buffers or block-wide
+barriers. [CUDA shared-memory bank guidance](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory-and-memory-banks)
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-operands
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-operands-padded
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-registers-verify
+```
+
+The final production check alternated two baseline and two optimized runs
+at each context on A10G. Each trial warmed up for two updates, then timed
+four updates with 20% seeded dropout and effective batch 64.
+
+| Context | Mean warmed baseline update | Mean warmed production update | Throughput gain |
+| --- | ---: | ---: | ---: |
+| 256 | 106.12 ms | 101.64 ms | 4.4% |
+| 512 | 227.77 ms | 208.55 ms | 9.2% |
+| 1,024 | 497.50 ms | 435.11 ms | 14.3% |
+
+Peak allocated and reserved memory matched at every length. The 1,024-token
+CLI comparison also passed the exact loss, gradient-norm and checkpoint
+comparisons. The verification logs are in
+`build/release-checks/shakespeare-char-tiled-attention-attention-registers-verify.tar.gz`.
+
+### Reusing key and value operands in backward
+
+A key/value backward warp holds the same key and value tiles while advancing
+through query tiles. The production kernel now loads the right-hand Tensor
+Core fragments before that loop. The accumulation order and BF16 rounding
+are the same. The benchmark also tried a warp-shuffle transpose of the
+score and probability fragments in place of the shared-memory transpose.
+
+| Variant | Key/value backward GPU time | Full update device span |
+| --- | ---: | ---: |
+| Baseline | 62.29 ms | 446.39 ms |
+| Register reuse | 37.69 ms | 414.57 ms |
+| Warp-shuffle transpose | 58.24 ms | 435.63 ms |
+| Both | 36.75 ms | 414.12 ms |
+
+The A10G traces cover one warmed 1,024-token training update with 20%
+seeded dropout, microbatch 8 and effective batch 64. The three alternatives
+produced byte-identical synthetic attention outputs and gradients and
+byte-identical eight-update checkpoints. Register reuse captures most of
+the gain with the existing shared-memory transpose, which keeps shuffle
+transposition as a benchmark variant.
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-key-value
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-key-value-verify
+```
+
+The production check alternated two baseline and two optimized trials at
+each context. Each trial warmed up for two updates and timed four more.
+
+| Context | Mean warmed baseline update | Mean warmed production update | Throughput gain |
+| --- | ---: | ---: | ---: |
+| 256 | 100.16 ms | 98.23 ms | 2.0% |
+| 512 | 206.92 ms | 198.66 ms | 4.2% |
+| 1,024 | 434.47 ms | 409.80 ms | 6.0% |
+
+Peak allocated and reserved memory matched at all three lengths. The separate
+eight-update CLI comparison produced identical training and validation loss
+logs and byte-identical checkpoints. The production logs are archived in
+`build/release-checks/shakespeare-char-tiled-attention-attention-key-value-verify.tar.gz`.
+
+### Matched training profile after register reuse
+
+Replaying the zero-dropout 1,024-token fixture after the register changes
+lowered Snowmoon's GPU timeline span from 490.35 to 407.10 ms. Native
+LibTorch FlashAttention took 299.40 ms in the refreshed trace. Both engines
+spent about 111 ms in BF16 cuBLAS, and their largest training or validation
+loss difference was 0.00000637 nats.
+
+| Snowmoon GPU time in one warmed update | Before register reuse | After register reuse |
+| --- | ---: | ---: |
+| Forward attention | 56.08 ms | 32.72 ms |
+| Softmax row sum | 44.61 ms | 26.81 ms |
+| Query backward | 50.22 ms | 30.20 ms |
+| Key/value backward | 62.30 ms | 37.71 ms |
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs attention-reference "$BENCHMARK_IMAGE" training-1024 register-reuse
+```
+
+### Forward pass specialization and backward row metadata
+
+One variant compiles the forward statistics and output passes separately,
+so the output pass can hold each row's reciprocal normalizer outside its
+key loop. The other prepares the log-normalizer, backward row sum and
+dropout index seed once per query row. Precomputing the seed uses the same
+32-bit wraparound as the dropout hash. Both variants and their combination
+passed byte-exact attention and checkpoint comparisons with 20% seeded dropout.
+
+| Variant | Warmed update in Nsight | Short training throughput |
+| --- | ---: | ---: |
+| Baseline | 415.13 ms | 130,198 tokens/s |
+| Specialized forward | 413.29 ms | 125,584 tokens/s |
+| Prepared row metadata | 414.70 ms | 130,165 tokens/s |
+| Both | 413.52 ms | 126,083 tokens/s |
+
+The uninstrumented measurements include the first update of each eight-update
+run. The trace captures a warmed update in a separate process. The magnitude
+of the full-update results keeps both variants in the benchmark.
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-phases
+```
+
+### Scheduling causal attention tiles
+
+A key/value backward warp starting at an early key visits more query tiles.
+The alternate schedule puts independent groups at the same key position next
+to each other in the launch, with the longest work first. The two-warp
+variant instead splits each key/value tile's score columns and output
+features between two cooperating warps. Both preserve each output fragment's
+accumulation order and passed exact gradient, loss and checkpoint checks.
+
+| Key/value schedule at 1,024 tokens | Key/value kernel | Warmed update |
+| --- | ---: | ---: |
+| Baseline | 37.70 ms | 414.73 ms |
+| Longest keys first | 31.46 ms | 408.06 ms |
+| Two warps per tile | 50.56 ms | 426.88 ms |
+
+The 1,024-token profile fills CUDA blocks exactly. Both longest-first
+orders now check the linear warp index first so partial CUDA blocks can
+exit before reading packed operands. Query work is ordered in descending
+position and key/value work in ascending position. Each warp still visits
+the same key or query tiles in the same accumulation order.
+
+| Context | Warmed baseline | Query ordering | Both orders |
+| --- | ---: | ---: | ---: |
+| 512 | 199.50 ms | 193.18 ms | 208.41 ms |
+| 1,024 | 447.80 ms | 441.62 ms | 438.15 ms |
+
+The first multi-context sweep reached its wall-time cap before finishing
+the warmed 1,024-token trials. The 512-token measurements come from that
+sweep, and the 1,024-token measurements come from the shorter rerun on a
+single A10G. The engine selects query ordering for padded contexts from
+512 through 1,024 and adds key/value ordering at padded context 1,024.
+Shorter and longer contexts use the original mapping.
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-warp-pairs
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-tile-order
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-tile-order-1024
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-tile-order-verify
+```
+
+The production check warmed up for two updates and timed four updates per
+trial, using two alternating runs per variant on the same A10G.
+
+| Context | Baseline warmed update | Production warmed update | Throughput gain |
+| --- | ---: | ---: | ---: |
+| 512 | 203.53 ms | 198.85 ms | 2.35% |
+| 1,024 | 441.17 ms | 431.45 ms | 2.25% |
+
+Peak GPU allocation and reservation matched at both sizes. The separate
+eight-update production check also matched all reported losses and gradient
+norms and produced a byte-identical checkpoint. The logs are in
+`build/release-checks/shakespeare-char-tiled-attention-attention-tile-order-verify.tar.gz`.
+
+### Compensating the output-based backward row sum
+
+The tiled kernel rounds normalized probabilities to BF16 before multiplying
+them by values. Using the resulting output directly to compute the backward
+row sum also carries that rounding error into query and key gradients.
+The prototype multiplies the probability rounding residual by the values
+in forward and saves its contribution to the output. Backward forms the
+row dot product from the regular output plus this BF16 correction buffer.
+
+With seeded 20% dropout at 1,024 tokens, the original prototype took
+370.40 ms per warmed update versus 385.61 ms for direct row-sum recomputation
+on A10G, a 4.1% throughput gain. Peak allocated and reserved memory both
+rose by 36 MiB in the warmed runs. The separate Nsight trace showed that
+the 20.16 ms direct row-sum kernel was replaced by 2.49 ms of extra forward
+work and 2.09 ms of extra gradient packing. The eight-update paired run
+repeated the same corrected checkpoint bytes and differed from direct by
+at most 0.00001135 nats across the reported losses.
+
+The gradient probe installs the variant selector before the op registry
+captures the backend. It also checks that both shortcuts change at least
+one query or key gradient. On the two captured model layers, relative L2
+error against the direct row sum dropped from 0.0013–0.0022 with the original
+shortcut to 0.000023–0.000032 with correction. Forward outputs and value
+gradients were byte-identical. Sharing value operand loads between the two
+forward products had little effect on warmed update time.
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-corrected-delta
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-corrected-delta-shared
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-corrected-delta-long
+```
+
+The gradient probes use the layer snapshots in the `frozen` benchmark
+archive. The combined diagnostic reached its sandbox cap after the probes
+and warmed timings, so the 128-update comparison runs separately at 512
+tokens. With 20% seeded dropout, direct and corrected validation losses
+were 2.45420452 and 2.45511682 after update 128. The largest training loss
+difference was 0.00067848 nats at update 123, and final validation differed
+by 0.00091230 nats. Both passed the 0.005 training and 0.002 validation
+tolerances. The correction remains a benchmark variant because it changes
+query and key gradients within a numerical tolerance.
+
+The three archives under `build/release-checks/` use the suffixes
+`attention-corrected-delta`, `attention-corrected-delta-shared`, and
+`attention-corrected-delta-long`. The gradient accuracy results are in the
+`shared` archive, after repairing the probe so it exercises both shortcuts.
+
+### Compensated one-pass attention
+
+The candidate computes the running softmax and the value product in the
+same tile loop. It splits each unnormalized weight into a leading BF16
+value and its BF16 rounding residual. Both products reuse the same value
+operand and accumulate in FP32. Backward forms the row sum from the
+output dot product and uses the same split for the value gradient. Two
+FP32 accumulators per output tile replace a forward score pass and a
+backward row-sum pass. Output and value gradients can change with the
+extra precision.
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-compensated-online
+node benchmarks/shakespeare_char/modal.cjs tiled-attention "$BENCHMARK_IMAGE" attention-compensated-online-long
+```
+
+The A10G probe passed FP32 comparisons for the output and all three
+gradients at contexts 17, 256, and 1,024, with dropout off and at 20%,
+and on two captured Shakespeare layers. Seeded replay matched byte for
+byte. On the captured layers, output relative L2 error against FP32 fell
+from 0.00235 to 0.00175 and from 0.000918 to 0.000706. Value gradient
+error fell from 0.00254 to 0.00187 and from 0.00202 to 0.00153.
+
+At context 1,024 with 20% dropout, two alternating pairs of four timed
+updates after two warmups averaged 437.63 ms with production attention
+and 401.40 ms with the candidate. That is 8.3% lower update latency and
+9.0% more tokens/sec. Allocated and reserved peaks matched at 2.81 GiB.
+The eight-update paired run differed by at most 0.00000989 nats.
+
+Over 128 updates at context 1,024, throughput rose from 166,383 to
+175,727 tokens/sec (5.6%). Peak allocation and reservation matched
+at 3.11 and 4.12 GiB. The maximum training loss difference was 0.00060457
+nats, and validation on eight held-out batches finished at 2.47960352
+and 2.47989207. The pair passed the 0.005 training and 0.002 validation
+tolerances.
+
+The candidate is benchmark-only. It is evaluated against the same
+model recipe and takes a different numerical route through attention.
+Logs are in `build/release-checks/shakespeare-char-tiled-attention-attention-compensated-online*.tar.gz`.
+
+### Rubin compatibility and kernel references
+
+Rubin is compute capability 10.7. CUDA 13.5 lists general availability
+for Rubin. The GPU has up to 288 GB of HBM4 and 22 TB/s of peak memory
+bandwidth. End-to-end gains depend on how much of the update is spent
+moving data versus computing or launching kernels.
+See [CUDA 13.5](https://docs.nvidia.com/cuda/) and the
+[Rubin architecture guide](https://developer.nvidia.com/blog/inside-nvidia-rubin-gpu-architecture-powering-the-era-of-agentic-ai/).
+
+In a CPU-only Linux probe, NVRTC 12.6 selected `compute_90` for a
+simulated capability of 10.7. NVRTC 13.5 selected `compute_107` and
+emitted `sm_107` PTX for the base kernels, specialized pointwise code,
+production tiled attention, and compensated attention. Snowmoon can now
+load CUDA 13 libraries alongside CUDA 12 support. The Rubin compiler
+probe exercised compilation only. Driver loading, numerical parity, and
+throughput on physical Rubin remain to be measured.
+[CUDA verification](../../docs/guide.md#cuda-verification)
+
+| Reference | What to test in Snowmoon |
+| --- | --- |
+| [cuDNN C++ SDPA backward sample](https://github.com/NVIDIA/cudnn-frontend/blob/main/samples/cpp/sdpa/fp16_bwd.cpp) and [attention support matrix](https://docs.nvidia.com/cudnn/latest/operations/Attention/) | Use cuDNN as an optional BF16 training reference. Compare context 512 and 1,024 with the same tensors, causal mask, head width, and upstream gradients. Record the engine plan and workspace. Use dropout-free runs for cross-engine parity and test Snowmoon's dropout replay separately. |
+| [CUTLASS Rubin example](https://github.com/NVIDIA/cutlass/blob/main/examples/cute/rubin/rubin_fp8.cu) and [MMA wrappers](https://github.com/NVIDIA/cutlass/blob/main/include/cute/arch/mma_sm107_umma.hpp) | The staging design couples TMA copies, shared memory tiles, and asynchronous Tensor Core work. Consider a specialization only after Nsight identifies time spent staging operands. Generic PTX and architecture-specific PTX have different compatibility rules. [PTX target rules](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#target) |
+| [FlashInfer Rubin release notes](https://github.com/flashinfer-ai/flashinfer/releases) and [CUDA locality domains](https://docs.nvidia.com/cuda/archive/13.5.0/cuda-programming-guide/04-special-topics/locality-domains.html) | FlashInfer places some large inference weights on the die that consumes them. Consider memory placement if a Rubin trace of the training workload shows cross-domain traffic. |
+| [Transformer Engine quantization recipe](https://github.com/NVIDIA/TransformerEngine/blob/main/transformer_engine/common/recipe/__init__.py) | NVFP4 training uses block scales, stochastic gradient rounding, and separate quantization for transposed operands. Treat it as a separate numerical recipe after BF16 parity. |
+
+The most recent GPU generation in Modal's public list is Blackwell Ultra.
+AWS offers Rubin through EC2 Capacity Blocks with eight GPUs per P7-Rubin
+instance. An offline compile check and a short BF16 run on one available
+recent GPU are cheaper ways to start the compatibility work.
+[Modal GPU guide](https://modal.com/docs/guide/gpu)
+· [AWS P7 availability](https://aws.amazon.com/about-aws/whats-new/2026/12/amazon-ec2-p7-verarubin-rubin-available/)
 
 ### Live allocations at the BF16 memory peak
 
@@ -1252,6 +1878,142 @@ and T4.
 Open `examples/shakespeare-layer-norm-memory.ipynb` from Snowmoon Notebook
 in the extracted results directory to compare these measurements.
 
+#### Attribute the gaps before CUDA calls
+
+In the original update-32 traces, the 30 GPU idle intervals of at least
+100 µs totaled 12.405 ms for centered values and 14.623 ms for row statistics.
+Of those totals, 10.917 ms and 14.296 ms elapsed before the next correlated
+CUDA call began. The traces recorded CUDA activity without marking the Lua
+work within those intervals.
+
+The host comparison captures update 32 with both LayerNorm implementations
+on the same GPU. Both start from the same seed and train on the same batches.
+The benchmark compares training and validation logs and final checkpoint
+bytes. Only the captured update has NVTX ranges for explicit Lua collections,
+leaf-gradient publication, and batch sampling and staging.
+
+```sh
+results=build/release-checks/layer-norm-row-stats
+node benchmarks/shakespeare_char/modal.cjs compare-layer-norm-host "$BENCHMARK_IMAGE" \
+  "$results/baseline.tar.gz"
+mkdir -p "$results/host-profile"
+tar -xzf build/release-checks/shakespeare-char-layer-norm-host-comparison.tar.gz \
+  -C "$results/host-profile"
+for variant in baseline candidate; do
+  sqlite3 -readonly "$results/host-profile/$variant.sqlite" \
+    < benchmarks/shakespeare_char/host_gaps.sql
+done
+```
+
+The report gives the full elapsed time for each range and its overlap with
+GPU idle time before the next CUDA call on the same host thread. Nested
+ranges count once in the overlap column. Unmarked time can include automatic
+Lua GC, JIT compilation, application work, or time when the thread was off CPU.
+Use this capture for attribution. The uninstrumented runs above measure
+throughput.
+
+The profiled A10G pair matched all 32 training updates, validation scores,
+and complete checkpoint bytes. The sandbox stopped after the traces were
+copied locally.
+
+| Time during GPU idle gaps of at least 100 µs | Centered values | Row statistics |
+| --- | ---: | ---: |
+| Before the next CUDA call | 12.991 ms | 15.576 ms |
+| Explicit Lua collection | 11.551 ms | 13.749 ms |
+| Batch sampling and staging | 0.047 ms | 0.215 ms |
+| Leaf-gradient publication | 0.000 ms | 0.000 ms |
+| Unmarked | 1.393 ms | 1.612 ms |
+
+The two collections during backward accounted for 13.306 ms in the
+row-statistics trace. The eight microbatch-exit collections accounted for
+0.444 ms. Across all 24 ranges, the CPU spent 38.379 ms in explicit GC, much
+of it while the GPU was working. The reports are in
+`build/release-checks/layer-norm-row-stats/host-profile/`.
+
+The follow-up comparison kept the collection two-thirds through backward and at
+microbatch exit. It repeated each configuration twice with the same batches
+and then profiled a separate warmed update per configuration. Compare the
+idle time against peak allocated and reserved memory and uninstrumented
+throughput. The benchmark checks the training trace and complete checkpoint.
+In the earlier comparison with centered LayerNorm values, a single midpoint
+collection left 3.273 ms in the larger gaps before CUDA calls, versus 8.175 ms
+with two collections. The single midpoint changed mean throughput by only
+0.8% and raised peak reservation by 122.9 MiB. That run did not test a single
+collection at the two-thirds point.
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs compare-late-collection "$BENCHMARK_IMAGE"
+```
+
+| A10G measurement | Both backward collections | Two-thirds collection only |
+| --- | ---: | ---: |
+| Mean training tokens/sec | 143,979 | 147,139 |
+| Peak allocated | 1,100.92 MiB | 1,346.74 MiB |
+| Peak reserved | 1,146.98 MiB | 1,392.74 MiB |
+| Larger idle gaps before the next CUDA call | 12.591 ms | 3.936 ms |
+| Explicit GC within those gaps | 11.188 ms | 2.456 ms |
+
+The later-only schedule gained 2.2% throughput and added 245.76 MiB to peak
+reservation. Both pairs matched every training and validation measurement,
+and the first pair produced byte-identical final checkpoints. The existing
+schedule remains the default. The archive includes both uninstrumented pairs
+and the two update-32 traces under `build/release-checks/`. Modal stopped the
+sandbox after downloading the archive.
+
+#### Replay GELU before the down-projection gradient
+
+The benchmark-only candidate records the pre-activation input and projection
+weights. It reconstructs the exact GELU for the weight gradient and computes
+the input gradient with the existing GELU backward. It adds no matrix
+multiplications. The CUDA candidate uses one shared activation buffer on the
+default stream. For the six-layer recipe with context 256 and microbatch 8,
+the buffer is 12 MiB, compared with 72 MiB for six saved GELU outputs. This
+counts those buffers only. Whole-step allocator peaks must be measured.
+
+```sh
+runner="build/luajit/$(cat third-party/luajit.commit)/install/bin/luajit"
+results=$(mktemp -d)
+for variant in baseline replay; do
+  "$runner" benchmarks/shakespeare_char/verify_gelu_replay.lua \
+    build/tiny-shakespeare.txt "$results/$variant.chk" "$variant" > "$results/$variant.log"
+  sed -n '/^Validation /p; /^Step /p; /^Matmuls /p' "$results/$variant.log" \
+    > "$results/$variant.trace"
+done
+cmp "$results/baseline.trace" "$results/replay.trace"
+cmp "$results/baseline.chk" "$results/replay.chk"
+```
+
+On CPU, the small six-layer run matched all six updates, both validation
+losses, and the complete checkpoint including both AdamW states. Both paths
+issued 3,256 matrix multiplications. Live GELU outputs just before backward
+fell from 73,728 bytes to zero. Pass `cuda` after `baseline` or `replay` to run
+the wider BF16 recipe and report peak allocated and reserved memory and
+training tokens per second.
+
+```sh
+node benchmarks/shakespeare_char/modal.cjs compare-gelu-replay "$BENCHMARK_IMAGE"
+```
+
+The A10G comparison used the default collection schedule and ran the six-layer
+256-token recipe for 32 updates twice per variant. Both training and validation
+traces matched, and the first pair's final checkpoints were byte-identical.
+
+| A10G measurement | Save GELU outputs | Replay GELU |
+| --- | ---: | ---: |
+| Mean training tokens/sec | 143,070 | 141,173 |
+| Peak allocated | 1,100.92 MiB | 1,040.92 MiB |
+| Peak reserved | 1,175.98 MiB | 1,086.98 MiB |
+| GELU forward launches in update 32 | 48 | 96 |
+| GELU forward GPU time in update 32 | 2.572 ms | 5.148 ms |
+
+Replay saved 60 MiB allocated and 89 MiB reserved across the paired runs,
+with 1.3% lower throughput. The two baseline runs reserved 1,175.98 MiB
+and 1,146.98 MiB. The two replay runs each reserved 1,086.98 MiB. Apart from
+the extra GELU forward calls, all kernel launch counts matched in the
+captured update. Replay remains a benchmark option. The paired logs and
+traces are in `build/release-checks/shakespeare-char-gelu-replay-comparison/`.
+Modal stopped the sandbox after downloading the archive.
+
 ### Full-size Shakespeare checkpoint replay
 
 Run the six-layer model on the complete Tiny Shakespeare corpus for 500
@@ -1288,3 +2050,46 @@ new path took 4.77–7.07. All logged losses, gradient norms, validation scores,
 and final checkpoints matched exactly. The local logs and profile are under
 `build/release-checks/shakespeare-project-cpu/` and
 `build/release-checks/shakespeare-notebook-cpu-profile-lines.log`.
+
+### BF16 activations with eager attention
+
+Both modes use BF16 matmul arithmetic with FP32 results, parameters,
+gradients, optimizer state, and validation. The activation policy stores
+contiguous exact GELU outputs and fused causal attention probabilities
+in BF16. Each 100-update A10G run used a context of 512, microbatch 16,
+effective batch 64, and eight held-out batches per validation pass.
+
+```sh
+for activation in float32 bfloat16; do
+  snowmoon run examples/tiny_gpt/shakespeare_char.lua --device cuda \
+    --steps 100 --context 512 --microbatch 16 --validation-batches 8 \
+    --matmul-precision bfloat16 --activation-precision "$activation"
+done
+```
+
+| Activation policy | Validation loss at update 100 | Training tokens/s | Peak allocated | Peak reserved |
+| --- | ---: | ---: | ---: | ---: |
+| FP32 | 2.49512 | 156,998 | 4.17 GiB | 4.35 GiB |
+| BF16 | 2.49398 | 149,901 | 4.10 GiB | 4.28 GiB |
+
+The BF16 policy saved about 72 MiB at peak and took about 4.5% off
+throughput in this run. Peaks come from Snowmoon's allocator and include
+initial and final FP32 validation. With context 768 and microbatch 64,
+FP32 activations ran out of device memory on the first update. BF16
+activations completed the two-update check and used 21.74 GiB peak
+allocated and reserved. At microbatch 64, both modes ran out of memory
+at contexts 896 and 1,024. These runs used eager attention throughout.
+
+A separate 50-update comparison at context 768 kept the effective batch
+at 64 and the evaluation at eight held-out batches. FP32 activations ran
+with two microbatches of 32. BF16 activations ran with one microbatch of
+64. The different split changes the dropout masks. Both runs used the
+same dropout rate, data, and initialization.
+
+| Activation policy | Microbatch | Validation loss at update 50 | Training tokens/s | Peak allocated |
+| --- | ---: | ---: | ---: | ---: |
+| FP32 | 32 | 2.50753 | 136,510 | 15.05 GiB |
+| BF16 | 64 | 2.50717 | 49,895 | 21.74 GiB |
+
+The one-microbatch run fits with comparable early validation loss. On
+this GPU, the two-microbatch run remains the faster configuration.

@@ -1,0 +1,196 @@
+--- a/snowmoon/backend/cuda/tiled_attention.lua
++++ b/snowmoon/backend/cuda/tiled_attention.lua
+@@ -83,7 +83,12 @@
+     local saved = { plan, packed, delta }
+     if plan.row_sum then enqueue("sm_tiled_softmax_row_sum", rows * 2, args, delta, saved) end
+     enqueue("sm_tiled_backward_query", rows * 2, args, outputs, saved)
+-    enqueue("sm_tiled_backward_key_value", rows * 2, args, outputs, saved)
++    if plan.paired_key_value then
++        local blocks = plan.padded / 16 * math.ceil(plan.groups / 2)
++        enqueue("sm_tiled_backward_key_value_paired", blocks * compiler.block_threads, args, outputs, saved)
++    else
++        enqueue("sm_tiled_backward_key_value", rows * 2, args, outputs, saved)
++    end
+ end
+ 
+ return tiled
+--- a/snowmoon/backend/cuda/tiled_attention_source.lua
++++ b/snowmoon/backend/cuda/tiled_attention_source.lua
+@@ -11,26 +11,6 @@
+     int pair = (lane % 4) * 2;
+ };
+ 
+-struct AttentionTile {
+-    int group, start;
+-};
+-
+-template<bool KeyValue>
+-__device__ AttentionTile attention_tile(const sm_tiled_args& args, int tile) {
+-    const int tiles_per_group = args.padded / tile_rows;
+-    if (tile >= args.groups * tiles_per_group) return {args.groups, 0};
+-    // Long query tiles visit more keys, while early key tiles visit more queries.
+-    // At medium contexts, keep the existing key schedule and order only the queries.
+-    constexpr int medium_tiles = 512 / tile_rows;
+-    constexpr int long_tiles = 1024 / tile_rows;
+-    if (tiles_per_group >= (KeyValue ? long_tiles : medium_tiles) && tiles_per_group <= long_tiles) {
+-        const int position = tile / args.groups;
+-        const int row = KeyValue ? position : tiles_per_group - 1 - position;
+-        return {tile % args.groups, row * tile_rows};
+-    }
+-    return {tile / tiles_per_group, tile % tiles_per_group * tile_rows};
+-}
+-
+ struct Fragment {
+     float values[4];
+ };
+@@ -144,6 +124,28 @@
+     return result;
+ }
+ 
++struct DotRightHalf {
++    RightFragment block[head_width / 16];
++};
++
++__device__ DotRightHalf prepare_dot_right_half(Matrix input, int column, Warp warp) {
++    DotRightHalf saved;
++    #pragma unroll
++    for (int block = 0; block < head_width / 16; ++block) {
++        saved.block[block] = load_right(input, column, 16 * block, warp);
++    }
++    return saved;
++}
++
++__device__ Fragment dot_tile(Matrix left, const DotRightHalf& right, int, Warp warp) {
++    Fragment result{};
++    #pragma unroll
++    for (int block = 0; block < head_width / 16; ++block) {
++        result = multiply(load_left(left, 16 * block, warp), right.block[block], result);
++    }
++    return result;
++}
++
+ __device__ LeftFragment weights_left(const Fragment (&weights)[2]) {
+     const auto* low = weights[0].values;
+     const auto* high = weights[1].values;
+@@ -213,10 +215,10 @@
+ extern "C" __global__ void sm_tiled_forward(const __grid_constant__ sm_tiled_args args) {
+     const Warp warp;
+     const int tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+-    const auto location = attention_tile<false>(args, tile);
+-    const int group = location.group;
++    const int tiles_per_group = args.padded / tile_rows;
++    const int group = tile / tiles_per_group;
+     if (group >= args.groups) return;
+-    const int query_start = location.start;
++    const int query_start = tile % tiles_per_group * tile_rows;
+     const int offset = group * args.padded * head_width;
+     const auto query = prepare_dot_input({args.packed[0] + offset + query_start * head_width, head_width, 1}, warp);
+     const float minus_inf = -__int_as_float(0x7f800000);
+@@ -369,10 +371,10 @@
+ extern "C" __global__ void sm_tiled_softmax_row_sum(const __grid_constant__ sm_tiled_args args) {
+     const Warp warp;
+     const int tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+-    const auto location = attention_tile<false>(args, tile);
+-    const int group = location.group;
++    const int tiles_per_group = args.padded / tile_rows;
++    const int group = tile / tiles_per_group;
+     if (group >= args.groups) return;
+-    const int q0 = location.start;
++    const int q0 = tile % tiles_per_group * tile_rows;
+     const int offset = group * args.padded * head_width;
+     const auto query = prepare_dot_input({args.packed[0] + offset + q0 * head_width, head_width, 1}, warp);
+     const auto dy = prepare_dot_input({args.packed_gradient + offset + q0 * head_width, head_width, 1}, warp);
+@@ -414,10 +416,16 @@
+ __device__ void backward_tiles(const sm_tiled_args& args) {
+     const Warp warp;
+     const int tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+-    const auto location = attention_tile<KeyValue>(args, tile);
+-    const int group = location.group;
++    const int tiles_per_group = args.padded / tile_rows;
++    #ifdef SM_ATTENTION_KV_GROUPS_FIRST
++    if (tile >= args.groups * tiles_per_group) return;
++    const int group = KeyValue ? tile % args.groups : tile / tiles_per_group;
++    const int start = (KeyValue ? tile / args.groups : tile % tiles_per_group) * tile_rows;
++    #else
++    const int group = tile / tiles_per_group;
++    const int start = tile % tiles_per_group * tile_rows;
++    #endif
+     if (group >= args.groups) return;
+-    const int start = location.start;
+     const int offset = group * args.padded * head_width;
+     const int begin = KeyValue ? start : 0;
+     const int end = KeyValue ? args.padded : start + tile_rows;
+@@ -482,4 +490,73 @@
+ extern "C" __global__ void sm_tiled_backward_key_value(const __grid_constant__ sm_tiled_args args) {
+     backward_tiles<true>(args);
+ }
++
++__device__ void store_half(float* target, int time, int row, int half, Warp warp,
++    const Fragment (&result)[head_width / 16]) {
++    #pragma unroll
++    for (int tile = 0; tile < head_width / 16; ++tile) {
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const int k = row + warp.row + 8 * (i / 2);
++            const int feature = half * (head_width / 2) + tile * 8 + warp.pair + i % 2;
++            if (k < time) target[k * head_width + feature] = result[tile].values[i];
++        }
++    }
++}
++
++extern "C" __global__ void sm_tiled_backward_key_value_paired(const __grid_constant__ sm_tiled_args args) {
++    const Warp warp;
++    const int pair = threadIdx.x / 64;
++    const int half = threadIdx.x / 32 % 2;
++    const int blocks_per_key = (args.groups + 1) / 2;
++    const int k0 = blockIdx.x / blocks_per_key * tile_rows;
++    const int group = blockIdx.x % blocks_per_key * 2 + pair;
++    const bool valid = group < args.groups;
++    const int offset = group * args.padded * head_width;
++    const int column = half * 8;
++    DotRightHalf kt{}, vt{};
++    if (valid) {
++        kt = prepare_dot_right_half({args.packed[1] + offset + k0 * head_width, 1, head_width}, column, warp);
++        vt = prepare_dot_right_half({args.packed[2] + offset + k0 * head_width, 1, head_width}, column, warp);
++    }
++    constexpr int stride = 24;
++    __shared__ unsigned short scratch[2][2][tile_rows * stride];
++    auto& shared = scratch[pair];
++    Fragment dk[head_width / 16]{}, dv[head_width / 16]{};
++
++    // The two warps in a pair produce different score columns, then consume different output features.
++    for (int q0 = k0; q0 < args.padded; q0 += tile_rows) {
++        const Matrix query{valid ? args.packed[0] + offset + q0 * head_width : nullptr, head_width, 1};
++        const Matrix dy{valid ? args.packed_gradient + offset + q0 * head_width : nullptr, head_width, 1};
++        if (valid) {
++            const auto gradient = softmax_gradient_tile(args, group, q0, k0, column, query, kt, dy, vt, warp);
++            #pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const int row = warp.row + 8 * (i / 2);
++                const int col = column + warp.pair + i % 2;
++                const int index = group * args.padded + q0 + row;
++                const float ds = gradient.probability.values[i] * (gradient.upstream.values[i] - args.delta[index]) * args.scale;
++                shared[0][row * stride + col] = encode_bfloat16(ds);
++                shared[1][row * stride + col] = encode_bfloat16(gradient.dropped.values[i]);
++            }
++        }
++        __syncthreads();
++        if (valid) {
++            const auto ds = load_left({shared[0], 1, stride}, 0, warp);
++            const auto probability = load_left({shared[1], 1, stride}, 0, warp);
++            #pragma unroll
++            for (int tile = 0; tile < head_width / 16; ++tile) {
++                const int feature = half * (head_width / 2) + tile * 8;
++                dk[tile] = multiply(ds, query, feature, 0, warp, dk[tile]);
++                dv[tile] = multiply(probability, dy, feature, 0, warp, dv[tile]);
++            }
++        }
++        __syncthreads();
++    }
++    if (valid) {
++        const int destination = group * args.time * head_width;
++        store_half(args.gradients[1] + destination, args.time, k0, half, warp, dk);
++        store_half(args.gradients[2] + destination, args.time, k0, half, warp, dv);
++    }
++}
+ ]=]

@@ -71,7 +71,20 @@ package.loaded["snowmoon.backend.cuda.softmax"] = dofile("baseline/snowmoon/back
         steps=32
         "$runner" -e 'require("tests.nn.attention_test")("cuda")'
         ;;
-    layer-norm-stats)
+    causal-softmax-512)
+        mkdir baseline
+        tar -xzf "$3" -C baseline snowmoon/backend/cuda/kernels.lua snowmoon/backend/cuda/softmax.lua \
+            snowmoon/ops/composites/causal_softmax.lua
+        baseline='for _, module in ipairs({ "snowmoon.backend.cuda.kernels", "snowmoon.backend.cuda.softmax",
+    "snowmoon.ops.composites.causal_softmax" }) do
+    local source = "baseline/" .. module:gsub("%.", "/") .. ".lua"
+    package.preload[module] = function() return dofile(source) end
+end'
+        steps=32
+        export SNOWMOON_CHAR_CONTEXT=512 SNOWMOON_CHAR_ATTENTION=tiled SNOWMOON_CHAR_DROPOUT=0.2
+        "$runner" -e 'require("tests.nn.attention_test")("cuda")'
+        ;;
+    layer-norm-stats|layer-norm-host)
         mkdir baseline
         tar -xzf "$3" -C baseline snowmoon/backend/cuda/kernels.lua snowmoon/backend/cuda/layer_norm.lua \
             snowmoon/nn/layer_norm.lua snowmoon/ops/composites/layer_norm.lua
@@ -121,6 +134,22 @@ $collection_override"
         steps=32
         "$runner" tests/autograd_graph.lua cuda
         ;;
+    late-collection)
+        candidate="local schedule = { 2 / 3 }
+$collection_override"
+        steps=32
+        ;;
+    gelu-replay)
+        candidate='local replay = require("benchmarks.shakespeare_char.gelu_replay")
+local name = "examples.tiny_gpt.shakespeare_char_model"
+local create = require(name)
+package.loaded[name] = function(...)
+    local model = create(...)
+    replay.install(model)
+    return model
+end'
+        steps=32
+        ;;
     attention-replay|attention-replay-collect)
         early="local mode = \"probabilities\"
 $attention_replay"
@@ -146,10 +175,54 @@ $collect_forward"
     *) exit 2 ;;
 esac
 export SNOWMOON_CHAR_MATMUL=bfloat16 SNOWMOON_CHAR_REPORT_EACH=1
-unset SNOWMOON_CHAR_PROFILE SNOWMOON_CHAR_OP_PROFILE
+unset SNOWMOON_CHAR_PROFILE SNOWMOON_CHAR_OP_PROFILE SNOWMOON_CHAR_HOST_PROFILE
 
 training=examples/tiny_gpt/shakespeare_char.lua
 corpus=build/tiny-shakespeare.txt
+
+state_trace() {
+    awk '/^Validation / {print $1, $2, $5} /^Step / {print}' "$1"
+}
+
+profile() (
+    step=$1
+    label=$2
+    shift 2
+    if [ "$mode" = causal-softmax-512 ]; then
+        SNOWMOON_CHAR_PROFILE_VALIDATION=1 nsys profile --trace=cuda --sample=none --cpuctxsw=none \
+            --capture-range=cudaProfilerApi --capture-range-end=stop -o "$label" \
+            "$runner" "$@" -l benchmarks.shakespeare_char.phase_memory "$training" "$corpus" "$step" cuda 8 8 > "$label.log"
+        nsys export --type=sqlite --output="$label.sqlite" "$label.nsys-rep" >> "$label.log"
+        return
+    fi
+    trace=cuda
+    set -- "$@" "$training" "$corpus" "$step" cuda 8 2
+    case "$mode" in
+        layer-norm-host|late-collection|gelu-replay)
+            trace=cuda,nvtx
+            export SNOWMOON_CHAR_OP_PROFILE="$PWD/libsnowmoon-nvtx.so" SNOWMOON_CHAR_HOST_PROFILE=1
+            ;;
+    esac
+    if [ "$mode" = layer-norm-host ]; then set -- "$@" "$label.chk"; fi
+    SNOWMOON_CHAR_PROFILE=1 SNOWMOON_CHAR_PROFILE_STEP="$step" \
+        nsys profile --trace="$trace" --cuda-memory-usage=true --sample=none --cpuctxsw=none \
+        --capture-range=cudaProfilerApi --capture-range-end=stop -o "$label" \
+        "$runner" "$@" > "$label.log"
+    nsys export --type=sqlite --output="$label.sqlite" "$label.nsys-rep" >> "$label.log"
+)
+
+if [ "$mode" = layer-norm-host ]; then
+    profile "$steps" baseline -e "$baseline"
+    profile "$steps" candidate -e "$candidate"
+    for variant in baseline candidate; do
+        state_trace "$variant.log" > "$variant.trace"
+    done
+    cmp baseline.trace candidate.trace
+    cmp baseline.chk candidate.chk
+    echo "PASS matched training, validation, and checkpoint bytes after $steps updates"
+    tar -czf /tmp/char-layer-norm-host.tar.gz ./*.log ./*.sqlite ./*.nsys-rep
+    exit 0
+fi
 
 if [ -n "$compare_libtorch" ]; then
     "$runner" benchmarks/shakespeare_char/fixture.lua "$corpus" fixture.bin "$steps" 8
@@ -179,9 +252,18 @@ for trial in 1 2; do
         log="$variant-$trial.log"
         printf '%s\n' "$log"
         awk '/^(Training \||Validation)/' "$log"
-        cut -d '|' -f 1-2 "$log" | awk '/^(Step |Validation )/' > "$log.losses"
+        if [ "$mode" = causal-softmax-512 ]; then
+            awk '/^Step /' "$log" > "$log.losses"
+        elif [ "$mode" = late-collection ] || [ "$mode" = gelu-replay ]; then
+            state_trace "$log" > "$log.losses"
+        else
+            cut -d '|' -f 1-2 "$log" | awk '/^(Step |Validation )/' > "$log.losses"
+        fi
     done
     cmp "baseline-$trial.log.losses" "candidate-$trial.log.losses"
+    if [ "$mode" = causal-softmax-512 ]; then
+        "$runner" benchmarks/shakespeare_char/compare_losses.lua "baseline-$trial.log" "candidate-$trial.log" "$steps" fp32-validation
+    fi
     if [ -n "$early" ]; then
         log="early-$trial.log"
         printf '%s\n' "$log"
@@ -195,25 +277,29 @@ for trial in 1 2; do
         "$runner" benchmarks/shakespeare_char/compare_losses.lua "libtorch-$trial.log" "candidate-$trial.log" "$steps" libtorch
     fi
 done
-echo 'PASS identical logged losses across both trials'
-
-profile() {
-    step=$1
-    label=$2
-    shift 2
-    SNOWMOON_CHAR_PROFILE=1 SNOWMOON_CHAR_PROFILE_STEP="$step" \
-        nsys profile --trace=cuda --cuda-memory-usage=true --sample=none --cpuctxsw=none \
-        --capture-range=cudaProfilerApi --capture-range-end=stop -o "$label" \
-        "$runner" "$@" "$training" "$corpus" "$step" cuda 8 2 > "$label.log"
-    nsys export --type=sqlite --output="$label.sqlite" "$label.nsys-rep" >> "$label.log"
-}
+if [ "$mode" = causal-softmax-512 ]; then
+    echo 'PASS identical training traces and FP32 validation within tolerance across both trials'
+else
+    echo 'PASS identical logged losses across both trials'
+fi
 
 profile_steps=32
 if [ "$mode" = allocator ]; then profile_steps="2 32"; fi
+if [ "$mode" = causal-softmax-512 ]; then profile_steps=4; fi
 for step in $profile_steps; do
     profile "$step" "baseline-step-$step" -e "$baseline"
     profile "$step" "candidate-step-$step" -e "$candidate"
 done
+if [ "$mode" = late-collection ] || [ "$mode" = gelu-replay ]; then
+    for variant in baseline candidate; do
+        state_trace "$variant-step-32.log" > "$variant.trace"
+        # The timing repeats use eight validation batches, while the traces use two.
+        awk '/^Step /' "$variant-1.log.losses" > "$variant.steps"
+        awk '/^Step /' "$variant.trace" | cmp - "$variant.steps"
+    done
+    cmp baseline.trace candidate.trace
+    echo 'PASS profile and timing training traces agree'
+fi
 case "$mode" in
     size-classes|gradient-lifetime|gradient-collection|select-accumulation|select-slice)
         "$runner" -e "$baseline" benchmarks/shakespeare_char/allocation_profile.lua "$corpus" "$mode" > baseline-allocations.log

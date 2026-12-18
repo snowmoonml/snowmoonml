@@ -185,13 +185,13 @@ local function synthetic(batch, heads, time, dropout)
         dropout = dropout, seed = 4294967295 }
 end
 
-local function prepare(snapshot)
+local function prepare(snapshot, online)
     local attention = sm.nn.Attention(snapshot.heads * 64, { heads = snapshot.heads, context = snapshot.time, device = "cuda" })
     local eager, mask = attention._scaled_attention, attention._causal
     local inputs = snapshot.inputs
     for _, value in ipairs(inputs) do value:requires_grad_() end
     local function native(q, k, v, _, divisor, dropout, seed)
-        return tiled.call(q, k, v, divisor, dropout, seed, true, true)
+        return tiled.call(q, k, v, divisor, dropout, seed, not online, not online)
     end
     local function calculate(operation, keep)
         local output = operation(inputs[1], inputs[2], inputs[3], mask, 8, snapshot.dropout, snapshot.seed)
@@ -204,6 +204,100 @@ local function prepare(snapshot)
         if bf16 then return sm.memory.scope(matmul.with_fast_bfloat16, tape.single_use, inputs, calculate, operation, keep) end
         return sm.memory.scope(tape.single_use, inputs, calculate, operation, keep)
     end
+end
+
+local function tensor_bytes(value)
+    local host = tensor.state(value:to("cpu"))
+    return ffi.string(host.buffer.data, host.count * 4)
+end
+
+local function write_tensor_bytes(file, value)
+    assert(file:write(tensor_bytes(value)))
+end
+
+local function delta_probe(paths)
+    local backend = require("snowmoon.backend.cuda.tiled_attention")
+    local select_delta = assert(backend.select_benchmark_delta, "load the delta benchmark backend before its registry")
+    local seen_shortcut, seen_correction = false, false
+
+    local function probe(snapshot, name)
+        local eager, native, run = prepare(snapshot)
+        local reference = run(eager, false, true)
+        select_delta("direct")
+        local direct = run(native, true, true)
+        select_delta("shortcut")
+        local shortcut = run(native, true, true)
+        select_delta("corrected")
+        local corrected = run(native, true, true)
+        local replay = run(native, true, true)
+        for i, label in ipairs({ "output", "dq", "dk", "dv" }) do
+            local tag = ("Delta | %s | %s"):format(name, label)
+            local original = compare(tag .. " | original shortcut vs direct", direct[i], shortcut[i])
+            local error = compare(tag .. " | corrected shortcut vs direct", direct[i], corrected[i])
+            compare(tag .. " | direct vs FP32", reference[i], direct[i])
+            compare(tag .. " | corrected vs FP32", reference[i], corrected[i])
+            assert(tensor_bytes(corrected[i]) == tensor_bytes(replay[i]), tag .. " replay changed")
+            if i == 1 or i == 4 then
+                assert(tensor_bytes(direct[i]) == tensor_bytes(corrected[i]), tag .. " must stay byte-identical")
+            else
+                seen_shortcut = seen_shortcut or original > 0
+                seen_correction = seen_correction or error > 0
+                assert(error <= 3e-4 and error <= math.max(3e-5, original / 4), tag .. " correction exceeded its error budget")
+            end
+        end
+    end
+
+    for _, time in ipairs({ 17, 256, 1024 }) do
+        for _, dropout in ipairs({ 0, 0.2 }) do
+            probe(synthetic(1, 1, time, dropout), ("context %d dropout %.2f"):format(time, dropout))
+        end
+    end
+    for _, path in ipairs(paths) do probe(fixture.load(path, "cuda"), path) end
+    assert(seen_shortcut and seen_correction, "both alternate row-sum implementations must execute")
+    print("PASS corrected attention gradients, exact output and dV, and byte-identical seeded replay")
+end
+
+local function online_probe(paths)
+    local backend = require("snowmoon.backend.cuda.tiled_attention")
+    local select_online = assert(backend.select_benchmark_online, "load the online benchmark backend before its registry")
+    local legacy_error, compensated_error = { 0, 0, 0, 0 }, { 0, 0, 0, 0 }
+    local seen_change = {}
+
+    local function probe(snapshot, name)
+        local eager, native, run = prepare(snapshot)
+        local reference = run(eager, false, true)
+        local results = {}
+        for _, mode in ipairs({ "direct", "online", "compensated", "compensated" }) do
+            select_online(mode)
+            results[#results + 1] = run(native, true, true)
+        end
+        local direct, legacy, compensated, replay = unpack(results)
+        for i, label in ipairs({ "output", "dq", "dk", "dv" }) do
+            local tag = ("Online | %s | %s"):format(name, label)
+            local baseline = compare(tag .. " | direct vs FP32", reference[i], direct[i])
+            local previous = compare(tag .. " | online vs FP32", reference[i], legacy[i])
+            local error = compare(tag .. " | compensated vs FP32", reference[i], compensated[i])
+            local change = compare(tag .. " | compensated vs direct", direct[i], compensated[i])
+            assert(error <= math.max(5e-4, baseline * 1.15), tag .. " regressed against FP32")
+            assert(change <= 0.005, tag .. " exceeded the production difference budget")
+            assert(tensor_bytes(compensated[i]) == tensor_bytes(replay[i]), tag .. " replay changed")
+            seen_change[i] = seen_change[i] or change > 0
+            legacy_error[i] = legacy_error[i] + previous
+            compensated_error[i] = compensated_error[i] + error
+        end
+    end
+
+    for _, time in ipairs({ 17, 256, 1024 }) do
+        for _, dropout in ipairs({ 0, 0.2 }) do
+            probe(synthetic(1, 1, time, dropout), ("context %d dropout %.2f"):format(time, dropout))
+        end
+    end
+    for _, path in ipairs(paths) do probe(fixture.load(path, "cuda"), path) end
+    for _, i in ipairs({ 1, 4 }) do
+        assert(seen_change[i] and compensated_error[i] < legacy_error[i],
+            "the correction must run and improve aggregate output and dV accuracy")
+    end
+    print("PASS compensated online attention against FP32, real layer captures and byte-identical seeded replay")
 end
 
 local function check(snapshot, oracle, output_file)
@@ -220,11 +314,7 @@ local function check(snapshot, oracle, output_file)
         local actual, maximum = compare(tag .. " | tiled vs reference", reference[i], candidate[i])
         assert(actual <= math.max(2 * baseline, 1e-5) and maximum <= math.max(2 * baseline_max, 1e-7), tag)
         assert((candidate[i] - replay[i]):abs():max():get() == 0, "seeded tiled attention replay diverged")
-        if output_file then
-            local value = candidate[i]:to("cpu")
-            local state = tensor.state(value)
-            assert(output_file:write(ffi.string(state.buffer.data, state.count * 4)))
-        end
+        if output_file then write_tensor_bytes(output_file, candidate[i]) end
     end
 end
 
@@ -288,12 +378,21 @@ elseif mode == "check" then
     for _, time in ipairs({ 17, 31 }) do check(synthetic(1, 1, time, 0.2), reference.scalar, file) end
     for _, time in ipairs({ 255, 256, 257, 511, 512, 513 }) do check(synthetic(1, 1, time, 0.2), nil, file) end
     for i = 2, #arg do check(fixture.load(arg[i], "cuda"), nil, file) end
-    if file then assert(file:close()) end
+    if file then
+        -- Paired comparisons also cover the one-pass forward and output-based backward row sum.
+        local _, online, run = prepare(synthetic(1, 1, 31, 0.2), true)
+        for _, value in ipairs(run(online, true, true)) do write_tensor_bytes(file, value) end
+        assert(file:close())
+    end
     print("PASS Lua reference, context boundaries and saved attention fixture replay")
 elseif mode == "operator" then
     operators(arg[2])
 elseif mode == "timing" then
     timing(arg[2], tonumber(arg[3]), arg[4], tonumber(arg[5]), arg[6], arg[7] == "profile")
+elseif mode == "delta-check" then
+    delta_probe({ unpack(arg, 2) })
+elseif mode == "online-check" then
+    online_probe({ unpack(arg, 2) })
 else
-    error("expected capture, check, operator or timing")
+    error("expected capture, check, operator, timing, delta-check or online-check")
 end

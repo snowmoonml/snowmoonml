@@ -70,9 +70,10 @@ Model* asr_reference_create(const float* const* values, const float* const* firs
 
 void asr_reference_destroy(Model* model) { delete model; }
 
-double asr_reference_batch(Model* model, const float* features, int64_t batch, int64_t time,
+static double reference_batch(Model* model, const float* features, int64_t batch, int64_t time,
                            const int64_t* lengths, const int64_t* labels, int64_t label_count,
-                           const int64_t* target_lengths, float* output, size_t output_count, bool train) {
+                           const int64_t* target_lengths, float* output, size_t output_count, bool train,
+                           float* logits_gradient, float* const* updated_weights, float* const* weight_gradients) {
     try {
         torch::AutoGradMode mode(train);
         if (train) model->optimizer.zero_grad();
@@ -87,6 +88,7 @@ double asr_reference_batch(Model* model, const float* features, int64_t batch, i
         const double value = loss.item<double>();
         TORCH_CHECK(std::isfinite(value), "non-finite reference CTC loss");
         if (train) {
+            if (logits_gradient) logits.retain_grad();
             loss.backward();
             model->optimizer.step();
         }
@@ -94,11 +96,43 @@ double asr_reference_batch(Model* model, const float* features, int64_t batch, i
             TORCH_CHECK(static_cast<size_t>(logits.numel()) == output_count, "reference output shape mismatch");
             std::memcpy(output, logits.contiguous().data_ptr<float>(), output_count * sizeof(float));
         }
+        if (logits_gradient) {
+            std::memcpy(logits_gradient, logits.grad().contiguous().data_ptr<float>(), output_count * sizeof(float));
+        }
+        if (updated_weights) {
+            for (size_t i = 0; i < model->parameters.size(); ++i) {
+                const auto& parameter = model->parameters[i];
+                std::memcpy(updated_weights[i], parameter.data_ptr<float>(), parameter.numel() * sizeof(float));
+            }
+        }
+        if (weight_gradients) {
+            for (size_t i = 0; i < model->parameters.size(); ++i) {
+                const auto& parameter = model->parameters[i];
+                std::memcpy(weight_gradients[i], parameter.grad().contiguous().data_ptr<float>(),
+                            parameter.numel() * sizeof(float));
+            }
+        }
         return value;
     } catch (const std::exception& error) {
         last_error = error.what();
         return std::numeric_limits<double>::quiet_NaN();
     }
+}
+
+double asr_reference_batch(Model* model, const float* features, int64_t batch, int64_t time,
+                           const int64_t* lengths, const int64_t* labels, int64_t label_count,
+                           const int64_t* target_lengths, float* output, size_t output_count, bool train) {
+    return reference_batch(model, features, batch, time, lengths, labels, label_count, target_lengths,
+                           output, output_count, train, nullptr, nullptr, nullptr);
+}
+
+double asr_reference_training_step(Model* model, const float* features, int64_t batch, int64_t time,
+                                   const int64_t* lengths, const int64_t* labels, int64_t label_count,
+                                   const int64_t* target_lengths, float* logits, size_t output_count,
+                                   float* logits_gradient, float* const* updated_weights,
+                                   float* const* weight_gradients) {
+    return reference_batch(model, features, batch, time, lengths, labels, label_count, target_lengths,
+                           logits, output_count, true, logits_gradient, updated_weights, weight_gradients);
 }
 
 }  // extern "C"

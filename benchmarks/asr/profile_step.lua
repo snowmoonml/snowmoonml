@@ -1,4 +1,4 @@
-local milliseconds = require("benchmarks.asr.clock")
+local milliseconds = require("benchmarks.clock")
 
 local kernel_report = arg[3] and arg[3] ~= "" and assert(io.open(arg[3], "w"))
 local phase, kernels

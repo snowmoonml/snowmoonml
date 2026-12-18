@@ -1,0 +1,199 @@
+--- a/snowmoon/backend/cuda/tiled_attention.lua
++++ b/snowmoon/backend/cuda/tiled_attention.lua
+@@ -67,7 +67,8 @@
+     args[0].output = output.buffer.data
+     for i, input in ipairs(inputs) do view(args[0].views[i - 1], input) end
+     enqueue("sm_tiled_pack", rows * 64, args, plan, inputs)
+-    enqueue("sm_tiled_forward", rows * 2, args, output, plan)
++    local kernel = plan.compensated_online and "sm_tiled_forward_compensated" or "sm_tiled_forward"
++    enqueue(kernel, rows * 2, args, output, plan)
+ end
+ 
+ function tiled.backward(outputs, plan, gradient, output)
+@@ -83,7 +84,8 @@
+     local saved = { plan, packed, delta }
+     if plan.row_sum then enqueue("sm_tiled_softmax_row_sum", rows * 2, args, delta, saved) end
+     enqueue("sm_tiled_backward_query", rows * 2, args, outputs, saved)
+-    enqueue("sm_tiled_backward_key_value", rows * 2, args, outputs, saved)
++    local kernel = plan.compensated_online and "sm_tiled_backward_key_value_compensated" or "sm_tiled_backward_key_value"
++    enqueue(kernel, rows * 2, args, outputs, saved)
+ end
+ 
+ return tiled
+--- a/snowmoon/backend/cuda/tiled_attention_source.lua
++++ b/snowmoon/backend/cuda/tiled_attention_source.lua
+@@ -159,6 +159,20 @@
+     #pragma unroll
+     for (int tile = 0; tile < head_width / 8; ++tile) {
+         result[tile] = multiply(left, right, tile * 8, 0, warp, result[tile]);
++    }
++}
++
++__device__ float residual(float value) {
++    return value - decode_bfloat16(encode_bfloat16(value));
++}
++
++__device__ void accumulate_compensated(Fragment (&high)[head_width / 8], Fragment (&low)[head_width / 8],
++                                       LeftFragment leading, LeftFragment trailing, Matrix right, Warp warp) {
++    #pragma unroll
++    for (int tile = 0; tile < head_width / 8; ++tile) {
++        const auto operand = load_right(right, tile * 8, 0, warp);
++        high[tile] = multiply(leading, operand, high[tile]);
++        low[tile] = multiply(trailing, operand, low[tile]);
+     }
+ }
+ 
+@@ -210,7 +224,8 @@
+     return pairs + __shfl_xor_sync(full_warp, pairs, 2);
+ }
+ 
+-extern "C" __global__ void sm_tiled_forward(const __grid_constant__ sm_tiled_args args) {
++template<bool Compensated>
++__device__ void forward_tiles(const sm_tiled_args& args) {
+     const Warp warp;
+     const int tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+     const auto location = attention_tile<false>(args, tile);
+@@ -222,7 +237,7 @@
+     const float minus_inf = -__int_as_float(0x7f800000);
+     float maximum[2] = {minus_inf, minus_inf};
+     float total[2]{};
+-    Fragment result[head_width / 8]{};
++    Fragment result[head_width / 8]{}, correction[head_width / 8]{};
+ 
+     // The two-pass variant mirrors eager's BF16 rounding after normalization.
+     const int passes = args.normalize_weights ? 2 : 1;
+@@ -274,12 +289,26 @@
+                     for (int col = 0; col < head_width / 8; ++col) {
+                         result[col].values[pair] *= rescale;
+                         result[col].values[pair + 1] *= rescale;
++                        if (Compensated) {
++                            correction[col].values[pair] *= rescale;
++                            correction[col].values[pair + 1] *= rescale;
++                        }
+                     }
+                 }
+             }
+             if (output_pass) {
+                 const Matrix value{args.packed[2] + offset + key_start * head_width, head_width, 1};
+-                accumulate(result, weights_left(weights), value, warp);
++                const auto high = weights_left(weights);
++                if (Compensated) {
++                    #pragma unroll
++                    for (int half = 0; half < 2; ++half) {
++                        #pragma unroll
++                        for (int i = 0; i < 4; ++i) weights[half].values[i] = residual(weights[half].values[i]);
++                    }
++                    accumulate_compensated(result, correction, high, weights_left(weights), value, warp);
++                } else {
++                    accumulate(result, high, value, warp);
++                }
+             }
+         }
+     }
+@@ -289,6 +318,10 @@
+         const float normalizer = args.normalize_weights ? 1.0f : 1.0f / total[row];
+         #pragma unroll
+         for (int col = 0; col < head_width / 8; ++col) {
++            if (Compensated) {
++                result[col].values[row * 2] += correction[col].values[row * 2];
++                result[col].values[row * 2 + 1] += correction[col].values[row * 2 + 1];
++            }
+             result[col].values[row * 2] *= normalizer;
+             result[col].values[row * 2 + 1] *= normalizer;
+         }
+@@ -298,8 +331,16 @@
+         }
+     }
+     store(args.output + group * args.time * head_width, args.time, query_start, warp, result);
++}
++
++extern "C" __global__ void sm_tiled_forward(const __grid_constant__ sm_tiled_args args) {
++    forward_tiles<false>(args);
+ }
+ 
++extern "C" __global__ void sm_tiled_forward_compensated(const __grid_constant__ sm_tiled_args args) {
++    forward_tiles<true>(args);
++}
++
+ extern "C" __global__ void sm_tiled_pack_gradient(const __grid_constant__ sm_tiled_args args) {
+     const int lane = threadIdx.x % 32;
+     const int index = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+@@ -410,7 +451,7 @@
+     __device__ static const DotRight& select(const Matrix&, const DotRight& fixed) { return fixed; }
+ };
+ 
+-template<bool KeyValue>
++template<bool KeyValue, bool Compensated = false>
+ __device__ void backward_tiles(const sm_tiled_args& args) {
+     const Warp warp;
+     const int tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+@@ -421,7 +462,7 @@
+     const int offset = group * args.padded * head_width;
+     const int begin = KeyValue ? start : 0;
+     const int end = KeyValue ? args.padded : start + tile_rows;
+-    Fragment first[head_width / 8]{}, second[head_width / 8]{};
++    Fragment first[head_width / 8]{}, second[head_width / 8]{}, correction[head_width / 8]{};
+     // dQ advances the keys while dK and dV advance the queries. Load the fixed fragments once.
+     using Left = QueryOperand<!KeyValue>;
+     using Right = KeyOperand<KeyValue>;
+@@ -431,7 +472,7 @@
+     const auto fixed_value = Right::prepare({args.packed[2] + offset + start * head_width, 1, head_width}, warp);
+     // Each warp owns its scratch rows. Read the gradient of the score tile transposed for dK and dV.
+     constexpr int stride = 24;
+-    __shared__ unsigned short scratch[warps_per_block][2][tile_rows * stride];
++    __shared__ unsigned short scratch[warps_per_block][Compensated ? 3 : 2][tile_rows * stride];
+     auto& shared = scratch[threadIdx.x / 32];
+ 
+     for (int other = begin; other < end; other += tile_rows) {
+@@ -457,14 +498,22 @@
+                 ds[half].values[i] = dscore;
+                 if (KeyValue) {
+                     shared[0][row * stride + col] = encode_bfloat16(dscore);
+-                    shared[1][row * stride + col] = encode_bfloat16(gradient.dropped.values[i]);
++                    const float weight = gradient.dropped.values[i];
++                    shared[1][row * stride + col] = encode_bfloat16(weight);
++                    if (Compensated) shared[2][row * stride + col] = encode_bfloat16(residual(weight));
+                 }
+             }
+         }
+         if (KeyValue) {
+             __syncwarp();
+             accumulate(first, load_left({shared[0], 1, stride}, 0, warp), query, warp);
+-            accumulate(second, load_left({shared[1], 1, stride}, 0, warp), dy, warp);
++            const auto high = load_left({shared[1], 1, stride}, 0, warp);
++            if (Compensated) {
++                const auto low = load_left({shared[2], 1, stride}, 0, warp);
++                accumulate_compensated(second, correction, high, low, dy, warp);
++            } else {
++                accumulate(second, high, dy, warp);
++            }
+             __syncwarp();
+         } else {
+             accumulate(first, weights_left(ds), key, warp);
+@@ -472,7 +521,16 @@
+     }
+     const int destination = group * args.time * head_width;
+     store(args.gradients[KeyValue ? 1 : 0] + destination, args.time, start, warp, first);
+-    if (KeyValue) store(args.gradients[2] + destination, args.time, start, warp, second);
++    if (KeyValue) {
++        if (Compensated) {
++            #pragma unroll
++            for (int tile = 0; tile < head_width / 8; ++tile) {
++                #pragma unroll
++                for (int i = 0; i < 4; ++i) second[tile].values[i] += correction[tile].values[i];
++            }
++        }
++        store(args.gradients[2] + destination, args.time, start, warp, second);
++    }
+ }
+ 
+ extern "C" __global__ void sm_tiled_backward_query(const __grid_constant__ sm_tiled_args args) {
+@@ -482,4 +540,8 @@
+ extern "C" __global__ void sm_tiled_backward_key_value(const __grid_constant__ sm_tiled_args args) {
+     backward_tiles<true>(args);
+ }
++
++extern "C" __global__ void sm_tiled_backward_key_value_compensated(const __grid_constant__ sm_tiled_args args) {
++    backward_tiles<true, true>(args);
++}
+ ]=]

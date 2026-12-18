@@ -4,6 +4,15 @@ runner=$1
 mode=${2:-}
 if [ "$mode" = frozen ]; then exec sh benchmarks/shakespeare_char/frozen_attention.sh "$runner"; fi
 if [ "$mode" = query-registers ]; then exec sh benchmarks/shakespeare_char/query_registers.sh "$runner"; fi
+case "$mode" in attention-compensated-online|attention-compensated-online-long)
+    exec sh benchmarks/shakespeare_char/attention_online.sh "$runner" "$mode" ;;
+esac
+case "$mode" in attention-corrected-delta|attention-corrected-delta-shared|attention-corrected-delta-long)
+    exec sh benchmarks/shakespeare_char/attention_delta.sh "$runner" "$mode" ;;
+esac
+case "$mode" in gradient-tiles|gradient-tiles-packed|attention-operands|attention-operands-padded|attention-registers-verify|attention-key-value|attention-key-value-verify|attention-phases|attention-warp-pairs|attention-tile-order|attention-tile-order-1024|attention-tile-order-verify)
+    exec sh benchmarks/shakespeare_char/tiled_variants.sh "$runner" "$mode" ;;
+esac
 export SNOWMOON_CHAR_MATMUL=bfloat16 SNOWMOON_CHAR_DROPOUT=0.2 SNOWMOON_CHAR_REPORT_EACH=1
 unset SNOWMOON_CHAR_PROFILE SNOWMOON_CHAR_OP_PROFILE
 unset SNOWMOON_CHAR_ATTENTION SNOWMOON_TILED_NORMALIZE_WEIGHTS SNOWMOON_TILED_ROW_SUM

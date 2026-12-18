@@ -1,0 +1,24 @@
+--- a/snowmoon/backend/cuda/tiled_attention_source.lua
++++ b/snowmoon/backend/cuda/tiled_attention_source.lua
+@@ -19,15 +19,12 @@
+ __device__ AttentionTile attention_tile(const sm_tiled_args& args, int tile) {
+     const int tiles_per_group = args.padded / tile_rows;
+     if (tile >= args.groups * tiles_per_group) return {args.groups, 0};
+-    // Long query tiles visit more keys, while early key tiles visit more queries.
+-    // At medium contexts, keep the existing key schedule and order only the queries.
+-    constexpr int medium_tiles = 512 / tile_rows;
+-    constexpr int long_tiles = 1024 / tile_rows;
+-    if (tiles_per_group >= (KeyValue ? long_tiles : medium_tiles) && tiles_per_group <= long_tiles) {
+-        const int position = tile / args.groups;
+-        const int row = KeyValue ? position : tiles_per_group - 1 - position;
+-        return {tile % args.groups, row * tile_rows};
+-    }
++#ifdef SM_ATTENTION_ORDER_KEYS
++    if (KeyValue) return {tile % args.groups, tile / args.groups * tile_rows};
++#endif
++#ifdef SM_ATTENTION_ORDER_QUERIES
++    if (!KeyValue) return {tile % args.groups, (tiles_per_group - 1 - tile / args.groups) * tile_rows};
++#endif
+     return {tile / tiles_per_group, tile % tiles_per_group * tile_rows};
+ }
+ 

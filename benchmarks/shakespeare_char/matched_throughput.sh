@@ -3,7 +3,10 @@ set -eu
 runner=$1
 variant=${2:-}
 steps=128
-if [ "$variant" = current ]; then steps=32; fi
+case "$variant" in
+    current|context-512) steps=32 ;;
+esac
+if [ "$variant" = context-512 ]; then export SNOWMOON_CHAR_CONTEXT=512 SNOWMOON_CHAR_ATTENTION=tiled; fi
 microbatch=8
 evaluations=8
 corpus=build/tiny-shakespeare.txt
@@ -33,7 +36,9 @@ libtorch() {
 }
 
 precisions="float32 bfloat16"
-if [ "$variant" = index-checks ] || [ "$variant" = current ]; then precisions=bfloat16; fi
+case "$variant" in
+    index-checks|current|context-512) precisions=bfloat16 ;;
+esac
 
 report() {
     printf '%s\n' "$1"
@@ -51,7 +56,7 @@ for precision in $precisions; do
     for engine in libtorch snowmoon; do
         for pair in 1 2; do report "$engine-$precision-$pair"; done
     done
-    if [ "$variant" = current ]; then
+    if [ "$variant" = current ] || [ "$variant" = context-512 ]; then
         for pair in 1 2; do
             "$runner" benchmarks/shakespeare_char/compare_losses.lua \
                 "libtorch-$precision-$pair.log" "snowmoon-$precision-$pair.log" "$steps" libtorch

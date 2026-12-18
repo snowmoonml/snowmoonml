@@ -1,5 +1,7 @@
 #include <torch/torch.h>
 #include <torch/version.h>
+#include <ATen/Context.h>
+#include <ATen/ops/scaled_dot_product_attention.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAStream.h>
 #include "reference_matmul.h"
@@ -14,12 +16,13 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 using torch::Tensor;
 using Clock = std::chrono::steady_clock;
-constexpr int layers = 6, heads = 6, width = 384, context = 256, vocabulary = 65, batch = 64;
+constexpr int layers = 6, heads = 6, width = 384, vocabulary = 65, batch = 64;
 const auto gpu = torch::TensorOptions().device(torch::kCUDA);
 const auto cpu = torch::TensorOptions().dtype(torch::kFloat32);
 
@@ -63,7 +66,7 @@ void dump_tensor(std::ostream& file, const Tensor& value) {
 
 using Batch = std::pair<Tensor, Tensor>;
 
-Batch read_batch(std::ifstream& file) {
+Batch read_batch(std::ifstream& file, int context) {
     auto input = read_tensor(file, {batch, context}).to(torch::kLong) - 1;
     auto target = read_tensor(file, {batch, context}).to(torch::kLong) - 1;
     return {input, target};
@@ -94,16 +97,27 @@ Tensor attention_product(const Tensor& left, const Tensor& right, bool bf16) {
 struct Block {
     Tensor attention_gain, qkv, project, feed_gain, expand, contract;
 
-    Tensor forward(Tensor x, const Tensor& mask, DropoutMasks* dropout, bool bf16) const {
+    static Tensor attend(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& mask,
+                         DropoutMasks* dropout, bool bf16, bool flash) {
+        if (flash) {
+            return at::scaled_dot_product_attention(q.to(torch::kBFloat16), k.to(torch::kBFloat16),
+                v.to(torch::kBFloat16), std::nullopt, 0.0, true).to(q.scalar_type());
+        }
+        const auto scores = attention_product(q, k.transpose(-1, -2), bf16) / std::sqrt(width / heads);
+        auto weights = scores.masked_fill(mask, -std::numeric_limits<float>::infinity()).softmax(-1);
+        if (dropout) weights = dropout->apply(weights);
+        return attention_product(weights, v, bf16);
+    }
+
+    Tensor forward(Tensor x, const Tensor& mask, DropoutMasks* dropout, bool bf16, bool flash) const {
         const auto size = x.size(0);
+        const auto context = x.size(1);
         const auto normalized = torch::layer_norm(x, {width}, attention_gain, {}, 1e-5);
         const auto components = projection(normalized, qkv, bf16)
             .reshape({size, context, 3, heads, width / heads}).permute({2, 0, 3, 1, 4});
         const auto q = components[0], k = components[1], v = components[2];
-        const auto scores = attention_product(q, k.transpose(-1, -2), bf16) / std::sqrt(width / heads);
-        auto weights = scores.masked_fill(mask, -std::numeric_limits<float>::infinity()).softmax(-1);
-        if (dropout) weights = dropout->apply(weights);
-        const auto merged = attention_product(weights, v, bf16).transpose(1, 2).reshape({size, context, width});
+        const auto merged = attend(q, k, v, mask, dropout, bf16, flash)
+            .transpose(1, 2).reshape({size, context, width});
         auto attention = projection(merged, project, bf16);
         x = x + (dropout ? dropout->apply(attention) : attention);
         const auto feed = torch::layer_norm(x, {width}, feed_gain, {}, 1e-5);
@@ -124,7 +138,7 @@ struct Model {
         return value;
     }
 
-    explicit Model(std::ifstream& file) {
+    explicit Model(std::ifstream& file, int context) {
         tokens = weight(file, {vocabulary, width});
         positions = weight(file, {context, width});
         final_gain = weight(file, {width});
@@ -138,10 +152,10 @@ struct Model {
     }
 
     Tensor loss(const Batch& data, int start, int size, DropoutMasks* dropout = nullptr, bool bf16 = false,
-                std::ostream* snapshot = nullptr) const {
+                std::ostream* snapshot = nullptr, bool flash = false) const {
         auto x = torch::embedding(tokens, data.first.narrow(0, start, size)) + torch::embedding(positions, position_ids);
         if (dropout) x = dropout->apply(x);
-        for (const auto& block : blocks) x = block.forward(x, mask, dropout, bf16);
+        for (const auto& block : blocks) x = block.forward(x, mask, dropout, bf16, flash);
         const auto scores = torch::linear(torch::layer_norm(x, {width}, final_gain, {}, 1e-5), tokens);
         if (snapshot) dump_tensor(*snapshot, scores);
         return torch::nn::functional::cross_entropy(scores.reshape({-1, vocabulary}),
@@ -158,18 +172,49 @@ double learning_rate(int completed) {
     return 0.0001 + 0.0009 * 0.5 * (1 + std::cos(std::acos(-1) * (completed - 100) / 4900));
 }
 
+namespace allocator = c10::cuda::CUDACachingAllocator;
+
+void report_memory(const char* phase, const char* point) {
+    const auto stats = allocator::getDeviceStats(0);
+    const auto& requested = stats.requested_bytes[0];
+    const auto& allocated = stats.allocated_bytes[0];
+    const auto& reserved = stats.reserved_bytes[0];
+    std::cout << "Memory | " << phase << " | " << point << " | requested " << requested.current
+              << " | allocated " << allocated.current << " | reserved " << reserved.current
+              << " | cached " << reserved.current - allocated.current << " bytes\n";
+    if (std::string_view(point) == "end") {
+        std::cout << "Watermarks | " << phase << " | requested " << requested.peak
+                  << " | allocated " << allocated.peak << " | reserved " << reserved.peak << " bytes\n";
+    }
+}
+
 int main(int argc, char** argv) {
     TORCH_CHECK(argc >= 5 && argc <= 7 && torch::cuda::is_available(),
-        "expected fixture, updates, microbatch, validation batches, optional dropout and bfloat16, and CUDA");
+        "expected fixture, updates, microbatch, validation batches, [dropout] [bfloat16] or [flash-bfloat16], and CUDA");
     std::optional<DropoutMasks> dropout;
-    bool bf16 = false;
+    bool bf16 = false, flash = false;
     for (int index = 5; index < argc; ++index) {
         const std::string option = argv[index];
         if (option == "dropout" && !dropout) dropout.emplace();
         else if (option == "bfloat16" && !bf16) bf16 = true;
+        else if (option == "flash-bfloat16" && !bf16) bf16 = flash = true;
         else TORCH_CHECK(false, "unexpected benchmark option ", option);
     }
+    TORCH_CHECK(!flash || !dropout, "the FlashAttention comparison requires zero dropout");
+    if (flash) {
+        auto& settings = at::globalContext();
+        settings.setSDPUseFlash(true);
+        settings.setSDPUseMath(false);
+        settings.setSDPUseMemEfficient(false);
+        settings.setSDPUseCuDNN(false);
+        settings.setSDPUseOverrideable(false);
+    }
     const int steps = std::stoi(argv[2]), microbatch = std::stoi(argv[3]), eval_batches = std::stoi(argv[4]);
+    const auto* context_override = std::getenv("SNOWMOON_CHAR_CONTEXT");
+    const std::string context_text = context_override ? context_override : "256";
+    std::size_t digits = 0;
+    const int context = std::stoi(context_text, &digits);
+    TORCH_CHECK(digits == context_text.size() && context > 0, "expected positive integer context");
     TORCH_CHECK(steps >= 0 && steps <= 5000 && microbatch > 0 && batch % microbatch == 0 && eval_batches > 0,
         "invalid benchmark dimensions");
     torch::set_num_threads(1);
@@ -181,17 +226,30 @@ int main(int argc, char** argv) {
         TORCH_CHECK(snapshot, "could not open the step snapshot");
     }
     std::ifstream fixtures(argv[1], std::ios::binary);
-    Model model(fixtures);
+    Model model(fixtures, context);
     const auto options = torch::optim::AdamWOptions(0.001).betas({0.9, 0.99});
     torch::optim::AdamW decay(model.decay, torch::optim::AdamWOptions(options).weight_decay(0.1));
     torch::optim::AdamW no_decay(model.no_decay, torch::optim::AdamWOptions(options).weight_decay(0));
     std::vector<Batch> validation;
-    for (int i = 0; i < eval_batches; ++i) validation.push_back(read_batch(fixtures));
+    for (int i = 0; i < eval_batches; ++i) validation.push_back(read_batch(fixtures, context));
     std::cout << std::fixed << std::setprecision(8) << "LibTorch " << TORCH_VERSION
               << " float32 storage dropout " << (dropout ? "0.2" : "0")
-              << " matmul " << (bf16 ? "BF16" : "FP32") << std::endl;
+              << " matmul " << (bf16 ? "BF16" : "FP32") << " context " << context
+              << " | training attention " << (flash ? "FlashAttention SDPA" : "eager")
+              << " | FP32 eager validation" << std::endl;
+    const bool phase_memory = std::getenv("SNOWMOON_CHAR_PHASE_MEMORY") != nullptr;
+    auto begin_memory = [&](const char* phase) {
+        if (!phase_memory) return;
+        allocator::resetPeakStats(0);
+        report_memory(phase, "start");
+    };
+    auto end_memory = [&](const char* phase) {
+        if (phase_memory) report_memory(phase, "end");
+    };
     auto evaluate = [&](int step) {
         torch::NoGradGuard guard;
+        const char* phase = step ? "validation_with_training_state" : "initial_validation";
+        begin_memory(phase);
         const auto start = Clock::now();
         double sum = 0;
         for (const auto& data : validation) {
@@ -201,6 +259,7 @@ int main(int argc, char** argv) {
         TORCH_CHECK(std::isfinite(mean), "non-finite validation loss");
         std::cout << "Validation " << step << " | loss " << mean << " | " << seconds(start)
                   << " s | " << eval_batches << " batches of " << batch << std::endl;
+        end_memory(phase);
     };
     evaluate(0);
     if (steps == 0) {
@@ -211,10 +270,11 @@ int main(int argc, char** argv) {
     const char* profile_flag = std::getenv("SNOWMOON_CHAR_PROFILE");
     const bool profile = profile_flag && std::string(profile_flag) == "1";
     for (int step = 1; step <= steps; ++step) {
+        if (step == 2) begin_memory("warmed_training");
         auto* capture = snapshot_path && step == steps ? &snapshot : nullptr;
         if (profile && step == 2) C10_CUDA_CHECK(cudaProfilerStart());
         const auto start = Clock::now();
-        const auto data = read_batch(fixtures);
+        const auto data = read_batch(fixtures, context);
         decay.zero_grad();
         no_decay.zero_grad();
         if (capture) {
@@ -222,7 +282,7 @@ int main(int argc, char** argv) {
         }
         double train = 0;
         for (int row = 0; row < batch; row += microbatch) {
-            auto loss = model.loss(data, row, microbatch, dropout ? &*dropout : nullptr, bf16, capture)
+            auto loss = model.loss(data, row, microbatch, dropout ? &*dropout : nullptr, bf16, capture, flash)
                 * (double(microbatch) / batch);
             train += loss.item<float>();
             loss.backward();
@@ -256,10 +316,12 @@ int main(int argc, char** argv) {
         std::cout << "Step " << step << "/" << steps << " | train " << train
                   << " | grad norm " << norm << " | lr " << lr << std::endl;
     }
+    if (steps > 1) end_memory("warmed_training");
     TORCH_CHECK(fixtures.peek() == std::char_traits<char>::eof(), "extra fixture data");
     evaluate(steps);
-    const auto stats = c10::cuda::CUDACachingAllocator::getDeviceStats(0);
-    const int tokens = steps * batch * context;
+    if (phase_memory) return 0;
+    const auto stats = allocator::getDeviceStats(0);
+    const auto tokens = static_cast<std::int64_t>(steps) * batch * context;
     std::cout << "Training | " << tokens << " tokens | " << elapsed << " s | " << tokens / elapsed
               << " tokens/s | peak allocated " << stats.allocated_bytes[0].peak
               << " bytes | peak reserved " << stats.reserved_bytes[0].peak << " bytes\n";
