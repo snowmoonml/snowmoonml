@@ -15,6 +15,7 @@ Train the six-layer Shakespeare character model on a local corpus.
   --matmul-precision TYPE   float32 or bfloat16 (default: float32)
   --activation-precision TYPE  float32 or bfloat16 (default: float32)
   --attention MODE          eager or tiled (default: eager)
+  --remat MODE              off, gelu, or auto (default: off)
   --checkpoint PATH         Save the latest training state to this file
   --resume PATH             Continue from this checkpoint using the same recipe
   --export-settings PATH    Regenerate the readable settings from a checkpoint
@@ -26,13 +27,13 @@ Train the six-layer Shakespeare character model on a local corpus.
     "data", "steps", "device", "microbatch", "validation-batches",
     "checkpoint", "resume", "checkpoint-every",
 }, { "best-checkpoint", "config", "context", "dropout", "seed", "matmul-precision", "activation-precision", "attention",
-    "export-settings" },
+    "remat", "export-settings" },
     { overwrite = true })
 
 local settings = require("examples.run_settings")
 local recipe = { recipe = "shakespeare-char-v1", width = 384, heads = 6, layers = 6, batch = 64 }
 local setting_names = { "data", "steps", "device", "microbatch", "validation-batches", "checkpoint-every", "context",
-    "dropout", "seed", "matmul-precision", "activation-precision", "attention" }
+    "dropout", "seed", "matmul-precision", "activation-precision", "attention", "remat" }
 local options, positional = cli.read(arg)
 local checkpoint = require("examples.training_checkpoint")
 local function parent(path) return path:match("^(.*[/])[^/]+$") or "./" end
@@ -89,6 +90,7 @@ local config = { width = recipe.width, heads = recipe.heads, layers = recipe.lay
     seed = cli.integer(options, "seed", 1337, 2147483646),
     matmul_precision = options["matmul-precision"] or os.getenv("SNOWMOON_CHAR_MATMUL") or "float32",
     activation_precision = options["activation-precision"] or "float32",
+    remat = options.remat or "off",
     attention_kernel = options.attention or os.getenv("SNOWMOON_CHAR_ATTENTION") or "eager" }
 if not config.dropout or config.dropout ~= config.dropout or config.dropout < 0 or config.dropout >= 1 then
     cli.fail("--dropout must be a number in [0, 1)")
@@ -156,7 +158,7 @@ if save or best or recorded then
         ["validation-batches"] = eval_batches, ["checkpoint-every"] = interval, context = config.context,
         dropout = config.dropout, seed = config.seed, ["matmul-precision"] = config.matmul_precision,
         ["activation-precision"] = config.activation_precision,
-        attention = config.attention_kernel, ["data-fingerprint"] = fingerprint, overrides = overrides,
+        attention = config.attention_kernel, remat = config.remat, ["data-fingerprint"] = fingerprint, overrides = overrides,
         compatibility = run.compatibility, sources = sources }
     for name, value in pairs(recipe) do resolved[name] = value end
     for key, variable in pairs({ context = "SNOWMOON_CHAR_CONTEXT", dropout = "SNOWMOON_CHAR_DROPOUT",
@@ -215,6 +217,7 @@ if config.activation_precision == "bfloat16" then
     print("Training activations | BF16 GELU and fused causal attention probabilities | FP32 validation")
 end
 if config.attention_kernel == "tiled" then print("Training attention | native tiled CUDA | direct softmax row sum") end
+if config.remat ~= "off" then print("Training remat | " .. config.remat) end
 local function report_validation()
     sync()
     local start = now()

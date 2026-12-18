@@ -25,12 +25,13 @@ end
 define_rows("layer_norm_rows", false)
 define_rows("layer_norm_recompute_rows", true)
 
-return function(input, axis, width, epsilon, single_use)
+return function(input, axis, width, epsilon, single_use, select_replay)
     local state = tensor.state(input)
     if state.buffer.device == "cuda" and state.buffer.dtype == "float32"
         and axis > 0 and axis <= 2 and state.count > 0 and width <= cuda.max_width
         and not capture.current() and layout.is_contiguous(state) then
-        local operation = single_use and width > 128 and "layer_norm_recompute_rows" or "layer_norm_rows"
+        local recompute = width > 128 and (single_use or (select_replay and select_replay("layer_norm", state.count * 4)))
+        local operation = recompute and "layer_norm_recompute_rows" or "layer_norm_rows"
         return registry.call(operation, input, epsilon)
     end
     local centered = input - input:sum(axis, true) / width

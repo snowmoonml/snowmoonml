@@ -2,6 +2,7 @@ local Module = require("snowmoon.nn.module")
 local normalize = require("snowmoon.ops.composites.layer_norm")
 local layout = require("snowmoon.core.layout")
 local parameter = require("snowmoon.nn.parameter")
+local policy = require("snowmoon.autograd.remat_policy")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
@@ -16,7 +17,8 @@ local function forward(self, input)
         input, axis = input:reshape({ input:numel() / width, width }), 2
     end
     local single_use = cuda and tape.recording() and tape.graph().single_use
-    local output = normalize(input, axis, width, self._epsilon, single_use) * self.weight
+    local select_replay = cuda and tape.recording() and tape.requires_grad(input) and policy.select
+    local output = normalize(input, axis, width, self._epsilon, single_use, select_replay) * self.weight
     if self.bias then output = output + self.bias end
     return flatten and output:reshape(shape) or output
 end

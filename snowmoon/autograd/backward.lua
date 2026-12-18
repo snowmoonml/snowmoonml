@@ -1,6 +1,7 @@
 local gradients = require("snowmoon.ops.gradients")
 local layout = require("snowmoon.core.layout")
 local precision = require("snowmoon.core.precision")
+local replay = require("snowmoon.core.replay")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
@@ -140,6 +141,7 @@ local function apply(graph, result, seed, collect, fractions, release)
 end
 
 function backward.apply_with_collections(result, seed, collect, fractions, release)
+    replay.reject("calling backward")
     local graph = tape.graph()
     assert(not graph.consumed, "single-use graph was already consumed")
     assert(tape.requires_grad(result), "backward requires a result that tracks gradients")

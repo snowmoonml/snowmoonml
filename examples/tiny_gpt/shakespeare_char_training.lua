@@ -137,6 +137,12 @@ return function(data, config, device, batch, microbatch)
         local train_step = train
         train = function(...) return sm.autocast("bfloat16", train_step, ...) end
     end
+    local remat = config.remat or "off"
+    assert(remat == "off" or remat == "gelu" or remat == "auto", "expected off, gelu, or auto remat mode")
+    if remat ~= "off" then
+        local train_step = train
+        train = function(...) return sm.remat_scope(remat, train_step, ...) end
+    end
     local model = model_from(data.vocabulary, config, device)
     local parameters, decay, no_decay, count = model:parameters(), {}, {}, 0
     for _, parameter in ipairs(parameters) do
@@ -151,6 +157,7 @@ return function(data, config, device, batch, microbatch)
     if precision == "bfloat16" then recipe = recipe .. " bfloat16-matmul" end
     if activation_precision == "bfloat16" then recipe = recipe .. " bfloat16-activations-v1" end
     if attention == "tiled" then recipe = recipe .. " tiled-attention-row-sum-v1" end
+    if remat ~= "off" then recipe = recipe .. " remat-" .. remat end
     return setmetatable({
         data = data, config = config, device = device, microbatch = microbatch, accumulation = batch / microbatch,
         compatibility = { checkpoint_format = 4, optimizer_format = 1, parameter_dtype = "float32",

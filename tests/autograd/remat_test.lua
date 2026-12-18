@@ -1,0 +1,130 @@
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local device = assert(arg[1], "expected cpu or cuda")
+local function sample(shape, phase)
+    local count, values = 1, {}
+    for _, extent in ipairs(shape) do count = count * extent end
+    for i = 1, count do values[i] = math.sin(i + phase) end
+    return sm.tensor(values, shape, { device = device })
+end
+
+local function close(a, b, tolerance)
+    if a:dtype() ~= "float32" then a = a:cast("float32") end
+    if b:dtype() ~= "float32" then b = b:cast("float32") end
+    assert((a - b):abs():max():get() <= tolerance, "remat result or gradient differs")
+end
+
+local x = sample({ 8, 8 }, 0):requires_grad_()
+local weight = sample({ 4, 8 }, 1):requires_grad_()
+local bias = sample({ 4 }, 2):requires_grad_()
+local seed, key = 91, sm.random.key(321)
+local function region(input, w, random_key, unused, dropout_seed)
+    assert(unused == nil)
+    local values = input + sm.rand(input:shape(), random_key, { device = input:device() })
+    return sm.nn.dropout(values:matmul(w:transpose(1, 2)), 0.2, dropout_seed)
+end
+local remat = sm.remat(region)
+local baseline = region(x, weight, key, nil, seed)
+local gradient = sample({ 8, 4 }, 3)
+baseline:backward(gradient)
+local dx, dw = x.grad, weight.grad
+x:zero_grad()
+weight:zero_grad()
+local result = remat(x, weight, key, nil, seed)
+close(result, baseline, 0)
+result:backward(gradient, { retain_graph = true })
+close(x.grad, dx, 0)
+close(weight.grad, dw, 0)
+result:backward(gradient)
+close(x.grad, dx * 2, 0)
+close(weight.grad, dw * 2, 0)
+check.fails("already consumed", function() result:backward(gradient) end)
+
+local repeated = sm.remat(function(a, b) return (a * b):sum() end)
+local normal = sm.grad(function(v) return (v * v):sum() end)(x)
+close(sm.grad(function(v) return repeated(v, v) end)(x), normal, 0)
+local transposed = sm.remat(function(v) return v:transpose(1, 2) end)
+local view_seed = sample({ 8, 8 }, 4)
+local view_grad = sm.grad(function(v) return (transposed(v) * view_seed):sum() end)(x)
+close(view_grad, view_seed:transpose(1, 2), 0)
+local unchanged = x.grad
+check.fails("captured gradient tensors", function() sm.remat(function(v) return v + x end)(x) end)
+check.fails("captured gradient tensors", function()
+    sm.remat(function(v) return v * x:get(1, 1) end)(x)
+end)
+check.fails("in-place tensor writes", function()
+    sm.remat(function(v) return v:transpose(1, 2):add_(1) end)(x)
+end)
+local generator = sm.random.generator(99)
+local before = generator:state_dict().block_low
+check.fails("mutable random generator", function()
+    sm.remat(function(v) return v + sm.rand(v:shape(), generator, { device = device }) end)(x)
+end)
+assert(generator:state_dict().block_low == before and x.grad == unchanged)
+local original = remat(x, weight, key, nil, seed)
+sm.no_grad(weight.set_, weight, 2, 1, 1)
+check.fails("remat saved input 2 was modified in place", function() original:backward(gradient) end)
+assert(x.grad == unchanged)
+local reshape = false
+local stale = sm.remat(function(v) return reshape and v:reshape({ 64 }) or v * 1 end)(x)
+reshape = true
+check.fails("different tensor metadata", function() stale:sum():backward() end)
+assert(x.grad == unchanged)
+
+local function project(recompute)
+    x:zero_grad()
+    weight:zero_grad()
+    bias:zero_grad()
+    local output
+    if recompute then output = sm.nn.gelu_linear(x, weight, bias)
+    else output = sm.nn.gelu(x, "none"):matmul(weight:transpose(1, 2)) + bias end
+    output:backward(gradient)
+    return output, x.grad, weight.grad, bias.grad
+end
+local a, ax, aw, ab = project(false)
+local b, bx, bw, bb = project(true)
+close(a, b, 0)
+close(ax, bx, 2e-6)
+close(aw, bw, 2e-6)
+close(ab, bb, 0)
+
+local report = {}
+sm.remat_scope({ mode = "auto", min_bytes = 1024, report = report }, project, true)
+assert(report.gelu == nil)
+sm.remat_scope({ mode = "auto", min_bytes = 0, report = report }, function()
+    project(true)
+    sm.remat_scope("off", project, true)
+    project(true)
+end)
+assert(report.gelu == 2)
+
+if device == "cuda" then
+    local layer = sm.nn.LayerNorm(192, nil, device, false)
+    local rows = sample({ 4, 192 }, 1):requires_grad_()
+    local norm = layer(rows)
+    norm:sum():backward()
+    local dn = rows.grad
+    rows:zero_grad()
+    local automatic = sm.remat_scope({ mode = "auto", min_bytes = 0, report = report }, layer.forward, layer, rows)
+    close(automatic, norm, 0)
+    automatic:sum():backward()
+    close(rows.grad, dn, 2e-6)
+    assert(report.layer_norm == 1)
+
+    if require("snowmoon.backend.cuda.matmul").supports_fast_bfloat16() then
+        local replay_gelu = sm.remat(function(v)
+            local value = sm.nn.gelu(v, "none")
+            assert(value:dtype() == "bfloat16")
+            return value
+        end)
+        local function differentiate(fn)
+            x:zero_grad()
+            sm.autocast("bfloat16", fn, x):backward(x:cast("float32"))
+            return x.grad
+        end
+        local expected = differentiate(function(v) return sm.nn.gelu(v, "none") end)
+        close(expected, differentiate(replay_gelu), 0)
+    end
+end
+print("PASS " .. device .. " explicit remat, backward replay guards, selective GELU, and automatic region selection")

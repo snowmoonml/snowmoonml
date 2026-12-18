@@ -1,5 +1,6 @@
 local ffi = require("ffi")
 local capture = require("snowmoon.core.capture")
+local replay = require("snowmoon.core.replay")
 local device = require("snowmoon.core.device")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
@@ -133,6 +134,8 @@ local function position(state, ...)
 end
 
 function methods:get(...)
+    local check = replay.current()
+    if check then check(self) end
     capture.require_eager("reading tensor values")
     local state = views[self]
     assert(not state.buffer.symbolic, "cannot read a symbolic tensor")

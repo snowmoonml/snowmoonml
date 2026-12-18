@@ -1,4 +1,5 @@
 local capture = require("snowmoon.core.capture")
+local replay = require("snowmoon.core.replay")
 local context = require("snowmoon.autograd.operator_context")
 local custom = require("snowmoon.autograd.custom_gradient")
 local dtype = require("snowmoon.core.dtype")
@@ -120,6 +121,7 @@ return function(name, specification)
 
     return registry.register_extension(name, function(...)
         capture.require_eager(name)
+        replay.reject("custom operator callbacks")
         local arguments = custom.pack(...)
         local call = prepare(name, mutations, arguments, definition)
         local forward = assert(implementations[call.device], name .. " is unavailable on " .. call.device)

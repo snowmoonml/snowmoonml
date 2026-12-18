@@ -1,6 +1,7 @@
 local bit = require("bit")
 local ffi = require("ffi")
 local capture = require("snowmoon.core.capture")
+local replay = require("snowmoon.core.replay")
 
 local prng = {}
 local algorithm = "philox4x32-10"
@@ -55,6 +56,10 @@ function prng.key(seed)
     return new_key(words(unsigned64(seed, "random seed")))
 end
 
+function prng.is_key(value)
+    return keys[value] ~= nil
+end
+
 function prng.fold_in(key, identifier)
     local parent = assert(keys[key], "fold_in expects a random key")
     local low, high = words(unsigned64(identifier, "random identifier"))
@@ -65,6 +70,7 @@ end
 
 function prng.generator(seed)
     capture.require_eager("creating a random generator")
+    replay.reject("creating a mutable random generator")
     local low, high = words(unsigned64(seed, "random seed"))
     local generator = setmetatable({}, generator_mt)
     generators[generator] = { low = low, high = high, position = 0ULL }
@@ -73,6 +79,7 @@ end
 
 function methods:state_dict()
     capture.require_eager("reading random generator state")
+    replay.reject("reading a mutable random generator")
     local generator = assert(generators[self], "expected a random generator")
     local low, high = words(generator.position)
     return { algorithm = algorithm, version = 1, key_low = generator.low, key_high = generator.high,
@@ -98,7 +105,10 @@ function methods:prepare_load_state_dict(state)
     local low, high = state_word(state, "key_low"), state_word(state, "key_high")
     local position = prng.counter(state_word(state, "block_low"), state_word(state, "block_high"))
     local restored = { low = low, high = high, position = position }
-    return function() generators[self] = restored end
+    return function()
+        replay.reject("restoring a mutable random generator")
+        generators[self] = restored
+    end
 end
 
 function methods:load_state_dict(state)
@@ -108,6 +118,7 @@ end
 
 function prng.reserve(source, blocks)
     local generator = generators[source]
+    if generator then replay.reject("drawing from a mutable random generator; use a random key") end
     local stream = assert(generator or keys[source], "expected a random generator or key")
     local position = generator and generator.position or 0ULL
     local amount = ffi.cast("uint64_t", blocks)

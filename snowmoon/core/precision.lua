@@ -27,4 +27,15 @@ function precision.scope(kind, dtype, fn, ...)
     return restore(thread, previous, pcall(fn, ...))
 end
 
+function precision.restore_modes(modes, fn, ...)
+    local thread = coroutine.running() or main_thread
+    local previous = scopes[thread]
+    scopes[thread] = modes
+    return restore(thread, previous, pcall(fn, ...))
+end
+
+function precision.modes()
+    return { matmul = precision.get("matmul"), autocast = precision.get("autocast") }
+end
+
 return precision

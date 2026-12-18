@@ -2128,3 +2128,39 @@ microbatch 16 completed eight updates at 4,249.99 MiB peak pool reservation
 and zero driver OOM retries. The cap activated collection 13–14 times per
 update after warmup. This is a tight cap on Snowmoon's pool. Device-wide
 usage includes driver and library allocations outside that pool.
+
+### Activation recomputation at 1,024 tokens
+
+Run the six-layer recipe with the same effective batch of 64, microbatch
+of eight, 20% dropout, tiled attention, and BF16 matmul arithmetic.
+
+```sh
+runner="build/luajit/$(cat third-party/luajit.commit)/install/bin/luajit"
+for mode in off gelu auto auto gelu off; do
+  SNOWMOON_CHAR_REPORT_EACH=1 "$runner" examples/tiny_gpt/shakespeare_char.lua \
+    --device cuda --steps 8 --context 1024 --microbatch 8 --attention tiled \
+    --matmul-precision bfloat16 --activation-precision float32 \
+    --validation-batches 2 --remat "$mode"
+done
+```
+
+Two runs per mode on the same A10G gave the following results. Throughput
+averages the two runs including the first update. Memory figures are peaks
+from Snowmoon's allocator.
+
+| Mode | Tokens/s | Peak allocated | Peak reserved | Final validation loss |
+| --- | ---: | ---: | ---: | ---: |
+| `off` | 124,976 | 3,235 MiB | 4,215 MiB | 3.24717571 |
+| `gelu` | 127,581 | 3,235 MiB | 4,023 MiB | 3.24717571 |
+| `auto` | 127,079 | 3,235 MiB | 4,023 MiB | 3.24717571 |
+
+Every logged training loss, gradient norm, and validation loss matched.
+Both replay modes lowered peak reservation by 192 MiB. The throughput
+difference falls within the spread of the two baseline runs. On this
+workload the trainer already recomputes centered LayerNorm inputs from
+saved row statistics, so both modes add the same GELU projection replay.
+
+A separate four-update run used the same model and context. With `auto`,
+resuming after update two in a fresh process reproduced the final
+training checkpoint byte for byte, including the model, both AdamW
+states, data position, and dropout RNG state.

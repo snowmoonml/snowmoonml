@@ -114,6 +114,7 @@ test-ml: luajit
 	"$(LUAJIT)" tests/autograd.lua
 	"$(LUAJIT)" tests/autograd/custom_gradient_test.lua cpu
 	"$(LUAJIT)" tests/autograd/custom_operator_test.lua cpu
+	"$(LUAJIT)" tests/autograd/remat_test.lua cpu
 	"$(LUAJIT)" tests/autograd_graph.lua cpu
 	"$(LUAJIT)" tests/saved_versions.lua
 	"$(LUAJIT)" tests/gradient_reference.lua
@@ -146,6 +147,7 @@ test-cuda: luajit
 	"$(LUAJIT)" tests/autograd_graph.lua cuda
 	"$(LUAJIT)" tests/autograd/custom_gradient_test.lua cuda
 	"$(LUAJIT)" tests/autograd/custom_operator_test.lua cuda
+	"$(LUAJIT)" tests/autograd/remat_test.lua cuda
 	"$(LUAJIT)" -e 'require("tests.nn.conv2d_test")("cuda")'
 	"$(LUAJIT)" -e 'require("tests.nn.pool2d_test")("cuda")'
 	"$(LUAJIT)" tests/backend/cuda/allocator_integration_test.lua

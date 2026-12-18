@@ -2,6 +2,7 @@ local capture = require("snowmoon.core.capture")
 local tensor = require("snowmoon.core.tensor")
 local memory = require("snowmoon.core.memory")
 local precision = require("snowmoon.core.precision")
+local replay = require("snowmoon.core.replay")
 local cuda = require("snowmoon.backend.cuda.device")
 local cuda_matmul = require("snowmoon.backend.cuda.matmul")
 local registry = require("snowmoon.ops.registry")
@@ -10,6 +11,8 @@ local backward = require("snowmoon.autograd.backward")
 local custom_gradient = require("snowmoon.autograd.custom_gradient").wrap
 local register_op = require("snowmoon.autograd.custom_operator")
 local grad = require("snowmoon.autograd.grad")
+local remat = require("snowmoon.autograd.remat")
+local remat_policy = require("snowmoon.autograd.remat_policy")
 local Module = require("snowmoon.nn.module")
 local Linear = require("snowmoon.nn.linear")
 local Conv1d = require("snowmoon.nn.conv1d")
@@ -24,6 +27,7 @@ local ctc_loss = require("snowmoon.ops.composites.ctc")
 local ctc_decode = require("snowmoon.nn.ctc_decode")
 local dropout = require("snowmoon.ops.composites.dropout")
 local gelu = require("snowmoon.ops.composites.gelu")
+local gelu_linear = require("snowmoon.nn.gelu_linear")
 local softmax = require("snowmoon.ops.composites.softmax")
 local SGD = require("snowmoon.optim.sgd")
 local AdamW = require("snowmoon.optim.adamw")
@@ -62,6 +66,7 @@ tensor.bind("requires_grad_", function(value, enabled)
     return tape.require_grad(value, enabled == nil or enabled)
 end)
 tensor.bind("zero_grad", function(value)
+    replay.reject("clearing gradients")
     capture.require_eager("clearing gradients")
     rawset(value, "grad", nil)
     return value
@@ -111,12 +116,14 @@ return registry.export({
     random = { generator = random.generator, key = random.key, fold_in = random.fold_in },
     grad = grad, no_grad = tape.no_grad, custom_gradient = custom_gradient, register_op = register_op, jit = compile,
     matmul_precision = cuda_matmul.with_precision, autocast = autocast,
+    remat = remat.wrap, remat_scope = remat_policy.scope,
     checkpoint = require("snowmoon.checkpoint.init"),
     nn = {
         Module = Module, Linear = Linear, Conv1d = Conv1d, Conv2d = Conv2d, ReLU = ReLU,
         MaxPool2d = pooling.MaxPool2d, AvgPool2d = pooling.AvgPool2d,
         cross_entropy = cross_entropy, dropout = dropout,
-        Embedding = Embedding, LayerNorm = LayerNorm, Attention = Attention, gelu = gelu, softmax = softmax,
+        Embedding = Embedding, LayerNorm = LayerNorm, Attention = Attention, gelu = gelu, gelu_linear = gelu_linear,
+        softmax = softmax,
         ctc_loss = ctc_loss, ctc_decode = ctc_decode,
     },
     optim = { SGD = SGD, AdamW = AdamW },

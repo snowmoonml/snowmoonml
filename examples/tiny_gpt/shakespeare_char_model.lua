@@ -24,8 +24,13 @@ local function block_forward(self, hidden, drop, probability, dropout_seed)
     local attention = self.attention(self.attention_norm(hidden), probability, dropout_seed)
     hidden = hidden + (drop and drop(attention) or attention)
     local projection = self.expand(self.feed_norm(hidden):reshape({ shape[1] * shape[2], shape[3] }))
-    local activated = self.activate(projection)
-    local residual = self.contract(activated):reshape(shape)
+    local residual
+    if self.remat then
+        residual = nn.gelu_linear(projection, self.contract.weight, self.contract.bias)
+    else
+        residual = self.contract(self.activate(projection))
+    end
+    residual = residual:reshape(shape)
     return hidden + (drop and drop(residual) or residual)
 end
 
@@ -83,6 +88,7 @@ return function(vocabulary, config, device)
             block.attention_norm, block.attention = norm1, attention
             block.feed_norm, block.expand, block.contract = norm2, expand, contract
             block.activate = activate
+            block.remat = config.remat ~= nil and config.remat ~= "off"
             blocks[layer], children[#children + 1] = block, block
         end
     end)

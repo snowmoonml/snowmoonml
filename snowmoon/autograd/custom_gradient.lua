@@ -1,4 +1,5 @@
 local capture = require("snowmoon.core.capture")
+local replay = require("snowmoon.core.replay")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local tape = require("snowmoon.autograd.tape")
@@ -95,6 +96,7 @@ function custom.wrap(forward, backward)
     local definition = custom.rule("custom_gradient", backward)
     return function(...)
         capture.require_eager("custom_gradient")
+        replay.reject("custom_gradient callbacks")
         local arity, buffers = select("#", ...), {}
         for index = 1, arity do
             local value = select(index, ...)

@@ -1,5 +1,6 @@
 local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
+local replay = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
 
 local tape = {}
@@ -97,8 +98,13 @@ function tape.requires_grad(value)
     return entry(tape.graph(), value) ~= nil
 end
 
+function tape.tracked_in(graph, value)
+    return entry(graph, value) ~= nil
+end
+
 function tape.require_grad(value, enabled)
     capture.require_eager("changing autograd state")
+    replay.reject("changing tensor gradient state")
     local graph = tape.graph()
     local state = assert(tensor.state(value), "requires_grad_ expects a tensor")
     assert(tape.node(graph, value) == nil, "requires_grad_ only supports leaf tensors")
@@ -128,6 +134,7 @@ function tape.assert_writes_allowed(value)
 end
 
 function tape.before_write(count, ...)
+    replay.reject("in-place tensor writes")
     local scope = current()
     if scope.protection then assert_writes_allowed(scope.protection, (...)) end
     if not scope.recording then

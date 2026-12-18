@@ -5,6 +5,7 @@ local datatype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local memory = require("snowmoon.core.memory")
 local precision = require("snowmoon.core.precision")
+local replay = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
 
 local registry = {}
@@ -40,10 +41,12 @@ local function prepare(definition, arity, tracing, ...)
     assert(arity > 0 and count >= arity and count <= arity + (definition.parameters or 0),
         "wrong number of arguments for " .. definition.name)
     local inputs, device, dtype = {}, nil, nil
+    local check_replay = replay.current()
     for index = 1, arity do
         local value = select(index, ...)
         local state = tensor.state(value)
         if state then
+            if check_replay then check_replay(value) end
             local buffer = state.buffer
             assert(tracing or not buffer.symbolic, "symbolic tensor used outside sm.jit capture")
             assert(device == nil or device == buffer.device, "tensor devices must match")

@@ -305,6 +305,47 @@ retrying. Fresh forwards can still accumulate into the same parameter
 microbatches. When scalar losses share a forward and you want the sum of
 their gradients, use `(loss_a + loss_b):backward()`.
 
+### Recompute activations during backward
+
+`sm.remat(fn)` wraps an eager function. Snowmoon saves the tensor
+arguments and reruns the function during backward to recover intermediate
+activations. Use it around a region whose intermediate tensors take more
+memory than its inputs.
+
+```lua
+local projection = sm.remat(function(x, weight, seed)
+    local activated = sm.nn.gelu(x, "none")
+    return sm.nn.dropout(activated:matmul(weight:transpose(1, 2)), 0.2, seed)
+end)
+
+local result = projection(inputs, weight, 1337)
+result:sum():backward()
+```
+
+Pass trainable tensors and all changing inputs as arguments. A region
+returns one floating-point tensor and can take tensors, numbers, strings,
+booleans, `nil`, and immutable random keys. Pass a seed to dropout and
+an immutable key to random tensor draws so replay uses the same draws.
+Keep Lua state and captured constants stable between forward and backward.
+Remat regions support first-order gradients and reject nested remat,
+custom operators, custom backward callbacks, and in-place tensor writes.
+
+`sm.nn.gelu_linear(x, weight, bias)` is an exact GELU followed by a
+projection. On eligible FP32 training inputs, it recomputes GELU for
+backward. CUDA can reuse a temporary activation buffer across projections
+in the same scope. Use `sm.remat_scope("off", fn, ...)` to disable this
+choice or `sm.remat_scope("gelu", fn, ...)` to enable it for eligible
+projections regardless of their size.
+
+`sm.remat_scope("auto", fn, ...)` selects eligible GELU projections and
+recomputes centered CUDA LayerNorm inputs when the FP32 activation occupies
+at least 1 MiB. The policy applies to those built-in regions. To change
+the threshold or count the regions it selects, pass
+`{ mode = "auto", min_bytes = 2^20, report = counts }` as the first
+argument. The table receives counts under `gelu` and `layer_norm`.
+The specialized GELU projection uses ordinary eager operations when BF16
+activation storage is enabled.
+
 ### Custom backward rules
 
 `sm.custom_gradient(forward, backward)` returns an eager Lua function.
@@ -653,6 +694,10 @@ On Ampere or newer, set `SNOWMOON_CHAR_ATTENTION=tiled` and
 `SNOWMOON_CHAR_MATMUL=bfloat16` to train this recipe with native tiled
 attention. Validation uses the eager FP32 path. Resume with the same
 attention setting so the checkpoint recipe matches.
+
+Use `--remat gelu` for selective GELU projection replay or `--remat auto`
+for the size-based policy. The default is `--remat off`. If you resume a
+saved run, keep its remat mode.
 
 See the [six-layer benchmark](../benchmarks/shakespeare_char/README.md) for the
 matched LibTorch run, GPU profiling commands, and acceptance criteria.
