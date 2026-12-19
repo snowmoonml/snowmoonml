@@ -4,6 +4,7 @@ local replay = require("snowmoon.core.replay")
 local device = require("snowmoon.core.device")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
+local range = require("snowmoon.core.range")
 local storage = require("snowmoon.core.storage")
 
 local tensor = {}
@@ -35,9 +36,9 @@ function tensor.alias(source, shape, strides, offset, count)
     return view(source.buffer, shape, strides, offset, count)
 end
 
-function tensor.empty(shape, device_name, dtype_name)
+function tensor.empty(shape, device_name, dtype_name, output_strides)
     local strides, count = layout.contiguous(shape)
-    return view(storage.new(count, dtype.resolve(dtype_name), device_name), shape, strides, 0, count)
+    return view(storage.new(count, dtype.resolve(dtype_name), device_name), shape, output_strides or strides, 0, count)
 end
 
 function tensor.symbolic(shape, device_name, dtype_name, strides, count, offset)
@@ -45,12 +46,17 @@ function tensor.symbolic(shape, device_name, dtype_name, strides, count, offset)
     return view({ device = device_name, dtype = dtype_name, symbolic = true }, shape, strides, offset or 0, count)
 end
 
+local function filled(shape, device_name, format, value)
+    local encoded = format.encode(value)
+    local result = tensor.empty(shape, device_name, format.name)
+    local state = views[result]
+    storage.fill(state.buffer, state.count, format, encoded)
+    return result
+end
+
 function tensor.full_like(value, fill, dtype_name)
     local source = views[value]
-    local result = tensor.empty(source.shape, source.buffer.device, dtype_name or source.buffer.dtype)
-    local state = views[result]
-    storage.populate(state.buffer, state.count, nil, fill)
-    return result
+    return filled(source.shape, source.buffer.device, dtype.resolve(dtype_name or source.buffer.dtype), fill)
 end
 
 function tensor.bind(name, fn, metamethod)
@@ -77,7 +83,18 @@ local function accepts_int64(value)
     return ffi.istype("int64_t", value)
 end
 
-local function new(values, shape, options, index_limit, zero_padding)
+local function creation_options(options, default_dtype)
+    if options == nil then options = {} end
+    assert(type(options) == "table", "tensor options must be a table")
+    for key in next, options do
+        assert(key == "dtype" or key == "device", "unknown tensor option: " .. tostring(key))
+    end
+    local name = options.dtype
+    if name == nil then name = default_dtype end
+    return dtype.resolve(name), device.normalize(options.device)
+end
+
+local function new(values, shape, options)
     capture.require_eager("tensor construction")
     local dtype_name = type(options) == "table" and options.dtype
     local length = layout.dense_length(values, "values", dtype_name == "int64" and accepts_int64 or nil)
@@ -90,15 +107,9 @@ local function new(values, shape, options, index_limit, zero_padding)
     local strides, count = layout.contiguous(shape)
     assert(length == count, "value count does not match shape")
 
-    if options == nil then
-        options = {}
-    end
-    assert(type(options) == "table", "tensor options must be a table")
-    for key in next, options do
-        assert(key == "dtype" or key == "device", "unknown tensor option: " .. tostring(key))
-    end
-    local buffer = storage.new(count, dtype.resolve(options.dtype), device.normalize(options.device))
-    storage.populate(buffer, count, values, nil, index_limit, zero_padding)
+    local format, device_name = creation_options(options)
+    local buffer = storage.new(count, format, device_name)
+    storage.populate(buffer, count, values)
     return view(buffer, shape, strides, 0, count)
 end
 
@@ -106,10 +117,29 @@ function tensor.new(values, shape, options)
     return new(values, shape, options)
 end
 
-function tensor.indices(values, shape, device_name, classes, zero_padding)
-    assert(type(classes) == "number" and classes >= 1 and classes <= 2^24 and classes % 1 == 0,
-        "expected an exact float32 class limit")
-    return new(values, shape, { device = device_name }, classes, zero_padding)
+function tensor.full(shape, value, options)
+    capture.require_eager("tensor construction")
+    layout.dense_length(shape, "shape")
+    local format, device_name = creation_options(options)
+    assert(type(value) == "number" or (format.name == "int64" and accepts_int64(value)),
+        "fill value must be a number or an exact int64 for an int64 tensor")
+    return filled(layout.copy(shape), device_name, format, value)
+end
+
+function tensor.arange(first, stop, step, options)
+    capture.require_eager("tensor construction")
+    if type(stop) == "table" and step == nil and options == nil then
+        options, stop = stop, nil
+    elseif type(step) == "table" and options == nil then
+        options, step = step, nil
+    end
+    if stop == nil then first, stop = 0, first end
+    if step == nil then step = 1 end
+    local format, device_name = creation_options(options, "int64")
+    local count, value_at, minimum, maximum = range.plan(first, stop, step, format)
+    local output = tensor.empty({ count }, device_name, format.name)
+    storage.sequence(views[output].buffer, count, format, value_at, minimum, maximum)
+    return output
 end
 
 function tensor.new_indices(values, shape, options)

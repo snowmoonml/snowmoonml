@@ -1,7 +1,7 @@
 local sm = require("snowmoon")
 local device = arg[1] or "cpu"
 local inputs = sm.tensor({ 1, 0, 0, 1 }, { 2, 2 }, { device = device })
-local targets = sm.tensor({ 1, 2 }, nil, { device = device })
+local targets = sm.indices({ 1, 2 }, nil, { device = device })
 local model = sm.nn.Linear(2, 2, 1729, device)
 local optimizer = sm.optim.AdamW(model:parameters(), { lr = 0.02 })
 local live_graphs = setmetatable({}, { __mode = "k" })

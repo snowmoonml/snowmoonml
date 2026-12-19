@@ -9,8 +9,8 @@ local function forward(self, indices)
 end
 
 return function(classes, width, seed, device, options)
-    assert(type(classes) == "number" and classes >= 1 and classes <= 2^24 and classes % 1 == 0,
-        "Embedding class count must be a positive float32-exact integer")
+    assert(type(classes) == "number" and classes >= 1 and classes % 1 == 0,
+        "Embedding class count must be a positive integer")
     assert(type(width) == "number" and width >= 1 and width % 1 == 0, "Embedding width must be a positive integer")
     local zero_padding
     if options ~= nil then
@@ -27,7 +27,7 @@ return function(classes, width, seed, device, options)
         values[index] = (2 * draw() - 1) * bound
     end
     local weight = parameter(values, { classes, width }, device)
-    local layer = Module(forward, { weight })
-    layer.weight, layer.zero_padding = weight, zero_padding
+    local layer = Module(forward):register_parameter("weight", weight)
+    layer.zero_padding = zero_padding
     return layer
 end

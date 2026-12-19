@@ -1,6 +1,5 @@
 local sm = require("snowmoon")
 local random = require("snowmoon.core.random")
-local tensor = require("snowmoon.core.tensor")
 local nn = sm.nn
 
 local function exact_gelu(x)
@@ -58,7 +57,9 @@ return function(vocabulary, config, device)
     local final = nn.LayerNorm(width, nil, device, false)
     local activate = config.profile and config.profile.wrap("gelu", exact_gelu) or exact_gelu
     if config.profile then final.forward = config.profile.wrap("layer_norm", final.forward) end
-    local blocks, children = {}, { tokens, positions, final }
+    local blocks = {}
+    local model = nn.Module(model_forward):register_module("tokens", tokens)
+        :register_module("positions", positions):register_module("final_norm", final)
     local initialize = random(config.seed or 1337)
     local residual_std = 0.02 / math.sqrt(2 * config.layers)
     sm.no_grad(function()
@@ -84,19 +85,17 @@ return function(vocabulary, config, device)
             normal_(expand.weight, 0.02, initialize)
             normal_(contract.weight, residual_std, initialize)
 
-            local block = nn.Module(block_forward, nil, { norm1, attention, norm2, expand, contract })
-            block.attention_norm, block.attention = norm1, attention
-            block.feed_norm, block.expand, block.contract = norm2, expand, contract
+            local block = nn.Module(block_forward):register_module("attention_norm", norm1)
+                :register_module("attention", attention):register_module("feed_norm", norm2)
+                :register_module("expand", expand):register_module("contract", contract)
             block.activate = activate
             block.remat = config.remat ~= nil and config.remat ~= "off"
-            blocks[layer], children[#children + 1] = block, block
+            blocks[layer] = block
+            model:register_module("block" .. layer, block)
         end
     end)
-    local positions_list = {}
-    for i = 1, context do positions_list[i] = i end
-    local model = nn.Module(model_forward, nil, children)
-    model.tokens, model.positions, model.final_norm, model.blocks = tokens, positions, final, blocks
+    model.blocks = blocks
     model.context, model.width, model.dropout = context, width, config.dropout
-    model.ids = tensor.indices(positions_list, nil, device, context)
-    return model
+    local ids = sm.arange(1, context + 1, { device = device, dtype = "int32" })
+    return model:register_buffer("ids", ids, { persistent = false })
 end

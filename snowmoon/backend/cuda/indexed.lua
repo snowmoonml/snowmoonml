@@ -16,7 +16,7 @@ local function arguments(output, plan, indices, values, columns, row_stride, col
         count = indices.count * plan.width, rank = rank, width = plan.width, classes = plan.classes, columns = columns,
         index_offset = indices.offset, value_offset = values.offset,
         row_stride = row_stride, column_stride = column_stride, by_row = plan.by_row and 1 or 0,
-        zero_padding = plan.zero_padding and 1 or 0,
+        zero_padding = plan.zero_padding and 1 or 0, index64 = indices.buffer.dtype == "int64" and 1 or 0,
     }})
     if rank <= 8 then
         compiler.pack_metadata(args[0].inline_metadata, indices.shape, indices.strides, ...)

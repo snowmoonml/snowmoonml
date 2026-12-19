@@ -55,6 +55,7 @@ local function read_tensor(file, target, device)
 end
 
 local function write_optimizer(file, data, write)
+    assert(data.groups == nil, "legacy checkpoint format cannot save optimizer parameter groups; use sm.checkpoint.save")
     local tag = write and data.kind .. "/1" or data.kind
     write = write or write_tensor
     assert(file:write(tag, "\n", #data.states, "\n"))

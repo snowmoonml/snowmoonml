@@ -1,5 +1,6 @@
 local ffi = require("ffi")
 local compiler = require("snowmoon.backend.cuda.compiler")
+local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local memory = require("snowmoon.core.memory")
 
@@ -77,6 +78,48 @@ local function reduce(maximum)
     end
 end
 
+local function launch_typed(kernel, args, params, output, plan, inputs)
+    local input = inputs[1]
+    local shape = plan.slice_shape or plan.shape
+    local count = plan.slices or output.count
+    params.output, params.input = output.buffer.data, input.buffer.data
+    params.count, params.rank = count, #shape
+    params.reduction_rank, params.reduction_count = #plan.reduction_shape, plan.reduction_count
+    params.offset = input.offset
+    params.input_type = dtype.resolve(input.buffer.dtype).copy_code
+    params.output_type = dtype.resolve(output.buffer.dtype).copy_code
+    if #shape + #plan.reduction_shape <= 8 then
+        compiler.pack_metadata(params.inline_metadata, shape, plan.output_strides,
+            plan.reduction_shape, plan.reduction_strides)
+        return compiler.enqueue(kernel, count, args, output, inputs)
+    end
+    local metadata = compiler.metadata(shape, plan.output_strides, plan.reduction_shape, plan.reduction_strides)
+    params.metadata = metadata
+    compiler.launch(kernel, count, args, metadata)
+end
+
+local function reduce_typed(kernel)
+    return function(output, plan, inputs)
+        if output.count == 0 then return end
+        local args = ffi.new("sm_typed_reduction[1]")
+        launch_typed(kernel, args, args[0], output, plan, inputs)
+    end
+end
+
+local function statistics(output, plan, inputs)
+    if output.count == 0 then return end
+    local args = ffi.new("sm_statistical_reduction[1]")
+    local params = args[0]
+    params.divisor = plan.divisor
+    params.standard_deviation = plan.standard_deviation and 1 or 0
+    local gradient = inputs[2]
+    if gradient then
+        params.gradient = gradient.buffer.data + gradient.offset
+        params.inner = plan.inner
+    end
+    launch_typed("sm_statistics_kernel", args, params.reduction, output, plan, inputs)
+end
+
 local function mul_sum(output, plan, inputs)
     local gradient, operand = inputs[1], inputs[2]
     local axis, strides = plan.axis, plan.operand_strides
@@ -93,4 +136,7 @@ local function mul_sum(output, plan, inputs)
     compiler.enqueue("sm_mul_sum_kernel", output.count, args, output, inputs)
 end
 
-return { sum = reduce(0), max = reduce(1), mul_sum = mul_sum }
+return {
+    sum = reduce(0), max = reduce(1), mean = reduce_typed("sm_mean_kernel"),
+    argmax = reduce_typed("sm_argmax_kernel"), statistics = statistics, mul_sum = mul_sum,
+}

@@ -9,9 +9,10 @@ local function each_index(plan, indices, visit)
     local minimum = plan.zero_padding and 0 or 1
     for item = 0, indices.count - 1 do
         local label = data[layout.offset(item, indices.shape, indices.strides, indices.offset)]
-        assert(label >= minimum and label <= plan.classes and label % 1 == 0, plan.label .. " class out of range")
-        local row, column = label - 1, 0
-        if plan.by_row then row, column = item, label - 1 end
+        assert(label >= minimum and label <= plan.classes, plan.label .. " class out of range")
+        local index = tonumber(label) - 1
+        local row, column = index, 0
+        if plan.by_row then row, column = item, index end
         visit(item, row, column)
     end
 end

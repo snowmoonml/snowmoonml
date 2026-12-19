@@ -41,10 +41,10 @@ require("snowmoon.ops.primitives.elementwise")
 require("snowmoon.ops.primitives.reductions")
 require("snowmoon.ops.primitives.matmul")
 require("snowmoon.ops.primitives.views")
-require("snowmoon.ops.primitives.transfer")
+local transfer = require("snowmoon.ops.primitives.transfer")
 require("snowmoon.ops.primitives.cast")
 local indexed = require("snowmoon.ops.primitives.indexed")
-local concat = require("snowmoon.ops.primitives.concat")
+local joining = require("snowmoon.ops.primitives.concat")
 require("snowmoon.ops.primitives.unfold1d")
 require("snowmoon.ops.primitives.unfold2d")
 require("snowmoon.ops.primitives.pool2d")
@@ -94,9 +94,9 @@ local function autocast(dtype, fn, ...)
     return precision.scope("autocast", dtype, fn, ...)
 end
 
-local function new(values, shape, options)
+local function construct(constructor, first, second, options)
     if type(options) ~= "table" or options.requires_grad == nil then
-        return tensor.new(values, shape, options)
+        return constructor(first, second, options)
     end
     local enabled = options.requires_grad
     assert(type(enabled) == "boolean", "requires_grad must be a boolean")
@@ -106,12 +106,22 @@ local function new(values, shape, options)
             tensor_options[name] = option
         end
     end
-    return tape.require_grad(tensor.new(values, shape, tensor_options), enabled)
+    return tape.require_grad(constructor(first, second, tensor_options), enabled)
+end
+
+local function full(shape, value, options)
+    return construct(tensor.full, shape, value, options)
 end
 
 return registry.export({
-    tensor = new, indices = tensor.new_indices, gather = indexed.gather, take_along_axis = indexed.take_along_axis,
-    scatter = indexed.scatter, scatter_add = indexed.scatter_add, concat = concat,
+    tensor = function(values, shape, options) return construct(tensor.new, values, shape, options) end,
+    zeros = function(shape, options) return full(shape, 0, options) end,
+    ones = function(shape, options) return full(shape, 1, options) end,
+    full = full,
+    arange = tensor.arange,
+    clone = transfer.clone, to_table = transfer.to_table,
+    indices = tensor.new_indices, gather = indexed.gather, take_along_axis = indexed.take_along_axis,
+    scatter = indexed.scatter, scatter_add = indexed.scatter_add, concat = joining.concat, stack = joining.stack,
     rand = random.rand, randn = random.randn,
     random = { generator = random.generator, key = random.key, fold_in = random.fold_in },
     grad = grad, no_grad = tape.no_grad, custom_gradient = custom_gradient, register_op = register_op, jit = compile,
@@ -123,7 +133,7 @@ return registry.export({
         MaxPool2d = pooling.MaxPool2d, AvgPool2d = pooling.AvgPool2d,
         cross_entropy = cross_entropy, dropout = dropout,
         Embedding = Embedding, LayerNorm = LayerNorm, Attention = Attention, gelu = gelu, gelu_linear = gelu_linear,
-        softmax = softmax,
+        softmax = softmax.softmax, log_softmax = softmax.log_softmax,
         ctc_loss = ctc_loss, ctc_decode = ctc_decode,
     },
     optim = { SGD = SGD, AdamW = AdamW },

@@ -162,7 +162,7 @@ function speech.open(root, split, device)
             targets[i] = class
         end
         if #targets == 0 then return end
-        return sm.tensor(values, { #targets, speech.frames, speech.bands }, options), sm.tensor(targets, nil, options),
+        return sm.tensor(values, { #targets, speech.frames, speech.bands }, options), sm.indices(targets, nil, options),
             targets
     end
 

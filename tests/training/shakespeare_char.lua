@@ -9,6 +9,38 @@ local function make(microbatch)
     return training(data, config, device, 4, microbatch)
 end
 
+if mode == "optimizer-groups" then
+    local sm = require("snowmoon")
+    local reference, grouped = make(2), make(2)
+    local decay, no_decay = unpack(grouped.optimizers)
+    local optimizer = sm.optim.AdamW({
+        { params = decay:parameters() },
+        { params = no_decay:parameters(), weight_decay = 0 },
+    }, { beta2 = 0.99, weight_decay = 0.1 })
+    grouped.optimizers = { optimizer }
+    for _ = 1, 4 do
+        local loss, norm, rate = reference:update()
+        local actual_loss, actual_norm, actual_rate = grouped:update()
+        assert(loss == actual_loss and norm == actual_norm and rate == actual_rate, "grouped Shakespeare step diverged")
+    end
+    for i, parameter in ipairs(reference.parameters) do
+        assert((parameter - grouped.parameters[i]):abs():max():get() == 0, "grouped Shakespeare parameter mismatch")
+    end
+    local states, offset = optimizer:state_dict().states, 0
+    for _, separate in ipairs(reference.optimizers) do
+        for _, expected in ipairs(separate:state_dict().states) do
+            offset = offset + 1
+            local actual = states[offset]
+            assert(actual.step == expected.step)
+            assert((expected.first - actual.first):abs():max():get() == 0, "grouped Shakespeare first moment mismatch")
+            assert((expected.second - actual.second):abs():max():get() == 0, "grouped Shakespeare second moment mismatch")
+        end
+    end
+    assert(offset == #states)
+    print("PASS " .. device .. " six-layer Shakespeare matches the two-optimizer reference with grouped AdamW")
+    return
+end
+
 if mode == "accumulation" then
     config.matmul_precision = "float32"
     config.dropout = 0

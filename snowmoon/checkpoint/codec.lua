@@ -35,14 +35,18 @@ function codec.write(file, value)
     local function write(data, depth)
         assert(depth <= 32, "checkpoint state exceeds 32 levels or contains a cycle")
         local kind = type(data)
-        if tensor.state(data) then
-            local host = tensor.state(data:to("cpu"))
+        local source = tensor.state(data)
+        if source then
+            local host = source
+            if source.buffer.device ~= "cpu" or not layout.is_contiguous(source) then
+                host = tensor.state(data:to("cpu"))
+            end
             assert(file:write("T"))
             string_value(host.buffer.dtype)
             size(#host.shape)
             for _, extent in ipairs(host.shape) do size(extent) end
             local bytes = host.count * dtype.resolve(host.buffer.dtype).bytes
-            local pointer = ffi.cast("const uint8_t *", host.buffer.data)
+            local pointer = ffi.cast("const uint8_t *", host.buffer.data + host.offset)
             for offset = 0, bytes - 1, chunk_size do
                 assert(file:write(ffi.string(pointer + offset, math.min(chunk_size, bytes - offset))))
             end

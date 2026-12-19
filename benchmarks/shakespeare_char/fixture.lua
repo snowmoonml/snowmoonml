@@ -22,8 +22,16 @@ local file = assert(io.open(assert(arg[2]), "wb"))
 
 local function write(value)
     local state = tensor.state(value)
-    assert(state.offset == 0 and value:dtype() == "float32")
-    assert(file:write(ffi.string(state.buffer.data, state.count * 4)))
+    assert(state.offset == 0)
+    local bytes = state.buffer.data
+    if value:dtype() == "int32" then
+        -- The LibTorch fixture stores all records as floats.
+        bytes = ffi.new("float[?]", state.count)
+        for index = 0, state.count - 1 do bytes[index] = state.buffer.data[index] end
+    else
+        assert(value:dtype() == "float32")
+    end
+    assert(file:write(ffi.string(bytes, state.count * 4)))
 end
 
 for _, parameter in ipairs(network:parameters()) do write(parameter) end

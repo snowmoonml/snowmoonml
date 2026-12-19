@@ -189,6 +189,20 @@ rejects writes through overlapping expanded views.
 `destination:copy_(source)` replaces values between tensors of the same
 shape and dtype. It supports different devices and snapshots aliased inputs.
 
+`x:clone()` creates an independent copy and passes gradients back to `x`.
+It preserves strides for dense, non-overlapping views and packs other views
+into contiguous storage. Use `x:clone({ memory_format = "contiguous" })`
+to request a contiguous result.
+
+`x:detach()` returns a new tensor with gradient tracking disabled and the
+same storage and version counter as `x`. Use `x:detach():clone()` when
+you need an independent snapshot of the values.
+
+`x:to_table()` reads values into nested Lua tables in logical axis order.
+Scalars return a single value. Pass `{ flat = true }` for a row-major list,
+including a one-element list for scalars. CUDA readback uses one bulk transfer
+for a nonempty tensor. `int64` values retain their exact LuaJIT representation.
+
 `sm.indices(values, shape, options)` creates an `int32` tensor by default.
 Use `{ dtype = "int64" }` for wide indices and signed LuaJIT `LL` literals
 for integers outside Lua's safe numeric range. Reading an `int64` element
@@ -222,11 +236,13 @@ uses atomic additions, so floating-point accumulation order can vary.
 
 `sm.concat({a, b}, axis)` joins tensors along an existing axis. Their ranks,
 devices, and other extents must match. Equal dtypes stay unchanged.
-`bfloat16` with `float32` produces `float32`, and `int32` with `int64`
-produces `int64`. To mix integers and floats, pass an explicit output
-`dtype` or convert the inputs first.
+`sm.stack({a, b}, axis)` adds an axis to equally shaped tensors and
+defaults to axis 1. Both operations promote automatically. `bfloat16` with
+`float32` produces `float32`, `int32` with `int64` produces `int64`, and
+integer and floating inputs use the floating dtype.
 
-An explicit `dtype` uses `casting = "safe"` by default. Set
+Set `casting = "safe"` to require a lossless conversion. An explicit
+`dtype` uses safe casting by default. Set
 `casting = "unsafe"` to allow a conversion that may lose precision.
 Float-to-integer conversion truncates toward zero. Integer outputs reject
 out-of-range values and do not track gradients.
@@ -481,10 +497,10 @@ policy currently requires Ampere or newer and eager execution.
 ```lua
 local sm = require("snowmoon")
 local embedding = sm.nn.Embedding(100, 16, 1729, "cpu", { padding_index = 0 })
-local pooled = embedding(sm.tensor({1, 3, 0, 0}, {2, 2})):sum(2)
+local pooled = embedding(sm.indices({1, 3, 0, 0}, {2, 2})):sum(2)
 ```
 
-Embedding rows use IDs 1 through `classes`. The optional fifth argument
+Embedding takes `int32` or `int64` tensors with IDs 1 through `classes`. The optional fifth argument
 above reserves ID 0 for padding. It yields a zero vector and contributes
 zero to the weight gradient. The second pooled row in this example is zero.
 Other out-of-range IDs raise an error. CUDA excludes padded IDs before
@@ -557,6 +573,40 @@ maximum in row-major order. Average pooling includes padded zeros in its
 divisor by default. Set `count_include_pad = false` to divide by the number
 of valid pixels. Gradients add together when pooling windows overlap.
 
+### Register module buffers
+
+Use buffers for named tensors the module owns outside its parameter list.
+For example, running statistics are persistent by default. Set
+`persistent = false` for tensors the module can reconstruct from its
+configuration, such as generated position IDs.
+
+```lua
+layer:register_buffer("running_mean", running_mean)
+layer:register_buffer("position_ids", ids, { persistent = false })
+
+for name, tensor, persistent in layer:named_buffers() do
+    print(name, tensor:dtype(), persistent)
+end
+```
+
+`named_buffers()` includes both kinds of buffer and walks registered children.
+`parameters()` supplies the separate parameter list for optimizers.
+Module state includes the parameters and persistent buffers.
+
+### Capture and restore module state
+
+`model:state_dict()` returns a plain table of independent tensors keyed by
+dotted name. Keep this table to restore the model later with
+`model:load_state_dict(saved)`. Loading checks all keys, shapes, and dtypes
+before updating the existing tensors in place.
+
+`model:state_view()` returns the same keys with detached tensors that share
+the model's storage. Later updates are visible through those tensors, and
+in-place writes through them also change the model. Both methods use the
+first parameter name for a tied tensor, or the first persistent buffer name
+if the tensor has no parameter name. Register distinct state tensors on
+separate storage so their values can be restored independently.
+
 ## Training examples
 
 ### Train an MNIST MLP on the CPU
@@ -576,8 +626,9 @@ make mnist MNIST_EPOCHS=1 MNIST_OPTIMIZER=adamw
 [The example](../examples/mnist/mlp_mnist.lua) composes `sm.nn.Module`, `Linear`, and
 `ReLU`. `model:parameters()` collects the leaf tensors it owns, including
 those of its child modules. `sm.nn.cross_entropy(logits, targets)` returns the
-mean loss from `[batch, classes]` logits and a vector of one-based class
-indices. Both optimizers expose `zero_grad()` and `step()`.
+mean loss from `[batch, classes]` logits and an `int32` or `int64` vector of
+one-based class indices. Create the targets with `sm.indices`. Both optimizers
+expose `zero_grad()` and `step()`.
 `step(rate)` overrides the learning rate for one update. Use
 `optimizer:state_dict()` to snapshot its kind, settings, and an ordered state
 entry for each tensor in `optimizer:parameters()`. For AdamW, each initialized
@@ -586,9 +637,26 @@ entry contains `step`, `first`, and `second`. Restore the snapshot with
 parameter order and settings. Save the model weights and training progress
 alongside the optimizer state when writing your own checkpoint.
 
+SGD and AdamW also accept an array of parameter groups. Every group has a
+`params` array and can override the constructor settings. The script decides
+which tensors belong to each group.
+
+```lua
+local optimizer = sm.optim.AdamW({
+    { params = { layer.weight } },
+    { params = { layer.bias }, weight_decay = 0 },
+}, { lr = 1e-3, weight_decay = 0.1 })
+```
+
+`step(rate)` overrides the rate for groups that inherit `lr`. A group with an
+explicit `lr` keeps its configured rate. Save a grouped optimizer directly
+with `sm.checkpoint.save` and recreate the groups and their parameter order
+before restoring. The checkpoint validates group counts, settings, and
+learning rate inheritance before applying the optimizer state.
+
 ### Save and resume a training run
 
-Bind stable names to model tensors, optimizers, random generators, and
+Bind stable names to modules, tensors, optimizers, random generators, and
 script-owned state. Save after a completed update and pass the same names
 when loading into a newly constructed run.
 
@@ -606,7 +674,7 @@ function progress:prepare_load_state_dict(saved)
     return function() self.update, self.next_sample = update, next_sample end
 end
 
-local components = { weights = weights, optimizer = optimizer, rng = rng, progress = progress }
+local components = { model = model, optimizer = optimizer, rng = rng, progress = progress }
 sm.checkpoint.save("run.chk", components)
 -- In a fresh process, recreate the bindings and load before the first update.
 sm.checkpoint.load("run.chk", components)
@@ -614,6 +682,9 @@ sm.checkpoint.load("run.chk", components)
 
 The checkpoint stores plain tables, strings, finite Lua numbers, booleans,
 and tensors. Loading checks component names and tensor shapes and dtypes.
+The synchronous writer reads a module's tensors directly and stages CUDA
+data for disk as it writes. Save between updates so the values stay stable
+until the write finishes.
 Custom components validate and stage their state in
 `prepare_load_state_dict` without changing live state. The returned function
 should only apply the prepared state. Snowmoon runs those functions after

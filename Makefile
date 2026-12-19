@@ -106,11 +106,16 @@ test-ml: luajit
 	"$(LUAJIT)" tests/runtime.lua
 	"$(LUAJIT)" tests/layers.lua
 	"$(LUAJIT)" tests/core/tensor_test.lua
+	"$(LUAJIT)" tests/core/to_table_test.lua cpu
+	"$(LUAJIT)" tests/core/creation_test.lua cpu
+	"$(LUAJIT)" tests/core/range_test.lua cpu
 	"$(LUAJIT)" tests/core/prng_test.lua cpu
 	sh tests/training/random_resume.sh "$(LUAJIT)" cpu
 	"$(LUAJIT)" tests/ops/primitives/concat_test.lua cpu
+	"$(LUAJIT)" tests/ops/primitives/stack_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/indexed_test.lua cpu
 	"$(LUAJIT)" tests/ops.lua
+	"$(LUAJIT)" tests/ops/clone_test.lua cpu
 	"$(LUAJIT)" tests/autograd.lua
 	"$(LUAJIT)" tests/autograd/custom_gradient_test.lua cpu
 	"$(LUAJIT)" tests/autograd/custom_operator_test.lua cpu
@@ -124,6 +129,7 @@ test-ml: luajit
 	"$(LUAJIT)" -e 'require("tests.nn.conv2d_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.nn.pool2d_test")("cpu")'
 	"$(LUAJIT)" tests/training.lua
+	"$(LUAJIT)" tests/optim/groups_test.lua cpu
 	"$(LUAJIT)" tests/backend/cuda/allocator_test.lua
 	"$(LUAJIT)" tests/backend/cuda/compiler_test.lua
 	"$(LUAJIT)" tests/backend/cuda/runtime_test.lua
@@ -140,9 +146,15 @@ test-ml: luajit
 
 test-cuda: luajit
 	"$(LUAJIT)" tests/cuda.lua
+	"$(LUAJIT)" tests/optim/groups_test.lua cuda
+	"$(LUAJIT)" tests/core/to_table_test.lua cuda
+	"$(LUAJIT)" tests/ops/clone_test.lua cuda
+	"$(LUAJIT)" tests/core/creation_test.lua cuda
+	"$(LUAJIT)" tests/core/range_test.lua cuda
 	"$(LUAJIT)" tests/core/prng_test.lua cuda
 	sh tests/training/random_resume.sh "$(LUAJIT)" cuda
 	"$(LUAJIT)" tests/ops/primitives/concat_test.lua cuda
+	"$(LUAJIT)" tests/ops/primitives/stack_test.lua cuda
 	"$(LUAJIT)" tests/ops/primitives/indexed_test.lua cuda
 	"$(LUAJIT)" tests/autograd_graph.lua cuda
 	"$(LUAJIT)" tests/autograd/custom_gradient_test.lua cuda

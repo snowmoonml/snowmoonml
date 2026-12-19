@@ -18,6 +18,6 @@ return function(bands, classes, device)
         features = relu(first(features))
         features = relu(second(features))
         features = relu(residual(features) + features)
-        return classifier(features:sum(2) / features:shape()[2] + features:max(2))
+        return classifier(features:mean(2) + features:max(2))
     end, nil, { stem, first, second, residual, classifier })
 end

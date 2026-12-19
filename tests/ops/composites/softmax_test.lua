@@ -29,11 +29,33 @@ local function row_gradient(width)
     assert((actual - input.grad):abs():max():get() <= 2e-7, "softmax row gradient differs from composition")
 end
 
+local function log_probabilities(tensor)
+    local log_softmax = sm.nn.log_softmax
+    local logits = tensor({ 1000, 1000, 1000, -1000 }, { 2, 2 })
+    local log_half = -math.log(2)
+    check.tensor(log_softmax(logits), { 2, 2 }, { log_half, log_half, 0, -2000 }, 1e-6)
+    check.tensor(log_softmax(logits):exp():sum(2), { 2 }, { 1, 1 }, 1e-6)
+    check.tensor(log_softmax(tensor({ 3 }, {})), {}, { 0 })
+    check.tensor(log_softmax(tensor({}, { 0, 2 })), { 0, 2 }, {})
+    check.fails("non-empty reduction dimension", function() log_softmax(tensor({}, { 2, 0 })) end)
+    check.fails("dimension out of range", function() log_softmax(logits, 3) end)
+    check.fails("requires float32", function() log_softmax(logits:cast("bfloat16")) end)
+
+    local masked = tensor({ 0, -math.huge }, { 1, 2 })
+    check.tensor(log_softmax(masked), { 1, 2 }, { 0, -math.huge })
+    local strided = tensor({ -1, 2, 3, -2, 0, 1 }, { 2, 3 }):transpose(1, 2)
+    local normalize_rows = function(input) return log_softmax(input, 1) end
+    check.tensor(normalize_rows(strided):exp():sum(1), { 2 }, { 1, 1 }, 1e-6)
+    check.gradient(normalize_rows, { strided })
+    check.gradient(sm.jit(normalize_rows), { strided })
+end
+
 return function(device)
     local function tensor(values, shape, tracked)
         return sm.tensor(values, shape, { device = device, requires_grad = tracked })
     end
 
+    log_probabilities(tensor)
     local rank_two = tensor({ 10000, 9999, -10000, -10000 }, { 2, 2 })
     local probability = 1 / (1 + math.exp(-1))
     check.tensor(sm.nn.softmax(rank_two):to("cpu"), { 2, 2 }, { probability, 1 - probability, 0.5, 0.5 }, 1e-6)
@@ -89,5 +111,5 @@ return function(device)
             assert(value ~= value, "softmax gradient should propagate an all-masked row's NaNs")
         end
     end
-    print("PASS " .. device .. " fused softmax, float32 parity, and tracked replay")
+    print("PASS " .. device .. " softmax and log_softmax forward, gradients, and capture")
 end

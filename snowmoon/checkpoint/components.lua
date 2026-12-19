@@ -7,26 +7,35 @@ local components_io = {}
 
 local function binding_names(components)
     assert(type(components) == "table" and not getmetatable(components), "expected a checkpoint component map")
-    local names, buffers = {}, {}
+    local names, buffers, borrowed = {}, {}, {}
+    local function claim_storage(value, name)
+        local state = tensor.state(value)
+        local first = buffers[state.buffer]
+        assert(not first, "checkpoint tensor components share storage: " .. tostring(first) .. " and " .. name)
+        buffers[state.buffer] = name
+    end
     for name, component in pairs(components) do
         assert(type(name) == "string" and name:match("^[%w_][%w_.-]*$"), "invalid checkpoint component name")
-        local target = tensor.state(component)
-        if target then
-            assert(not buffers[target.buffer], "checkpoint tensor components share storage: " .. name)
-            buffers[target.buffer] = true
+        if tensor.state(component) then
+            claim_storage(component, name)
         else
             assert(type(component) == "table" and type(component.state_dict) == "function"
                 and type(component.prepare_load_state_dict) == "function", "invalid checkpoint component: " .. name)
+            if component._checkpoint_state_dict then
+                local values = component:_checkpoint_state_dict()
+                for path, value in pairs(values) do claim_storage(value, name .. "." .. path) end
+                borrowed[name] = values
+            end
         end
         names[#names + 1] = name
     end
     assert(#names > 0, "declare at least one checkpoint component")
     table.sort(names)
-    return names
+    return names, borrowed
 end
 
 function components_io.snapshot(components)
-    local names = binding_names(components)
+    local names, borrowed = binding_names(components)
     return tape.no_grad(function()
         local contents = {}
         for _, name in ipairs(names) do
@@ -34,7 +43,7 @@ function components_io.snapshot(components)
             if tensor.state(component) then
                 contents[name] = component
             else
-                local state = component:state_dict()
+                local state = borrowed[name] or component:state_dict()
                 assert(type(state) == "table" and not getmetatable(state), "expected plain state table for " .. name)
                 contents[name] = state
             end

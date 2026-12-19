@@ -35,8 +35,7 @@ return function(in_channels, out_channels, width, options)
     for i = 1, out_channels do biases[i] = 0 end
     local weight = parameter(weights, { out_channels, width, in_channels }, options.device)
     local bias = parameter(biases, nil, options.device)
-    local layer = Module(forward, { weight, bias })
-    layer.weight, layer.bias = weight, bias
+    local layer = Module(forward):register_parameter("weight", weight):register_parameter("bias", bias)
     layer.in_channels, layer.out_channels = in_channels, out_channels
     layer.width, layer.stride, layer.padding = width, stride, padding
     return layer

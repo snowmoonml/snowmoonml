@@ -28,7 +28,7 @@ return function(input_features, output_features, seed, device, use_bias)
         for index = 1, output_features do biases[index] = 0 end
         bias = parameter(biases, nil, device)
     end
-    local layer = Module(forward, { weight, bias })
-    layer.weight, layer.bias = weight, bias
+    local layer = Module(forward):register_parameter("weight", weight)
+    if bias then layer:register_parameter("bias", bias) end
     return layer
 end

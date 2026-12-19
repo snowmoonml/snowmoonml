@@ -39,15 +39,9 @@ local function evaluate()
     for images, targets in testing:batches(batch_size) do
         local logits = model(images)
         total = total + sm.nn.cross_entropy(logits, targets):get() * targets:numel()
-        for row = 1, targets:numel() do
-            local winner, best = 1, logits:get(row, 1)
-            for class = 2, classes do
-                local score = logits:get(row, class)
-                if score > best then
-                    winner, best = class, score
-                end
-            end
-            if winner == targets:get(row) then
+        local predictions = logits:argmax(2, false, "int32"):to_table()
+        for row, target in ipairs(targets:to_table()) do
+            if predictions[row] == target then
                 correct = correct + 1
             end
         end

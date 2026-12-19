@@ -1,6 +1,5 @@
 local random = require("snowmoon.core.random")
-local tensor = require("snowmoon.core.tensor")
-require("snowmoon")
+local sm = require("snowmoon")
 
 return function(path)
     local file = assert(io.open(path, "rb"))
@@ -68,6 +67,7 @@ return function(path)
         local last = (split == "train" and boundary or #encoded) - context
         assert(last >= first, "context must fit inside the selected split")
         local draw = random(seed)
+        local options = { device = device }
         for _ = 1, (skip or 0) * batch_size do draw() end
         return function()
             local inputs, targets = {}, {}
@@ -80,7 +80,7 @@ return function(path)
                 end
             end
             local shape = { batch_size, context }
-            return tensor.indices(inputs, shape, device, vocabulary), tensor.indices(targets, shape, device, vocabulary)
+            return sm.indices(inputs, shape, options), sm.indices(targets, shape, options)
         end
     end
     return dataset

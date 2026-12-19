@@ -9,10 +9,10 @@ local function check_padding(device)
     local plain = sm.nn.Embedding(3, 1, 1729, device)
     local padded = sm.nn.Embedding(3, 1, 1729, device, { padding_index = 0 })
     local function tokens(values, shape)
-        return sm.tensor(values, shape, { device = device })
+        return sm.indices(values, shape, { device = device })
     end
     sm.no_grad(function()
-        padded.weight:copy_(tokens({ 2, 3, 5 }, { 3, 1 }))
+        padded.weight:copy_(sm.tensor({ 2, 3, 5 }, { 3, 1 }, { device = device }))
     end)
     local large, ids, seed = {}, {}, {}
     local sequence, size = { 2^24, 1, -2^24, 1 }, 384
@@ -24,14 +24,14 @@ local function check_padding(device)
     for i = 1, 8 do ids[i] = large[i] end
     for _, values in ipairs({ ids, large }) do
         local count = #values
-        local indexed = tensor.indices(values, { 2, count / 2 }, device, 3, true):transpose(1, 2)
+        local indexed = tokens(values, { 2, count / 2 }):transpose(1, 2)
         local host_seed = {}
         for i = 1, count / 2 do
             host_seed[2 * i - 1], host_seed[2 * i] = seed[i], seed[i + count / 2]
         end
         for _ = 1, 2 do
             padded.weight:zero_grad()
-            padded(indexed):backward(tokens(host_seed, { count / 2, 2, 1 }))
+            padded(indexed):backward(sm.tensor(host_seed, { count / 2, 2, 1 }, { device = device }))
             local accumulator = ffi.new("float[1]")
             for _, value in ipairs(host_seed) do if value == value then accumulator[0] = accumulator[0] + value end end
             check.tensor(padded.weight.grad:to("cpu"), { 3, 1 }, { 0, tonumber(accumulator[0]), 0 })
@@ -45,10 +45,10 @@ local function check_padding(device)
     padded.weight:zero_grad()
     padded(tokens({ 0, 0 })):sum():backward()
     check.tensor(padded.weight.grad:to("cpu"), { 3, 1 }, { 0, 0, 0 })
-    for _, invalid in ipairs({ -1, 0.5, 4, math.huge, 0 / 0 }) do
+    for _, invalid in ipairs({ -1, 4 }) do
         check.fails("class out of range", function() padded(tokens({ 0, invalid })) end)
     end
-    local mutable = tensor.indices({ 0, 2 }, nil, device, 3, true)
+    local mutable = tokens({ 0, 2 })
     local saved = padded(mutable):sum()
     mutable:set_(4, 2)
     check.fails("saved input 2 was modified in place", function() saved:backward() end)
@@ -65,7 +65,7 @@ local function check_collision_sums(device)
     local ids, values, expected = {}, {}, {}
     local function gradient()
         embedding.weight:zero_grad()
-        local indices = sm.tensor(ids, { count }, { device = device })
+        local indices = sm.indices(ids, { count }, { device = device })
         local seed = sm.tensor(values, { count, 1 }, { device = device })
         embedding(indices):backward(seed)
         return embedding.weight.grad:to("cpu")
@@ -110,7 +110,7 @@ end
 return function(device)
     local layer = sm.nn.Embedding(3, 2, 1729, device)
     local function tokens(values, shape)
-        return sm.tensor(values, shape, { device = device })
+        return sm.indices(values, shape, { device = device })
     end
     sm.no_grad(function()
         for row = 1, 3 do
@@ -123,8 +123,15 @@ return function(device)
     check.tensor(layer.weight.grad:to("cpu"), { 3, 2 }, { 1, 1, 2, 2, 1, 1 })
     check.tensor(layer(tokens({}, { 0 })), { 0, 2 }, {})
     check.fails("class out of range", function() layer(tokens({ 0 })) end)
-    check.fails("class out of range", function() layer(tokens({ 1.5 })) end)
-    check.fails("class out of range", function() layer(tokens({ 0 / 0 })) end)
+    check.fails("use sm.indices", function() layer(sm.tensor({ 1 }, nil, { device = device })) end)
+    local wide = { device = device, dtype = "int64" }
+    local wide_ids = sm.indices({ 99LL, 2LL, 1LL }, nil, wide):slice(1, 2, 3)
+    layer.weight:zero_grad()
+    local wide_output = layer(wide_ids)
+    check.tensor(wide_output:to("cpu"), { 2, 2 }, { 2, 20, 1, 10 })
+    wide_output:sum():backward()
+    check.tensor(layer.weight.grad:to("cpu"), { 3, 2 }, { 1, 1, 1, 1, 0, 0 })
+    check.fails("class out of range", function() layer(sm.indices({ 4294967297LL }, nil, wide)) end)
     sm.no_grad(function() layer.weight:set_(0 / 0, 3, 1) end)
     check.tensor(layer(tokens({ 1, 2 })):to("cpu"), { 2, 2 }, { 1, 10, 2, 20 })
 
@@ -136,7 +143,7 @@ return function(device)
     check.tensor(lookup(weight, ids):to("cpu"), { 3, 2 }, { 2, 20, 2, 20, 1, 10 })
     local gradient = sm.grad(function(w) return lookup(w, ids):sum() end)(weight)
     check.tensor(gradient:to("cpu"), { 3, 2 }, { 1, 1, 2, 2, 0, 0 })
-    check.fails("class out of range", function() lookup(weight, tokens({ 1, math.huge, 3 })) end)
+    check.fails("class out of range", function() lookup(weight, tokens({ 1, 4, 3 })) end)
     check.tensor(lookup(weight, ids):to("cpu"), { 3, 2 }, { 2, 20, 2, 20, 1, 10 })
 
     local mutable = tokens({ 2 })
@@ -152,7 +159,8 @@ return function(device)
     end
     for _ = 1, 3 do
         repeated.weight:zero_grad()
-        local goal = (repeated(tokens(ids_repeated)) * tokens(coefficients, { #coefficients, 1 })):sum()
+        local seed = sm.tensor(coefficients, { #coefficients, 1 }, { device = device })
+        local goal = (repeated(tokens(ids_repeated)) * seed):sum()
         goal:backward()
         assert(repeated.weight.grad:get(1, 1) == 1, "embedding gradients must accumulate in token order")
     end
@@ -168,7 +176,7 @@ return function(device)
         expected[col], expected[width + col] = 1, 0
     end
     local strided_ids = tokens(padded_ids, { count, 2 }):select(2, 2)
-    local broadcast_seed = tokens(values, { count, 1 }):expand({ count, width })
+    local broadcast_seed = sm.tensor(values, { count, 1 }, { device = device }):expand({ count, width })
     small(strided_ids):backward(broadcast_seed)
     check.tensor(small.weight.grad:to("cpu"), { 2, width }, expected)
 
@@ -180,7 +188,7 @@ return function(device)
         layer.weight:zero_grad()
         local selected = layer(shaped_ids)
         check.tensor(selected:to("cpu"), result_shape, { 2, 20, 1, 10 })
-        selected:backward(tokens({ 3, 4, 5, 6 }, result_shape))
+        selected:backward(sm.tensor({ 3, 4, 5, 6 }, result_shape, { device = device }))
         check.tensor(layer.weight.grad:to("cpu"), { 3, 2 }, { 5, 6, 3, 4, 0, 0 })
     end
     check_padding(device)

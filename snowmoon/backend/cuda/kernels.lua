@@ -79,6 +79,21 @@ typedef struct {
     sm_index inline_metadata[16];
 } sm_reduction;
 typedef struct {
+    void *output;
+    const void *input;
+    const sm_index *metadata;
+    sm_index count, rank, reduction_rank, reduction_count, offset;
+    int input_type, output_type;
+    sm_index inline_metadata[16];
+} sm_typed_reduction;
+typedef struct {
+    sm_typed_reduction reduction;
+    const float *gradient;
+    sm_index inner;
+    double divisor;
+    int standard_deviation;
+} sm_statistical_reduction;
+typedef struct {
     float *output;
     const float *input;
     sm_index count, reduction_count, output_stride, reduction_stride;
@@ -111,8 +126,10 @@ typedef struct {
 } sm_layer_norm;
 typedef struct {
     float *output, *stats;
-    const float *scores, *labels, *upstream;
+    const float *scores, *upstream;
+    const void *labels;
     sm_index rows, classes, upstream_stride;
+    int index64;
     int *invalid;
 } sm_cross_entropy;
 typedef struct {
@@ -165,11 +182,12 @@ typedef struct {
 } sm_matmul;
 typedef struct {
     float *output;
-    const float *values, *indices;
+    const float *values;
+    const void *indices;
     const sm_index *metadata;
     sm_index count, rank, width, classes, columns;
     sm_index index_offset, value_offset, row_stride, column_stride;
-    int by_row, zero_padding;
+    int by_row, zero_padding, index64;
     int *invalid;
     sm_index *heads, *links;
     sm_index inline_metadata[25];
@@ -293,9 +311,14 @@ extern "C" __global__ void sm_adamw_kernel(sm_adamw args)
     }
 }
 
-__device__ sm_index checked_class(float label, sm_index classes)
+__device__ long long read_index(const void *data, sm_index offset, int index64)
 {
-    return label >= 1 && (double)label <= (double)classes && floorf(label) == label ? (sm_index)label : 0;
+    return index64 ? ((const long long *)data)[offset] : ((const int *)data)[offset];
+}
+
+__device__ sm_index checked_class(long long label, sm_index classes)
+{
+    return label >= 1 && (sm_index)label <= classes ? (sm_index)label : 0;
 }
 
 __device__ const sm_index *indexed_shape(const sm_indexed &args)
@@ -306,7 +329,7 @@ __device__ const sm_index *indexed_shape(const sm_indexed &args)
 __device__ sm_index class_index(const sm_indexed &args, const sm_index *shape, sm_index item)
 {
     const sm_index offset = position(item, shape, shape + args.rank, args.rank);
-    const float index = args.indices[args.index_offset + offset];
+    const long long index = read_index(args.indices, args.index_offset + offset, args.index64);
     // Zero marks an invalid lookup. Use a separate sentinel for observed padding.
     return index == 0 && args.zero_padding ? args.classes + 1 : checked_class(index, args.classes);
 }
@@ -456,7 +479,7 @@ __device__ void copy_element_bits(void *output, sm_index to, const void *input, 
 }
 
 // Dtype codes match snowmoon.core.dtype.
-enum sm_concat_dtype { sm_float32, sm_bfloat16, sm_int32, sm_int64 };
+enum sm_dtype { sm_float32, sm_bfloat16, sm_int32, sm_int64 };
 
 __device__ void concat_copy_value(const sm_concat_copy &args, sm_index to, sm_index from)
 {
@@ -506,8 +529,7 @@ extern "C" __global__ void sm_concat_copy_kernel(const __grid_constant__ sm_conc
 __device__ bool indexed_offset(const sm_axis_index &args, const sm_index *shape, sm_index item, sm_index &at)
 {
     const sm_index index_offset = position(item, shape, shape + args.rank, args.rank);
-    const long long index = args.index64 ? ((const long long *)args.indices)[index_offset]
-        : ((const int *)args.indices)[index_offset];
+    const long long index = read_index(args.indices, index_offset, args.index64);
     if (index < 1 || (sm_index)index > args.extent) {
         if (args.status) atomicOr((unsigned int *)args.status, 1u);
         return false;
@@ -801,6 +823,142 @@ extern "C" __global__ void sm_reduce_contiguous_kernel(sm_contiguous_reduction a
     }
 }
 
+template <typename T>
+__device__ T reduction_value(T value) { return value; }
+
+__device__ float reduction_value(unsigned short value) { return decode_bfloat16(value); }
+
+template <typename T>
+__device__ sm_index argmax_index(const sm_typed_reduction &args, sm_index base,
+        const sm_index *shape, const sm_index *strides)
+{
+    const T *input = (const T *)args.input + base;
+    auto best = reduction_value(input[0]);
+    sm_index winner = 1;
+    for (sm_index item = 1; item < args.reduction_count && best == best; ++item) {
+        const sm_index offset = args.reduction_rank == 1 ? item * strides[0]
+            : position(item, shape, strides, args.reduction_rank);
+        const auto value = reduction_value(input[offset]);
+        if (value != value || value > best) {
+            best = value;
+            winner = item + 1;
+        }
+    }
+    return winner;
+}
+
+extern "C" __global__ void sm_argmax_kernel(const __grid_constant__ sm_typed_reduction args)
+{
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    const sm_index *reduce_shape = shape + 2 * args.rank;
+    const sm_index *reduce_strides = reduce_shape + args.reduction_rank;
+    SM_GRID_LOOP(i, args.count) {
+        const sm_index base = args.offset + position(i, shape, shape + args.rank, args.rank);
+        sm_index winner;
+        switch (args.input_type) {
+            case sm_bfloat16: winner = argmax_index<unsigned short>(args, base, reduce_shape, reduce_strides); break;
+            case sm_int32: winner = argmax_index<int>(args, base, reduce_shape, reduce_strides); break;
+            case sm_int64: winner = argmax_index<long long>(args, base, reduce_shape, reduce_strides); break;
+            default: winner = argmax_index<float>(args, base, reduce_shape, reduce_strides); break;
+        }
+        if (args.output_type == sm_int64) ((long long *)args.output)[i] = (long long)winner;
+        else ((int *)args.output)[i] = (int)winner;
+    }
+}
+
+template <typename T>
+__device__ float mean_slice(const sm_typed_reduction &args, sm_index base,
+        const sm_index *shape, const sm_index *strides)
+{
+    const T *input = (const T *)args.input;
+    const bool round_inputs = args.output_type == sm_bfloat16 && args.input_type != sm_bfloat16;
+    double total = 0.0;
+    for (sm_index item = 0; item < args.reduction_count; ++item) {
+        const sm_index offset = args.reduction_rank == 1 ? item * strides[0]
+            : position(item, shape, strides, args.reduction_rank);
+        float value = (float)reduction_value(input[base + offset]);
+        if (round_inputs) value = decode_bfloat16(encode_bfloat16(value));
+        total += value;
+    }
+    return args.reduction_count == 0 ? __int_as_float(0x7fc00000) : (float)(total / args.reduction_count);
+}
+
+extern "C" __global__ void sm_mean_kernel(const __grid_constant__ sm_typed_reduction args)
+{
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    const sm_index *reduce_shape = shape + 2 * args.rank;
+    const sm_index *reduce_strides = reduce_shape + args.reduction_rank;
+    SM_GRID_LOOP(i, args.count) {
+        const sm_index base = args.offset + position(i, shape, shape + args.rank, args.rank);
+        float value;
+        switch (args.input_type) {
+            case sm_bfloat16: value = mean_slice<unsigned short>(args, base, reduce_shape, reduce_strides); break;
+            case sm_int32: value = mean_slice<int>(args, base, reduce_shape, reduce_strides); break;
+            case sm_int64: value = mean_slice<long long>(args, base, reduce_shape, reduce_strides); break;
+            default: value = mean_slice<float>(args, base, reduce_shape, reduce_strides); break;
+        }
+        if (args.output_type == sm_bfloat16) ((unsigned short *)args.output)[i] = encode_bfloat16(value);
+        else ((float *)args.output)[i] = value;
+    }
+}
+
+template <typename T>
+__device__ void statistics_slice(const sm_statistical_reduction &stats, sm_index slice, sm_index base,
+        const sm_index *shape, const sm_index *strides)
+{
+    const sm_typed_reduction &args = stats.reduction;
+    const T *input = (const T *)args.input;
+    const double nan = __int_as_float(0x7fc00000);
+    const bool valid = args.reduction_count > 0 && stats.divisor > 0;
+    double average = 0.0, squares = 0.0;
+    if (valid) {
+        for (sm_index item = 0; item < args.reduction_count; ++item) {
+            const sm_index offset = args.reduction_rank == 1 ? item * strides[0]
+                : position(item, shape, strides, args.reduction_rank);
+            const double value = reduction_value(input[base + offset]);
+            const double delta = value - average;
+            average += delta / (item + 1);
+            squares += delta * (value - average);
+        }
+    }
+    const double variance = valid ? squares / stats.divisor : nan;
+    const double value = stats.standard_deviation ? sqrt(variance) : variance;
+    if (stats.gradient) {
+        const double seed = stats.gradient[slice];
+        double scale = nan;
+        if (valid) {
+            if (stats.standard_deviation) scale = value == 0.0 ? 0.0 : seed / (stats.divisor * value);
+            else scale = 2.0 * seed / stats.divisor;
+        }
+        const sm_index start = (slice / stats.inner) * args.reduction_count * stats.inner + slice % stats.inner;
+        float *output = (float *)args.output;
+        for (sm_index item = 0; item < args.reduction_count; ++item) {
+            const sm_index offset = args.reduction_rank == 1 ? item * strides[0]
+                : position(item, shape, strides, args.reduction_rank);
+            output[start + item * stats.inner] = (reduction_value(input[base + offset]) - average) * scale;
+        }
+    } else if (args.output_type == sm_bfloat16) {
+        ((unsigned short *)args.output)[slice] = encode_bfloat16((float)value);
+    } else {
+        ((float *)args.output)[slice] = (float)value;
+    }
+}
+
+extern "C" __global__ void sm_statistics_kernel(const __grid_constant__ sm_statistical_reduction stats)
+{
+    const sm_typed_reduction &args = stats.reduction;
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    const sm_index *reduce_shape = shape + 2 * args.rank;
+    const sm_index *reduce_strides = reduce_shape + args.reduction_rank;
+    SM_GRID_LOOP(slice, args.count) {
+        const sm_index base = args.offset + position(slice, shape, shape + args.rank, args.rank);
+        if (args.input_type == sm_bfloat16)
+            statistics_slice<unsigned short>(stats, slice, base, reduce_shape, reduce_strides);
+        else
+            statistics_slice<float>(stats, slice, base, reduce_shape, reduce_strides);
+    }
+}
+
 __device__ double sum_block(double value)
 {
     __shared__ double warp_totals[32];
@@ -1058,7 +1216,7 @@ __device__ void invalid_cross_entropy_row(const sm_cross_entropy &args, sm_index
 extern "C" __global__ void sm_cross_entropy_forward(sm_cross_entropy args)
 {
     SM_GRID_LOOP(row, args.rows) {
-        const sm_index label = checked_class(args.labels[row], args.classes);
+        const sm_index label = checked_class(read_index(args.labels, row, args.index64), args.classes);
         if (label == 0) {
             invalid_cross_entropy_row(args, row);
             continue;
@@ -1091,7 +1249,7 @@ extern "C" __global__ void sm_cross_entropy_backward(sm_cross_entropy args)
         const float shifted = args.scores[i] - args.stats[2 * row];
         const float weight = exp((double)shifted);
         const float probability = weight / args.stats[2 * row + 1];
-        const float selected = col + 1 == (sm_index)args.labels[row] ? 1.0f : 0.0f;
+        const float selected = col + 1 == (sm_index)read_index(args.labels, row, args.index64) ? 1.0f : 0.0f;
         args.output[i] = args.upstream[row * args.upstream_stride] * (probability - selected);
     }
 }
@@ -1103,7 +1261,7 @@ extern "C" __global__ void sm_cross_entropy_rows(sm_cross_entropy args)
     float *values = scratch[threadIdx.x / 32];
     SM_WARP_ROWS(row, args.rows) {
         const unsigned int label = __shfl_sync(0xffffffff,
-            lane == 0 ? (unsigned int)checked_class(args.labels[row], args.classes) : 0, 0);
+            lane == 0 ? (unsigned int)checked_class(read_index(args.labels, row, args.index64), args.classes) : 0, 0);
         if (label == 0) {
             if (lane == 0) invalid_cross_entropy_row(args, row);
             continue;

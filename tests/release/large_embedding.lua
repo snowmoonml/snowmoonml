@@ -22,7 +22,7 @@ for i = 1, positions do
     ids[i] = id
     occurrences[id] = (occurrences[id] or 0) + 1
 end
-local indices = sm.tensor(ids, { positions }, { device = device })
+local indices = sm.indices(ids, { positions }, { device = device })
 local function lookup() return layer(indices) end
 
 sm.memory.scope(function() end)

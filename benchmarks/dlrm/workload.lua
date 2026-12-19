@@ -1,6 +1,5 @@
 local sm = require("snowmoon")
 local nn = sm.nn
-local tensor = require("snowmoon.core.tensor")
 
 local workload = {
     batch_size = 64, dense_features = 13, width = 16, slots = 6,
@@ -90,7 +89,7 @@ function workload.bind(batch, batch_size, device)
         ids = {},
     }
     for field, ids in ipairs(batch.ids) do
-        packed.ids[field] = tensor.indices(ids, { batch_size, workload.slots }, device, workload.table_sizes[field], true)
+        packed.ids[field] = sm.indices(ids, { batch_size, workload.slots }, options)
     end
     return packed
 end

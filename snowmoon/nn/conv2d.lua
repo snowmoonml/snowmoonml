@@ -86,8 +86,8 @@ return function(in_channels, out_channels, kernel, options)
         for i = 1, out_channels do zeros[i] = 0 end
         bias = parameter(zeros, nil, options.device)
     end
-    local layer = Module(forward, { weight, bias })
-    layer.weight, layer.bias = weight, bias
+    local layer = Module(forward):register_parameter("weight", weight)
+    if bias then layer:register_parameter("bias", bias) end
     layer.in_channels, layer.out_channels = in_channels, out_channels
     layer.groups = groups
     layer.kernel_h, layer.kernel_w = kernel_h, kernel_w

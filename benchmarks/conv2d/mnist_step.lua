@@ -47,6 +47,12 @@ local function read(file, shape)
     return value
 end
 
+local function label_values(value)
+    local values = {}
+    for index = 1, value:numel() do values[index] = value:get(index) end
+    return values
+end
+
 if mode == "capture" then
     assert(device == "cpu", "capture requires CPU")
     local mnist = require("examples.mnist.mnist_data")
@@ -57,7 +63,7 @@ if mode == "capture" then
         for _ = 1, total do
             local inputs, labels = next_batch()
             write(file, inputs)
-            write(file, labels)
+            write(file, sm.tensor(label_values(labels)))
         end
     end)
     print("Captured six batches of real MNIST images and the CNN's initial weights")
@@ -66,7 +72,7 @@ end
 
 local function step(file)
     local input = read(file, { batch, side, side, 1 }):to(device):requires_grad_()
-    local labels = read(file, { batch }):to(device)
+    local labels = sm.indices(label_values(read(file, { batch })), nil, { device = device })
     optimizer:zero_grad()
     local logits = model(input)
     local loss = sm.nn.cross_entropy(logits, labels)

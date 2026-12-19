@@ -1,5 +1,4 @@
 local sm = require("snowmoon")
-local tensor = require("snowmoon.core.tensor")
 local memory = require("snowmoon.core.memory")
 local check = require("tests.check")
 
@@ -19,7 +18,7 @@ end
 local layer = sm.nn.Embedding(3, 1, 42, "cuda")
 sm.no_grad(function() layer.weight:copy_(sm.tensor({ 1, 2, 3 }, { 3, 1 }, { device = "cuda" })) end)
 
-local indices = tensor.indices({ 1, 2, 1, 3 }, { 2, 2 }, "cuda", 3)
+local indices = sm.indices({ 1, 2, 1, 3 }, { 2, 2 }, { device = "cuda" })
 local transposed = indices:transpose(1, 2)
 check.tensor(count_reads(0, function() return layer(transposed) end):to("cpu"), { 2, 2, 1 }, { 1, 1, 2, 3 })
 check.tensor(count_reads(1, function() return layer(transposed:to("cuda")) end):to("cpu"), { 2, 2, 1 }, { 1, 1, 2, 3 })
@@ -31,7 +30,7 @@ assert(math.abs(loss:get() - math.log(3)) < 1e-6)
 loss:backward()
 check.tensor(logits.grad:to("cpu"), { 2, 3 }, { -1 / 3, 1 / 6, 1 / 6, 1 / 6, 1 / 6, -1 / 3 }, 1e-6)
 
-local too_large = tensor.indices({ 1, 4 }, nil, "cuda", 4)
+local too_large = sm.indices({ 1, 4 }, nil, { device = "cuda" })
 count_reads(2, function()
     check.fails("class out of range", function() layer(too_large) end)
     check.fails("class out of range", function() sm.nn.cross_entropy(logits, too_large) end)
@@ -44,12 +43,16 @@ count_reads(2, function()
 end)
 check.fails("saved input 2 was modified in place", function() pending:backward() end)
 
-for _, invalid in ipairs({ 0, 4, 1.5, 0 / 0, math.huge }) do
-    check.fails("host index class out of range", function() tensor.indices({ invalid }, nil, "cuda", 3) end)
-end
+local padded = sm.nn.Embedding(3, 1, 42, "cuda", { padding_index = 0 })
+local zero = sm.indices({ 0, 0 }, nil, { device = "cuda", dtype = "int64" })
+check.tensor(count_reads(0, function() return padded(zero) end):to("cpu"), { 2, 1 }, { 0, 0 })
+count_reads(2, function()
+    check.fails("class out of range", function() layer(zero) end)
+    check.fails("class out of range", function() sm.nn.cross_entropy(logits, zero) end)
+end)
 
-local copied = tensor.indices({ 1, 2 }, nil, "cuda", 3)
-copied:copy_(sm.tensor({ 1, 4 }, nil, { device = "cuda" }))
+local copied = sm.indices({ 1, 2 }, nil, { device = "cuda" })
+copied:copy_(too_large)
 count_reads(1, function() check.fails("class out of range", function() layer(copied) end) end)
 
 print("PASS CUDA host-checked indices, view and copy provenance, alias mutation, and device fallback")

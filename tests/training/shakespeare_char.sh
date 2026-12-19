@@ -42,3 +42,4 @@ else
 fi
 printf '%s\n' "PASS $device Shakespeare-char best checkpoint survives restart and tracks only better validation"
 run accumulation
+run optimizer-groups

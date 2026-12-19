@@ -12,6 +12,98 @@ local function on_device(values, shape, dtype)
     return sm.tensor(values, shape, { device = device, dtype = dtype })
 end
 
+local function module_state()
+    local function model()
+        local weight = on_device({ 1, 2 }, { 2 }):requires_grad_()
+        local child = sm.nn.Module(function(self) return self.weight:sum() end)
+            :register_parameter("weight", weight)
+            :register_parameter("tied_weight", weight)
+        local module = sm.nn.Module(function(self) return self.child() end)
+            :register_module("child", child)
+            :register_module("shared", child)
+            :register_parameter("other", on_device({ 3, 4 }, { 2 }):requires_grad_())
+            :register_buffer("running", on_device({ 1, 2, 3, 4 }, { 2, 2 }):transpose(1, 2))
+            :register_buffer("ids", on_device({ 2 }, { 1 }, "int64"), { persistent = false })
+            :register_buffer("counter", on_device({ 2LL, 9007199254740993LL }, { 2 }, "int64"):slice(1, 2, 2))
+        return module, weight
+    end
+
+    local source, weight = model()
+    local optimizer = sm.optim.SGD(source:parameters(), { lr = 0.25 })
+    local snapshot, view = source:state_dict(), source:state_view()
+    assert(snapshot.ids == nil and view.ids == nil and snapshot["child.tied_weight"] == nil
+        and snapshot["shared.weight"] == nil and snapshot.counter:get(1) == 9007199254740993LL)
+    assert(not snapshot["child.weight"]:requires_grad() and not view["child.weight"]:requires_grad())
+    source():backward()
+    optimizer:step()
+    check.tensor(snapshot["child.weight"], { 2 }, { 1, 2 })
+    check.tensor(view["child.weight"], { 2 }, { 0.75, 1.75 })
+
+    local damaged = source:state_dict()
+    damaged["child.weight"] = on_device({ 0 }, { 1 }, "int32")
+    damaged.running = nil
+    damaged.extra = on_device({}, { 0 })
+    damaged.other = on_device({ 0, 0 }, { 2 })
+    local ok, message = pcall(source.load_state_dict, source, damaged)
+    assert(not ok)
+    for _, failure in ipairs({ "child.weight: shape mismatch", "child.weight: dtype mismatch", "missing running",
+        "unexpected extra" }) do
+        assert(message:find(failure, 1, true), message)
+    end
+    check.tensor(source.other, { 2 }, { 3, 4 })
+    check.tensor(weight, { 2 }, { 0.75, 1.75 })
+
+    local swapped = source:state_view()
+    swapped.other, swapped["child.weight"] = swapped["child.weight"], swapped.other
+    source:load_state_dict(swapped)
+    check.tensor(weight, { 2 }, { 3, 4 })
+    check.tensor(source.other, { 2 }, { 0.75, 1.75 })
+    assert(source.child.weight == weight and optimizer:parameters()[2] == weight and weight:requires_grad())
+
+    sm.checkpoint.save(path, { model = source, optimizer = optimizer }, { overwrite = true })
+    local target, target_weight = model()
+    local target_optimizer = sm.optim.SGD(target:parameters(), { lr = 0.25 })
+    target.ids:copy_(on_device({ 7 }, { 1 }, "int64"))
+    target.counter:copy_(on_device({ 0 }, { 1 }, "int64"))
+    target.running:mul_(0)
+    sm.checkpoint.load(path, { model = target, optimizer = target_optimizer })
+    assert(target.child.weight == target_weight and target_optimizer:parameters()[2] == target_weight)
+    check.tensor(target_weight, { 2 }, { 3, 4 })
+    check.tensor(target.other, { 2 }, { 0.75, 1.75 })
+    check.tensor(target.running, { 2, 2 }, { 1, 3, 2, 4 })
+    assert(target.ids:get(1) == 7 and target.counter:get(1) == 9007199254740993LL)
+
+    local overlapping = sm.nn.Module(function() end)
+        :register_parameter("weight", weight)
+        :register_buffer("view", weight:detach())
+    check.fails("module state tensors share storage: weight and view", function() overlapping:state_dict() end)
+    check.fails("checkpoint tensor components share storage", function()
+        sm.checkpoint.save(path, { model = source, weight = weight }, { overwrite = true })
+    end)
+    check.fails("checkpoint tensor components share storage", function()
+        sm.checkpoint.load(path, { model = source, alias = source })
+    end)
+end
+
+local function module_save_memory()
+    local options = { device = device }
+    local model = sm.nn.Module(function() end)
+        :register_parameter("first", sm.ones({ 1024, 1024 }, options))
+        :register_parameter("second", sm.zeros({ 1024, 1024 }, options))
+    local before = device == "cuda" and sm.memory.stats()
+    local _, allocations = check.allocations(sm.checkpoint.save, path, { model = model }, { overwrite = true })
+    if before then
+        local after = sm.memory.stats()
+        assert(after.allocated_bytes == before.allocated_bytes and after.peak_allocated_bytes == before.peak_allocated_bytes)
+        assert(after.cache_hits == before.cache_hits and after.device_allocations == before.device_allocations)
+        assert(allocations == 2, "expected one host allocation per CUDA tensor")
+        print(("PASS CUDA module save allocates no device tensors | live %d bytes, peak %d bytes")
+            :format(after.allocated_bytes, after.peak_allocated_bytes))
+    else
+        assert(allocations == 0, "checkpoint save copied contiguous CPU state tensors")
+    end
+end
+
 local function restore()
     local source = on_device({ 1, 2, 3, 4 }, { 1, 4 })
     speech_checkpoint.save(path, { source })
@@ -86,8 +178,13 @@ local function resume()
     end
 end
 
-local ok, problem = pcall(function() restore(); resume() end)
+local ok, problem = pcall(function()
+    module_save_memory()
+    module_state()
+    restore()
+    resume()
+end)
 os.remove(path)
 os.remove(corpus)
 assert(ok, problem)
-print("PASS " .. device .. " checkpoint shape validation, value restore, and Tiny GPT resume parity")
+print("PASS " .. device .. " module snapshots, live state, strict loading, and Tiny GPT resume parity")

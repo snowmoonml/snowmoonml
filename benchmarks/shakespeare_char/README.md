@@ -402,7 +402,7 @@ done
 
 ### Host-validated indices
 
-The Shakespeare batch loader validates token and target IDs while preparing the float32 upload buffer. The model uses the same check for its position IDs. CUDA indexed reads and cross-entropy skip the status transfer when the tensor's storage still has the validated version and the operation accepts its class range. A write through any alias invalidates the proof. Ordinary tensors and copies still use device validation.
+This measurement used the then-current FP32 token and target buffers. The loader and model checked the class range before uploading token, target, and position IDs. The current loader constructs integer tensors with `sm.indices`, which records the value range during host construction. CUDA indexed reads and cross-entropy skip the status transfer while the recorded range fits the operation and the storage version is unchanged. Copies without recorded bounds and writes through aliases require device validation.
 
 The BF16 comparison repeats the same 128-update workload twice per engine. A third configuration constructs the same Snowmoon batches as ordinary tensors to exercise device validation on the same code and GPU. The archive includes a warmed update trace for each configuration.
 

@@ -13,8 +13,7 @@ corpus=build/tiny-shakespeare.txt
 export SNOWMOON_CHAR_REPORT_EACH=1
 unset SNOWMOON_CHAR_PROFILE
 
-reference_inputs='local tensor = require("snowmoon.core.tensor")
-tensor.indices = function(values, shape, device) return tensor.new(values, shape, { device = device }) end'
+device_checks='require("snowmoon.core.storage").indices_valid = function() return false end'
 
 "$runner" benchmarks/shakespeare_char/fixture.lua "$corpus" fixture.bin "$steps" "$evaluations"
 
@@ -23,7 +22,7 @@ snowmoon() {
 }
 
 snowmoon_device_checks() {
-    SNOWMOON_CHAR_MATMUL=$1 "$runner" -e "$reference_inputs" \
+    SNOWMOON_CHAR_MATMUL=$1 "$runner" -e "$device_checks" \
         examples/tiny_gpt/shakespeare_char.lua "$corpus" "$steps" cuda "$microbatch" "$evaluations"
 }
 

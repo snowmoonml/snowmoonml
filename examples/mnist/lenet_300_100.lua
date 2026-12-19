@@ -54,12 +54,9 @@ local function evaluate()
         local size = labels:numel()
         loss = loss + sm.nn.cross_entropy(logits, labels):get() * size
         total = total + size
+        local predictions = logits:argmax(2, false, "int32")
         for row = 1, size do
-            local best = 1
-            for class = 2, 10 do
-                if logits:get(row, class) > logits:get(row, best) then best = class end
-            end
-            if best == labels:get(row) then correct = correct + 1 end
+            if predictions:get(row) == labels:get(row) then correct = correct + 1 end
         end
     end
     assert(total == testing.size, "incomplete MNIST evaluation")

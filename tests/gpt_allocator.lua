@@ -23,8 +23,8 @@ local function batch(shape)
         inputs[i] = (i - 1) % vocabulary + 1
         targets[i] = i % vocabulary + 1
     end
-    return { input = sm.tensor(inputs, shape, { device = device }),
-        target = sm.tensor(targets, { count }, { device = device }) }
+    return { input = sm.indices(inputs, shape, { device = device }),
+        target = sm.indices(targets, { count }, { device = device }) }
 end
 
 local function train(model, optimizer, sample, graphs)

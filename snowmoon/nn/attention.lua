@@ -77,9 +77,10 @@ return function(width, options)
     local projection_seed = options.seed and options.seed % 2147483646 + 1
     local project = Linear(width, width, projection_seed, options.device, options.bias)
 
-    local layer = Module(forward, nil, { qkv, project })
+    local layer = Module(forward):register_module("qkv", qkv):register_module("project", project)
+        :register_buffer("_causal", causal, { persistent = false })
     layer._width, layer._heads, layer._depth, layer._context = width, heads, depth, context
-    layer._qkv, layer._project, layer._causal = qkv, project, causal
+    layer._qkv, layer._project = qkv, project
     layer._scaled_attention = options.tiled_attention and scaled_attention_tiled or scaled_attention
     return layer
 end

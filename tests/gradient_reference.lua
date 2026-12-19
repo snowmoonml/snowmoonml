@@ -77,7 +77,7 @@ verify("layer norm", function(x) return (norm(x) * weight):sum() end, function(x
     return reference.dot(centered, weights) / scale
 end, vector)
 
-verify("cross entropy", function(x) return sm.nn.cross_entropy(x:to("cpu"):reshape({ 1, 3 }), sm.tensor({ 2 })) end,
+verify("cross entropy", function(x) return sm.nn.cross_entropy(x:to("cpu"):reshape({ 1, 3 }), sm.indices({ 2 })) end,
     function(x) return -math.log(reference.softmax(x)[2]) end, vector)
 
 local left = sm.tensor({ 2, -1 }, { 2, 1 })

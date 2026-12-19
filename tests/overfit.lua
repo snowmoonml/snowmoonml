@@ -17,7 +17,7 @@ local function digit_batch(directory)
             images[#images + 1] = math.floor((column - 1) / 28) % 10 + 1 == targets[row] and 1 or 0
         end
     end
-    return sm.tensor(images, { batch_size, 784 }), sm.tensor(targets)
+    return sm.tensor(images, { batch_size, 784 }), sm.indices(targets)
 end
 
 local function text_batch(path)
@@ -33,7 +33,7 @@ local function text_batch(path)
             inputs[#inputs + 1], targets[#targets + 1] = token, token % 11 + 1
         end
     end
-    return sm.tensor(inputs, { batch_size, context }), sm.tensor(targets, { batch_size, context })
+    return sm.indices(inputs, { batch_size, context }), sm.indices(targets, { batch_size, context })
 end
 
 local function train(model, inputs, targets, class_count, rate)

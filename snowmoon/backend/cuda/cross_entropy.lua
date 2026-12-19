@@ -14,6 +14,7 @@ local function arguments(output, plan, scores, labels)
         scores = scores.buffer.data + scores.offset,
         labels = labels.buffer.data + labels.offset,
         rows = scores.shape[1], classes = scores.shape[2],
+        index64 = labels.buffer.dtype == "int64" and 1 or 0,
     }})
 end
 

@@ -61,7 +61,7 @@ local function batch_tensor(rows)
     for _, row in ipairs(rows) do
         for _, value in ipairs(row) do values[#values + 1] = value end
     end
-    return sm.tensor(values, { #rows, #rows[1] }, { device = device })
+    return sm.indices(values, { #rows, #rows[1] }, { device = device })
 end
 
 local function close(label, actual, expected, absolute, relative)

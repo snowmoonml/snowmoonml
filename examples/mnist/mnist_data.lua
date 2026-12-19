@@ -68,7 +68,7 @@ return function(images_path, labels_path)
                 targets[row] = labels:byte(8 + sample) + 1
             end
             cursor = cursor + size
-            return sm.tensor(inputs, { size, features }), sm.tensor(targets)
+            return sm.tensor(inputs, { size, features }), sm.indices(targets)
         end
     end
     return dataset

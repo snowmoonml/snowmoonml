@@ -10,7 +10,8 @@ local function inputs(shape, classes, device, draw)
         local value = draw()
         data[i] = classes and (math.floor(value * classes) + 1) or (2 * value - 1)
     end
-    return sm.tensor(data, shape, { device = device })
+    local create = classes and sm.indices or sm.tensor
+    return create(data, shape, { device = device })
 end
 
 local function classification(model, features, targets)
@@ -39,8 +40,8 @@ local function gpt(case, device, draw)
             next_ids[#next_ids + 1] = token
         end
     end
-    local tokens = sm.tensor(ids, { case.batch, context }, { device = device })
-    local targets = sm.tensor(next_ids, nil, { device = device })
+    local tokens = sm.indices(ids, { case.batch, context }, { device = device })
+    local targets = sm.indices(next_ids, nil, { device = device })
     local dropout = random(seed + 1)
     return model, function()
         local logits = model(tokens, dropout)

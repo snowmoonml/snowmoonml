@@ -59,6 +59,21 @@ function layout.is_contiguous(state)
     return true
 end
 
+function layout.is_non_overlapping_and_dense(state)
+    if layout.is_contiguous(state) then return true end
+    local axes = {}
+    for axis, extent in ipairs(state.shape) do
+        if extent > 1 then axes[#axes + 1] = axis end
+    end
+    table.sort(axes, function(a, b) return state.strides[a] < state.strides[b] end)
+    local expected = 1
+    for _, axis in ipairs(axes) do
+        if state.strides[axis] ~= expected then return false end
+        expected = expected * state.shape[axis]
+    end
+    return true
+end
+
 function layout.index(index, size, label)
     assert(type(index) == "number" and index >= 1 and index <= size and index % 1 == 0,
         label .. " out of range")

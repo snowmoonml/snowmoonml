@@ -18,25 +18,26 @@ local silu = sm.register_op("consumer::silu", {
 
 local batch_size, examples, width = 4, 12, 8
 local function batch(position, evaluation)
-    local values, labels, ids = {}, {}, {}
+    local rows, labels, ids = {}, {}, {}
     for i = 1, batch_size do
         local cursor = position + i - 1
         local id = evaluation and (examples + i) or ((5 * cursor + math.floor(cursor / examples)) % examples + 1)
         local label = id % 2 + 1
-        values[#values + 1] = (2 * label - 3) * (1 + id / 16)
-        values[#values + 1] = (id % 5 - 2) / 2
+        rows[i] = sm.tensor({ (2 * label - 3) * (1 + id / 16), (id % 5 - 2) / 2 }, nil, { device = device })
         labels[i], ids[i] = label, id
     end
-    return sm.tensor(values, { batch_size, 2 }, { device = device }),
-        sm.tensor(labels, nil, { device = device }), ids
+    return sm.stack(rows), sm.indices(labels, nil, { device = device }), ids
 end
 
 local input = sm.nn.Linear(2, width, 107, device)
 local head = sm.nn.Linear(width, 2, 109, device)
-local run = { update = 0, position = 0, dropout = sm.random.generator(1337), optimizers = {
-    sm.optim.AdamW({ input.weight, head.weight }, { weight_decay = 0.01 }),
-    sm.optim.AdamW({ input.bias, head.bias }, { weight_decay = 0 }),
-} }
+local model = sm.nn.Module(function(self, x) return self.head(silu(self.input(x))) end)
+    :register_module("input", input):register_module("head", head)
+local optimizer = sm.optim.AdamW({
+    { params = { input.weight, head.weight } },
+    { params = { input.bias, head.bias }, weight_decay = 0 },
+}, { weight_decay = 0.01 })
+local run = { update = 0, position = 0, dropout = sm.random.generator(1337) }
 
 local progress = {}
 function progress:state_dict()
@@ -51,10 +52,7 @@ function progress:prepare_load_state_dict(state)
 end
 
 local components = {
-    input_weight = input.weight, input_bias = input.bias,
-    head_weight = head.weight, head_bias = head.bias,
-    weights_optimizer = run.optimizers[1], biases_optimizer = run.optimizers[2],
-    dropout = run.dropout, progress = progress,
+    model = model, optimizer = optimizer, dropout = run.dropout, progress = progress,
 }
 
 if resume then
@@ -64,7 +62,7 @@ end
 
 local function evaluate()
     local features, targets = batch(0, true)
-    local logits = head(silu(input(features)))
+    local logits = model(features)
     return sm.nn.cross_entropy(logits, targets):get()
 end
 
@@ -75,13 +73,15 @@ while run.update < total do
     local logits = head(silu(input(features)) * (mask / 0.75))
     local loss = sm.nn.cross_entropy(logits, targets)
     local rate = update <= 11 and (0.003 * update) or 0.02
-    for _, optimizer in ipairs(run.optimizers) do optimizer:zero_grad() end
+    optimizer:zero_grad()
     loss:backward()
-    for _, optimizer in ipairs(run.optimizers) do optimizer:step(rate) end
+    optimizer:step(rate)
     run.update, run.position = update, run.position + batch_size
 
-    local flat, bits = mask:to("cpu"):reshape({ mask:numel() }), {}
-    for i = 1, flat:numel() do bits[i] = flat:get(i) == 0 and "0" or "1" end
+    local bits = {}
+    for i, value in ipairs(mask:to_table({ flat = true })) do
+        bits[i] = value == 0 and "0" or "1"
+    end
     print(("%d %s %s %a %a"):format(update, table.concat(ids, ","), table.concat(bits), rate, loss:get()))
 end
 

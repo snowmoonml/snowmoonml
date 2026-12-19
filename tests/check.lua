@@ -33,8 +33,10 @@ function check.tensor(actual, shape, values, tolerance)
     end
     for index, expected in ipairs(values) do
         local value = actual:get(unpack(coordinates(index, shape)))
-        assert(value == expected or math.abs(value - expected) <= (tolerance or 0),
-            ("element %d: expected %.8g, got %.8g"):format(index, expected, value))
+        if value ~= expected then
+            assert(tolerance and math.abs(value - expected) <= tolerance,
+                ("element %d: expected %s, got %s"):format(index, tostring(expected), tostring(value)))
+        end
     end
 end
 

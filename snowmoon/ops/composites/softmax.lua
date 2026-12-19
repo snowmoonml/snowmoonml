@@ -59,7 +59,7 @@ registry.define{
     end,
 }
 
-return function(input, axis)
+local function softmax(input, axis)
     local state = tensor.state(input)
     if state and state.buffer.device == "cuda" and state.buffer.dtype == "float32" and not capture.current() then
         local rank = #state.shape
@@ -70,3 +70,11 @@ return function(input, axis)
     end
     return registry.call("softmax", input, axis)
 end
+
+local function log_softmax(input, axis)
+    axis = default_axis(#input:shape(), axis)
+    local shifted = input - input:max(axis, true)
+    return shifted - shifted:exp():sum(axis, true):log()
+end
+
+return { softmax = softmax, log_softmax = log_softmax }

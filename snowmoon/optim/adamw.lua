@@ -19,7 +19,7 @@ local function update(parameter, gradient, state, settings)
     return delta, { step = step, first = first, second = second }
 end
 
-local function try_fused(active, states, settings)
+local function try_fused(active, states)
     local written = {}
     for _, entry in ipairs(active) do
         local target = tensor.state(entry.parameter)
@@ -42,7 +42,7 @@ local function try_fused(active, states, settings)
         local second = previous and previous.second or tensor.empty(target.shape, "cuda", "float32")
         local step = previous and previous.step + 1 or 1
         entry.args = cuda.prepare(target, tensor.state(entry.gradient), tensor.state(first), tensor.state(second),
-            step, settings, not previous)
+            step, entry.settings, not previous)
         entry.state = { first = first, second = second, step = step }
     end
     for _, entry in ipairs(active) do
@@ -53,10 +53,13 @@ local function try_fused(active, states, settings)
     return true
 end
 
+local function validate(settings)
+    assert(settings.beta1 < 1 and settings.beta2 < 1, "AdamW betas must be below 1")
+    assert(settings.eps > 0, "AdamW eps must be positive")
+end
+
 return function(parameters, options)
     local settings = optimizer.options({ lr = 0.001, beta1 = 0.9, beta2 = 0.999, eps = 1e-8,
         weight_decay = 0.01 }, options)
-    assert(settings.beta1 < 1 and settings.beta2 < 1, "AdamW betas must be below 1")
-    assert(settings.eps > 0, "AdamW eps must be positive")
-    return optimizer.new(parameters, "AdamW", settings, update, try_fused)
+    return optimizer.new(parameters, "AdamW", settings, update, try_fused, validate)
 end

@@ -7,7 +7,8 @@ local tensor = require("snowmoon.core.tensor")
 
 local function define(name, label, by_row)
     registry.define{
-        name = name, arity = 2, parameters = by_row and 0 or 1, internal = true, mask_argument = 2, save_inputs = { 2 },
+        name = name, arity = 2, parameters = by_row and 0 or 1, internal = true,
+        index_argument = 2, mask_argument = 2, save_inputs = { 2 },
         shape = function(inputs, zero_padding)
             local matrix, indices = inputs[1], inputs[2]
             assert(#matrix.shape == 2, label .. " expects a matrix")

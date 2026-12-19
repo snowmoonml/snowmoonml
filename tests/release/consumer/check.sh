@@ -22,4 +22,4 @@ cmp expected-resumed.log resumed.log
 
 "$launcher" run checkpoint_errors.lua "$device"
 awk 'END { if (NF != 5 || $5 >= 0.15 || $5 < 0) exit 1; print }' full.log
-printf '%s\n' "PASS $device installed training and resume: batches, dropout, losses, weights, and both AdamW states match"
+printf '%s\n' "PASS $device installed grouped AdamW resume: batches, dropout, losses, weights, and both moments match byte for byte"

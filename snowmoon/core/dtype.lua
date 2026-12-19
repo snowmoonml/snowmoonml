@@ -72,10 +72,11 @@ function dtype.is_integer(name)
     return name == "int32" or name == "int64"
 end
 
-function dtype.promote_same_family(left, right)
+function dtype.promote(left, right)
     if left == right then return left end
-    if dtype.is_integer(left) ~= dtype.is_integer(right) then return nil end
-    return dtype.is_integer(left) and "int64" or "float32"
+    if left == "float32" or right == "float32" then return "float32" end
+    if left == "bfloat16" or right == "bfloat16" then return "bfloat16" end
+    return "int64"
 end
 
 function dtype.can_cast_safely(source, target)

@@ -5,7 +5,7 @@ local layout = require("snowmoon.core.layout")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
 
-local function shape(inputs, axis, requested_dtype, casting)
+local function shape(inputs, axis, requested_dtype, allow_loss)
     local result_shape = layout.copy(inputs[1].shape)
     local rank = #result_shape
     layout.index(axis, rank, "concat axis")
@@ -19,8 +19,7 @@ local function shape(inputs, axis, requested_dtype, casting)
         end
         result_shape[axis] = result_shape[axis] + input.shape[axis]
         if not requested_dtype then
-            result_dtype = assert(dtype.promote_same_family(result_dtype, input.buffer.dtype),
-                "concat needs an explicit dtype or input casts to mix integers and floats")
+            result_dtype = dtype.promote(result_dtype, input.buffer.dtype)
         end
     end
     local strides = layout.contiguous(result_shape)
@@ -30,7 +29,7 @@ local function shape(inputs, axis, requested_dtype, casting)
         local source_dtype = input.buffer.dtype
         local safe = dtype.can_cast_safely(source_dtype, result_dtype)
         if not safe then
-            assert(casting == "unsafe", ("concat cannot safely cast %s to %s"):format(source_dtype, result_dtype))
+            assert(allow_loss, ("cannot safely cast %s to %s"):format(source_dtype, result_dtype))
             if integer_result and input.count > 0 then
                 checked_integer_cast = "concat cast value out of range for " .. result_dtype
             end
@@ -61,19 +60,66 @@ registry.define{
     end,
 }
 
-return function(tensors, axis, options)
-    local count = layout.dense_length(tensors, "concat tensors", tensor.state)
-    assert(count > 0, "concat expects at least one tensor")
-    assert(options == nil or type(options) == "table", "concat options must be a table")
+local function stack_axis(input, plan)
+    return tensor.alias(input, plan.shape, plan.strides, input.offset, input.count)
+end
+
+registry.define{
+    name = "stack_axis", arity = 1, parameters = 1, internal = true,
+    integer = true, bfloat16 = true, view = true,
+    shape = function(inputs, axis)
+        local input = inputs[1]
+        local shape, strides = layout.copy(input.shape), layout.copy(input.strides)
+        table.insert(shape, axis, 1)
+        table.insert(strides, axis, 1)
+        return { shape = shape, strides = strides, offset = input.offset, count = input.count, axis = axis }
+    end,
+    forward = { cpu = stack_axis, cuda = stack_axis },
+    backward = function(gradient, node) return gradient:select(node.plan.axis, 1) end,
+}
+
+local function tensor_count(tensors, operation)
+    local count = layout.dense_length(tensors, operation .. " tensors", tensor.state)
+    assert(count > 0, operation .. " expects at least one tensor")
+    return count
+end
+
+local function join(arguments, count, axis, options, operation)
+    assert(options == nil or type(options) == "table", operation .. " options must be a table")
     options = options or {}
     for key in pairs(options) do
-        assert(key == "dtype" or key == "casting", "unknown concat option: " .. tostring(key))
+        assert(key == "dtype" or key == "casting", "unknown " .. operation .. " option: " .. tostring(key))
     end
-    local casting = options.casting == nil and "safe" or options.casting
-    assert(casting == "safe" or casting == "unsafe", "concat casting must be 'safe' or 'unsafe'")
+    local casting = options.casting
+    assert(casting == nil or casting == "safe" or casting == "unsafe",
+        operation .. " casting must be 'safe' or 'unsafe'")
     local result_dtype
     if options.dtype ~= nil then result_dtype = dtype.resolve(options.dtype).name end
-    local arguments = layout.copy(tensors)
-    arguments[count + 1], arguments[count + 2], arguments[count + 3] = axis, result_dtype, casting
+    local allow_loss = casting == "unsafe" or (casting == nil and result_dtype == nil)
+    arguments[count + 1], arguments[count + 2], arguments[count + 3] = axis, result_dtype, allow_loss
     return registry.call("concat", unpack(arguments, 1, count + 3))
 end
+
+local function concat(tensors, axis, options)
+    local count = tensor_count(tensors, "concat")
+    return join(layout.copy(tensors), count, axis, options, "concat")
+end
+
+local function stack(tensors, axis, options)
+    local count = tensor_count(tensors, "stack")
+    local first = assert(tensor.state(tensors[1]), "stack expects a list of tensors")
+    if type(axis) == "table" and options == nil then
+        options, axis = axis, nil
+    end
+    axis = axis == nil and 1 or axis
+    layout.index(axis, #first.shape + 1, "stack axis")
+    local arguments = {}
+    for index, value in ipairs(tensors) do
+        local input = assert(tensor.state(value), "stack expects a list of tensors")
+        assert(layout.same_shape(input.shape, first.shape), "stack tensors must have the same shape")
+        arguments[index] = registry.call("stack_axis", value, axis)
+    end
+    return join(arguments, count, axis, options, "stack")
+end
+
+return { concat = concat, stack = stack }

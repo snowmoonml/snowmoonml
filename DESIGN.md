@@ -85,9 +85,10 @@ through kernel arguments. Pointwise ops of rank two and above use flat indexing
 when the broadcast strides describe contiguous inputs and any scalar inputs are constants.
 Indexed reads and cross-entropy read a status flag
 before returning so invalid labels fail at the call site. The Shakespeare
-loader uses a private host-validated constructor for integer IDs. CUDA can skip
-the status read while the validated range fits the operation and the storage
-version is unchanged.
+loader constructs `int32` IDs with `sm.indices`. Integer tensor construction
+records the nonnegative value range when it fits Lua's exact integer range.
+CUDA can skip the status read while the range fits the operation, the padding
+rule permits the values, and the storage version is unchanged.
 Cached blocks stay allocated on the device, and work submitted later on the
 same stream can reuse them in order. Host reads wait for the transfer to
 finish. `memory.stats()` exposes allocator accounting. `memory.snapshot()`

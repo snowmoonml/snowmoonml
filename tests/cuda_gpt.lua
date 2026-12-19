@@ -5,7 +5,7 @@ local settings = { lr = 0.003, eps = 1e-4, weight_decay = 0.01 }
 
 local function step(device)
     local function tokens(values)
-        return sm.tensor(values, { 2, 4 }, { device = device })
+        return sm.indices(values, { 2, 4 }, { device = device })
     end
     local model = TinyGPT(11, 4, 8, 2, device)
     local parameters = model:parameters()

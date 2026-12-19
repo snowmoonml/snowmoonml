@@ -6,13 +6,16 @@ assert(available, problem)
 local api = require("snowmoon.backend.cuda.runtime").load()
 
 local original = sm.tensor
-sm.tensor = function(values, shape, options)
-    local settings = { device = "cuda" }
-    for key, value in pairs(options or {}) do
-        settings[key] = value
+local function default_cuda(create)
+    return function(values, shape, options)
+        local settings = { device = "cuda" }
+        for key, value in pairs(options or {}) do
+            settings[key] = value
+        end
+        return create(values, shape, settings)
     end
-    return original(values, shape, settings)
 end
+sm.tensor, sm.indices = default_cuda(original), default_cuda(sm.indices)
 
 dofile("tests/ops.lua")
 require("tests.backend.cuda.elementwise_test")
@@ -55,7 +58,7 @@ sm.pow(2, exponent):sum():backward()
 check.tensor(exponent.grad, { 2 }, { 4 * math.log(2), 8 * math.log(2) }, 1e-5)
 
 local batch = sm.tensor({ 1, 0, 0, 1 }, { 2, 2 })
-local targets = sm.tensor({ 1, 2 })
+local targets = sm.indices({ 1, 2 })
 local weights = sm.tensor({ 0, 0, 0, 0 }, { 2, 2 }, { requires_grad = true })
 local optimizer = sm.optim.AdamW({ weights }, { lr = 0.1 })
 for _ = 1, 8 do

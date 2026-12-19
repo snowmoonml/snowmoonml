@@ -29,18 +29,11 @@ return function(vocabulary, context, width, heads, device)
     -- Keep initial logits near zero so the untrained model starts near uniform.
     sm.no_grad(function() head.weight:mul_(0.1) end)
 
-    local values = {}
-    for position = 1, context do
-        values[position] = position
-    end
-    local children = { tokens, positions, attention_norm, attention, feed_norm, expand, contract, final_norm, head }
-
-    local model = nn.Module(forward, nil, children)
+    local model = nn.Module(forward):register_module("tokens", tokens):register_module("positions", positions)
+        :register_module("attention_norm", attention_norm):register_module("attention", attention)
+        :register_module("feed_norm", feed_norm):register_module("expand", expand):register_module("contract", contract)
+        :register_module("final_norm", final_norm):register_module("head", head)
     model.context, model.width, model.vocabulary = context, width, vocabulary
-    model.position_ids = sm.tensor(values, nil, { device = device })
-    model.tokens, model.positions = tokens, positions
-    model.attention, model.attention_norm = attention, attention_norm
-    model.feed_norm, model.expand, model.contract = feed_norm, expand, contract
-    model.final_norm, model.head = final_norm, head
-    return model
+    local ids = sm.arange(1, context + 1, { device = device, dtype = "int32" })
+    return model:register_buffer("position_ids", ids, { persistent = false })
 end

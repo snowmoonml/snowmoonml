@@ -35,8 +35,8 @@ local data, labels = {}, {}
 for i = 1, 32 do
     data[i], labels[i] = i, i + 1
 end
-local inputs = sm.tensor(data, { 2, 16 }, { device = device })
-local targets = sm.tensor(labels, nil, { device = device })
+local inputs = sm.indices(data, { 2, 16 }, { device = device })
+local targets = sm.indices(labels, nil, { device = device })
 local function gpt_step()
     optimizer:zero_grad()
     local loss = sm.nn.cross_entropy(model(inputs):reshape({ 32, 65 }), targets)

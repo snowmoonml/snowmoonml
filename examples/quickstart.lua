@@ -8,8 +8,8 @@ end
 
 -- Two labeled points. Transfer the transposed view and train on the device.
 local inputs = sm.tensor({ 2, -1, 1, -2 }, { 2, 2 }):transpose(1, 2):to(device)
-local targets = sm.tensor({ 1, 2 }):to(device)
-local weights = sm.tensor({ 0, 0, 0, 0 }, { 2, 2 }, { device = device, requires_grad = true })
+local targets = sm.indices({ 1, 2 }, nil, { device = device })
+local weights = sm.zeros({ 2, 2 }, { device = device, requires_grad = true })
 local optimizer = sm.optim.SGD({ weights }, { lr = 0.25 })
 
 local function loss()

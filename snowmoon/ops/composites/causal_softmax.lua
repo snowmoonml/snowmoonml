@@ -2,7 +2,7 @@ local capture = require("snowmoon.core.capture")
 local dropout = require("snowmoon.ops.composites.dropout")
 local layout = require("snowmoon.core.layout")
 local registry = require("snowmoon.ops.registry")
-local softmax = require("snowmoon.ops.composites.softmax")
+local softmax = require("snowmoon.ops.composites.softmax").softmax
 local tensor = require("snowmoon.core.tensor")
 
 return function(scores, divisor, causal, probability, seed)

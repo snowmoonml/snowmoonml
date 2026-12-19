@@ -81,6 +81,7 @@ build = {
         ["snowmoon.core.prng"] = "snowmoon/core/prng.lua",
         ["snowmoon.core.replay"] = "snowmoon/core/replay.lua",
         ["snowmoon.core.random"] = "snowmoon/core/random.lua",
+        ["snowmoon.core.range"] = "snowmoon/core/range.lua",
         ["snowmoon.core.storage"] = "snowmoon/core/storage.lua",
         ["snowmoon.core.tensor"] = "snowmoon/core/tensor.lua",
         ["snowmoon.data.fft"] = "snowmoon/data/fft.lua",

@@ -52,7 +52,7 @@ local function prepare(definition, arity, tracing, ...)
             assert(device == nil or device == buffer.device, "tensor devices must match")
             device = buffer.device
             if index == definition.index_argument then
-                assert(datatype.is_integer(buffer.dtype), definition.name .. " expects int32 or int64 indices")
+                assert(datatype.is_integer(buffer.dtype), definition.name .. " expects int32 or int64 indices; use sm.indices")
             else
                 local matches = dtype == nil or dtype == buffer.dtype
                 local mixed_matmul = not matches and definition.autocast_matmul and device == "cuda"
@@ -112,7 +112,7 @@ local function execute(definition, arity, inplace, ...)
         tensor.assert_writable(destination)
     end
 
-    local result = tensor.empty(plan.shape, output_device, output_dtype)
+    local result = tensor.empty(plan.shape, output_device, output_dtype, plan.strides)
     local output = tensor.state(result)
     forward(output, plan, inputs)
     if inplace then

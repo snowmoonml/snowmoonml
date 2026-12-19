@@ -20,7 +20,7 @@ local modules = {
     { "Conv2d", function() return nn.Conv2d(1, 2, 2, { seed = 17 }) end, matrix:reshape({ 1, 2, 2, 1 }) },
     { "MaxPool2d", function() return nn.MaxPool2d(2) end, matrix:reshape({ 1, 2, 2, 1 }) },
     { "AvgPool2d", function() return nn.AvgPool2d(2) end, matrix:reshape({ 1, 2, 2, 1 }) },
-    { "Embedding", function() return nn.Embedding(3, 2, 17) end, tensor({ 1, 2, 3 }) },
+    { "Embedding", function() return nn.Embedding(3, 2, 17) end, sm.indices({ 1, 2, 3 }) },
     { "LayerNorm", function() return nn.LayerNorm(2) end, matrix },
     { "Attention", function() return nn.Attention(2, { context = 2, heads = 1, seed = 17 }) end, sequence },
     { "ReLU", nn.ReLU, matrix },

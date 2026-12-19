@@ -1,5 +1,6 @@
 local cuda = require("snowmoon.backend.cuda.cross_entropy")
 local capture = require("snowmoon.core.capture")
+local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
@@ -8,7 +9,8 @@ local tensor = require("snowmoon.core.tensor")
 local max_fused_classes = 1024
 
 registry.define{
-    name = "cross_entropy_rows", arity = 2, internal = true, mask_argument = 2, save_inputs = { 1, 2 },
+    name = "cross_entropy_rows", arity = 2, internal = true,
+    index_argument = 2, mask_argument = 2, save_inputs = { 1, 2 },
     shape = function(inputs) return { shape = { inputs[1].shape[1] } } end,
     forward = { cuda = cuda.forward },
     backward = function(gradient, node)
@@ -28,8 +30,9 @@ return function(logits, targets)
     local samples = scores.shape[1]
     assert(labels and #labels.shape == 1 and labels.shape[1] == samples,
         "cross_entropy expects one target per sample")
+    assert(dtype.is_integer(labels.buffer.dtype), "cross_entropy expects int32 or int64 targets; use sm.indices")
     assert(labels.buffer.device == scores.buffer.device, "tensor devices must match")
-    if scores.buffer.device == "cuda" and scores.buffer.dtype == "float32" and labels.buffer.dtype == "float32"
+    if scores.buffer.device == "cuda" and scores.buffer.dtype == "float32"
         and scores.shape[2] <= max_fused_classes
         and not capture.current() and layout.is_contiguous(scores) and layout.is_contiguous(labels) then
         return registry.call("cross_entropy_rows", logits, targets):sum() / samples
