@@ -43,12 +43,14 @@ local function capture_graph(fn, inputs)
     local function record(name, output, ...)
         local count = select("#", ...)
         local args, refs = {}, {}
+        local pointwise = registry.pointwise(name)
         for index = 1, count do
             local value = select(index, ...)
             if type(value) == "table" then
                 local slot = slots[value]
                 if slot then
                     refs[index] = slot
+                    if tensor.state(value).buffer.dtype == "bool" then pointwise = nil end
                 else
                     assert(not tensor.state(value), "pass external tensors as sm.jit arguments")
                     layout.dense_length(value, "sm.jit literal array")
@@ -60,7 +62,7 @@ local function capture_graph(fn, inputs)
         end
         local state = tensor.state(output)
         nodes[#nodes + 1] = { name = name, count = count, args = args, refs = refs, shape = state.shape,
-            device = state.buffer.device, dtype = state.buffer.dtype, pointwise = registry.pointwise(name) }
+            device = state.buffer.device, dtype = state.buffer.dtype, pointwise = pointwise }
         slots[output] = #inputs + #nodes
     end
 

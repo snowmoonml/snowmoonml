@@ -16,6 +16,99 @@ check.fails("use sm.indices", function() sm.nn.cross_entropy(large, sm.tensor({ 
 check.fails("class out of range", function() sm.nn.cross_entropy(large, sm.indices({ 0 })) end)
 check.fails("one target per sample", function() sm.nn.cross_entropy(large, targets) end)
 
+do
+    local shape = { 1, 2, 2, 3 }
+    local values = { 0, 0, 0, 0, 0, 0, math.huge, 0 / 0, -math.huge, 0, 0, 0 }
+    local raw = sm.tensor(values, shape):requires_grad_()
+    local spatial = sm.indices({ 1, 3, -8, 0 }, { 1, 2, 2 })
+    local mask = sm.tensor({ true, true, false, true }, { 1, 2, 2 }, { device = raw:device(), dtype = "bool" })
+    local loss = sm.nn.cross_entropy(raw, spatial, { mask = mask, ignore_index = 0, reduction = "none" })
+    check.tensor(loss, { 1, 2, 2 }, { math.log(3), math.log(3), 0, 0 }, 1e-6)
+    loss:sum():backward()
+    check.tensor(raw.grad, shape, { -2/3, 1/3, 1/3, 1/3, 1/3, -2/3, 0, 0, 0, 0, 0, 0 }, 1e-6)
+    local half = raw:detach():cast("bfloat16"):permute({ 1, 4, 2, 3 }):requires_grad_()
+    local channel_first = sm.nn.cross_entropy(half, spatial, { axis = 2, mask = mask, ignore_index = 0, reduction = "none" })
+    assert(channel_first:dtype() == "float32")
+    check.tensor(channel_first, { 1, 2, 2 }, { math.log(3), math.log(3), 0, 0 }, 1e-6)
+    channel_first:sum():backward()
+    check.tensor(half.grad:permute({ 1, 3, 4, 2 }), shape, sm.to_table(raw.grad, { flat = true }), 1e-6)
+    local compiled = sm.jit(function(scores, ids, include)
+        return sm.nn.cross_entropy(scores, ids, { axis = 2, mask = include, ignore_index = 0, reduction = "none" })
+    end)
+    check.tensor(compiled(half:detach(), spatial, mask), { 1, 2, 2 }, { math.log(3), math.log(3), 0, 0 }, 1e-6)
+    local vector = sm.tensor({ 1, 1 })
+    check.tensor(sm.nn.cross_entropy(vector, sm.indices({ 1 }, {}), { reduction = "none" }), {}, { math.log(2) }, 1e-6)
+    check.fails("cross_entropy class axis", function() sm.nn.cross_entropy(raw, spatial, { axis = 0 }) end)
+end
+
+do
+    local sparse = sm.indices({ 2, 0, 1 })
+    local scores = sm.tensor({ 0, 0, 0/0, math.huge, 0, math.log(3) }, { 3, 2 }):requires_grad_()
+    local none = sm.nn.cross_entropy(scores, sparse, { ignore_index = 0, reduction = "none" })
+    check.tensor(none, { 3 }, { math.log(2), 0, math.log(4) }, 1e-6)
+    none:backward(sm.tensor({ 2, 9, 4 }))
+    check.tensor(scores.grad, { 3, 2 }, { 1, -1, 0, 0, -3, 3 }, 1e-6)
+    scores:zero_grad()
+    local mask = sm.tensor({ 1, 1, 0 })
+    local mean = sm.nn.cross_entropy(scores, sparse, { ignore_index = 0, mask = mask })
+    check.tensor(mean, {}, { math.log(2) }, 1e-6)
+    mean:backward()
+    check.tensor(scores.grad, { 3, 2 }, { 0.5, -0.5, 0, 0, 0, 0 })
+
+    local finite = sm.tensor({ 0, 0, 4, 3, 0, math.log(3) }, { 3, 2 })
+    local labels = sm.indices({ -2, 9223372036854775807LL, 1LL }, nil, { dtype = "int64" })
+    local strided_mask = sm.tensor({ 99, 1, 99, 0, 99, -1 }, { 3, 2 }):select(2, 2)
+    check.tensor(sm.nn.cross_entropy(finite, labels, { ignore_index = -2, mask = strided_mask, reduction = "sum" }),
+        {}, { math.log(4) }, 1e-6)
+    check.fails("class out of range", function() sm.nn.cross_entropy(finite, labels, { mask = strided_mask }) end)
+    local ignore = 9007199254740993LL
+    local wide = sm.indices({ ignore, 9007199254740992LL, 1LL }, nil, { dtype = "int64" })
+    check.tensor(sm.nn.cross_entropy(finite, wide, { ignore_index = ignore, mask = strided_mask }),
+        {}, { math.log(4) }, 1e-6)
+    check.fails("class out of range", function() sm.nn.cross_entropy(finite, wide, { ignore_index = ignore }) end)
+
+    local empty_mask = sm.tensor({ 0, 0, 0 }):requires_grad_()
+    for _, reduction in ipairs({ "none", "sum", "mean" }) do
+        scores:zero_grad()
+        local empty = sm.nn.cross_entropy(scores, labels, { mask = empty_mask, reduction = reduction })
+        if reduction == "none" then
+            check.tensor(empty, { 3 }, { 0, 0, 0 })
+            empty = empty:sum()
+        else
+            check.tensor(empty, {}, { 0 })
+        end
+        empty:backward()
+        check.tensor(scores.grad, { 3, 2 }, { 0, 0, 0, 0, 0, 0 })
+        assert(empty_mask.grad == nil)
+    end
+    local unmasked = sm.indices({ 2, 2, 1 })
+    local baseline = sm.nn.cross_entropy(finite, unmasked):get()
+    check.tensor(sm.nn.cross_entropy(finite, unmasked, { reduction = "sum" }), {}, { baseline * 3 }, 1e-6)
+    check.gradient(function(x)
+        return sm.nn.cross_entropy(x, sparse, { ignore_index = 0, reduction = "none" })
+    end, { finite })
+
+    local masked = sm.jit(function(x, indices, active)
+        return sm.nn.cross_entropy(x, indices, { ignore_index = 0, mask = active })
+    end)
+    check.tensor(masked(finite, sparse, mask), {}, { math.log(2) }, 1e-6)
+    check.tensor(masked(finite, sparse, strided_mask), {}, { (math.log(2) + math.log(4)) / 2 }, 1e-6)
+    check.tensor(masked(finite, sparse, empty_mask), {}, { 0 })
+    check.fails("class out of range", function() masked(finite, labels, strided_mask) end)
+    local mask_only = sm.jit(function(x, indices, active)
+        return sm.nn.cross_entropy(x, indices, { mask = active, reduction = "none" })
+    end)
+    check.tensor(mask_only(finite, unmasked, sm.tensor({ 1, 0, 1 })), { 3 }, { math.log(2), 0, math.log(4) }, 1e-6)
+    check.tensor(mask_only(finite, unmasked, sm.tensor({ 0, 0, 0 })), { 3 }, { 0, 0, 0 })
+
+    check.fails("cross_entropy reduction", function() sm.nn.cross_entropy(finite, sparse, { reduction = "max" }) end)
+    check.fails("unknown cross_entropy option", function() sm.nn.cross_entropy(finite, sparse, { ignored = 0 }) end)
+    check.fails("cross_entropy mask", function() sm.nn.cross_entropy(finite, sparse, { mask = sm.tensor({ 1, 0 }) }) end)
+    check.fails("cross_entropy mask", function() sm.nn.cross_entropy(finite, sparse, { mask = sparse }) end)
+    check.fails("cross_entropy ignore_index", function() sm.nn.cross_entropy(finite, sparse, { ignore_index = 0.5 }) end)
+    print("PASS " .. scores:device() .. " masked cross-entropy reductions, bounds, gradients, and JIT")
+end
+
 local compiled = sm.jit(sm.nn.cross_entropy)
 local selected = sm.indices({ 2 })
 check.tensor(compiled(large, selected), {}, { 1 + math.log(1 + math.exp(-1)) }, 1e-6)

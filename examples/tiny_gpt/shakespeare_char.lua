@@ -18,6 +18,7 @@ Train the six-layer Shakespeare character model on a local corpus.
   --remat MODE              off, gelu, or auto (default: off)
   --checkpoint PATH         Save the latest training state to this file
   --resume PATH             Continue from this checkpoint using the same recipe
+  --init-from PATH          Start a new run with native or Safetensors model weights
   --export-settings PATH    Regenerate the readable settings from a checkpoint
   --checkpoint-every N      Save every N updates and at the end (default: 250)
   --best-checkpoint PATH    Save the best validation checkpoint to a separate file
@@ -27,7 +28,7 @@ Train the six-layer Shakespeare character model on a local corpus.
     "data", "steps", "device", "microbatch", "validation-batches",
     "checkpoint", "resume", "checkpoint-every",
 }, { "best-checkpoint", "config", "context", "dropout", "seed", "matmul-precision", "activation-precision", "attention",
-    "remat", "export-settings" },
+    "remat", "export-settings", "init-from" },
     { overwrite = true })
 
 local settings = require("examples.run_settings")
@@ -35,28 +36,31 @@ local recipe = { recipe = "shakespeare-char-v1", width = 384, heads = 6, layers 
 local setting_names = { "data", "steps", "device", "microbatch", "validation-batches", "checkpoint-every", "context",
     "dropout", "seed", "matmul-precision", "activation-precision", "attention", "remat" }
 local options, positional = cli.read(arg)
-local checkpoint = require("examples.training_checkpoint")
+local checkpoint = require("examples.tiny_gpt.shakespeare_checkpoint")
+local files = require("snowmoon.core.checkpoint_file")
 local function parent(path) return path:match("^(.*[/])[^/]+$") or "./" end
 
 local resume = options.resume ~= "" and options.resume or nil -- Positional benchmark placeholder.
+local init_from = options["init-from"]
+if resume and init_from then cli.fail("--resume and --init-from are mutually exclusive") end
 local embedded_source, embedded, config_path
 local function read_settings()
     if options["export-settings"] then
         for key in pairs(options) do
             assert(key == "export-settings" or key == "overwrite", "--export-settings is a separate action")
         end
-        local path = checkpoint.absolute(options["export-settings"])
-        local source = assert(checkpoint.embedded_settings(path), "checkpoint has no embedded settings")
+        local path = files.absolute(options["export-settings"])
+        local source = assert(checkpoint.settings(path), "checkpoint has no embedded settings")
         settings.decode(source, path)
         settings.export(path, source, true)
         os.exit(0)
     end
     if resume then
-        resume = checkpoint.absolute(resume)
-        embedded_source = checkpoint.embedded_settings(resume)
+        resume = files.absolute(resume)
+        embedded_source = checkpoint.settings(resume)
         if embedded_source then embedded = settings.decode(embedded_source, resume) end
     end
-    config_path = options.config and checkpoint.absolute(options.config)
+    config_path = options.config and files.absolute(options.config)
     local explicit = config_path and settings.read(config_path)
     if embedded and explicit then settings.require_matching(embedded, explicit) end
     local sources, saved = {}, embedded or explicit
@@ -103,18 +107,20 @@ local ffi = require("ffi")
 
 local save_replace, best_replace = options.overwrite == true, options.overwrite == true
 local function check_paths()
-    local corpus = checkpoint.absolute(options.data or "build/tiny-shakespeare.txt")
-    if save then save = checkpoint.destination(save) end
-    if best then best = checkpoint.destination(best) end
+    local corpus = files.absolute(options.data or "build/tiny-shakespeare.txt")
+    if init_from then init_from = files.absolute(init_from) end
+    if save then save = files.destination(save) end
+    if best then best = files.destination(best) end
     local outputs = {}
     for _, path in pairs({ latest = save, best = best }) do
         for _, target in ipairs({ path, path .. ".settings.lua" }) do
-            assert(not outputs[target] and target ~= corpus and (target ~= resume or (target == save and save_replace)),
+            assert(not outputs[target] and target ~= corpus and target ~= init_from
+                and (target ~= resume or (target == save and save_replace)),
                 "checkpoint outputs must be separate from inputs and other outputs (use --overwrite to replace --resume): " .. target)
             assert(target ~= config_path or (save_replace and target == path .. ".settings.lua"),
                 "checkpoint output would replace the input settings: " .. target)
             outputs[target] = true
-            if not options.overwrite then checkpoint.require_new(target) end
+            if not options.overwrite then files.require_new(target) end
         end
     end
     return corpus
@@ -138,6 +144,7 @@ if embedded then
     assert(#settings.differences(embedded.compatibility, run.compatibility) == 0, "checkpoint compatibility settings mismatch")
 end
 if resume then run:load(resume, steps, embedded_source) end
+if init_from then run:init_from(init_from) end
 
 ffi.cdef[[
 struct sm_char_time { long sec, nsec; };
@@ -185,7 +192,7 @@ local function snapshot(path)
     resolved.data = corpus:sub(1, #directory) == directory and corpus:sub(#directory + 1) or nil
     resolved["data-base"] = resolved.data and "checkpoint" or nil
     if not resolved.data then
-        local working = checkpoint.absolute(".") .. "/"
+        local working = files.absolute(".") .. "/"
         if corpus:sub(1, #working) == working then
             resolved.data, resolved["data-base"] = corpus:sub(#working + 1), "cwd"
         end

@@ -5,6 +5,8 @@ local tensor = require("snowmoon.core.tensor")
 local tape = require("snowmoon.autograd.tape")
 
 local methods = {}
+local forward_modes = setmetatable({}, { __mode = "k" })
+local main_thread = {}
 local metatable = {
     __index = function(self, name)
         return self._members[name] or methods[name]
@@ -72,6 +74,56 @@ end
 
 function methods:named_buffers()
     return named_members(self, "_buffers")
+end
+
+local function set_training(module, mode, seen)
+    if seen[module] then return end
+    seen[module] = true
+    module._training = mode
+    for _, entry in ipairs(module._children) do
+        set_training(entry.value, mode, seen)
+    end
+end
+
+function methods:train(mode)
+    capture.require_eager("changing module training mode")
+    replay.reject("changing module training mode")
+    if mode == nil then mode = true end
+    assert(type(mode) == "boolean", "module training mode must be a boolean")
+    set_training(self, mode, {})
+    return self
+end
+
+function methods:eval()
+    return methods.train(self, false)
+end
+
+function methods:training_mode()
+    capture.require_eager("reading module training mode")
+    replay.reject("reading module training mode")
+    local mode = forward_modes[coroutine.running() or main_thread]
+    if mode ~= nil then return mode end
+    return self._training
+end
+
+local function finish_call(thread, previous, ok, ...)
+    forward_modes[thread] = previous
+    if not ok then error((...), 0) end
+    return ...
+end
+
+function methods:call(options, ...)
+    capture.require_eager("setting a forward mode")
+    replay.reject("setting a forward mode")
+    assert(type(options) == "table" and type(rawget(options, "training")) == "boolean",
+        "module call expects { training = true } or { training = false }")
+    for key in next, options do
+        assert(key == "training", "unknown module call option: " .. tostring(key))
+    end
+    local thread = coroutine.running() or main_thread
+    local previous = forward_modes[thread]
+    forward_modes[thread] = options.training
+    return finish_call(thread, previous, pcall(self.forward, self, ...))
 end
 
 local function state_tensors(module)
@@ -196,6 +248,7 @@ local function register(self, entries, name, value, persistent)
     local existing = rawget(self, name)
     assert(not self._members[name] and not methods[name] and name ~= "forward"
         and name ~= "_members" and name ~= "_parameters" and name ~= "_buffers" and name ~= "_children"
+        and name ~= "_training"
         and (existing == nil or existing == value),
         "module member name is already in use: " .. name)
     rawset(self, name, nil)

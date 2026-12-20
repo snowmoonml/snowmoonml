@@ -11,9 +11,8 @@ local function copy(output, source, view, scatter)
         output = output.buffer.data + output.offset,
         input = source.buffer.data + source.offset,
         count = source.count, rank = rank,
-        input_bfloat16 = source.buffer.dtype == "bfloat16" and 1 or 0,
-        output_bfloat16 = output.buffer.dtype == "bfloat16" and 1 or 0,
-        raw_bytes = dtype.is_integer(source.buffer.dtype) and dtype.resolve(source.buffer.dtype).bytes or 0,
+        source_type = dtype.resolve(source.buffer.dtype).copy_code,
+        target_type = dtype.resolve(output.buffer.dtype).copy_code,
         scatter = scatter,
     }})
     local metadata

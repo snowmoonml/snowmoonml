@@ -1,5 +1,6 @@
 local data_from = require("examples.tiny_gpt.shakespeare_data")
 local training = require("examples.tiny_gpt.shakespeare_char_training")
+local random = require("snowmoon.core.random")
 
 local mode, device, root = assert(arg[1]), arg[2] or "cpu", assert(arg[3])
 local data = data_from(root .. "/corpus.txt")
@@ -79,6 +80,10 @@ local function print_batch(inputs, targets)
 end
 local final = mode == "first" and split or last
 for step = run.step + 1, final do
+    if step > split then
+        local probe = random(run.dropout_state())
+        print(("dropout %d %.17g %.17g"):format(run.dropout_state(), probe(), probe()))
+    end
     local loss, norm, lr = run:update(step > split and print_batch or nil)
     if step == 101 then assert(lr == 1e-3, "did not reach the cosine schedule") end
     if step > split then print(("%d %.17g %.17g %.17g"):format(step, loss, norm, lr)) end
@@ -100,6 +105,19 @@ elseif mode == "resumed" then
     assert(not ok and problem:find("validation setup mismatch", 1, true))
 end
 if mode == "full" then
+    local initialized = make(2)
+    local initial_rng = initialized.dropout_state()
+    initialized:init_from(destination)
+    assert(initialized.step == 0 and initialized.position == 0 and initialized.dropout_state() == initial_rng)
+    assert(initialized:validation(1) == run:validation(1), "weights-only initialization changed predictions")
+    for _, optimizer in ipairs(initialized.optimizers) do
+        for _, state in ipairs(optimizer:state_dict().states) do assert(state == false) end
+    end
+    local portable = root .. "/" .. mode .. ".safetensors"
+    require("snowmoon").checkpoint.save_weights(portable, run.model, { overwrite = true })
+    local imported = make(2)
+    imported:init_from(portable)
+    assert(imported:validation(1) == run:validation(1), "Safetensors initialization changed predictions")
     local restored = make(2)
     restored:load(destination, final)
     assert(restored.step == final and restored:validation(1) == run:validation(1),

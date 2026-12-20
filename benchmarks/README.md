@@ -36,6 +36,7 @@ reference tests for code shared between devices. Use real, held-out data
 for claims about learning quality.
 [Independent GPT reference](../tests/gpt_reference.lua)
 · [Shakespeare and LibTorch](shakespeare_char/README.md)
+· [SmolLM2-135M checkpoint verification](smollm2/README.md)
 · [Speech Commands](kws/README.md)
 · [LibriSpeech](asr/README.md)
 · [Recommendation and LibTorch](dlrm/README.md)

@@ -4,10 +4,15 @@ local device = arg[1] or "cpu"
 
 require("tests.nn.embedding_test")(device)
 require("tests.nn.layer_norm_test")(device)
+require("tests.nn.rms_norm_test")(device)
+require("tests.nn.batch_norm_test")(device)
 require("tests.nn.attention_test")(device)
+require("tests.nn.scaled_dot_product_attention_test")(device)
+require("tests.nn.rope_test")(device)
 require("tests.ops.composites.softmax_test")(device)
 require("tests.nn.dropout_test")(device)
 require("tests.ops.composites.gelu_test")(device)
+require("tests.ops.primitives.silu_test")(device)
 require("tests.data.shakespeare")
 
 local model = TinyGPT(3, 4, 8, 2, device)

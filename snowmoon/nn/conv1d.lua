@@ -5,7 +5,7 @@ local random = require("snowmoon.core.random")
 local function forward(self, input)
     local shape = input:shape()
     assert(#shape == 3 and shape[3] == self.in_channels, "Conv1d expects [batch, time, in_channels]")
-    local windows = input:unfold1d(self.width, self.stride, self.padding)
+    local windows = input:unfold1d(self.width, self.stride, self.padding, self.dilation)
     local batch, time = shape[1], windows:shape()[2]
     local features = self.width * self.in_channels
     local columns = windows:reshape({ batch * time, features })
@@ -20,9 +20,17 @@ end
 return function(in_channels, out_channels, width, options)
     assert(positive_integer(in_channels) and positive_integer(out_channels) and positive_integer(width),
         "Conv1d channels and width must be positive integers")
+    assert(options == nil or type(options) == "table", "expected Conv1d options table")
     options = options or {}
-    local stride, padding = options.stride or 1, options.padding or 0
+    for key in pairs(options) do
+        assert(key == "stride" or key == "padding" or key == "dilation" or key == "seed" or key == "device",
+            "unknown Conv1d option: " .. tostring(key))
+    end
+    local stride = options.stride == nil and 1 or options.stride
+    local padding = options.padding == nil and 0 or options.padding
+    local dilation = options.dilation == nil and 1 or options.dilation
     assert(positive_integer(stride), "Conv1d stride must be a positive integer")
+    assert(positive_integer(dilation) and dilation <= 2^51, "Conv1d dilation must be a positive integer no greater than 2^51")
     assert(type(padding) == "number" and padding >= 0 and padding < 2^51 and padding % 1 == 0,
         "Conv1d padding must be a non-negative integer")
     local features = in_channels * width
@@ -38,5 +46,6 @@ return function(in_channels, out_channels, width, options)
     local layer = Module(forward):register_parameter("weight", weight):register_parameter("bias", bias)
     layer.in_channels, layer.out_channels = in_channels, out_channels
     layer.width, layer.stride, layer.padding = width, stride, padding
+    layer.dilation = dilation
     return layer
 end

@@ -73,6 +73,11 @@ cp -R "$source/tests" "$source/examples" "$scratch/suite/"
 cd "$scratch/suite"
 export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH=
 "$runner" tests/checkpoint.lua "$device"
+"$runner" tests/checkpoint/safetensors_test.lua "$device"
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.scaled_dot_product_attention_test")(os.getenv("TEST_DEVICE"))'
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rope_test")(os.getenv("TEST_DEVICE"))'
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rms_norm_test")(os.getenv("TEST_DEVICE"))'
+TEST_DEVICE="$device" "$runner" -e 'require("tests.ops.primitives.silu_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.asr")(os.getenv("TEST_DEVICE"))'
 
 export GPT_VALIDATION_BATCHES=4

@@ -111,10 +111,94 @@ local function tiled_training_attention(device)
         return math.sqrt((error * error):sum():get() / (b * b):sum():get()) < 0.012
     end
     assert(close(actual, expected) and close(actual_grad, expected_grad), "tiled opt-in attention diverged from eager")
+    local mask = sm.zeros({ 1, 24 }, { device = device }):set_(1, 1, 1)
+    local masked = { padding_mask = mask, dropout = 0.2, seed = 17 }
+    assert((tiled(x, masked) - eager(x, masked)):abs():max():get() == 0,
+        "tiled opt-in should use the masked reference path")
     print("PASS CUDA tiled attention opt-in with seeded dropout, partial tiles and FP32 inference")
 end
 
+local function attention_masks(device)
+    local function input(values, shape)
+        return sm.tensor(values, shape, { device = device })
+    end
+    local function close(actual, expected)
+        assert((actual - expected):abs():max():get() <= 1e-6, "masked attention differs from the unpadded reference")
+    end
+    local attention = sm.nn.Attention(2, { heads = 2, context = 4, seed = 1729, device = device })
+    sm.no_grad(function() attention.project.bias:set_(0.5, 1):set_(-0.25, 2) end)
+
+    local sequence = input({ 1, -2, 0.5, 3 }, { 1, 2, 2 }):requires_grad_()
+    local nan = 0 / 0
+    local padded = input({ nan, math.huge, 1, -2, 0.5, 3, 1, -2, 0.5, 3, -math.huge, nan },
+        { 2, 3, 2 }):requires_grad_()
+    local pad = input({ 9, 1, 0, 0, 9, 0, 0, -1 }, { 2, 4 }):slice(2, 2, 4):requires_grad_()
+    local unpadded = attention(sequence)
+    local padded_output = attention(padded, { padding_mask = pad })
+    close(padded_output:select(1, 1):slice(1, 2, 3), unpadded:select(1, 1))
+    close(padded_output:select(1, 2):slice(1, 1, 2), unpadded:select(1, 1))
+    check.tensor(padded_output:select(1, 1):select(1, 1), { 2 }, { 0, 0 })
+    check.tensor(padded_output:select(1, 2):select(1, 3), { 2 }, { 0, 0 })
+    padded_output:sum():backward()
+    unpadded:sum():backward()
+    close(padded.grad:select(1, 1):slice(1, 2, 3), sequence.grad:select(1, 1))
+    close(padded.grad:select(1, 2):slice(1, 1, 2), sequence.grad:select(1, 1))
+    check.tensor(padded.grad:select(1, 1):select(1, 1), { 2 }, { 0, 0 })
+    check.tensor(padded.grad:select(1, 2):select(1, 3), { 2 }, { 0, 0 })
+    assert(pad.grad == nil)
+
+    local packed_input = input({ 1, -2, 0.5, 3, -1, 2, 3, 0 }, { 1, 4, 2 }):requires_grad_()
+    local pair = input({ 0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0 }, { 4, 4 }):transpose(1, 2)
+    local packed_output = attention(packed_input, { attention_mask = pair })
+    close(packed_output:slice(2, 1, 2), attention(packed_input:slice(2, 1, 2)))
+    close(packed_output:slice(2, 3, 4), attention(packed_input:slice(2, 3, 4)))
+    local combined = { padding_mask = input({ 0, 0, 1, 0 }, { 1, 4 }), attention_mask = pair }
+    local combined_output = attention(packed_input, combined)
+    close(combined_output:slice(2, 4, 4), attention(packed_input:slice(2, 4, 4)))
+    check.tensor(combined_output:select(2, 3), { 1, 2 }, { 0, 0 })
+    check.gradient(function(x) return attention(x, combined) end, { packed_input:detach() })
+
+    local full_block = sm.ones({ 1, 4, 4 }, { device = device })
+    local batched = attention(packed_input:expand({ 2, 4, 2 }), {
+        attention_mask = sm.concat({ pair:to(device):reshape({ 1, 4, 4 }), full_block }, 1),
+    })
+    close(batched:select(1, 1), packed_output:select(1, 1))
+    check.tensor(batched:select(1, 2), { 4, 2 }, { 0, 0, 0, 0, 0, 0, 0, 0 })
+    for _, parameter in ipairs(attention:parameters()) do parameter:zero_grad() end
+    local blocked = attention(packed_input, { attention_mask = full_block })
+    assert(blocked:requires_grad())
+    check.tensor(blocked, { 1, 4, 2 }, { 0, 0, 0, 0, 0, 0, 0, 0 })
+    blocked:sum():backward()
+    check.tensor(packed_input.grad, { 1, 4, 2 }, { 0, 0, 0, 0, 0, 0, 0, 0 })
+    for _, parameter in ipairs(attention:parameters()) do
+        assert(parameter.grad:abs():max():get() == 0, "fully blocked attention must have zero parameter gradients")
+    end
+    local empty = attention(packed_input, { attention_mask = full_block, dropout = function(weights)
+        assert(weights:abs():max():get() == 0)
+        return weights + 1
+    end })
+    check.tensor(empty, { 1, 4, 2 }, { 0, 0, 0, 0, 0, 0, 0, 0 })
+
+    local previous = attention(packed_input, 0.2, 17)
+    close(attention(packed_input, { dropout = 0.2, seed = 17 }), previous)
+    local callable = setmetatable({}, {__call = function(_, weights) return weights end})
+    close(attention(packed_input, callable), attention(packed_input))
+    check.fails("Attention padding_mask", function() attention(packed_input, { padding_mask = pair }) end)
+    check.fails("Attention attention_mask", function() attention(packed_input, { attention_mask = pad }) end)
+    check.fails("unknown Attention forward option", function() attention(packed_input, { mask = pair }) end)
+    print("PASS " .. device .. " attention padding, pairwise blocks, dropout, and masked gradients")
+end
+
 return function(device)
+    check.fails("unknown Attention option: causal", function()
+        sm.nn.Attention(4, { heads = 2, context = 3, device = device, causal = false })
+    end)
+    check.fails("Attention bias must be a boolean", function()
+        sm.nn.Attention(4, { heads = 2, context = 3, device = device, bias = "false" })
+    end)
+    check.fails("Attention tiled_attention must be a boolean", function()
+        sm.nn.Attention(4, { heads = 2, context = 3, device = device, tiled_attention = 0 })
+    end)
     local attention = sm.nn.Attention(4, { heads = 2, context = 3, seed = 1729, device = device })
     local function input(values, shape)
         return sm.tensor(values, shape, { device = device })
@@ -139,6 +223,7 @@ return function(device)
     end)
     check.gradient(function(x) return attention(x) end,
         { input({ 0.5, -0.3, 0.2, 0.1, -0.2, 0.7, 0.3, 0.4 }, { 1, 2, 4 }) })
+    attention_masks(device)
     if device == "cuda" then
         for _, time in ipairs({ 129, 257, 512, 1024 }) do wide_causal_softmax(time) end
         print("PASS CUDA causal softmax at widths 129, 257, 512 and 1024 with mask, dropout, offsets and strided gradients")

@@ -15,7 +15,7 @@ local cpu_ids = sm.indices({ 0LL }, { 1 }, { dtype = "int64" })
 checkpoint.save("probe.chk", { weights = weights, ids = ids })
 
 local wrong_shape = sm.tensor({ 7, 8 }, { 2 })
-local wrong_dtype = sm.indices({ 0 })
+local wrong_dtype = sm.indices({ 0 }, nil, { dtype = "int32" })
 fails(function() checkpoint.load("probe.chk", { weights = wrong_shape, ids = wrong_dtype, extra = cpu_weights }) end,
     "weights: ", "ids: ", "missing component extra")
 fails(function() checkpoint.load("probe.chk", { weights = cpu_weights, wrong = wrong_dtype }) end,

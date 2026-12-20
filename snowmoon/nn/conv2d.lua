@@ -9,7 +9,7 @@ local tensor = require("snowmoon.core.tensor")
 
 local function windows(self, input)
     return registry.call("unfold2d", input, self.kernel_h, self.kernel_w,
-        self.stride_h, self.stride_w, self.pad_h, self.pad_w)
+        self.stride_h, self.stride_w, self.pad_h, self.pad_w, self.dilation_h, self.dilation_w)
 end
 
 local function grouped(self, input, shape)
@@ -34,6 +34,7 @@ local function forward(self, input)
     assert(#shape == 4 and shape[4] == self.in_channels, "Conv2d expects [batch, height, width, in_channels]")
     if self.groups == self.in_channels and self.groups == self.out_channels and self.groups > 1
         and self.kernel_h == 3 and self.kernel_w == 3 and self.stride_h == 1 and self.stride_w == 1
+        and self.dilation_h == 1 and self.dilation_w == 1
         and self.pad_h == 1 and self.pad_w == 1 and depthwise.eligible(input, self.weight) then
         local output = registry.call("depthwise2d", input, self.weight)
         return self.bias and output + self.bias or output
@@ -62,12 +63,14 @@ return function(in_channels, out_channels, kernel, options)
     assert(options == nil or type(options) == "table", "expected Conv2d options table")
     options = options or {}
     for key in pairs(options) do
-        assert(key == "stride" or key == "padding" or key == "bias" or key == "seed" or key == "device" or key == "groups",
+        assert(key == "stride" or key == "padding" or key == "dilation" or key == "bias"
+            or key == "seed" or key == "device" or key == "groups",
             "unknown Conv2d option: " .. tostring(key))
     end
     local kernel_h, kernel_w = spatial.pair(kernel, 1, "Conv2d kernel size")
     local stride_h, stride_w = spatial.pair(options.stride == nil and 1 or options.stride, 1, "Conv2d stride")
     local pad_h, pad_w = spatial.pair(options.padding == nil and 0 or options.padding, 0, "Conv2d padding")
+    local dilation_h, dilation_w = spatial.pair(options.dilation == nil and 1 or options.dilation, 1, "Conv2d dilation")
     assert(options.bias == nil or type(options.bias) == "boolean", "Conv2d bias must be a boolean")
     local groups = options.groups == nil and 1 or options.groups
     assert(spatial.integer(groups, 1), "Conv2d groups must be a positive integer")
@@ -93,5 +96,6 @@ return function(in_channels, out_channels, kernel, options)
     layer.kernel_h, layer.kernel_w = kernel_h, kernel_w
     layer.stride_h, layer.stride_w = stride_h, stride_w
     layer.pad_h, layer.pad_w = pad_h, pad_w
+    layer.dilation_h, layer.dilation_w = dilation_h, dilation_w
     return layer
 end

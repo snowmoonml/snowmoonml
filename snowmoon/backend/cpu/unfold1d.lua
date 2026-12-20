@@ -2,9 +2,34 @@ local ffi = require("ffi")
 
 local byte_width = ffi.sizeof("float")
 
+local function dilated(output, input, plan)
+    local batches, windows, width, channels = unpack(output.shape)
+    local batch_stride, time_stride, channel_stride = unpack(input.strides)
+    local time = input.shape[2]
+    local values, result = input.buffer.data, output.buffer.data
+    local to = 0
+    for batch = 0, batches - 1 do
+        local base = input.offset + batch * batch_stride
+        for window = 0, windows - 1 do
+            local start = window * plan.step - plan.padding
+            for tap = 0, width - 1 do
+                local frame = start + tap * plan.dilation
+                if frame >= 0 and frame < time then
+                    local from = base + frame * time_stride
+                    for channel = 0, channels - 1 do result[to + channel] = values[from + channel * channel_stride] end
+                else
+                    ffi.fill(result + to, channels * byte_width)
+                end
+                to = to + channels
+            end
+        end
+    end
+end
+
 return function(output, plan, inputs)
     if output.count == 0 then return end
     local source = inputs[1]
+    if plan.dilation ~= 1 then return dilated(output, source, plan) end
     local input, result = source.buffer.data, output.buffer.data
     local _, time, channels = unpack(source.shape)
     local batches, windows, width = unpack(output.shape)

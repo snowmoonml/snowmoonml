@@ -4,18 +4,21 @@ local layout = require("snowmoon.core.layout")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
 
-local function shape(inputs, width, step, padding)
+local function shape(inputs, width, step, padding, dilation)
     local input = inputs[1]
     assert(#input.shape == 3, "unfold1d expects [batch, time, channels]")
     width = layout.index(width, 2^51, "window width")
     step = layout.index(step or 1, 2^51, "window stride")
+    dilation = layout.index(dilation or 1, 2^51, "window dilation")
     padding = padding or 0
     assert(type(padding) == "number" and padding >= 0 and padding < 2^51 and padding % 1 == 0,
         "window padding must be a non-negative integer")
     local batch, time, channels = unpack(input.shape)
     local padded_time = time + 2 * padding
-    local windows = math.max(0, 1 + math.floor((padded_time - width) / step))
-    return { shape = { batch, windows, width, channels }, step = step, padding = padding,
+    local span = (width - 1) * dilation + 1
+    assert(span < 2^53, "dilated window exceeds exact integer range")
+    local windows = math.max(0, 1 + math.floor((padded_time - span) / step))
+    return { shape = { batch, windows, width, channels }, step = step, padding = padding, dilation = dilation,
         padded_shape = { batch, padded_time, channels } }
 end
 
@@ -38,7 +41,7 @@ local function forward(identity, scatter)
             source = target
         end
         local batch, time, channel = unpack(source.strides)
-        local strides = { batch, time * plan.step, time, channel }
+        local strides = { batch, time * plan.step, time * plan.dilation, channel }
         identity(output, { shape = plan.shape, input_strides = { strides } }, { source })
     end
 end
@@ -50,7 +53,7 @@ local function backward(g, node)
     local time, windows = input:shape()[2], plan.shape[2]
     if result:numel() == 0 or windows == 0 then return result end
     for tap = 1, plan.shape[3] do
-        local origin = tap - plan.padding
+        local origin = (tap - 1) * plan.dilation + 1 - plan.padding
         local first = math.max(0, math.ceil((1 - origin) / plan.step))
         local last = math.min(windows - 1, math.floor((time - origin) / plan.step))
         if first <= last then
@@ -62,6 +65,6 @@ local function backward(g, node)
 end
 
 registry.define{
-    name = "unfold1d", arity = 1, parameters = 3, shape = shape, backward = backward,
+    name = "unfold1d", arity = 1, parameters = 4, shape = shape, backward = backward,
     forward = { cpu = cpu, cuda = forward(cuda.operation("identity"), cuda.copy) },
 }

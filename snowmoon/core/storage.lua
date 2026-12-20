@@ -8,7 +8,7 @@ function storage.new(count, dtype, device)
     return { data = data, dtype = dtype.name, device = device, version = 0 }
 end
 
-local function record_index_bounds(buffer, minimum, maximum)
+function storage.record_index_bounds(buffer, minimum, maximum)
     if minimum >= 0 and maximum < 2^53 then
         buffer.index_limit, buffer.index_version = tonumber(maximum), buffer.version
         buffer.has_padding = minimum == 0
@@ -32,7 +32,7 @@ function storage.populate(buffer, count, values)
             if value > maximum then maximum = value end
             data[index - 1] = value
         end
-        record_index_bounds(buffer, minimum, maximum)
+        storage.record_index_bounds(buffer, minimum, maximum)
     else
         for index = 1, count do
             data[index - 1] = encode(values[index])
@@ -65,7 +65,7 @@ function storage.sequence(buffer, count, format, value_at, minimum, maximum)
     for index = 0, count - 1 do
         data[index] = value_at(index)
     end
-    if minimum ~= nil then record_index_bounds(buffer, minimum, maximum) end
+    if minimum ~= nil then storage.record_index_bounds(buffer, minimum, maximum) end
     if buffer.device ~= "cpu" then
         memory.copy(buffer.data, buffer.device, data, "cpu", count * format.bytes)
     end

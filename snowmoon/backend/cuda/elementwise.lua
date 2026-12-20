@@ -95,13 +95,14 @@ function cuda.operation(name)
             return
         end
         local rank = #plan.shape
-        if rank >= 2 and flat_inputs(plan, inputs) then
+        local boolean_mask = name == "where" and inputs[1].buffer and inputs[1].buffer.dtype == "bool"
+        if not boolean_mask and rank >= 2 and flat_inputs(plan, inputs) then
             return launch_flat(output, inputs, code)
         end
-        if rank <= 2 then
+        if not boolean_mask and rank <= 2 then
             return launch_matrix(output, plan, inputs, code)
         end
-        if rank <= 4 then
+        if not boolean_mask and rank <= 4 then
             return launch_tensor(output, plan, inputs, code)
         end
         local strides = plan.input_strides
@@ -109,7 +110,12 @@ function cuda.operation(name)
         local params = args[0]
         params.output = output.buffer.data
         params.count, params.rank, params.operation = output.count, rank, code
-        input(params.a, inputs[1])
+        if boolean_mask then
+            params.boolean_mask = 1
+            params.a.data, params.a.offset = ffi.cast("const float *", inputs[1].buffer.data), inputs[1].offset
+        else
+            input(params.a, inputs[1])
+        end
         if inputs[2] then input(params.b, inputs[2]) end
         if inputs[3] then input(params.c, inputs[3]) end
         local metadata

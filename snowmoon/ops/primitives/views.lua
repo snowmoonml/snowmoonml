@@ -20,6 +20,7 @@ local function register(name, parameters, shape, backward, accumulate_gradient)
         view = true,
         bfloat16 = true,
         integer = true,
+        boolean = true,
     }
 end
 

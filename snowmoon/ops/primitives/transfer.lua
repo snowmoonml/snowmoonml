@@ -15,7 +15,7 @@ local transfer = {
 }
 
 registry.define{
-    name = "to", arity = 1, parameters = 1, bfloat16 = true, integer = true,
+    name = "to", arity = 1, parameters = 1, bfloat16 = true, integer = true, boolean = true,
     shape = function(inputs, target)
         assert(target ~= nil, "to requires a device")
         return { shape = inputs[1].shape, device = device.normalize(target) }
@@ -37,7 +37,7 @@ local function copy(output, plan, inputs)
 end
 
 registry.define{
-    name = "clone", arity = 1, parameters = 1, bfloat16 = true, integer = true, internal = true,
+    name = "clone", arity = 1, parameters = 1, bfloat16 = true, integer = true, boolean = true, internal = true,
     shape = function(inputs, preserve)
         local input = inputs[1]
         local strides
@@ -54,7 +54,7 @@ local function detach(input)
 end
 
 registry.define{
-    name = "detach", arity = 1, view = true, bfloat16 = true, integer = true,
+    name = "detach", arity = 1, view = true, bfloat16 = true, integer = true, boolean = true,
     shape = function(inputs) return inputs[1] end,
     forward = { cpu = detach, cuda = detach },
 }

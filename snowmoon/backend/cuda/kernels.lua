@@ -1,5 +1,10 @@
+local order = require("snowmoon.backend.cuda.order_source")
+local classification = require("snowmoon.backend.cuda.classification_source")
+local nonzero = require("snowmoon.backend.cuda.nonzero_source")
+
 local operations = { "identity", "add", "sub", "mul", "div", "pow", "maximum", "minimum",
-    "neg", "exp", "log", "sqrt", "abs", "tanh", "eq", "lt", "le", "where", "erf" }
+    "neg", "exp", "log", "sqrt", "abs", "tanh", "eq", "lt", "le", "where", "erf", "silu", "silu_backward",
+    "log1p", "logaddexp", "weighted_log_probability" }
 local codes, names = {}, {}
 for index, name in ipairs(operations) do
     codes[name], names[index] = index - 1, "op_" .. name
@@ -15,7 +20,7 @@ typedef struct {
     const sm_index *metadata;
     sm_index count, rank;
     sm_input a, b, c;
-    int operation;
+    int operation, boolean_mask;
     sm_index inline_metadata[32];
 } sm_pointwise;
 typedef struct {
@@ -106,6 +111,28 @@ typedef struct {
     sm_index count, blocks;
 } sm_sum_all;
 typedef struct {
+    const float *input;
+    float *output;
+    double *partials;
+    const sm_index *metadata;
+    sm_index count, rank;
+    double factor;
+    int inplace;
+    sm_index inline_metadata[16];
+} sm_grad_clip;
+typedef struct {
+    const double *partials;
+    double *result;
+    sm_index count;
+} sm_grad_norm_finish;
+typedef struct {
+    float *loss, *logits_gradient, *targets_gradient;
+    const sm_index *metadata;
+    sm_index count, rank;
+    sm_input inputs[5];
+    sm_index inline_metadata[48];
+} sm_binary_cross_entropy;
+typedef struct {
     float *output;
     const float *gradient, *operand;
     sm_index count, extent;
@@ -133,6 +160,14 @@ typedef struct {
     int *invalid;
 } sm_cross_entropy;
 typedef struct {
+    void *output;
+    const void *labels;
+    const void *mask;
+    sm_index rows, label_stride, mask_stride;
+    long long ignore_index;
+    int has_ignore, index64, flags, mask_bool;
+} sm_cross_entropy_targets;
+typedef struct {
     float *output;
     const float *input;
     const sm_index *metadata;
@@ -154,7 +189,7 @@ typedef struct {
     const void *input;
     const sm_index *metadata;
     sm_index count, rank;
-    int input_bfloat16, output_bfloat16, scatter, raw_bytes;
+    int source_type, target_type, scatter;
     sm_index inline_metadata[16];
 } sm_copy;
 typedef struct {
@@ -171,6 +206,14 @@ typedef struct {
     sm_index count, offset;
     unsigned int key_low, key_high;
 } sm_random;
+typedef struct {
+    float *output;
+    const void *positions;
+    sm_index count, width, time, input_offset, batch_stride, time_stride;
+    long long position_offset;
+    float base;
+    int index64;
+} sm_rope_tables;
 typedef struct {
     float *output;
     const void *left, *right;
@@ -211,6 +254,22 @@ typedef struct {
     int *invalid;
     sm_index inline_metadata[24];
 } sm_concat_copy;
+typedef struct {
+    unsigned char *output;
+    const void *input;
+    const sm_index *metadata;
+    sm_index count, rank;
+    int input_type, operation;
+    sm_index inline_metadata[16];
+} sm_predicate;
+typedef struct {
+    unsigned char *output;
+    const void *input;
+    const sm_index *metadata;
+    sm_index count, rank, reduction_count, reduction_rank;
+    int input_type, all;
+    sm_index inline_metadata[32];
+} sm_boolean_reduce;
 ]]):format(max_fused_inputs)
 
 local pointwise_helpers = [[
@@ -230,6 +289,25 @@ __device__ double read(sm_input input, const sm_index *shape, const sm_index *st
     return input.data ? input.data[input.offset + position(i, shape, strides, rank)] : input.scalar;
 }
 
+__device__ double silu(double x)
+{
+    if (x >= 0.0) return x / (1.0 + exp(-x));
+    const double half = exp(x / 2.0);
+    return (x * half) * half / (1.0 + half * half);
+}
+
+__device__ double silu_backward(double dy, double x)
+{
+    if (x >= 0.0) {
+        const double exponential = exp(-x);
+        const double denominator = 1.0 + exponential;
+        return dy * ((1.0 + x * exponential / denominator) / denominator);
+    }
+    const double half = exp(x / 2.0);
+    const double denominator = 1.0 + half * half;
+    return dy * (((1.0 + x / denominator) * half) * half / denominator);
+}
+
 __device__ double calculate(int operation, double a, double b)
 {
     switch (operation) {
@@ -243,10 +321,18 @@ __device__ double calculate(int operation, double a, double b)
     case op_neg: return -a;
     case op_exp: return exp(a);
     case op_log: return log(a);
+    case op_log1p: return log1p(a);
+    case op_logaddexp:
+        if (isnan(a) || isnan(b)) return a + b;
+        if (a == b && isinf(a)) return a;
+        return fmax(a, b) + log1p(exp(-fabs(a - b)));
+    case op_weighted_log_probability: return (a == 0.0 && isinf(b) && b < 0.0) ? 0.0 : a * b;
     case op_sqrt: return sqrt(a);
     case op_abs: return fabs(a);
     case op_tanh: return tanh(a);
     case op_erf: return erf(a);
+    case op_silu: return silu(a);
+    case op_silu_backward: return silu_backward(a, b);
     case op_eq: return a == b;
     case op_lt: return a < b;
     case op_le: return a <= b;
@@ -472,48 +558,58 @@ extern "C" __global__ void sm_embedding_small_gradient_kernel(const __grid_const
 ]=] .. bfloat16_helpers .. [=[
 __device__ void copy_element_bits(void *output, sm_index to, const void *input, sm_index from, int bytes)
 {
-    if (bytes == 2) ((unsigned short *)output)[to] = ((const unsigned short *)input)[from];
+    if (bytes == 1) ((unsigned char *)output)[to] = ((const unsigned char *)input)[from];
+    else if (bytes == 2) ((unsigned short *)output)[to] = ((const unsigned short *)input)[from];
     else if (bytes == 8) ((sm_index *)output)[to] = ((const sm_index *)input)[from];
     else if (bytes == 4) ((unsigned int *)output)[to] = ((const unsigned int *)input)[from];
     else ((float *)output)[to] = ((const float *)input)[from];
 }
 
 // Dtype codes match snowmoon.core.dtype.
-enum sm_dtype { sm_float32, sm_bfloat16, sm_int32, sm_int64 };
+enum sm_dtype { sm_float32, sm_bfloat16, sm_int32, sm_int64, sm_bool };
 
-__device__ void concat_copy_value(const sm_concat_copy &args, sm_index to, sm_index from)
+__device__ float read_as_float(const void *input, sm_index index, int type)
 {
-    const int source = args.source_type, target = args.target_type;
+    if (type == sm_bool) return ((const unsigned char *)input)[index] != 0;
+    if (type == sm_int32) return (float)((const int *)input)[index];
+    if (type == sm_int64) return (float)((const long long *)input)[index];
+    if (type == sm_bfloat16) return decode_bfloat16(((const unsigned short *)input)[index]);
+    return ((const float *)input)[index];
+}
+
+__device__ void copy_value(void *output, sm_index to, const void *input, sm_index from,
+                           int source, int target, int *invalid)
+{
     if (source == target) {
-        const int bytes = source == sm_bfloat16 ? 2 : source == sm_int64 ? 8 : source == sm_int32 ? 4 : 0;
-        copy_element_bits(args.output, to, args.input, from, bytes);
+        const int bytes = source == sm_bool ? 1 : source == sm_bfloat16 ? 2 : source == sm_int64 ? 8 : 4;
+        copy_element_bits(output, to, input, from, bytes);
         return;
     }
 
     const bool source_integer = source == sm_int32 || source == sm_int64;
-    const long long integer = source_integer ? (source == sm_int64 ? ((const long long *)args.input)[from]
-        : ((const int *)args.input)[from]) : 0;
+    const long long integer = source_integer ? (source == sm_int64 ? ((const long long *)input)[from]
+        : ((const int *)input)[from]) : 0;
     if (source_integer && target == sm_int64) {
-        ((long long *)args.output)[to] = integer;
+        ((long long *)output)[to] = integer;
         return;
     }
     if (source_integer && target == sm_int32) {
         if (integer >= -2147483648LL && integer < 2147483648LL)
-            ((int *)args.output)[to] = (int)integer;
+            ((int *)output)[to] = (int)integer;
         else
-            atomicExch(args.invalid, 1);
+            atomicExch(invalid, 1);
         return;
     }
 
-    const float value = source_integer ? (float)integer : source == sm_bfloat16
-        ? decode_bfloat16(((const unsigned short *)args.input)[from]) : ((const float *)args.input)[from];
-    if (target == sm_float32) ((float *)args.output)[to] = value;
-    else if (target == sm_bfloat16) ((unsigned short *)args.output)[to] = encode_bfloat16(value);
+    const float value = read_as_float(input, from, source);
+    if (target == sm_float32) ((float *)output)[to] = value;
+    else if (target == sm_bfloat16) ((unsigned short *)output)[to] = encode_bfloat16(value);
+    else if (target == sm_bool) ((unsigned char *)output)[to] = value != 0;
     else if (target == sm_int32 && value >= -2147483648.0f && value < 2147483648.0f)
-        ((int *)args.output)[to] = (int)value;
+        ((int *)output)[to] = (int)value;
     else if (target == sm_int64 && value >= -9223372036854775808.0f && value < 9223372036854775808.0f)
-        ((long long *)args.output)[to] = (long long)value;
-    else atomicExch(args.invalid, 1);
+        ((long long *)output)[to] = (long long)value;
+    else atomicExch(invalid, 1);
 }
 
 extern "C" __global__ void sm_concat_copy_kernel(const __grid_constant__ sm_concat_copy args)
@@ -522,7 +618,34 @@ extern "C" __global__ void sm_concat_copy_kernel(const __grid_constant__ sm_conc
     SM_GRID_LOOP(item, args.count) {
         const sm_index from = position(item, shape, shape + args.rank, args.rank);
         const sm_index to = position(item, shape, shape + 2 * args.rank, args.rank);
-        concat_copy_value(args, to, from);
+        copy_value(args.output, to, args.input, from, args.source_type, args.target_type, args.invalid);
+    }
+}
+
+extern "C" __global__ void sm_predicate_kernel(const __grid_constant__ sm_predicate args)
+{
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    SM_GRID_LOOP(i, args.count) {
+        const sm_index at = position(i, shape, shape + args.rank, args.rank);
+        const float value = read_as_float(args.input, at, args.input_type);
+        args.output[i] = args.operation == 0 ? isfinite(value) : args.operation == 1 ? isnan(value) : isinf(value);
+    }
+}
+
+extern "C" __global__ void sm_boolean_reduce_kernel(const __grid_constant__ sm_boolean_reduce args)
+{
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    const sm_index *reduce_shape = shape + 2 * args.rank;
+    for (sm_index i = blockIdx.x; i < args.count; i += gridDim.x) {
+        const sm_index base = position(i, shape, shape + args.rank, args.rank);
+        bool answer = args.all;
+        for (sm_index item = threadIdx.x; item < args.reduction_count; item += blockDim.x) {
+            const sm_index at = base + position(item, reduce_shape, reduce_shape + args.reduction_rank, args.reduction_rank);
+            answer = read_as_float(args.input, at, args.input_type) != 0;
+            if (answer != (bool)args.all) break;
+        }
+        const int result = args.all ? __syncthreads_and(answer) : __syncthreads_or(answer);
+        if (threadIdx.x == 0) args.output[i] = result;
     }
 }
 
@@ -631,6 +754,26 @@ extern "C" __global__ void sm_randn_kernel(const __grid_constant__ sm_random arg
     sample_random<true>(args);
 }
 
+extern "C" __global__ void sm_rope_tables_kernel(const __grid_constant__ sm_rope_tables args)
+{
+    const sm_index half = args.width / 2;
+    SM_GRID_LOOP(i, args.count) {
+        const sm_index row = i / half, pair = i % half;
+        long long token = args.position_offset + (long long)row;
+        if (args.positions) {
+            const sm_index at = args.input_offset + row / args.time * args.batch_stride + row % args.time * args.time_stride;
+            token = read_index(args.positions, at, args.index64);
+        }
+        // Match the CPU table generator by rounding only the finished coefficients.
+        const double frequency = pow((double)args.base, -(double)pair / (double)half);
+        double sine, cosine;
+        sincos((double)token * frequency, &sine, &cosine);
+        const sm_index output = row * args.width + pair;
+        args.output[output] = (float)cosine;
+        args.output[output + half] = (float)sine;
+    }
+}
+
 extern "C" __global__ void sm_copy_kernel(const __grid_constant__ sm_copy args)
 {
     const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
@@ -639,23 +782,7 @@ extern "C" __global__ void sm_copy_kernel(const __grid_constant__ sm_copy args)
         const sm_index at = position(i, shape, shape + rank, rank);
         const sm_index source = args.scatter ? i : at;
         const sm_index destination = args.scatter ? at : i;
-        if (args.raw_bytes) {
-            copy_element_bits(args.output, destination, args.input, source, args.raw_bytes);
-        } else if (args.input_bfloat16) {
-            const unsigned short value = ((const unsigned short *)args.input)[source];
-            if (args.output_bfloat16) {
-                ((unsigned short *)args.output)[destination] = value;
-            } else {
-                ((float *)args.output)[destination] = decode_bfloat16(value);
-            }
-        } else {
-            const float value = ((const float *)args.input)[source];
-            if (args.output_bfloat16) {
-                ((unsigned short *)args.output)[destination] = encode_bfloat16(value);
-            } else {
-                ((float *)args.output)[destination] = value;
-            }
-        }
+        copy_value(args.output, destination, args.input, source, args.source_type, args.target_type, nullptr);
     }
 }
 
@@ -691,7 +818,9 @@ extern "C" __global__ void sm_pointwise_kernel(const __grid_constant__ sm_pointw
     const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
     const sm_index rank = args.rank;
     SM_GRID_LOOP(i, args.count) {
-        const double a = read(args.a, shape, shape + rank, rank, i);
+        const double a = args.boolean_mask
+            ? ((const unsigned char *)args.a.data)[args.a.offset + position(i, shape, shape + rank, rank)]
+            : read(args.a, shape, shape + rank, rank, i);
         if (args.operation == op_where) {
             args.output[i] = a != 0 ? read(args.b, shape, shape + 2 * rank, rank, i)
                                     : read(args.c, shape, shape + 3 * rank, rank, i);
@@ -989,6 +1118,80 @@ extern "C" __global__ void sm_sum_all_finish(sm_sum_all args)
     if (threadIdx.x == 0) args.output[0] = value;
 }
 
+extern "C" __global__ void sm_grad_norm_partials(const __grid_constant__ sm_grad_clip args)
+{
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    double total = 0;
+    SM_GRID_LOOP(i, args.count) {
+        const sm_index offset = args.rank == 0 ? i : position(i, shape, shape + args.rank, args.rank);
+        const double value = args.input[offset];
+        total += value * value;
+    }
+    total = sum_block(total);
+    if (threadIdx.x == 0) args.partials[blockIdx.x] = total;
+}
+
+extern "C" __global__ void sm_grad_norm_finish_kernel(sm_grad_norm_finish args)
+{
+    double total = 0;
+    for (sm_index i = threadIdx.x; i < args.count; i += blockDim.x) total += args.partials[i];
+    total = sum_block(total);
+    if (threadIdx.x == 0) args.result[0] = total;
+}
+
+extern "C" __global__ void sm_grad_clip_scale(const __grid_constant__ sm_grad_clip args)
+{
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    SM_GRID_LOOP(i, args.count) {
+        const sm_index offset = args.rank == 0 ? i : position(i, shape, shape + args.rank, args.rank);
+        args.output[args.inplace ? offset : i] = (double)args.input[offset] * args.factor;
+    }
+}
+
+__device__ double binary_cross_entropy_input(const sm_binary_cross_entropy &args, int slot, sm_index index)
+{
+    const sm_input input = args.inputs[slot];
+    if (args.rank == 0) return read_flat(input, index);
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    return read(input, shape, shape + (slot + 1) * args.rank, args.rank, index);
+}
+
+extern "C" __global__ void sm_binary_cross_entropy_forward(const __grid_constant__ sm_binary_cross_entropy args)
+{
+    SM_GRID_LOOP(i, args.count) {
+        const double x = binary_cross_entropy_input(args, 0, i);
+        const double y = binary_cross_entropy_input(args, 1, i);
+        const double w = binary_cross_entropy_input(args, 2, i);
+        const double p = binary_cross_entropy_input(args, 3, i);
+        const double negative = w * (1 - y), positive = w * p * y;
+        const double dominant = x >= 0 ? negative : positive;
+        const double magnitude = fabs(x);
+        const double linear = dominant == 0 ? 0 : dominant * magnitude;
+        args.loss[i] = linear + (negative + positive) * log1p(exp(-magnitude));
+    }
+}
+
+extern "C" __global__ void sm_binary_cross_entropy_backward(const __grid_constant__ sm_binary_cross_entropy args)
+{
+    SM_GRID_LOOP(i, args.count) {
+        const double x = binary_cross_entropy_input(args, 0, i);
+        const double w = binary_cross_entropy_input(args, 2, i);
+        const double p = binary_cross_entropy_input(args, 3, i);
+        const double g = binary_cross_entropy_input(args, 4, i);
+        const double tail = exp(-fabs(x));
+        if (args.logits_gradient) {
+            const double y = binary_cross_entropy_input(args, 1, i);
+            const double negative = 1 - y, positive = p * y;
+            const double numerator = x >= 0 ? negative - positive * tail : negative * tail - positive;
+            args.logits_gradient[i] = g * w * numerator / (1 + tail);
+        }
+        if (args.targets_gradient) {
+            const double linear = x >= 0 ? -x : (p == 0 ? 0 : -p * x);
+            args.targets_gradient[i] = g * w * (linear + (p - 1) * log1p(tail));
+        }
+    }
+}
+
 extern "C" __global__ void sm_mul_sum_kernel(sm_mul_sum args)
 {
     const sm_index i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1198,6 +1401,22 @@ extern "C" __global__ void sm_layer_norm_backward(sm_layer_norm args)
         const float mean_grad = ordered_row_sum(values, args.width, lane) / (float)args.width;
         for (sm_index col = lane; col < args.width; col += 32) {
             output[col] = values[col] - mean_grad;
+        }
+    }
+}
+
+extern "C" __global__ void sm_cross_entropy_targets_kernel(sm_cross_entropy_targets args)
+{
+    SM_GRID_LOOP(row, args.rows) {
+        const long long label = read_index(args.labels, row * args.label_stride, args.index64);
+        const bool active = (!args.has_ignore || label != args.ignore_index)
+            && (!args.mask || read_as_float(args.mask, row * args.mask_stride, args.mask_bool ? sm_bool : sm_float32) != 0);
+        if (args.flags) {
+            ((float *)args.output)[row] = active ? 1.0f : 0.0f;
+        } else if (args.index64) {
+            ((long long *)args.output)[row] = active ? label : 1;
+        } else {
+            ((int *)args.output)[row] = active ? (int)label : 1;
         }
     }
 }
@@ -1599,7 +1818,9 @@ extern "C" __global__ void sm_matmul_kernel(sm_matmul args)
 }
 ]=]
 
+declarations = declarations .. order.declarations .. classification.declarations .. nonzero.declarations
 local preamble = declarations .. "\nenum { " .. table.concat(names, ", ") .. " };\n" .. pointwise_helpers
-return { declarations = declarations, codes = codes, pointwise_preamble = preamble, source = preamble .. kernels,
+return { declarations = declarations, codes = codes, pointwise_preamble = preamble,
+    source = preamble .. kernels .. order.kernels .. classification.kernels .. nonzero.kernels,
     attention_preamble = "typedef unsigned long long sm_index;\n" .. bfloat16_helpers .. dropout_helper,
     max_fused_inputs = max_fused_inputs }

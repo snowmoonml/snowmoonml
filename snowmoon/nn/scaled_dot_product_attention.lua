@@ -1,0 +1,170 @@
+local inference = require("snowmoon.ops.composites.attention_inference")
+local causal_mask = require("snowmoon.ops.composites.causal_mask")
+local causal_softmax = require("snowmoon.ops.composites.causal_softmax")
+local apply_dropout = require("snowmoon.ops.composites.dropout")
+local softmax = require("snowmoon.ops.composites.softmax").softmax
+local tiled_attention = require("snowmoon.ops.composites.tiled_attention")
+local capture = require("snowmoon.core.capture")
+local dtype = require("snowmoon.core.dtype")
+local layout = require("snowmoon.core.layout")
+local op = require("snowmoon.ops.registry").call
+local tensor = require("snowmoon.core.tensor")
+local tape = require("snowmoon.autograd.tape")
+
+local attention = {}
+
+local function packed(value, shape)
+    local state = tensor.state(value)
+    if not layout.is_contiguous(state) then value = value:to(state.buffer.device) end
+    return value:reshape(shape)
+end
+
+function attention.causal(query, key, value, causal, divisor, dropout, seed)
+    if dropout == nil and not capture.current() and not tape.recording() and inference.supported(query)
+        and layout.same_shape(query:shape(), value:shape()) then
+        return inference.call(query, key, value, divisor)
+    end
+    local scores = query:matmul(key:transpose(3, 4))
+    local weights
+    if type(dropout) == "number" then
+        weights = causal_softmax(scores, divisor, causal, dropout, seed)
+    else
+        weights = causal_softmax(scores, divisor, causal)
+        if dropout then weights = dropout(weights) end
+    end
+    return weights:matmul(value)
+end
+
+function attention.tiled(query, key, value, causal, divisor, dropout, seed)
+    if not capture.current() and tape.recording() and (dropout == nil or type(dropout) == "number") then
+        return tiled_attention.call(query, key, value, divisor, dropout, seed, true, true)
+    end
+    return attention.causal(query, key, value, causal, divisor, dropout, seed)
+end
+
+local function intersect(left, right)
+    return left and left * right or right
+end
+
+function attention.apply(query, key, value, plan)
+    local group_shape = plan.group_shape
+    local rank = group_shape and 5 or 4
+    local scores = query:matmul(key:transpose(rank - 1, rank))
+    if group_shape then scores = scores:reshape(plan.score_shape) end
+    scores = plan.scale and scores * plan.scale or scores / plan.divisor
+    local allowed, rows = plan.allowed, plan.rows
+    if plan.bias then
+        scores = scores + plan.bias
+        allowed = intersect(allowed, plan.bias:eq(-math.huge):eq(0))
+    end
+
+    local weights
+    if allowed then
+        rows = rows or op("lt", 0, allowed:sum(4, true))
+        local selected = op("where", allowed, scores, -math.huge)
+        -- Keep softmax well-defined and its gradient zero on fully blocked rows.
+        weights = op("where", rows, softmax(op("where", rows, selected, 0), 4), 0)
+    else
+        weights = softmax(scores, 4)
+    end
+    if type(plan.dropout) == "number" then
+        weights = apply_dropout(weights, plan.dropout, plan.seed)
+    elseif plan.dropout then
+        weights = op("where", rows, op("where", allowed, plan.dropout(weights), 0), 0)
+    end
+    if group_shape then weights = weights:reshape(group_shape) end
+    local output = weights:matmul(value)
+    if group_shape then output = output:reshape(plan.output_shape) end
+    return rows and op("where", rows, output, 0) or output
+end
+
+local function state(value, name)
+    local input = tensor.state(value)
+    assert(input and #input.shape == 4 and input.count > 0,
+        "scaled_dot_product_attention " .. name .. " must be a nonempty [batch, heads, time, depth] tensor")
+    return input
+end
+
+local function validate_options(options)
+    assert(options == nil or type(options) == "table", "expected scaled_dot_product_attention options table")
+    options = options or {}
+    for field in pairs(options) do
+        assert(field == "causal" or field == "query_offset" or field == "attention_mask" or field == "bias"
+            or field == "scale" or field == "dropout" or field == "seed",
+            "unknown scaled_dot_product_attention option: " .. tostring(field))
+    end
+    assert(options.causal == nil or type(options.causal) == "boolean", "attention causal must be a boolean")
+    local offset, scale, probability, seed = options.query_offset, options.scale, options.dropout, options.seed
+    assert(offset == nil or (options.causal and type(offset) == "number" and math.abs(offset) < 2^53
+        and offset % 1 == 0), "attention query_offset requires causal=true and an exact integer")
+    assert(scale == nil or (type(scale) == "number" and math.abs(dtype.scalar(scale)) < math.huge),
+        "attention scale must be finite in float32")
+    assert(probability == nil or (type(probability) == "number" and probability >= 0 and probability < 1),
+        "attention dropout probability must be in [0, 1)")
+    assert((seed == nil and (probability == nil or probability == 0))
+        or (type(seed) == "number" and seed >= 0 and seed < 2^32 and seed % 1 == 0),
+        "attention dropout seed must be an unsigned 32-bit integer")
+    return options
+end
+
+local function score_operand(value, shape, device, name)
+    if value == nil then return nil end
+    local input = tensor.state(value)
+    assert(input and input.buffer.device == device and input.buffer.dtype == "float32",
+        "attention " .. name .. " must be an FP32 tensor on the input device")
+    local dims = input.shape
+    local canonical = dims
+    if #dims == 2 then canonical = { 1, 1, dims[1], dims[2] }
+    elseif #dims == 3 then canonical = { dims[1], 1, dims[2], dims[3] } end
+    local message = "attention " .. name .. " must broadcast to [batch, query_heads, query_time, key_time]"
+    assert(#canonical == 4, message)
+    for axis, extent in ipairs(canonical) do assert(extent == 1 or extent == shape[axis], message) end
+    return dims == canonical and value or packed(value, canonical)
+end
+
+function attention.run(query, key, value, options)
+    local config = validate_options(options)
+    local q, k, v = state(query, "query"), state(key, "key"), state(value, "value")
+    local batch, heads, queries, depth = unpack(q.shape)
+    local _, kv_heads, keys = unpack(k.shape)
+    local value_depth = v.shape[4]
+    assert(batch == k.shape[1] and batch == v.shape[1] and depth == k.shape[4]
+        and kv_heads == v.shape[2] and keys == v.shape[3],
+        "scaled_dot_product_attention has incompatible Q, K and V shapes")
+    assert(heads % kv_heads == 0, "attention query heads must be a multiple of key/value heads")
+    local device, format = q.buffer.device, q.buffer.dtype
+    assert(device == k.buffer.device and device == v.buffer.device, "attention tensors must share a device")
+    assert((format == "float32" or format == "bfloat16") and k.buffer.dtype == format and v.buffer.dtype == format,
+        "attention expects matching float32 or bfloat16 Q, K and V")
+    assert(not config.causal or queries == keys or config.query_offset ~= nil,
+        "causal attention with different query and key lengths requires query_offset")
+
+    local score_shape = { batch, heads, queries, keys }
+    local mask = score_operand(config.attention_mask, score_shape, device, "attention_mask")
+    local bias = score_operand(config.bias, score_shape, device, "bias")
+    local divisor = math.sqrt(depth)
+    local dropout = config.dropout and config.dropout > 0 and config.dropout or nil
+    local offset = config.query_offset or 0
+    if config.causal and queries == keys and offset == 0 and heads == kv_heads
+        and format == "float32" and not mask and not bias and config.scale == nil then
+        return attention.causal(query, key, value, nil, divisor, dropout, config.seed)
+    end
+    local allowed = mask and mask:eq(0)
+    if config.causal then
+        allowed = intersect(allowed, causal_mask(query, queries, keys, offset):reshape({ 1, 1, queries, keys }))
+    end
+    if format == "bfloat16" then value = value:cast("float32") end
+    local plan = { divisor = divisor, scale = config.scale, dropout = dropout, seed = config.seed,
+        allowed = allowed, bias = bias, score_shape = score_shape }
+    if heads ~= kv_heads then
+        local group = heads / kv_heads
+        query = packed(query, { batch, kv_heads, group, queries, depth })
+        key = packed(key, { batch, kv_heads, 1, keys, depth })
+        value = packed(value, { batch, kv_heads, 1, keys, value_depth })
+        plan.group_shape = { batch, kv_heads, group, queries, keys }
+        plan.output_shape = { batch, heads, queries, value_depth }
+    end
+    return attention.apply(query, key, value, plan)
+end
+
+return attention

@@ -114,7 +114,12 @@ test-ml: luajit
 	"$(LUAJIT)" tests/ops/primitives/concat_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/stack_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/indexed_test.lua cpu
+	"$(LUAJIT)" tests/ops/primitives/nonzero_test.lua cpu
+	"$(LUAJIT)" -e 'require("tests.ops.primitives.order_test")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.metrics.classification_test")("cpu")'
 	"$(LUAJIT)" tests/ops.lua
+	"$(LUAJIT)" -e 'require("tests.ops.composites.logsumexp_test")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.ops.composites.categorical_targets_test")("cpu")'
 	"$(LUAJIT)" tests/ops/clone_test.lua cpu
 	"$(LUAJIT)" tests/autograd.lua
 	"$(LUAJIT)" tests/autograd/custom_gradient_test.lua cpu
@@ -127,15 +132,24 @@ test-ml: luajit
 	"$(LUAJIT)" tests/precision.lua cpu
 	"$(LUAJIT)" tests/module_lifetime.lua
 	"$(LUAJIT)" -e 'require("tests.nn.conv2d_test")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.nn.resize2d_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.nn.pool2d_test")("cpu")'
+	"$(LUAJIT)" tests/nn/group_norm_test.lua cpu
+	"$(LUAJIT)" tests/nn/binary_cross_entropy_test.lua cpu
+	"$(LUAJIT)" tests/nn/parameter_binding_test.lua cpu
 	"$(LUAJIT)" tests/training.lua
+	"$(LUAJIT)" tests/data/batches_test.lua
+	sh tests/data/mnist_resume.sh "$(LUAJIT)" cpu
 	"$(LUAJIT)" tests/optim/groups_test.lua cpu
+	"$(LUAJIT)" tests/optim/schedules_test.lua
+	"$(LUAJIT)" tests/optim/grad_clip_test.lua cpu
 	"$(LUAJIT)" tests/backend/cuda/allocator_test.lua
 	"$(LUAJIT)" tests/backend/cuda/compiler_test.lua
 	"$(LUAJIT)" tests/backend/cuda/runtime_test.lua
 	"$(LUAJIT)" tests/transformer.lua
 	"$(LUAJIT)" tests/gpt_reference.lua cpu
 	"$(LUAJIT)" tests/checkpoint.lua cpu
+	"$(LUAJIT)" tests/checkpoint/safetensors_test.lua cpu
 	sh tests/training/shakespeare_char.sh "$(LUAJIT)" cpu
 	sh tests/training/shakespeare_cli.sh "$(LUAJIT)"
 	"$(LUAJIT)" tests/audio.lua
@@ -147,6 +161,7 @@ test-ml: luajit
 test-cuda: luajit
 	"$(LUAJIT)" tests/cuda.lua
 	"$(LUAJIT)" tests/optim/groups_test.lua cuda
+	"$(LUAJIT)" tests/optim/grad_clip_test.lua cuda
 	"$(LUAJIT)" tests/core/to_table_test.lua cuda
 	"$(LUAJIT)" tests/ops/clone_test.lua cuda
 	"$(LUAJIT)" tests/core/creation_test.lua cuda
@@ -156,12 +171,17 @@ test-cuda: luajit
 	"$(LUAJIT)" tests/ops/primitives/concat_test.lua cuda
 	"$(LUAJIT)" tests/ops/primitives/stack_test.lua cuda
 	"$(LUAJIT)" tests/ops/primitives/indexed_test.lua cuda
+	"$(LUAJIT)" tests/ops/primitives/nonzero_test.lua cuda
 	"$(LUAJIT)" tests/autograd_graph.lua cuda
 	"$(LUAJIT)" tests/autograd/custom_gradient_test.lua cuda
 	"$(LUAJIT)" tests/autograd/custom_operator_test.lua cuda
 	"$(LUAJIT)" tests/autograd/remat_test.lua cuda
 	"$(LUAJIT)" -e 'require("tests.nn.conv2d_test")("cuda")'
+	"$(LUAJIT)" -e 'require("tests.nn.resize2d_test")("cuda")'
 	"$(LUAJIT)" -e 'require("tests.nn.pool2d_test")("cuda")'
+	"$(LUAJIT)" tests/nn/group_norm_test.lua cuda
+	"$(LUAJIT)" tests/nn/binary_cross_entropy_test.lua cuda
+	"$(LUAJIT)" tests/nn/parameter_binding_test.lua cuda
 	"$(LUAJIT)" tests/backend/cuda/allocator_integration_test.lua
 	"$(LUAJIT)" tests/dtype_reference.lua cuda
 	"$(LUAJIT)" tests/precision.lua cuda
@@ -169,6 +189,8 @@ test-cuda: luajit
 	"$(LUAJIT)" tests/cuda_gpt.lua
 	"$(LUAJIT)" tests/gpt_reference.lua cuda
 	"$(LUAJIT)" tests/checkpoint.lua cuda
+	"$(LUAJIT)" tests/checkpoint/safetensors_test.lua cuda
+	sh tests/data/mnist_resume.sh "$(LUAJIT)" cuda
 	sh tests/training/shakespeare_char.sh "$(LUAJIT)" cuda
 	"$(LUAJIT)" tests/stability.lua cuda
 
@@ -200,7 +222,7 @@ cuda-bundle:
 		trap 'rm -rf "$$scratch"' EXIT; \
 		COPYFILE_DISABLE=1 tar --no-xattrs -cf "$$scratch/source.tar" Makefile LICENSE third-party/luajit.commit snowmoon.lua snowmoon tests \
 		benchmarks/clock.lua benchmarks/train_steps.lua benchmarks/train_steps.sh benchmarks/dlrm/workload.lua \
-		examples/mnist examples/tiny_gpt examples/kws examples/asr examples/cli.lua examples/run_settings.lua examples/training_checkpoint.lua examples/quickstart.lua; \
+		examples/mnist examples/tiny_gpt examples/kws examples/asr examples/cli.lua examples/data_fingerprint.lua examples/run_settings.lua examples/training_checkpoint.lua examples/quickstart.lua; \
 		gzip -n -c "$$scratch/source.tar" > "$$scratch/source.tar.gz"; \
 		mv "$$scratch/source.tar.gz" build/snowmoon-cuda.tar.gz
 

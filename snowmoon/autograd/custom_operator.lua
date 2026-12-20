@@ -140,7 +140,7 @@ return function(name, specification)
         assert(state.buffer.device == call.device, name .. " must return a tensor on its input device")
         validate_alias(name, aliases, aliased, call.inputs, results[1], state)
         if call.tracked then
-            assert(not dtype.is_integer(state.buffer.dtype), name .. " backward requires a floating-point output")
+            assert(dtype.is_floating(state.buffer.dtype), name .. " backward requires a floating-point output")
             return custom.record(definition, state, results[2], ...)
         end
         return results[1]

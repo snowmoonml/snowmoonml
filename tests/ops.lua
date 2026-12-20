@@ -10,7 +10,8 @@ end
 table.sort(names)
 assert(#names > 0, "no CPU primitives found")
 
+local boolean_tests = { all = true, any = true, isfinite = true, isinf = true, isnan = true }
 for _, name in ipairs(names) do
-    require("tests.ops." .. name .. "_test")
+    require("tests.ops." .. (boolean_tests[name] and "boolean" or name) .. "_test")
 end
 print(("PASS %d primitives, generated in-place variants, and differentiable primitive gradient checks"):format(#names))

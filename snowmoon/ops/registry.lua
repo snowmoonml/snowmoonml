@@ -51,9 +51,11 @@ local function prepare(definition, arity, tracing, ...)
             assert(tracing or not buffer.symbolic, "symbolic tensor used outside sm.jit capture")
             assert(device == nil or device == buffer.device, "tensor devices must match")
             device = buffer.device
+            local boolean_mask = definition.boolean_mask and index == definition.mask_argument and buffer.dtype == "bool"
             if index == definition.index_argument then
                 assert(datatype.is_integer(buffer.dtype), definition.name .. " expects int32 or int64 indices; use sm.indices")
-            else
+            elseif not boolean_mask then
+                assert(buffer.dtype ~= "bool" or definition.boolean, definition.name .. " does not support boolean tensors")
                 local matches = dtype == nil or dtype == buffer.dtype
                 local mixed_matmul = not matches and definition.autocast_matmul and device == "cuda"
                     and precision.get("autocast") == "bfloat16"

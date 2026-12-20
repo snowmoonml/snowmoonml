@@ -22,7 +22,7 @@ local function invoke(outer, fn, ...)
     local function run(...)
         local outputs = custom.pack(fn(...))
         local state = tensor.state(outputs[1])
-        assert(outputs.count == 1 and state and not dtype.is_integer(state.buffer.dtype),
+        assert(outputs.count == 1 and state and dtype.is_floating(state.buffer.dtype),
             "remat expects one floating-point tensor result")
         check(outputs[1])
         return outputs[1]

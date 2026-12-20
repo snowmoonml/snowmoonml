@@ -7,6 +7,24 @@ local memory = require("snowmoon.core.memory")
 local float32 = dtype.resolve("float32")
 local cross_entropy = {}
 
+function cross_entropy.prepare_rows(output, plan, inputs)
+    local labels, mask = inputs[1], inputs[2]
+    local args = ffi.new("sm_cross_entropy_targets[1]", {{
+        output = output.buffer.data,
+        labels = labels.buffer.data + labels.offset,
+        mask = mask.buffer and (mask.buffer.data + mask.offset) or nil,
+        rows = labels.count,
+        label_stride = labels.strides[1],
+        mask_stride = mask.buffer and mask.strides[1] or 0,
+        mask_bool = mask.buffer and mask.buffer.dtype == "bool" and 1 or 0,
+        ignore_index = plan.ignore_index or 0,
+        has_ignore = plan.ignore_index ~= nil and 1 or 0,
+        index64 = labels.buffer.dtype == "int64" and 1 or 0,
+        flags = plan.flags and 1 or 0,
+    }})
+    compiler.enqueue("sm_cross_entropy_targets_kernel", labels.count, args, output, inputs)
+end
+
 local function arguments(output, plan, scores, labels)
     return ffi.new("sm_cross_entropy[1]", {{
         output = output.buffer.data,

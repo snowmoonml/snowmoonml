@@ -3,15 +3,12 @@ local sm = require("snowmoon")
 local tensor_state = require("snowmoon.core.tensor")
 
 local checkpoint_file = require("snowmoon.core.checkpoint_file")
-local checkpoint_codec = require("snowmoon.checkpoint.codec")
-local checkpoint_components = require("snowmoon.checkpoint.components")
 
 local checkpoint = {}
 local header = "SNOWMOON TRAINING CHECKPOINT V1"
 local grouped_header = "SNOWMOON GROUPED TRAINING CHECKPOINT V1"
 local validation_header = "SNOWMOON GROUPED TRAINING CHECKPOINT V2"
 local versioned_header = "SNOWMOON GROUPED TRAINING CHECKPOINT V3"
-local named_header = "SNOWMOON GROUPED TRAINING CHECKPOINT WITH NAMED STATE V1"
 local settings_header = "SNOWMOON CHECKPOINT WITH SETTINGS V4"
 local max_settings_bytes = 65536
 
@@ -237,29 +234,17 @@ local function read_envelope(file)
 end
 
 local function check_grouped_format(kind)
-    assert(kind == grouped_header or kind == validation_header or kind == versioned_header or kind == named_header,
+    assert(kind == grouped_header or kind == validation_header or kind == versioned_header,
         "unsupported grouped checkpoint format: " .. kind)
 end
 
-function checkpoint.embedded_settings(path)
-    return checkpoint.with_file(path, "rb", function(file)
-        local kind, source = read_envelope(file)
-        check_grouped_format(kind)
-        return source
-    end)
-end
-
-local function read_grouped_header(file, recipe, expected_settings)
-    local kind, source = read_envelope(file)
-    if expected_settings then assert(source == expected_settings, "checkpoint settings changed while opening the resume file") end
+local function read_grouped_header(file, recipe)
+    local kind = read_envelope(file)
     check_grouped_format(kind)
     assert(line(file) == recipe, "checkpoint recipe mismatch")
-    local step, position, rng
-    if kind ~= named_header then
-        step = integer(tonumber(line(file)), "step")
-        position = integer(tonumber(line(file)), "position")
-        rng = integer(tonumber(line(file)), "RNG state")
-    end
+    local step = integer(tonumber(line(file)), "step")
+    local position = integer(tonumber(line(file)), "position")
+    local rng = integer(tonumber(line(file)), "RNG state")
     local validation
     if kind ~= grouped_header then
         local record = line(file)
@@ -273,54 +258,7 @@ local function read_grouped_header(file, recipe, expected_settings)
     return step, position, rng, validation, kind
 end
 
-function checkpoint.best_validation(path, recipe, batches)
-    local file, problem, code = io.open(path, "rb")
-    if not file then
-        assert(code == 2, problem)
-        return nil
-    end
-    return checkpoint_file.with_open_file(file, function(input)
-        local _, _, _, validation = read_grouped_header(input, recipe)
-        assert(validation and validation.batches == batches, "best checkpoint validation setup mismatch")
-        return validation.loss
-    end)
-end
-
-local function named_components(optimizers, groups, progress)
-    local components = { progress = progress }
-    for index, parameters in ipairs(groups) do
-        local optimizer = optimizers[index]
-        components["optimizer." .. index] = {
-            state_dict = function() return optimizer:state_dict() end,
-            prepare_load_state_dict = function(_, state)
-                local commit = optimizer:prepare_load_state_dict(state)
-                for _, entry in ipairs(state.states) do
-                    assert((entry and entry.step or 0) == progress.step, "optimizer and training steps differ")
-                end
-                return commit
-            end,
-        }
-        for slot, parameter in ipairs(parameters) do
-            components[("group.%d.parameter.%d.weight"):format(index, slot)] = parameter
-        end
-    end
-    return components
-end
-
-local progress_methods = {}
-function progress_methods:state_dict()
-    return { step = self.step, position = self.position, dropout_rng = self.dropout_rng }
-end
-
-function progress_methods:prepare_load_state_dict(state)
-    local step = integer(state.step, "step")
-    local position = integer(state.position, "position")
-    local rng = integer(state.dropout_rng, "RNG state")
-    self.validate(step, position, rng)
-    return function() self.step, self.position, self.dropout_rng = step, position, rng end
-end
-
-local function save_grouped(path, optimizers, recipe, step, position, rng, validation, replace, settings_source, named)
+function checkpoint.save_grouped(path, optimizers, recipe, step, position, rng, validation, replace, settings_source)
     assert(ffi.abi("le") and type(recipe) == "string" and not recipe:find("[\r\n]"), "invalid checkpoint recipe")
     if validation then check_validation(validation.loss, validation.batches) end
     local groups = grouped_parameters(optimizers)
@@ -329,16 +267,10 @@ local function save_grouped(path, optimizers, recipe, step, position, rng, valid
             assert(#settings_source > 0 and #settings_source <= max_settings_bytes, "invalid embedded settings size")
             assert(file:write(settings_header, "\n", #settings_source, "\n", settings_source))
         end
-        assert(file:write(named and named_header or versioned_header, "\n", recipe, "\n"))
+        assert(file:write(versioned_header, "\n", recipe, "\n"))
         step, position, rng = integer(step, "step"), integer(position, "position"), integer(rng, "RNG state")
-        if not named then assert(file:write(step, "\n", position, "\n", rng, "\n")) end
+        assert(file:write(step, "\n", position, "\n", rng, "\n"))
         assert(file:write(validation and ("%.17g %d\n"):format(validation.loss, validation.batches) or "-\n"))
-        if named then
-            local progress = setmetatable({ step = step, position = position, dropout_rng = rng },
-                { __index = progress_methods })
-            local snapshot = checkpoint_components.snapshot(named_components(optimizers, groups, progress))
-            return checkpoint_components.write(file, snapshot)
-        end
         assert(file:write(#groups, "\n"))
         sm.no_grad(function()
             for index, parameters in ipairs(groups) do
@@ -350,23 +282,12 @@ local function save_grouped(path, optimizers, recipe, step, position, rng, valid
     end, replace, settings_source ~= nil)
 end
 
-function checkpoint.save_grouped(path, optimizers, recipe, step, position, rng, validation, replace, settings_source)
-    return save_grouped(path, optimizers, recipe, step, position, rng, validation, replace, settings_source, false)
-end
-
-function checkpoint.save_named(path, optimizers, recipe, step, position, rng, validation, replace, settings_source)
-    return save_grouped(path, optimizers, recipe, step, position, rng, validation, replace, settings_source, true)
-end
-
-function checkpoint.load_grouped(path, optimizers, recipe, validate, expected_settings)
+function checkpoint.load_grouped(path, optimizers, recipe, validate)
     assert(ffi.abi("le"), "grouped checkpoints require a little-endian host")
     local groups = grouped_parameters(optimizers)
     return sm.no_grad(function()
         local pack = checkpoint.with_file(path, "rb", function(file)
-            local step, position, rng, _, kind = read_grouped_header(file, recipe, expected_settings)
-            if kind == named_header then
-                return { named = checkpoint_codec.read(file) }
-            end
+            local step, position, rng, _, kind = read_grouped_header(file, recipe)
             validate(step, position, rng)
             assert(tonumber(line(file)) == #groups, "checkpoint group count mismatch")
             local weights, states, mismatches = {}, {}, {}
@@ -397,13 +318,6 @@ function checkpoint.load_grouped(path, optimizers, recipe, validate, expected_se
             assert(#mismatches == 0, "checkpoint shape or dtype mismatch:\n  " .. table.concat(mismatches, "\n  "))
             return { step, position, rng, weights = weights, states = states }
         end)
-        if pack.named ~= nil then
-            assert(type(pack.named) == "table" and type(pack.named.progress) == "table", "missing checkpoint progress")
-            local progress = setmetatable({ step = pack.named.progress.step, validate = validate },
-                { __index = progress_methods })
-            checkpoint_components.restore(named_components(optimizers, groups, progress), pack.named)
-            return progress.step, progress.position, progress.dropout_rng
-        end
         for index, optimizer in ipairs(optimizers) do optimizer:load_state_dict(pack.states[index]) end
         for _, parameters in ipairs(groups) do
             for _, parameter in ipairs(parameters) do parameter:copy_(pack.weights[parameter]) end

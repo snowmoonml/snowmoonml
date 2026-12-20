@@ -1,0 +1,190 @@
+local ffi = require("ffi")
+local sm = require("snowmoon")
+local check = require("tests.check")
+local files = require("snowmoon.core.checkpoint_file")
+local device = arg[1] or "cpu"
+
+local prefix = os.tmpname()
+local path, copy = prefix .. ".safetensors", prefix .. ".copy.safetensors"
+
+local function write_fixture(header, data)
+    files.with_file(path, "wb", function(file)
+        local word = ffi.new("uint64_t[1]", #header)
+        assert(file:write(ffi.string(word, 8), header, data or ""))
+    end)
+end
+
+local function bytes(filename)
+    return files.with_file(filename, "rb", function(file) return file:read("*a") end)
+end
+
+local function formats()
+    local tensors = {
+        weight = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }, { device = device }):transpose(1, 2),
+        empty = sm.zeros({ 2, 0 }, { device = device }),
+        scalar = sm.tensor({ 42 }, {}, { device = device, dtype = "int32" }),
+        ["\226\152\131\n\"\\"] = sm.tensor({ 1.5, -0.5 }, { 2 }, { device = device, dtype = "bfloat16" }),
+        counter = sm.tensor({ 9007199254740993LL }, { 1 }, { device = device, dtype = "int64" }),
+        valid = sm.tensor({ true, false }, { 2 }, { device = device, dtype = "bool" }),
+        special = sm.tensor({ -0.0, math.huge, 0 / 0 }, { 3 }, { device = device }),
+    }
+    sm.checkpoint.write_tensors(path, tensors, { metadata = { provenance = "demo\n\240\159\140\153" } })
+    local actual, metadata = sm.checkpoint.read_tensors(path)
+    check.tensor(actual.weight, { 3, 2 }, { 1, 4, 2, 5, 3, 6 }, 0)
+    assert(actual.weight:device() == "cpu" and actual.empty:numel() == 0)
+    assert(actual.scalar:dtype() == "int32" and #actual.scalar:shape() == 0 and actual.scalar:get() == 42)
+    assert(actual.counter:get(1) == 9007199254740993LL)
+    assert(actual.valid:dtype() == "bool")
+    check.tensor(actual.valid, { 2 }, { true, false })
+    check.tensor(actual["\226\152\131\n\"\\"], { 2 }, { 1.5, -0.5 }, 0)
+    assert(1 / actual.special:get(1) == -math.huge and actual.special:get(2) == math.huge
+        and actual.special:get(3) ~= actual.special:get(3))
+    assert(metadata.provenance == "demo\n\240\159\140\153")
+    sm.checkpoint.write_tensors(copy, actual, { metadata = metadata })
+    assert(bytes(path) == bytes(copy), "Safetensors round trip changed tensor or metadata bytes")
+    check.fails("already exists", function() sm.checkpoint.write_tensors(path, actual) end)
+    local before = bytes(path)
+    check.fails("reserved Safetensors tensor name", function()
+        sm.checkpoint.write_tensors(path, { __metadata__ = actual.scalar }, { overwrite = true })
+    end)
+    assert(bytes(path) == before, "failed export replaced an existing file")
+end
+
+local function models()
+    local weight = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device })
+    local running = sm.ones({ 2 }, { device = device })
+    local model = sm.nn.Linear(2, 2, 123, device, false):register_buffer("running", running)
+    model:register_buffer("scratch", sm.ones({ 1 }, { device = device }), { persistent = false })
+    local identity = model.weight
+    sm.no_grad(function() model.weight:copy_(weight) end)
+    sm.checkpoint.save_weights(path, model, { overwrite = true })
+    check.fails("shape mismatch", function()
+        local incorrect = sm.nn.Linear(2, 3, 123, device, false):register_buffer("running", sm.zeros({ 2 }, { device = device }))
+        sm.checkpoint.load_weights(path, incorrect)
+    end)
+
+    sm.checkpoint.write_tensors(copy, { projection = weight:transpose(1, 2), running = running },
+        { overwrite = true })
+    check.fails("unexpected projection", function() sm.checkpoint.load_weights(copy, model) end)
+    local imported = sm.checkpoint.read_tensors(copy)
+    imported.weight, imported.projection = imported.projection:transpose(1, 2), nil
+    model:load_state_dict(imported)
+    local output = model(sm.tensor({ 2, 3 }, { 1, 2 }, { device = device }))
+    check.tensor(output, { 1, 2 }, { 8, 18 }, 0)
+    assert(sm.checkpoint.load_weights(path, model) == model and model.weight == identity)
+    assert(model.scratch:get(1) == 1 and model.running == running)
+
+    imported.weight, imported.running = weight:cast("bfloat16"), sm.zeros({ 2 })
+    sm.checkpoint.write_tensors(copy, imported, { overwrite = true })
+    check.fails("dtype mismatch", function() sm.checkpoint.load_weights(copy, model) end)
+    assert(running:get(1) == 1 and weight:get(1, 2) == model.weight:get(1, 2))
+end
+
+local function named_reader()
+    local weight = sm.tensor({ -0.0, 1.5, -2, 4 }, { 2, 2 }, { dtype = "bfloat16" })
+    local bias = sm.tensor({ 1, 2 })
+    sm.checkpoint.write_tensors(path, { weight = weight, bias = bias }, { overwrite = true, metadata = { tag = "named" } })
+    local escaped
+    local loaded, allocations = check.allocations(function()
+        return sm.checkpoint.with_tensors(path, function(read, names, metadata)
+            escaped = read
+            assert(table.concat(names, ",") == "bias,weight" and metadata.tag == "named")
+            check.fails("missing Safetensors tensor", function() read("other") end)
+            check.fails("shape mismatch", function() read("weight", { shape = { 4 } }) end)
+            check.fails("source dtype mismatch", function() read("weight", { source_dtype = "float32" }) end)
+            check.fails("requires floating-point", function() read("weight", { dtype = "int32" }) end)
+            return read("weight", { shape = { 2, 2 }, source_dtype = "bfloat16", dtype = "float32", device = device })
+        end)
+    end)
+    assert(allocations == (device == "cpu" and 1 or 2), "named loading should allocate only the requested tensor and its transfer")
+    assert(loaded:device() == device and loaded:dtype() == "float32" and not loaded:requires_grad())
+    check.tensor(loaded, { 2, 2 }, { 0, 1.5, -2, 4 })
+    assert(1 / loaded:get(1, 1) == -math.huge)
+    check.fails("reader is closed", function() escaped("bias") end)
+    check.fails("callback failure", function()
+        sm.checkpoint.with_tensors(path, function(read)
+            escaped = read
+            error("callback failure")
+        end)
+    end)
+    check.fails("reader is closed", function() escaped("bias") end)
+    sm.checkpoint.with_tensors(path, function(read)
+        check.tensor(read("weight"), { 2, 2 }, { 0, 1.5, -2, 4 })
+        check.tensor(read("bias"), { 2 }, { 1, 2 })
+        check.tensor(read("weight"), { 2, 2 }, { 0, 1.5, -2, 4 })
+    end)
+end
+
+local function invalid_files()
+    local scalar = '{"dtype":"F32","shape":[],"data_offsets":[0,4]}'
+    write_fixture([=[{"__metadata__":{"note":"\u2603"}, "\u0061":]=] .. scalar .. '} ', "\0\0\0\0")
+    local actual, metadata = sm.checkpoint.read_tensors(path)
+    assert(actual.a:get() == 0 and metadata.note == "\226\152\131")
+
+    local cases = {
+        { '{"a":' .. scalar .. [=[,"\u0061":]=] .. scalar .. '}', "duplicate key" },
+        { '{"a":{"dtype":"F16","shape":[],"data_offsets":[0,2]}}', "unsupported Safetensors dtype F16" },
+        { '{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,4]}}', "byte count does not match" },
+        { '{"a":{"dtype":"F32","shape":[],"data_offsets":[1,5]}}', "invalid Safetensors offsets" },
+        { '{"a":{"dtype":"F32","shape":[0],"data_offsets":[1,1]}}', "gap or overlap" },
+        { '{"a":' .. scalar .. ',"b":' .. scalar .. '}', "gap or overlap" },
+        { '{"a":{"dtype":"F32","shape":[0,9007199254740991,2],"data_offsets":[0,0]}}', "shape exceeds exact integer range" },
+        { '{"a":{"dtype":"F32","shape":[9007199254740992],"data_offsets":[0,4]}}', "integer exceeds exact range" },
+        { '{"a":{"dtype":"F32","shape":{},"data_offsets":[0,4]}}', "invalid Safetensors tensor descriptor" },
+        { '{"__metadata__":{"label":0},"a":' .. scalar .. '}', "expected Safetensors string metadata" },
+        { '{"__metadata__":[],"a":' .. scalar .. '}', "expected Safetensors string metadata" },
+        { '{"\237\160\128":' .. scalar .. '}', "invalid UTF-8" },
+        { [=[{"\uD800":]=] .. scalar .. '}', "unpaired surrogate" },
+        { '{"a":' .. scalar .. '} x', "unexpected data after Safetensors header" },
+        { '{}', "unindexed data" },
+    }
+    for _, case in ipairs(cases) do
+        write_fixture(case[1], "\0\0\0\0")
+        local _, allocations = check.allocations(function()
+            check.fails(case[2], function() sm.checkpoint.read_tensors(path) end)
+            check.fails(case[2], function()
+                sm.checkpoint.with_tensors(path, function() error("invalid header reached the callback") end)
+            end)
+        end)
+        assert(allocations == 0, "invalid Safetensors header allocated a tensor")
+    end
+    files.with_file(path, "wb", function(file) assert(file:write(string.rep("\255", 8))) end)
+    check.fails("header exceeds size limit", function() sm.checkpoint.read_tensors(path) end)
+end
+
+local function fp16_import()
+    local codes = ffi.new("uint16_t[11]", {
+        0, 0x8000, 1, 0x03ff, 0x0400, 0x3c00, 0xfbff, 0x7c00, 0xfc00, 0x7e03, 0xfc40,
+    })
+    write_fixture('{"weight":{"dtype":"F16","shape":[1,11],"data_offsets":[0,22]}}',
+        ffi.string(codes, ffi.sizeof(codes)))
+    check.fails("unsupported Safetensors dtype F16", function() sm.checkpoint.read_tensors(path) end)
+    check.fails("invalid Safetensors read option", function() sm.checkpoint.read_tensors(path, { float16 = "bfloat16" }) end)
+    local values = sm.checkpoint.read_tensors(path, { float16 = "float32" }).weight
+    assert(values:dtype() == "float32")
+    assert(1 / values:get(1, 1) == math.huge and 1 / values:get(1, 2) == -math.huge)
+    assert(values:get(1, 3) == 2^-24 and values:get(1, 4) == 1023 * 2^-24 and values:get(1, 5) == 2^-14)
+    assert(values:get(1, 6) == 1 and values:get(1, 7) == -65504)
+    assert(values:get(1, 8) == math.huge and values:get(1, 9) == -math.huge
+        and values:get(1, 10) ~= values:get(1, 10) and values:get(1, 11) ~= values:get(1, 11))
+    local target = sm.nn.Linear(11, 1, 1, device, false)
+    assert(sm.checkpoint.load_weights(path, target, { float16 = "float32" }) == target)
+    assert(target.weight:get(1, 5) == 2^-14)
+    assert(target.weight:get(1, 11) ~= target.weight:get(1, 11))
+    local named = sm.checkpoint.with_tensors(path, function(read)
+        return read("weight", { source_dtype = "float16", dtype = "float32", device = device })
+    end, { float16 = "float32" })
+    assert(named:get(1, 3) == 2^-24 and named:get(1, 7) == -65504 and named:get(1, 11) ~= named:get(1, 11))
+end
+
+local ok, problem = pcall(function()
+    formats()
+    models()
+    named_reader()
+    invalid_files()
+    fp16_import()
+end)
+os.remove(path)
+os.remove(copy)
+assert(ok, problem)
+print("PASS " .. device .. " Safetensors bits, strict model loading, explicit conversion, and malformed headers")

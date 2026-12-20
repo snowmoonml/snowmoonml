@@ -1,4 +1,5 @@
 local capture = require("snowmoon.core.capture")
+local causal_mask = require("snowmoon.ops.composites.causal_mask")
 local dropout = require("snowmoon.ops.composites.dropout")
 local layout = require("snowmoon.core.layout")
 local registry = require("snowmoon.ops.registry")
@@ -13,7 +14,8 @@ return function(scores, divisor, causal, probability, seed)
         and time > 128 and time <= 1024 and state.shape[3] == time and state.count > 0 and layout.is_contiguous(state) then
         return registry.call("softmax_rows", scores, divisor, probability, seed)
     end
-    local mask = causal:shape()[1] == time and causal or causal:slice(1, 1, time):slice(2, 1, time)
+    local mask = causal or causal_mask(scores, time, time, 0)
+    if mask:shape()[1] ~= time then mask = mask:slice(1, 1, time):slice(2, 1, time) end
     local weights = softmax(registry.call("where", mask, scores / divisor, -math.huge), 4)
     if probability ~= nil then return dropout(weights, probability, seed) end
     return weights

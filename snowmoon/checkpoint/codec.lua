@@ -2,10 +2,10 @@ local ffi = require("ffi")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local tensor = require("snowmoon.core.tensor")
+local payload = require("snowmoon.checkpoint.tensor_bytes")
 
 local codec = {}
 local header = "Snowmoon checkpoint\0\1"
-local chunk_size = 1024 * 1024
 
 local function sorted_keys(value)
     local keys = {}
@@ -37,19 +37,11 @@ function codec.write(file, value)
         local kind = type(data)
         local source = tensor.state(data)
         if source then
-            local host = source
-            if source.buffer.device ~= "cpu" or not layout.is_contiguous(source) then
-                host = tensor.state(data:to("cpu"))
-            end
             assert(file:write("T"))
-            string_value(host.buffer.dtype)
-            size(#host.shape)
-            for _, extent in ipairs(host.shape) do size(extent) end
-            local bytes = host.count * dtype.resolve(host.buffer.dtype).bytes
-            local pointer = ffi.cast("const uint8_t *", host.buffer.data + host.offset)
-            for offset = 0, bytes - 1, chunk_size do
-                assert(file:write(ffi.string(pointer + offset, math.min(chunk_size, bytes - offset))))
-            end
+            string_value(source.buffer.dtype)
+            size(#source.shape)
+            for _, extent in ipairs(source.shape) do size(extent) end
+            payload.write(file, data)
         elseif kind == "table" then
             assert(not getmetatable(data), "checkpoint state requires plain tables")
             local keys = sorted_keys(data)
@@ -76,7 +68,7 @@ function codec.write(file, value)
     write(value, 0)
 end
 
-function codec.read(file)
+function codec.read(file, selected)
     assert(ffi.abi("le"), "checkpoint format requires a little-endian host")
     local start = assert(file:seek())
     local remaining = assert(file:seek("end")) - start
@@ -95,7 +87,12 @@ function codec.read(file)
         assert(word[0] < 9007199254740992ULL, "checkpoint size exceeds exact integer range")
         return tonumber(word[0])
     end
-    local function read_tensor()
+    local function skip(count)
+        assert(count <= remaining, "truncated checkpoint")
+        if count > 0 then assert(file:seek("cur", count)) end
+        remaining = remaining - count
+    end
+    local function read_tensor(keep)
         local name_size = size()
         assert(name_size <= 8, "invalid checkpoint tensor dtype")
         local name = bytes(name_size)
@@ -106,19 +103,20 @@ function codec.read(file)
         local _, count = layout.contiguous(shape)
         local length = count * element_size
         assert(length <= remaining, "truncated checkpoint tensor")
-        local value = tensor.empty(shape, "cpu", name)
-        local pointer = ffi.cast("uint8_t *", tensor.state(value).buffer.data)
-        for offset = 0, length - 1, chunk_size do
-            local part = bytes(math.min(chunk_size, length - offset))
-            ffi.copy(pointer + offset, part, #part)
-        end
-        return value
+        if not keep then return skip(length) end
+        return payload.read(bytes, shape, name, length)
     end
-    local function read(depth)
+    local function read(depth, keep, key_only)
         assert(depth <= 32, "checkpoint state exceeds 32 levels")
         local tag = bytes(1)
-        if tag == "T" then return read_tensor() end
-        if tag == "S" then return bytes(size()) end
+        if key_only then assert(tag == "S" or tag == "N", "invalid checkpoint table key") end
+        if depth == 0 and selected then assert(tag == "M", "invalid checkpoint component map") end
+        if tag == "T" then return read_tensor(keep) end
+        if tag == "S" then
+            local length = size()
+            if keep then return bytes(length) end
+            return skip(length)
+        end
         if tag == "+" then return true end
         if tag == "-" then return false end
         if tag == "N" then
@@ -129,19 +127,22 @@ function codec.read(file)
             return value
         end
         assert(tag == "M", "invalid checkpoint value tag")
-        local entries, result = size(), {}
+        local entries, result, seen = size(), {}, {}
         assert(entries <= math.floor(remaining / 2), "truncated checkpoint table")
         for _ = 1, entries do
-            local key = read(depth + 1)
-            assert(type(key) == "string" or (type(key) == "number" and key >= 1 and key % 1 == 0),
+            local key = read(depth + 1, true, true)
+            assert(type(key) == "string" or (key >= 1 and key < 2^53 and key % 1 == 0),
                 "invalid checkpoint table key")
-            assert(result[key] == nil, "duplicate checkpoint table key")
-            result[key] = read(depth + 1)
+            assert(not seen[key], "duplicate checkpoint table key")
+            seen[key] = true
+            local keep_value = keep and (depth ~= 0 or not selected or selected[key])
+            local value = read(depth + 1, keep_value)
+            if keep_value then result[key] = value end
         end
         return result
     end
     assert(bytes(#header) == header, "unsupported Snowmoon checkpoint format")
-    local result = read(0)
+    local result = read(0, true)
     assert(remaining == 0, "trailing checkpoint data")
     return result
 end

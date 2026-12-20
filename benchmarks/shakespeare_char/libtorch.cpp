@@ -64,6 +64,26 @@ void dump_tensor(std::ostream& file, const Tensor& value) {
     TORCH_CHECK(file, "could not write the step snapshot");
 }
 
+double clip_global_norm(const std::vector<Tensor>& parameters, double max_norm) {
+    torch::NoGradGuard guard;
+    std::vector<Tensor> gradients, norms;
+    for (const auto& parameter : parameters) {
+        const auto& gradient = parameter.grad();
+        if (gradient.defined()) {
+            gradients.push_back(gradient);
+            norms.push_back(gradient.norm(2));
+        }
+    }
+    if (norms.empty()) return 0;
+    const double norm = torch::stack(norms).norm(2).item<double>();
+    TORCH_CHECK(std::isfinite(norm), "non-finite gradient norm");
+    if (norm > max_norm) {
+        const double scale = max_norm / norm;
+        for (auto& gradient : gradients) gradient.mul_(scale);
+    }
+    return norm;
+}
+
 using Batch = std::pair<Tensor, Tensor>;
 
 Batch read_batch(std::ifstream& file, int context) {
@@ -287,7 +307,7 @@ int main(int argc, char** argv) {
             train += loss.item<float>();
             loss.backward();
         }
-        const double norm = torch::nn::utils::clip_grad_norm_(model.parameters, 1);
+        const double norm = clip_global_norm(model.parameters, 1);
         const double lr = learning_rate(step - 1);
         for (auto* optimizer : {&decay, &no_decay}) {
             for (auto& group : optimizer->param_groups()) {

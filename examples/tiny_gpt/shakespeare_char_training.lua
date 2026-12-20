@@ -2,17 +2,18 @@ local sm = require("snowmoon")
 local memory = require("snowmoon.core.memory")
 local random = require("snowmoon.core.random")
 local model_from = require("examples.tiny_gpt.shakespeare_char_model")
-local checkpoint = require("examples.training_checkpoint")
+local checkpoint = require("examples.tiny_gpt.shakespeare_checkpoint")
 local backward = require("snowmoon.autograd.backward")
 local tape = require("snowmoon.autograd.tape")
 
 local methods = {}
 local train_seed, dropout_seed, validation_seed = 1337, 1339, 1433
 local backward_collections = { 1 / 3, 2 / 3 }
+local decay = sm.optim.schedules.cosine_decay{ initial_lr = 1e-3, min_lr = 1e-4, decay_steps = 4900 }
 
 local function learning_rate(step)
     if step < 100 then return 1e-3 * (step + 1) / 101 end
-    return 1e-4 + 9e-4 * 0.5 * (1 + math.cos(math.pi * (step - 100) / 4900))
+    return decay(step - 100)
 end
 
 local function objective(model, inputs, targets, draw)
@@ -45,30 +46,13 @@ local function backward_cuda(loss, collect)
     backward.apply_with_collections(loss, nil, collect or memory.collect, backward_collections)
 end
 
-local function clip_gradients(parameters)
-    local square
-    for _, parameter in ipairs(parameters) do
-        local gradient = parameter.grad
-        local squared = gradient * gradient
-        local term = #gradient:shape() == 2 and squared:sum(2):sum() or squared:sum()
-        square = square and square + term or term
-    end
-    local norm = math.sqrt(square:get())
-    assert(norm >= 0 and norm < math.huge, "non-finite gradient norm")
-    if norm > 1 then
-        local ratio = 1 / (norm + 1e-6)
-        for _, parameter in ipairs(parameters) do parameter.grad:mul_(ratio) end
-    end
-    return norm
-end
-
 function methods:update(observe)
     for _, optimizer in ipairs(self.optimizers) do optimizer:zero_grad() end
     local mean = 0
     for _ = 1, self.accumulation do
         mean = mean + self.microbatch_scope(self.train_microbatch, self, observe)
     end
-    local norm = sm.no_grad(clip_gradients, self.parameters)
+    local norm = sm.optim.clip_grad_norm_(self.parameters, 1)
     local lr = learning_rate(self.step)
     for _, optimizer in ipairs(self.optimizers) do optimizer:step(lr) end
     self.step, self.position = self.step + 1, self.position + self.accumulation
@@ -87,14 +71,13 @@ function methods:validation(batches)
 end
 
 function methods:save(path, validation, replace, settings_source)
-    checkpoint.save_named(path, self.optimizers, self.recipe, self.step, self.position, self.dropout_state(),
-        validation, replace, settings_source)
+    checkpoint.save(path, self, validation, replace, settings_source)
 end
 
 function methods:save_best(path, loss, batches, replace, settings_source)
     local previous = replace ~= false and checkpoint.best_validation(path, self.recipe, batches)
     if previous and previous <= loss then return false end
-    self:save(path, { loss = loss, batches = batches }, replace, settings_source)
+    self:save(path, { loss = loss, batches = batches }, replace == true or previous ~= nil, settings_source)
     return true
 end
 
@@ -106,14 +89,14 @@ local function training_batches(data, config, microbatch, device, position)
 end
 
 function methods:load(path, updates, settings_source)
-    local step, position, rng = checkpoint.load_grouped(path, self.optimizers, self.recipe, function(saved, batches, state)
-        assert(saved <= updates, "checkpoint is beyond the requested step count")
-        assert(batches == saved * self.accumulation, "checkpoint data position mismatch")
-        random(state)
-    end, settings_source)
+    local step, position, draw, rng = checkpoint.load(path, self, updates, settings_source)
     self.step, self.position = step, position
-    self.dropout_draw, self.dropout_state = random(rng)
+    self.dropout_draw, self.dropout_state = draw, rng
     self.training = training_batches(self.data, self.config, self.microbatch, self.device, position)
+end
+
+function methods:init_from(path)
+    checkpoint.init_from(path, self)
 end
 
 return function(data, config, device, batch, microbatch)
@@ -160,7 +143,7 @@ return function(data, config, device, batch, microbatch)
     if remat ~= "off" then recipe = recipe .. " remat-" .. remat end
     return setmetatable({
         data = data, config = config, device = device, microbatch = microbatch, accumulation = batch / microbatch,
-        compatibility = { checkpoint_format = 4, optimizer_format = 1, parameter_dtype = "float32",
+        compatibility = { checkpoint_format = "native-components", optimizer_format = "named-parameters", parameter_dtype = "float32",
             optimizer_dtype = "float32", schedule = "shakespeare-warmup-cosine-v1",
             tokenizer = data.tokenizer, split = data.split,
             sampler = { algorithm = "park-miller-random-windows-v1", train_seed = train_seed,

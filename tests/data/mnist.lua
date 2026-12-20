@@ -30,12 +30,16 @@ local function test()
     for _ = 1, 3 do
         local a, x = first()
         local b, y = second()
-        local label = x:get(1)
+        local label = tonumber(x:get(1))
         assert(label == y:get(1) and a:get(1, 1) == b:get(1, 1) and not seen[label])
         seen[label] = true
     end
     assert(seen[1] and seen[4] and seen[10])
 
+    local identity = dataset:fingerprint()
+    write(label_path, label_header .. string.char(0, 4, 9))
+    assert(mnist(image_path, label_path):fingerprint() ~= identity)
+    check.fails("MNIST sample index is out of range", function() dataset:get_batch({ 4 }) end)
     write(label_path, label_header .. string.char(0, 3, 10))
     check.fails("label must be a digit", function() mnist(image_path, label_path) end)
     write(label_path, label_header)

@@ -9,10 +9,9 @@ return function(output, _, inputs)
         elementwise.pack(target.data, source)
         return
     end
-    local encode = dtype.resolve(target.dtype).encode
-    local decode = dtype.resolve(source.buffer.dtype).decode
+    local convert = dtype.copy_converter(source.buffer.dtype, target.dtype)
     for index = 0, output.count - 1 do
         local offset = layout.offset(index, source.shape, source.strides, source.offset)
-        target.data[index] = encode(decode(source.buffer.data[offset]))
+        target.data[index] = convert(source.buffer.data[offset])
     end
 end

@@ -5,15 +5,19 @@ local memory = require("snowmoon.core.memory")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
 
-local function shape(inputs, kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w)
+local function shape(inputs, kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w)
     local batch, height, width, channels = unpack(inputs[1].shape)
+    dilation_h, dilation_w = dilation_h or 1, dilation_w or 1
+    local span_h, span_w = (kernel_h - 1) * dilation_h + 1, (kernel_w - 1) * dilation_w + 1
+    assert(span_h < 2^53 and span_w < 2^53, "dilated window exceeds exact integer range")
     local padded_h, padded_w = height + 2 * pad_h, width + 2 * pad_w
-    local out_h = math.max(0, 1 + math.floor((padded_h - kernel_h) / stride_h))
-    local out_w = math.max(0, 1 + math.floor((padded_w - kernel_w) / stride_w))
+    local out_h = math.max(0, 1 + math.floor((padded_h - span_h) / stride_h))
+    local out_w = math.max(0, 1 + math.floor((padded_w - span_w) / stride_w))
     return {
         shape = { batch, out_h, out_w, kernel_h, kernel_w, channels },
         padded_shape = { batch, padded_h, padded_w, channels },
         stride_h = stride_h, stride_w = stride_w, pad_h = pad_h, pad_w = pad_w,
+        dilation_h = dilation_h, dilation_w = dilation_w,
     }
 end
 
@@ -37,7 +41,8 @@ local function forward(pack, copy)
         end
         local batch, row, column, channel = unpack(source.strides)
         local windows = { shape = plan.shape, count = output.count, buffer = source.buffer, offset = source.offset,
-            strides = { batch, row * plan.stride_h, column * plan.stride_w, row, column, channel } }
+            strides = { batch, row * plan.stride_h, column * plan.stride_w,
+                row * plan.dilation_h, column * plan.dilation_w, channel } }
         pack(output, windows)
     end
 end
@@ -54,11 +59,11 @@ local function backward(gradient, node)
     local _, height, width = unpack(input:shape())
     local _, out_h, out_w, kernel_h, kernel_w = unpack(plan.shape)
     for y = 1, kernel_h do
-        local row = y - plan.pad_h
+        local row = (y - 1) * plan.dilation_h + 1 - plan.pad_h
         local first_y, last_y = window_range(row, plan.stride_h, height, out_h)
         if first_y <= last_y then
             for x = 1, kernel_w do
-                local column = x - plan.pad_w
+                local column = (x - 1) * plan.dilation_w + 1 - plan.pad_w
                 local first_x, last_x = window_range(column, plan.stride_w, width, out_w)
                 if first_x <= last_x then
                     local target = result:slice(2, row + first_y * plan.stride_h, row + last_y * plan.stride_h, plan.stride_h)
@@ -74,7 +79,7 @@ local function backward(gradient, node)
 end
 
 registry.define{
-    name = "unfold2d", arity = 1, parameters = 6, internal = true, shape = shape, backward = backward,
+    name = "unfold2d", arity = 1, parameters = 8, internal = true, shape = shape, backward = backward,
     forward = {
         cpu = forward(function(output, source) cpu.pack(output.buffer.data, source) end, cpu.copy),
         cuda = forward(function(output, source) cuda.forward(output, nil, { source }) end, cuda.scatter),

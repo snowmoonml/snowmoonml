@@ -1,4 +1,5 @@
 local random = require("snowmoon.core.random")
+local identify = require("examples.data_fingerprint")
 local sm = require("snowmoon")
 
 return function(path)
@@ -13,13 +14,14 @@ return function(path)
     for index = 1, boundary do
         seen[content:byte(index)] = true
     end
-    local vocabulary = 0
+    local characters = {}
     for byte = 0, 255 do
         if seen[byte] then
-            tokens[byte] = vocabulary
-            vocabulary = vocabulary + 1
+            tokens[byte] = #characters
+            characters[#characters + 1] = string.char(byte)
         end
     end
+    local vocabulary = #characters
     local encoded = content:gsub(".", function(character)
         local token = tokens[character:byte()]
         assert(token, "validation contains a byte absent from the training vocabulary")
@@ -28,16 +30,9 @@ return function(path)
 
     local fingerprint
     local dataset = { vocabulary = vocabulary, training_bytes = boundary, validation_bytes = #encoded - boundary,
-        tokenizer = "sorted-training-byte-v1", split = "floor-90-percent-v1" }
+        tokenizer = "sorted-training-byte-v1", split = "floor-90-percent-v1", characters = table.concat(characters) }
     function dataset:fingerprint()
-        if fingerprint then return fingerprint end
-        local a, b = 0, 0
-        for i = 1, #content do
-            local byte = content:byte(i)
-            a = (a * 257 + byte) % 2147483647
-            b = (b * 65599 + byte) % 2147483629
-        end
-        fingerprint = ("%d-%d-%d"):format(#content, a, b)
+        fingerprint = fingerprint or identify(content)
         return fingerprint
     end
 
@@ -67,7 +62,7 @@ return function(path)
         local last = (split == "train" and boundary or #encoded) - context
         assert(last >= first, "context must fit inside the selected split")
         local draw = random(seed)
-        local options = { device = device }
+        local options = { device = device, dtype = "int32" }
         for _ = 1, (skip or 0) * batch_size do draw() end
         return function()
             local inputs, targets = {}, {}

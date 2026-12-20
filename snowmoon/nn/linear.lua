@@ -1,6 +1,10 @@
 local Module = require("snowmoon.nn.module")
 local parameter = require("snowmoon.nn.parameter")
+local binding = require("snowmoon.nn.parameter_binding")
 local random = require("snowmoon.core.random")
+local tensor = require("snowmoon.core.tensor")
+
+local fields = { seed = true, device = true, weight = true, bias = true }
 
 local function forward(self, input)
     local output = input:matmul(self.weight:transpose(1, 2))
@@ -15,18 +19,28 @@ return function(input_features, output_features, seed, device, use_bias)
     local size = input_features * output_features
     assert(size < 2^51, "Linear weights exceed the tensor allocation range")
 
-    local draw = seed == nil and math.random or random(seed)
-    local bound = math.sqrt(6 / input_features)
-    local weights = {}
-    for index = 1, size do
-        weights[index] = (2 * draw() - 1) * bound
+    local weight, bias
+    local shape = { output_features, input_features }
+    if type(seed) == "table" then
+        assert(device == nil and use_bias == nil, "Linear options cannot be combined with positional arguments")
+        local options = seed
+        binding.options(options, fields, "Linear")
+        device = binding.device(options.device, options.weight, options.bias)
+        seed, use_bias = options.seed, options.bias
+        if options.weight ~= nil then weight = binding.tensor(options.weight, shape, device, "float32", "Linear weight") end
+        if use_bias ~= nil and type(use_bias) ~= "boolean" then
+            bias = binding.tensor(use_bias, { output_features }, device, "float32", "Linear bias")
+        end
     end
-    local weight = parameter(weights, { output_features, input_features }, device)
-    local bias
-    if use_bias ~= false then
-        local biases = {}
-        for index = 1, output_features do biases[index] = 0 end
-        bias = parameter(biases, nil, device)
+    if not weight then
+        local draw = seed == nil and math.random or random(seed)
+        local bound = math.sqrt(6 / input_features)
+        local weights = {}
+        for index = 1, size do weights[index] = (2 * draw() - 1) * bound end
+        weight = parameter(weights, shape, device)
+    end
+    if not bias and use_bias ~= false then
+        bias = tensor.full({ output_features }, 0, { device = device }):requires_grad_()
     end
     local layer = Module(forward):register_parameter("weight", weight)
     if bias then layer:register_parameter("bias", bias) end

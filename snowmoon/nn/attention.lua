@@ -1,12 +1,11 @@
 local Linear = require("snowmoon.nn.linear")
 local Module = require("snowmoon.nn.module")
-local inference = require("snowmoon.ops.composites.attention_inference")
-local causal_softmax = require("snowmoon.ops.composites.causal_softmax")
+local attention = require("snowmoon.nn.scaled_dot_product_attention")
+local causal_mask = require("snowmoon.ops.composites.causal_mask")
 local tiled_attention = require("snowmoon.ops.composites.tiled_attention")
-local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
+local op = require("snowmoon.ops.registry").call
 local tensor = require("snowmoon.core.tensor")
-local tape = require("snowmoon.autograd.tape")
 
 local function packed(value, shape)
     local state = tensor.state(value)
@@ -18,26 +17,44 @@ local function head(components, component)
     return components:select(3, component):permute({ 1, 3, 2, 4 })
 end
 
-local function scaled_attention(query, key, value, causal, divisor, dropout, seed)
-    if dropout == nil and not capture.current() and not tape.recording() and inference.supported(query) then
-        return inference.call(query, key, value, divisor)
+local function forward_options(options, seed)
+    assert(seed == nil, "Attention forward options take seed in the table")
+    for key in pairs(options) do
+        assert(key == "dropout" or key == "seed" or key == "padding_mask" or key == "attention_mask",
+            "unknown Attention forward option: " .. tostring(key))
     end
-    local scores = query:matmul(key:transpose(3, 4))
-    local weights
-    if type(dropout) == "number" then
-        weights = causal_softmax(scores, divisor, causal, dropout, seed)
-    else
-        weights = causal_softmax(scores, divisor, causal)
-        if dropout then weights = dropout(weights) end
-    end
-    return weights:matmul(value)
+    return options.dropout, options.seed, options.padding_mask, options.attention_mask
 end
 
-local function scaled_attention_tiled(query, key, value, causal, divisor, dropout, seed)
-    if not capture.current() and tape.recording() and (dropout == nil or type(dropout) == "number") then
-        return tiled_attention.call(query, key, value, divisor, dropout, seed, true, true)
+local function mask_state(mask, device, name)
+    local state = tensor.state(mask)
+    assert(state and state.buffer.device == device and state.buffer.dtype == "float32",
+        "Attention " .. name .. " must be an FP32 tensor on the input device")
+    return state
+end
+
+local function visibility(input, causal, padding_mask, attention_mask, batch, time)
+    local device = input:device()
+    local allowed = causal:shape()[1] == time and causal or causal:slice(1, 1, time):slice(2, 1, time)
+    local valid
+    if padding_mask ~= nil then
+        local shape = mask_state(padding_mask, device, "padding_mask").shape
+        assert(#shape == 2 and shape[1] == batch and shape[2] == time,
+            "Attention padding_mask expects [batch, time]")
+        valid = padding_mask:eq(0)
+        allowed = allowed * valid:reshape({ batch, 1, time })
     end
-    return scaled_attention(query, key, value, causal, divisor, dropout, seed)
+    if attention_mask ~= nil then
+        local shape = mask_state(attention_mask, device, "attention_mask").shape
+        local shared = #shape == 2 and shape[1] == time and shape[2] == time
+        assert(shared or (#shape == 3 and shape[1] == batch and shape[2] == time and shape[3] == time),
+            "Attention attention_mask expects [time, time] or [batch, time, time]")
+        local pairwise = attention_mask:eq(0):reshape({ shared and 1 or batch, time, time })
+        allowed = allowed * pairwise
+    end
+    local active = op("lt", 0, allowed:sum(3, true))
+    if valid then active = active * valid:reshape({ batch, time, 1 }) end
+    return allowed:reshape({ allowed:shape()[1], 1, time, time }), active, valid
 end
 
 local function forward(self, input, dropout, seed)
@@ -46,15 +63,43 @@ local function forward(self, input, dropout, seed)
     local width, heads, depth, context = self._width, self._heads, self._depth, self._context
     assert(#shape == 3 and batch > 0 and time > 0 and time <= context and shape[3] == width,
         "Attention expects [batch, time, width] within its context")
+    local padding_mask, attention_mask
+    if type(dropout) == "table" and getmetatable(dropout) == nil then
+        dropout, seed, padding_mask, attention_mask = forward_options(dropout, seed)
+    end
+    local allowed, active, valid
+    if padding_mask ~= nil or attention_mask ~= nil then
+        allowed, active, valid = visibility(input, self._causal, padding_mask, attention_mask, batch, time)
+        -- Remove padded values before projection, including NaN or infinity in unused input slots.
+        if valid then input = op("where", valid:reshape({ batch, time, 1 }), input, 0) end
+    end
     local components = self._qkv(packed(input, { batch * time, width })):reshape({ batch, time, 3, heads, depth })
     local query, key, value = head(components, 1), head(components, 2), head(components, 3)
-    local output = self._scaled_attention(query, key, value, self._causal, math.sqrt(depth), dropout, seed)
-    local merged = output:permute({ 1, 3, 2, 4 })
-    return self._project(packed(merged, { batch * time, width })):reshape(shape)
+    local divisor = math.sqrt(depth)
+    local attended
+    if allowed then
+        local rows = active:reshape({ active:shape()[1], 1, time, 1 })
+        attended = attention.apply(query, key, value, {
+            allowed = allowed, rows = rows, divisor = divisor, dropout = dropout, seed = seed,
+        })
+    else
+        attended = self._scaled_attention(query, key, value, self._causal, divisor, dropout, seed)
+    end
+    local merged = attended:permute({ 1, 3, 2, 4 })
+    local output = self._project(packed(merged, { batch * time, width })):reshape(shape)
+    if active then return op("where", active, output, 0) end
+    return output
 end
 
 return function(width, options)
     assert(type(options) == "table", "Attention expects heads and context options")
+    for key in pairs(options) do
+        assert(key == "heads" or key == "context" or key == "seed" or key == "device"
+            or key == "bias" or key == "tiled_attention", "unknown Attention option: " .. tostring(key))
+    end
+    assert(options.bias == nil or type(options.bias) == "boolean", "Attention bias must be a boolean")
+    assert(options.tiled_attention == nil or type(options.tiled_attention) == "boolean",
+        "Attention tiled_attention must be a boolean")
     local heads, context = options.heads, options.context
     assert(type(width) == "number" and width >= 1 and width % 1 == 0, "Attention width must be a positive integer")
     assert(type(heads) == "number" and heads >= 1 and heads % 1 == 0 and width % heads == 0,
@@ -66,14 +111,8 @@ return function(width, options)
         assert(options.device == "cuda" and depth == 64, "tiled attention requires CUDA and head width 64")
         assert(tiled_attention.supported(), "tiled attention requires an Ampere or newer CUDA target")
     end
-    local values = {}
-    for row = 1, context do
-        for column = 1, context do
-            values[#values + 1] = column <= row and 1 or 0
-        end
-    end
-    local causal = tensor.new(values, { context, context }, { device = options.device })
     local qkv = Linear(width, 3 * width, options.seed, options.device, options.bias)
+    local causal = causal_mask(qkv.weight, context, context, 0)
     local projection_seed = options.seed and options.seed % 2147483646 + 1
     local project = Linear(width, width, projection_seed, options.device, options.bias)
 
@@ -81,6 +120,6 @@ return function(width, options)
         :register_buffer("_causal", causal, { persistent = false })
     layer._width, layer._heads, layer._depth, layer._context = width, heads, depth, context
     layer._qkv, layer._project = qkv, project
-    layer._scaled_attention = options.tiled_attention and scaled_attention_tiled or scaled_attention
+    layer._scaled_attention = options.tiled_attention and attention.tiled or attention.causal
     return layer
 end

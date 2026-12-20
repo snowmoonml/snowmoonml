@@ -1,0 +1,23 @@
+return function(output, plan, inputs)
+    if output.count == 0 then return end
+    local source = plan.explicit and inputs[1]
+    local width, time = plan.width, plan.time
+    local half = width / 2
+    local data = output.buffer.data
+    local frequencies = {}
+    for pair = 0, half - 1 do
+        frequencies[pair] = plan.base ^ (-pair / half)
+    end
+    for row = 0, output.count / width - 1 do
+        local position = row + plan.offset
+        if source then
+            local at = source.offset + math.floor(row / time) * plan.batch_stride + row % time * plan.time_stride
+            position = tonumber(source.buffer.data[at])
+        end
+        for pair = 0, half - 1 do
+            local phase = position * frequencies[pair]
+            data[row * width + pair] = math.cos(phase)
+            data[row * width + pair + half] = math.sin(phase)
+        end
+    end
+end

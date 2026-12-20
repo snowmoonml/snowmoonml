@@ -55,7 +55,7 @@ end
 
 registry.define{
     name = "gather", arity = 2, parameters = 1, internal = true, index_argument = 2, mask_argument = 2,
-    save_inputs = { 2 }, bfloat16 = true, integer = true,
+    save_inputs = { 2 }, bfloat16 = true, integer = true, boolean = true,
     shape = function(inputs, axis)
         local source, indices = inputs[1], inputs[2]
         local plan = index_plan("gather", source, indices, axis, source.strides)
@@ -99,7 +99,7 @@ end
 local function define_scatter(name, add)
     registry.define{
         name = name, arity = 3, parameters = 1, internal = true, index_argument = 2, mask_argument = 2,
-        save_inputs = { 2 }, bfloat16 = not add, integer = not add,
+        save_inputs = { 2 }, bfloat16 = not add, integer = not add, boolean = not add,
         shape = function(inputs, axis)
             local target, indices, source = inputs[1], inputs[2], inputs[3]
             assert(layout.same_shape(indices.shape, source.shape), name .. " requires matching source and index shapes")

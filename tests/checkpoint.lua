@@ -104,6 +104,67 @@ local function module_save_memory()
     end
 end
 
+local function named_optimizer()
+    local function fresh(reverse, moved)
+        local model = sm.nn.Module(function() end)
+        local first, second, head = on_device({ 1, 2 }, { 2 }):requires_grad_(),
+            on_device({ 3, 4 }, { 2 }):requires_grad_(), on_device({ 5, 6 }, { 2 }):requires_grad_()
+        if reverse then model:register_parameter("second", second):register_parameter("first", first)
+        else model:register_parameter("first", first):register_parameter("second", second) end
+        model:register_parameter("head", head)
+        local backbone = reverse and { second, first } or { first, second }
+        local optimizer = sm.optim.AdamW({
+            { params = moved and { first, head } or backbone },
+            { params = { moved and second or head }, weight_decay = 0 },
+        }, { lr = 0.01 })
+        return model, optimizer
+    end
+
+    local source, optimizer = fresh()
+    local loss = (source.first * 2 + source.second * 5 + source.head * 7):sum()
+    loss:backward()
+    optimizer:step()
+    local expected = optimizer:state_dict().states
+    assert(expected[1].first:get(1) ~= expected[2].first:get(1))
+    sm.checkpoint.save(path, { model = source, optimizer = optimizer }, { overwrite = true })
+
+    local reordered, target = fresh(true)
+    sm.checkpoint.load(path, { model = reordered, optimizer = target })
+    local moments = target:state_dict().states
+    for slot, original in ipairs({ 2, 1, 3 }) do
+        assert(moments[slot].step == 1)
+        for _, name in ipairs({ "first", "second" }) do
+            for i = 1, 2 do assert(moments[slot][name]:get(i) == expected[original][name]:get(i)) end
+        end
+    end
+
+    local moved, fresh_optimizer = fresh(false, true)
+    check.fails("optimizer group mismatch for model.second", function()
+        sm.checkpoint.load(path, { model = moved, optimizer = fresh_optimizer })
+    end)
+    check.tensor(moved.second, { 2 }, { 3, 4 })
+    assert(fresh_optimizer:state_dict().states[1] == false)
+    if device == "cpu" then
+        local _, allocations = check.allocations(sm.checkpoint.load_weights, path, moved)
+        assert(allocations == 3, "weight load allocated optimizer tensors")
+    else
+        sm.checkpoint.load_weights(path, moved)
+    end
+    check.tensor(moved.second, { 2 }, { source.second:get(1), source.second:get(2) }, 0)
+    assert(fresh_optimizer:state_dict().states[1] == false)
+    check.fails("missing checkpoint component unknown", function()
+        sm.checkpoint.load_weights(path, moved, { component = "unknown" })
+    end)
+    sm.checkpoint.save(path, { alternate = source }, { overwrite = true })
+    assert(sm.checkpoint.load_weights(path, moved, { component = "alternate" }) == moved)
+    local file = assert(io.open(path, "ab"))
+    assert(file:write("x") and file:close())
+    check.fails("trailing checkpoint data", function()
+        sm.checkpoint.load_weights(path, moved, { component = "alternate" })
+    end)
+    print("PASS " .. device .. " checkpoint moments follow parameter names, reject group changes, and support weights-only load")
+end
+
 local function restore()
     local source = on_device({ 1, 2, 3, 4 }, { 1, 4 })
     speech_checkpoint.save(path, { source })
@@ -181,6 +242,7 @@ end
 local ok, problem = pcall(function()
     module_save_memory()
     module_state()
+    named_optimizer()
     restore()
     resume()
 end)

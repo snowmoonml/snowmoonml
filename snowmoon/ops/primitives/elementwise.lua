@@ -8,12 +8,14 @@ local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
 local op = registry.call
 ffi.cdef "double erf(double x);"
+ffi.cdef "double log1p(double x);"
 
 local function register(name, arity, forward, options)
     options = options or {}
     registry.define{
         name = name,
         arity = arity,
+        internal = options.internal,
         shape = broadcast.shape,
         forward = { cpu = forward, cuda = cuda.operation(name) },
         scalars = true,
@@ -23,6 +25,7 @@ local function register(name, arity, forward, options)
         save_inputs = options.save_inputs,
         save_output = options.save_output,
         mask_argument = options.mask_argument,
+        boolean_mask = options.boolean_mask,
         pointwise = options.pointwise,
     }
 end
@@ -128,6 +131,31 @@ binary("minimum", function(a, b) return (a ~= a or a <= b) and a or b end, {
 unary("neg", function(a) return -a end, { metamethod = "__unm", backward = function(g) return -g end })
 unary("exp", math.exp, { save_output = true, backward = function(g, _, output) return g * output end })
 unary("log", math.log, { save_inputs = { 1 }, backward = function(g, node) return g / node.arguments[1] end })
+register("log1p", 1, cpu.unary(ffi.C.log1p), {
+    internal = true, save_inputs = { 1 }, backward = function(g, node) return g / (1 + node.arguments[1]) end,
+})
+register("logaddexp", 2, cpu.binary(function(a, b)
+    if a ~= a or b ~= b then return 0 / 0 end
+    if a == b and math.abs(a) == math.huge then return a end
+    return math.max(a, b) + ffi.C.log1p(math.exp(-math.abs(a - b)))
+end), {
+    save_inputs = { 1, 2 },
+    backward = function(g, node)
+        local a, b = unpack(node.arguments)
+        return node.parents[1] and g * (-op("logaddexp", 0, b - a)):exp(),
+            node.parents[2] and g * (-op("logaddexp", 0, a - b)):exp()
+    end,
+})
+register("weighted_log_probability", 2, cpu.binary(function(weight, logp)
+    if weight == 0 and logp == -math.huge then return 0 end
+    return weight * logp
+end), {
+    internal = true, save_inputs = gradients.save_other,
+    backward = function(g, node)
+        local weight, logp = unpack(node.arguments)
+        return node.parents[1] and g * logp, node.parents[2] and g * weight
+    end,
+})
 unary("sqrt", math.sqrt, { save_output = true, backward = function(g, _, output) return g / (2 * output) end })
 unary("tanh", math.tanh, { save_output = true, backward = function(g, _, output) return g * (1 - output * output) end })
 unary("erf", function(value) return ffi.C.erf(value) end, {
@@ -153,7 +181,7 @@ comparison("lt", function(a, b) return a < b and 1 or 0 end)
 comparison("le", function(a, b) return a <= b and 1 or 0 end)
 register("where", 3, cpu.where, {
     pointwise = function(mask, yes, no) return mask ~= 0 and yes or no end,
-    mask_argument = 1, save_inputs = { 1 },
+    mask_argument = 1, boolean_mask = true, save_inputs = { 1 },
     backward = function(g, node)
         local mask = node.arguments[1]
         return nil, node.parents[2] and op("where", mask, g, 0), node.parents[3] and op("where", mask, 0, g)

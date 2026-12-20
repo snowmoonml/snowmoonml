@@ -94,9 +94,6 @@ function workload.bind(batch, batch_size, device)
     return packed
 end
 
-function workload.loss(logits, labels)
-    local value = sm.maximum(logits, 0) - logits * labels + (1 + (-logits:abs()):exp()):log()
-    return value:sum() / logits:numel()
-end
+workload.loss = sm.nn.binary_cross_entropy_with_logits
 
 return workload

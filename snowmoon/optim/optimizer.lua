@@ -1,5 +1,6 @@
 local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
+local replay = require("snowmoon.core.replay")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
@@ -91,13 +92,14 @@ local function copy_state(state, parameter)
         second = copy_moment(state.second, parameter) }
 end
 
-function methods:state_dict()
+local function state_dict(self, names, membership)
     return tape.no_grad(function()
         local result = { kind = self._kind, settings = optimizer.options(self._settings), states = {} }
         for index, parameter in ipairs(self._parameters) do
             local state = self._state[parameter]
-            result.states[index] = state and copy_state(state, parameter) or false
+            result.states[names and names[parameter] or index] = state and copy_state(state, parameter) or false
         end
+        result.parameter_groups = membership
         if self._grouped then
             result.groups = {}
             for index, group in ipairs(self._groups) do
@@ -107,6 +109,10 @@ function methods:state_dict()
         end
         return result
     end)
+end
+
+function methods:state_dict()
+    return state_dict(self)
 end
 
 function methods:parameters()
@@ -121,9 +127,38 @@ local function check_settings(expected, actual, label)
     for name in pairs(actual) do assert(expected[name] ~= nil, "unknown " .. label .. " setting: " .. tostring(name)) end
 end
 
-function methods:prepare_load_state_dict(data)
+local function check_membership(data, membership)
+    assert(type(data.parameter_groups) == "table" and type(data.states) == "table", "missing named optimizer state")
+    local failures = {}
+    for name, group in pairs(membership) do
+        if data.parameter_groups[name] == nil or data.states[name] == nil then
+            failures[#failures + 1] = "missing optimizer parameter " .. name
+        elseif data.parameter_groups[name] ~= group then
+            failures[#failures + 1] = "optimizer group mismatch for " .. name
+        end
+    end
+    for name in pairs(data.parameter_groups) do
+        if not membership[name] then failures[#failures + 1] = "unexpected optimizer parameter " .. tostring(name) end
+    end
+    for name in pairs(data.states) do
+        if not data.parameter_groups[name] then failures[#failures + 1] = "unexpected optimizer state " .. tostring(name) end
+    end
+    if #failures > 0 then
+        table.sort(failures)
+        error(table.concat(failures, "\n"), 0)
+    end
+end
+
+local function prepare_load_state_dict(self, data, names, membership)
     assert(type(data) == "table" and data.kind == self._kind, "optimizer kind mismatch")
     check_settings(self._settings, data.settings, "optimizer")
+    if names then
+        check_membership(data, membership)
+    else
+        assert(data.parameter_groups == nil, "named optimizer state requires its model component")
+        local mismatch = "optimizer parameter count mismatch"
+        assert(array_size(data.states, mismatch) == #self._parameters, mismatch)
+    end
     assert(self._grouped == (data.groups ~= nil), "optimizer group layout mismatch")
     if self._grouped then
         local mismatch = "optimizer group count mismatch"
@@ -135,12 +170,10 @@ function methods:prepare_load_state_dict(data)
             check_settings(group.settings, saved.settings, label)
         end
     end
-    local mismatch = "optimizer parameter count mismatch"
-    assert(array_size(data.states, mismatch) == #self._parameters, mismatch)
     local states = tape.no_grad(function()
         local result = {}
         for index, parameter in ipairs(self._parameters) do
-            local state = data.states[index]
+            local state = data.states[names and names[parameter] or index]
             if state ~= false then
                 assert(self._kind == "AdamW" and type(state) == "table" and type(state.step) == "number"
                     and state.step >= 1 and state.step < 2^53 and state.step % 1 == 0, "invalid optimizer state")
@@ -150,6 +183,28 @@ function methods:prepare_load_state_dict(data)
         return result
     end)
     return function() self._state = states end
+end
+
+function methods:prepare_load_state_dict(data)
+    return prepare_load_state_dict(self, data)
+end
+
+function methods:_checkpoint_optimizer(names)
+    local membership, matched = {}, 0
+    for index, group in ipairs(self._groups) do
+        for _, parameter in ipairs(group.parameters) do
+            local name = names[parameter]
+            if name then
+                membership[name], matched = index, matched + 1
+            end
+        end
+    end
+    if matched == 0 then return self end
+    assert(matched == #self._parameters, "checkpoint must include the names of all parameters for this optimizer")
+    return {
+        state_dict = function() return state_dict(self, names, membership) end,
+        prepare_load_state_dict = function(_, data) return prepare_load_state_dict(self, data, names, membership) end,
+    }
 end
 
 function methods:load_state_dict(data)
@@ -175,14 +230,21 @@ local function apply_updates(self, active)
     end
 end
 
-function methods:step(learning_rate)
+local function step(self, learning_rate, gradients)
     local override = learning_rate ~= nil and { lr = learning_rate } or nil
     if override then validate_option(self._settings, "lr", learning_rate) end
-    local active = {}
+    local active, index = {}, 0
     for _, group in ipairs(self._groups) do
         local settings = override and group.uses_default_lr and optimizer.options(group.settings, override) or group.settings
         for _, parameter in ipairs(group.parameters) do
-            local grad = rawget(parameter, "grad")
+            index = index + 1
+            local grad
+            if gradients then
+                grad = rawget(gradients, index)
+                if grad == false then grad = nil end
+            else
+                grad = rawget(parameter, "grad")
+            end
             if grad ~= nil then
                 tape.assert_writes_allowed(parameter)
                 local target = tensor.state(parameter)
@@ -196,7 +258,26 @@ function methods:step(learning_rate)
         end
     end
 
+    if gradients then
+        local written = {}
+        for _, entry in ipairs(active) do written[tensor.state(entry.parameter).buffer] = true end
+        for _, entry in ipairs(active) do
+            assert(not written[tensor.state(entry.gradient).buffer], "explicit gradients must not share updated parameter storage")
+        end
+    end
     tape.no_grad(apply_updates, self, active)
+end
+
+function methods:step(learning_rate)
+    step(self, learning_rate)
+end
+
+function methods:step_with_grads(gradients, learning_rate)
+    capture.require_eager("applying explicit gradients")
+    replay.reject("applying explicit gradients")
+    assert(array_size(gradients, "step_with_grads expects a dense gradient array") == #self._parameters,
+        "gradient count must match optimizer parameters")
+    step(self, learning_rate, gradients)
 end
 
 return optimizer

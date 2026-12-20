@@ -1,9 +1,11 @@
 local Module = require("snowmoon.nn.module")
+local binding = require("snowmoon.nn.parameter_binding")
 local normalize = require("snowmoon.ops.composites.layer_norm")
 local layout = require("snowmoon.core.layout")
 local policy = require("snowmoon.autograd.remat_policy")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
+local fields = { epsilon = true, device = true, weight = true, bias = true }
 
 local function forward(self, input)
     local shape = input:shape()
@@ -24,12 +26,24 @@ end
 
 return function(width, epsilon, device, use_bias)
     assert(type(width) == "number" and width >= 1 and width % 1 == 0, "LayerNorm width must be a positive integer")
+    local gain, bias
+    local shape = { width }
+    if type(epsilon) == "table" then
+        assert(device == nil and use_bias == nil, "LayerNorm options cannot be combined with positional arguments")
+        local options = epsilon
+        binding.options(options, fields, "LayerNorm")
+        device = binding.device(options.device, options.weight, options.bias)
+        epsilon, use_bias = options.epsilon, options.bias
+        if options.weight ~= nil then gain = binding.tensor(options.weight, shape, device, "float32", "LayerNorm weight") end
+        if use_bias ~= nil and type(use_bias) ~= "boolean" then
+            bias = binding.tensor(use_bias, shape, device, "float32", "LayerNorm bias")
+        end
+    end
     epsilon = epsilon == nil and 1e-5 or epsilon
     assert(type(epsilon) == "number" and epsilon > 0 and epsilon < math.huge, "LayerNorm epsilon must be positive and finite")
-    local shape, options = { width }, { device = device }
-    local gain = tape.require_grad(tensor.full(shape, 1, options), true)
-    local bias
-    if use_bias ~= false then
+    local options = { device = device }
+    gain = gain or tape.require_grad(tensor.full(shape, 1, options), true)
+    if not bias and use_bias ~= false then
         bias = tape.require_grad(tensor.full(shape, 0, options), true)
     end
     local layer = Module(forward):register_parameter("weight", gain)

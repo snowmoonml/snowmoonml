@@ -7,7 +7,8 @@ local components_io = {}
 
 local function binding_names(components)
     assert(type(components) == "table" and not getmetatable(components), "expected a checkpoint component map")
-    local names, buffers, borrowed = {}, {}, {}
+    local names, buffers, borrowed, named_parameters, bindings = {}, {}, {}, {}, {}
+    local parameter_paths = {}
     local function claim_storage(value, name)
         local state = tensor.state(value)
         local first = buffers[state.buffer]
@@ -25,21 +26,33 @@ local function binding_names(components)
                 local values = component:_checkpoint_state_dict()
                 for path, value in pairs(values) do claim_storage(value, name .. "." .. path) end
                 borrowed[name] = values
+                for path, parameter in component:named_parameters() do
+                    local full_name = name .. "." .. path
+                    assert(not parameter_paths[full_name], "duplicate checkpoint parameter path: " .. full_name)
+                    parameter_paths[full_name], named_parameters[parameter] = true, full_name
+                end
             end
         end
         names[#names + 1] = name
+        bindings[name] = component
     end
     assert(#names > 0, "declare at least one checkpoint component")
     table.sort(names)
-    return names, borrowed
+    for _, name in ipairs(names) do
+        local component = components[name]
+        if not tensor.state(component) and component._checkpoint_optimizer then
+            bindings[name] = component:_checkpoint_optimizer(named_parameters)
+        end
+    end
+    return names, borrowed, bindings
 end
 
 function components_io.snapshot(components)
-    local names, borrowed = binding_names(components)
+    local names, borrowed, bindings = binding_names(components)
     return tape.no_grad(function()
         local contents = {}
         for _, name in ipairs(names) do
-            local component = components[name]
+            local component = bindings[name]
             if tensor.state(component) then
                 contents[name] = component
             else
@@ -74,7 +87,7 @@ local function prepare(component, saved)
 end
 
 function components_io.restore(components, saved)
-    local names = binding_names(components)
+    local names, _, bindings = binding_names(components)
     assert(type(saved) == "table" and not getmetatable(saved), "invalid checkpoint component map")
     tape.no_grad(function()
         local failures, commits, unexpected = {}, {}, {}
@@ -87,7 +100,7 @@ function components_io.restore(components, saved)
             if saved[name] == nil then
                 failures[#failures + 1] = "missing component " .. name
             else
-                local ok, result = pcall(prepare, components[name], saved[name])
+                local ok, result = pcall(prepare, bindings[name], saved[name])
                 if ok then
                     commits[#commits + 1] = result
                 else

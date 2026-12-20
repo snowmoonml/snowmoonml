@@ -1,0 +1,117 @@
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local device = arg[1] or "cpu"
+local function tensor(values, shape)
+    return sm.tensor(values, shape, { device = device })
+end
+
+local function equal(actual, expected)
+    check.tensor(actual, expected:shape(), expected:reshape({ expected:numel() }):to_table())
+end
+
+local clip_in_place, clipped = sm.optim.clip_grad_norm_, sm.optim.clip_by_global_norm
+local a, b, skipped = tensor({ 7 }), tensor({ 8 }), tensor({ 9 })
+a.grad, b.grad = tensor({ 3 }), tensor({ 4 })
+local input = { a.grad, false, b.grad }
+local result, norm = clipped(input, 2.5)
+assert(norm == 5 and result[2] == false)
+check.tensor(result[1], { 1 }, { 1.5 })
+check.tensor(result[3], { 1 }, { 2 })
+check.tensor(a.grad, { 1 }, { 3 })
+check.tensor(b.grad, { 1 }, { 4 })
+assert(a.grad:version() == 0 and b.grad:version() == 0)
+assert(clip_in_place({ a, b, skipped, a }, 2.5) == norm)
+equal(a.grad, result[1])
+equal(b.grad, result[3])
+assert(a.grad == input[1] and b.grad == input[3])
+assert(a.grad:version() == 1 and b.grad:version() == 1 and a:version() == 0)
+assert(clip_in_place({ a, b }, 2.5) == 2.5 and a.grad:version() == 1)
+assert(clip_in_place({ skipped }, 1) == 0 and skipped.grad == nil)
+local empty, empty_norm = clipped({}, 0)
+assert(#empty == 0 and empty_norm == 0)
+local unchanged, unchanged_norm = clipped(result, 2.5)
+assert(unchanged ~= result and unchanged[1] == result[1] and unchanged_norm == 2.5)
+assert(clip_in_place({ a, b }, 0) == 2.5)
+check.tensor(a.grad, { 1 }, { 0 })
+check.tensor(b.grad, { 1 }, { 0 })
+
+-- The norm and the scale must both have enough exponent range for FP32 gradients.
+local huge = tensor({ 3e38, 3e38 })
+local reduced, large_norm = clipped({ huge }, 1e-10)
+assert(large_norm > 3.4e38 and large_norm < math.huge)
+check.tensor(reduced[1], { 2 }, { 1e-10 / math.sqrt(2), 1e-10 / math.sqrt(2) }, 1e-17)
+local tiny = tensor({ 1e-25 })
+local limited, tiny_norm = clipped({ tiny }, 5e-26)
+assert(tiny_norm > 0)
+check.tensor(limited[1], { 1 }, { 5e-26 }, 1e-32)
+local many = sm.ones({ 4097 }, { device = device })
+local multiple_blocks, wide_norm = clipped({ many, tensor({ 2 }) }, 1)
+assert(wide_norm == math.sqrt(4101))
+assert(math.abs(multiple_blocks[1]:get(4097) - 1 / wide_norm) < 1e-8)
+
+local base = tensor({ -9, -8, 3, 4, 0, 0, 7, 9 }, { 4, 2 })
+local strided = base:slice(1, 2, 3):transpose(1, 2)
+local strided_weight = sm.zeros({ 2, 2 }, { device = device })
+strided_weight.grad = strided
+local rank_nine = tensor({ 3, 4, 0, 0 }, { 2, 2, 1, 1, 1, 1, 1, 1, 1 }):transpose(1, 2)
+local high_rank, high_norm = clipped({ rank_nine }, 2.5)
+assert(high_norm == 5)
+check.tensor(high_rank[1], { 2, 2, 1, 1, 1, 1, 1, 1, 1 }, { 1.5, 0, 2, 0 })
+local view_result, view_norm = clipped({ strided }, 2.5)
+assert(view_norm == 5)
+assert(clip_in_place({ strided_weight }, 2.5) == view_norm)
+equal(strided, view_result[1])
+assert(base:get(1, 1) == -9 and base:get(4, 2) == 9)
+
+a.grad, b.grad = tensor({ 3 }), tensor({ math.huge })
+check.fails("non-finite gradient norm", function() clip_in_place({ a, b }, 1) end)
+check.fails("non-finite gradient norm", function() clipped({ tensor({ 0 / 0 }) }, 1) end)
+assert(a.grad:get(1) == 3 and a.grad:version() == 0)
+b.grad = a.grad
+check.fails("separate parameter and gradient storage", function() clip_in_place({ a, b }, 1) end)
+b.grad = a
+check.fails("separate parameter and gradient storage", function() clip_in_place({ a, b }, 1) end)
+assert(a:get(1) == 7 and a.grad:get(1) == 3)
+check.fails("max_norm", function() clipped({ a.grad }, -1) end)
+check.fails("dense array", function() clipped({ [2] = a.grad }, 1) end)
+
+local p, q = tensor({ 2, -1 }):requires_grad_(), tensor({ 3 }):requires_grad_()
+local rp, rq = tensor({ 2, -1 }):requires_grad_(), tensor({ 3 }):requires_grad_()
+local function optimizer(x, y)
+    return sm.optim.AdamW({ { params = { x } }, { params = { y }, lr = 0.02 } }, { lr = 0.01 })
+end
+local first, second = optimizer(p, q), optimizer(rp, rq)
+local sentinel = tensor({ 29, 29 })
+rp.grad = sentinel
+local function loss(x, y) return (x * x):sum() + y:sum() end
+for update = 1, 3 do
+    first:zero_grad()
+    for _ = 1, 2 do (loss(p, q) / 2):backward() end
+    local gradients = { sm.grad(loss)(rp, rq) }
+    local explicit, expected_norm = clipped(gradients, 0.8)
+    assert(clip_in_place(first:parameters(), 0.8) == expected_norm)
+    first:step(0.03)
+    second:step_with_grads(explicit, 0.03)
+    equal(p, rp)
+    equal(q, rq)
+    assert(rp.grad == sentinel and rq.grad == nil)
+    local states, reference = first:state_dict().states, second:state_dict().states
+    for index, state in ipairs(states) do
+        assert(state.step == update and state.step == reference[index].step)
+        equal(state.first, reference[index].first)
+        equal(state.second, reference[index].second)
+    end
+end
+
+local x, y = tensor({ 2 }), tensor({ 4 })
+local explicit = sm.optim.SGD({ x, y }, { lr = 0.1 })
+check.fails("gradient count", function() explicit:step_with_grads({ tensor({ 5 }) }) end)
+check.fails("gradient shape", function() explicit:step_with_grads({ tensor({ 5 }), tensor({ 1, 2 }) }) end)
+check.fails("share updated parameter storage", function() explicit:step_with_grads({ tensor({ 5 }), x }) end)
+assert(x:version() == 0 and y:version() == 0)
+explicit:step_with_grads({ tensor({ 5 }), false })
+check.tensor(x, { 1 }, { 1.5 })
+check.tensor(y, { 1 }, { 4 })
+
+print("PASS " .. device .. " global gradient clipping and explicit optimizer updates")

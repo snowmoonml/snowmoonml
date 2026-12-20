@@ -1,0 +1,184 @@
+local ffi = require("ffi")
+local device = require("snowmoon.core.device")
+local dtype = require("snowmoon.core.dtype")
+local layout = require("snowmoon.core.layout")
+local tensor = require("snowmoon.core.tensor")
+local json = require("snowmoon.checkpoint.header_json")
+local payload = require("snowmoon.checkpoint.tensor_bytes")
+
+local safetensors = {}
+local formats = { F32 = "float32", BF16 = "bfloat16", I32 = "int32", I64 = "int64", BOOL = "bool" }
+local tags = {}
+for tag, name in pairs(formats) do tags[name] = tag end
+local max_header = 100000000
+
+local function plain_metadata(values)
+    assert(type(values) == "table", "expected Safetensors string metadata")
+    for key, value in pairs(values) do
+        assert(type(key) == "string" and type(value) == "string", "expected Safetensors string metadata")
+    end
+    return values
+end
+
+local function fields(file, widen_half)
+    assert(ffi.abi("le"), "Safetensors requires a little-endian host")
+    local length = assert(file:seek("end"))
+    assert(length < 2^53, "Safetensors file exceeds exact integer range")
+    assert(file:seek("set", 0))
+    local function bytes(count)
+        local data = file:read(count)
+        assert(data and #data == count, "truncated Safetensors file")
+        return data
+    end
+    local word = ffi.new("uint64_t[1]")
+    ffi.copy(word, bytes(8), 8)
+    assert(word[0] <= max_header, "Safetensors header exceeds size limit")
+    local header_size = tonumber(word[0])
+    local data_size = length - 8 - header_size
+    assert(header_size > 0 and data_size >= 0, "invalid Safetensors header length")
+    local header = json.decode(bytes(header_size))
+    local metadata = header.__metadata__
+    if metadata then
+        assert(getmetatable(metadata) == json.object, "expected Safetensors string metadata")
+        plain_metadata(metadata)
+        setmetatable(metadata, nil)
+        header.__metadata__ = nil
+    end
+
+    local entries = {}
+    for name, info in pairs(header) do
+        assert(getmetatable(info) == json.object and type(info.dtype) == "string"
+            and getmetatable(info.shape) == json.array and getmetatable(info.data_offsets) == json.array,
+            "invalid Safetensors tensor descriptor: " .. name)
+        local half = info.dtype == "F16"
+        if half then
+            assert(widen_half, "unsupported Safetensors dtype F16 for " .. name .. "; pass { float16 = \"float32\" } to import")
+        end
+        local format = assert(half and "float32" or formats[info.dtype],
+            "unsupported Safetensors dtype " .. info.dtype .. " for " .. name)
+        for _, extent in ipairs(info.shape) do
+            assert(type(extent) == "number", "invalid Safetensors tensor shape: " .. name)
+        end
+        local offsets = info.data_offsets
+        local start, finish = offsets[1], offsets[2]
+        assert(#offsets == 2 and type(start) == "number" and type(finish) == "number"
+            and start >= 0 and start % 1 == 0 and finish % 1 == 0
+            and start <= finish and finish <= data_size, "invalid Safetensors offsets: " .. name)
+        local _, count = layout.contiguous(info.shape)
+        local element_size = half and 2 or dtype.resolve(format).bytes
+        assert((finish - start) % element_size == 0 and (finish - start) / element_size == count,
+            "Safetensors tensor byte count does not match shape: " .. name)
+        entries[#entries + 1] = { name = name, dtype = format, shape = info.shape, half = half, start = start, finish = finish }
+    end
+    table.sort(entries, function(a, b)
+        if a.start == b.start then return a.finish < b.finish end
+        return a.start < b.start
+    end)
+    local position = 0
+    for _, entry in ipairs(entries) do
+        assert(entry.start == position, "gap or overlap in Safetensors offsets: " .. entry.name)
+        position = entry.finish
+    end
+    assert(position == data_size, "unindexed data in Safetensors file")
+    return entries, metadata or {}, bytes, 8 + header_size
+end
+
+local function read_entry(bytes, entry, format)
+    local length = entry.finish - entry.start
+    if entry.half then return payload.read_half_as_float(bytes, entry.shape, length) end
+    if entry.dtype == "bfloat16" and format == "float32" then
+        return payload.read_bfloat16_as_float(bytes, entry.shape, length)
+    end
+    return payload.read(bytes, entry.shape, entry.dtype, length)
+end
+
+function safetensors.read(file, widen_half)
+    local entries, metadata, bytes = fields(file, widen_half)
+    local tensors = {}
+    for _, entry in ipairs(entries) do
+        tensors[entry.name] = read_entry(bytes, entry, entry.dtype)
+    end
+    return { tensors = tensors, metadata = metadata }
+end
+
+function safetensors.with_reader(file, widen_half, operation)
+    local entries, metadata, bytes, start = fields(file, widen_half)
+    local indexed, names = {}, {}
+    for index, entry in ipairs(entries) do
+        indexed[entry.name], names[index] = entry, entry.name
+    end
+    table.sort(names)
+    local function read(name, options)
+        assert(io.type(file) == "file", "Safetensors reader is closed")
+        assert(type(name) == "string", "expected a Safetensors tensor name")
+        local entry = assert(indexed[name], "missing Safetensors tensor " .. name)
+        assert(options == nil or type(options) == "table", "expected Safetensors tensor options")
+        options = options or {}
+        for key in pairs(options) do
+            assert(key == "shape" or key == "source_dtype" or key == "dtype" or key == "device",
+                "unknown Safetensors tensor option: " .. tostring(key))
+        end
+        if options.shape ~= nil then
+            layout.dense_length(options.shape, "Safetensors shape")
+            assert(layout.same_shape(options.shape, entry.shape), "Safetensors shape mismatch for " .. name)
+        end
+        assert(options.source_dtype == nil or options.source_dtype == (entry.half and "float16" or entry.dtype),
+            "Safetensors source dtype mismatch for " .. name)
+        local target = device.normalize(options.device)
+        local format = dtype.resolve(options.dtype == nil and entry.dtype or options.dtype).name
+        assert(format == entry.dtype or ((format == "float32" or format == "bfloat16")
+            and (entry.dtype == "float32" or entry.dtype == "bfloat16")),
+            "Safetensors dtype conversion requires floating-point tensors: " .. name)
+        assert(file:seek("set", start + entry.start))
+        local value = read_entry(bytes, entry, format)
+        if value:dtype() ~= format then value = value:cast(format) end
+        if target ~= "cpu" then value = value:to(target) end
+        return value
+    end
+    return operation(read, names, metadata)
+end
+
+local function sorted_keys(map)
+    local keys = {}
+    for key in pairs(map) do
+        assert(type(key) == "string", "expected string Safetensors names")
+        keys[#keys + 1] = key
+    end
+    table.sort(keys)
+    return keys
+end
+
+function safetensors.write(file, tensors, metadata)
+    assert(ffi.abi("le"), "Safetensors requires a little-endian host")
+    assert(type(tensors) == "table" and not getmetatable(tensors), "expected a plain named tensor table")
+    local names, entries, finish = sorted_keys(tensors), {}, 0
+    if metadata then
+        plain_metadata(metadata)
+        local pairs_json = {}
+        for _, key in ipairs(sorted_keys(metadata)) do
+            pairs_json[#pairs_json + 1] = json.quote(key) .. ":" .. json.quote(metadata[key])
+        end
+        entries[#entries + 1] = '"__metadata__":{' .. table.concat(pairs_json, ",") .. "}"
+    end
+    for _, name in ipairs(names) do
+        assert(name ~= "__metadata__", "reserved Safetensors tensor name: " .. name)
+        local state = assert(tensor.state(tensors[name]), "expected tensor for " .. name)
+        local format = assert(tags[state.buffer.dtype], "unsupported Safetensors dtype for " .. name)
+        local start = finish
+        finish = start + state.count * dtype.resolve(state.buffer.dtype).bytes
+        assert(finish < 2^53, "Safetensors payload exceeds exact integer range")
+        local shape = {}
+        for axis, extent in ipairs(state.shape) do shape[axis] = ("%.0f"):format(extent) end
+        entries[#entries + 1] = ('%s:{"dtype":"%s","shape":[%s],"data_offsets":[%.0f,%.0f]}')
+            :format(json.quote(name), format, table.concat(shape, ","), start, finish)
+    end
+    local header = "{" .. table.concat(entries, ",") .. "}"
+    local padding = (8 - #header % 8) % 8
+    assert(#header + padding <= max_header and #header + padding + 8 + finish < 2^53,
+        "Safetensors output exceeds header or file size limit")
+    local word = ffi.new("uint64_t[1]", #header + padding)
+    assert(file:write(ffi.string(word, 8), header, string.rep(" ", padding)))
+    for _, name in ipairs(names) do payload.write(file, tensors[name]) end
+end
+
+return safetensors

@@ -41,12 +41,12 @@ local function shape(inputs, axis, requested_dtype, allow_loss)
         position = position + input.shape[axis]
     end
     return { shape = result_shape, dtype = result_dtype, axis = axis, segments = segments,
-        checked_integer_cast = checked_integer_cast, stop_gradient = integer_result }
+        checked_integer_cast = checked_integer_cast, stop_gradient = integer_result or result_dtype == "bool" }
 end
 
 registry.define{
     name = "concat", variadic = true, parameters = 3, internal = true,
-    mixed_dtypes = true, integer = true, bfloat16 = true, shape = shape,
+    mixed_dtypes = true, integer = true, bfloat16 = true, boolean = true, shape = shape,
     forward = { cpu = cpu, cuda = cuda },
     backward = function(gradient, node)
         local results = {}
@@ -66,7 +66,7 @@ end
 
 registry.define{
     name = "stack_axis", arity = 1, parameters = 1, internal = true,
-    integer = true, bfloat16 = true, view = true,
+    integer = true, bfloat16 = true, boolean = true, view = true,
     shape = function(inputs, axis)
         local input = inputs[1]
         local shape, strides = layout.copy(input.shape), layout.copy(input.strides)

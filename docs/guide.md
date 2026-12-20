@@ -123,7 +123,7 @@ directory before writing the export. If interrupted between the two writes,
 resume still works from the checkpoint. Regenerate the export with
 `--export-settings`. Use `--overwrite` to replace an existing training output,
 including when intentionally saving back to the resume path. Resume validates
-the corpus, recipe, tensor layouts, and optimizer format before applying state.
+the corpus, recipe, tensor layouts, and optimizer state before applying it.
 Saved settings include runtime segments and record effective flag changes at
 resume boundaries.
 
@@ -203,9 +203,9 @@ Scalars return a single value. Pass `{ flat = true }` for a row-major list,
 including a one-element list for scalars. CUDA readback uses one bulk transfer
 for a nonempty tensor. `int64` values retain their exact LuaJIT representation.
 
-`sm.indices(values, shape, options)` creates an `int32` tensor by default.
-Use `{ dtype = "int64" }` for wide indices and signed LuaJIT `LL` literals
-for integers outside Lua's safe numeric range. Reading an `int64` element
+`sm.indices(values, shape, options)` creates an `int64` tensor by default.
+Use `{ dtype = "int32" }` for compact indices that fit. Use signed LuaJIT `LL`
+literals for integers outside Lua's safe numeric range. Reading an `int64` element
 returns a LuaJIT `int64_t` value, preserving all its bits.
 
 ```lua
@@ -222,6 +222,24 @@ on CUDA, where floating-point addition order can vary.
 `take_along_axis(x, axis, indices)` uses the same indexing rule and broadcasts
 the source and index tensors on the other axes. For example, a `{32, 128}`
 source and `{1, 2}` indices at axis `2` produce a `{32, 2}` result.
+
+`sm.nonzero(x)` returns an int64 tensor with shape `{matches, rank}` on the
+input device. Each row is a one-based coordinate in logical row-major order.
+Boolean true and numeric nonzero values are selected. On CUDA, the exact-size
+form reads back the count before it allocates the indices. Use it in eager code.
+
+```lua
+local mask = sm.tensor({false, true, false, true}, nil, { dtype = "bool" })
+local indices = sm.nonzero(mask):select(2, 1) -- {2, 4}
+local positions, count = sm.nonzero(mask, { capacity = 3 })
+-- positions has shape {3, 1} and values {2, 4, 0}. count is an int64 scalar tensor with value 2.
+```
+
+With `capacity`, the shape is `{capacity, rank}` and the first
+`min(count, capacity)` rows contain matches. The full match count stays on
+the input device and can exceed capacity. Remaining rows are padded with
+zero. Use only valid rows when passing indices to `gather`. The capacity is
+a fixed integer when tracing with `sm.jit`.
 
 `scatter(x, axis, indices, source)` returns a copy of `x` with the indexed
 elements replaced. `scatter_add` adds each source value to its destination.
@@ -246,6 +264,48 @@ Set `casting = "safe"` to require a lossless conversion. An explicit
 `casting = "unsafe"` to allow a conversion that may lose precision.
 Float-to-integer conversion truncates toward zero. Integer outputs reject
 out-of-range values and do not track gradients.
+
+### Check tensors for nonfinite values
+
+`isfinite`, `isnan`, and `isinf` return tensors with dtype `bool`.
+`all(axis, keepdim)` and `any(axis, keepdim)` reduce boolean or numeric
+tensors, treating nonzero numeric values as true. Omit the axis to reduce
+the whole tensor. An empty reduction returns true for `all` and false
+for `any`. Reading a boolean element with `get` returns a Lua boolean.
+
+```lua
+local all_finite = activations:isfinite():all():get()
+local cleaned = sm.where(activations:isfinite(), activations, 0)
+```
+
+`sm.tensor` accepts boolean values with `dtype = "bool"`. Use a boolean
+tensor as a condition in `where` or as a mask in `sm.nn.cross_entropy`.
+Comparisons such as `eq`, `lt`, and `le` return FP32 masks.
+
+### Select or order tensor values
+
+`x:topk(k, axis, options)` returns selected values and their one-based indices,
+largest first. Set `largest = false` to return the smallest first.
+`x:sort(axis, options)` returns all values and their indices, ascending by
+default. `x:argsort(axis, options)` returns just the indices. Set
+`descending = true` to reverse the value order for `sort` and `argsort`.
+All three default to the last axis and `int64` indices. Pass
+`{ dtype = "int32" }` for compact indices. Ties keep the original index order
+and NaNs come last in either direction. Gradients through returned values
+follow the selected input positions.
+
+### Add probabilities in log space
+
+`x:logsumexp(axis, keepdim)` and `sm.logsumexp(x, axis, keepdim)` reduce
+the log of a sum of exponentials. Omit `axis` to reduce the whole tensor,
+pass one one-based axis, or pass a list such as `{ 1, 3 }`. An empty list
+reduces no axes. `keepdim = true` keeps reduced axes at size one. Empty
+reductions and slices containing only `-math.huge` return `-math.huge`.
+FP32 and BF16 inputs produce FP32 results.
+
+`sm.logaddexp(a, b)` computes the same quantity elementwise over two FP32
+tensors or tensor and scalar operands, with broadcasting. For example,
+`sm.logaddexp(log_a, log_b)` adds two probabilities given in log space.
 
 ### Seeded random tensors
 
@@ -537,8 +597,8 @@ Tracked softmax calls use the original composite and its gradient rules.
 
 `sm.nn.Conv2d(in_channels, out_channels, kernel, options)` accepts float32
 images shaped `[batch, height, width, channels]` and returns channels-last
-output. The kernel, `stride`, and `padding` can each be an integer or a
-`{height, width}` pair. Stride defaults to 1. Padding adds zeros to both
+output. The kernel, `stride`, `padding`, and `dilation` can each be an integer
+or a `{height, width}` pair. Stride and dilation default to 1. Padding adds zeros to both
 sides of each spatial axis and defaults to 0. Set `bias = false` to omit
 bias. `seed` controls initialization and `device` places the parameters.
 
@@ -551,13 +611,23 @@ local features = conv(images) -- [batch, 14, 14, 4] for 28 × 28 input
 and writes only its own channels. Weights are shaped
 `[out_channels, kernel_height, kernel_width, in_channels / groups]`. Set
 `groups` to the input channel count for depthwise convolution and choose an
-output channel count that is a multiple of it. Convolution uses unit
-dilation and propagates gradients through the input, weight, and optional
+output channel count that is a multiple of it. Dilation spaces the kernel
+taps apart. `Conv1d` accepts the same option as one positive integer.
+Convolution propagates gradients through the input, weight, and optional
 bias. CUDA uses a direct path for contiguous float32 depthwise tensors
 with a `3×3` kernel, stride 1, padding 1, and multiplier 1. For dense `1×1`
 convolution with stride 1 and no padding, contiguous input goes directly
 to matmul as a view. If backward needs that view for the weight gradient,
 keep the input and its aliases unmodified until backward completes.
+
+### Resize spatial tensors
+
+`sm.nn.resize2d(input, { height, width }, options)` accepts HWC and NHWC
+tensors on CPU and CUDA and propagates gradients for floating inputs.
+Bilinear mode uses half-pixel coordinates with edge clamping by default.
+Set `align_corners = true` for corner-aligned bilinear sampling.
+`mode = "nearest"` selects the nearest source pixel by its center and
+preserves integer labels and boolean masks. Resize runs in eager mode.
 
 ### Spatial pooling
 
@@ -593,6 +663,82 @@ end
 `parameters()` supplies the separate parameter list for optimizers.
 Module state includes the parameters and persistent buffers.
 
+### Set the module training mode
+
+`model:train()` and `model:eval()` set the stored mode recursively on the
+model and its registered children. Use `model:call(options, ...)` to select
+a mode for one forward pass. Nested layers inherit an explicit mode from
+the enclosing call and can override it for their own subtree. The stored
+mode applies when there is no explicit mode in scope.
+
+```lua
+model:train()
+local logits = model(train_images)
+local predictions = sm.no_grad(function()
+    return model:call({ training = false }, validation_images)
+end)
+local next_logits = model(next_train_images)
+```
+
+Custom layers can read the resolved mode with `self:training_mode()`.
+It returns `true`, `false`, or `nil` if no mode was set. Gradient recording
+is controlled independently with `sm.no_grad`. Set the desired mode after
+loading a checkpoint. Forward mode selection and mode-dependent layers
+currently run in eager code outside `sm.jit` and `sm.remat` regions.
+
+### Normalize channels with BatchNorm
+
+`sm.nn.BatchNorm(channels, options)` normalizes the final axis of a tensor
+with at least two dimensions, such as `{ batch, height, width, channels }`.
+Training uses the current batch and requires at least two values per
+channel. Evaluation uses the saved running statistics. Select the mode
+on the layer, the enclosing model, or the forward call before using it.
+
+The options are `device`, `epsilon` (default `1e-5`), `momentum` (default
+`0.1`), and `affine` (default `true`). Momentum is the weight of the new
+batch statistics in the running averages. Training normalizes using the
+population variance and updates the running variance using the sample
+variance. Each training forward updates the averages, including each
+microbatch in an accumulated optimizer update. A momentum of zero keeps
+the running statistics fixed.
+
+The running mean starts at zero and the running variance starts at one.
+Both are persistent FP32 buffers. The affine parameters are FP32 and the
+output preserves the input dtype for FP32 and BF16 inputs.
+
+### Normalize each sample with GroupNorm or InstanceNorm
+
+`sm.nn.GroupNorm(channels, { groups = n })` normalizes each sample over the
+spatial positions and channels in each group. The group count must divide the
+channel count. `sm.nn.InstanceNorm(channels)` uses one group per channel.
+GroupNorm accepts batched inputs with at least two dimensions. InstanceNorm
+expects batched spatial inputs such as `{ batch, time, channels }` or
+`{ batch, height, width, channels }` with at least two spatial values.
+
+The channel axis defaults to the last axis. Use `axis = 2` for channels-first
+input. Both layers use the current sample's population variance in training
+and evaluation. Statistics and affine arithmetic use FP32, then the output
+returns to the input dtype. The default `epsilon` is `1e-5`.
+
+GroupNorm defaults to affine scale and bias. InstanceNorm defaults to no
+affine parameters and accepts `affine = true`. With affine enabled, use
+`bias = false` for scale only. The modules name their per-channel parameters
+`weight` and `bias` and accept provided tensors with those names. `device`
+and `dtype` control the parameter device and dtype.
+
+```lua
+local norm = sm.nn.GroupNorm(32, { groups = 8 })
+local normalized = norm(features)
+
+local channels_first = sm.nn.InstanceNorm(32, { axis = 2, affine = true })
+local from_weights = sm.nn.group_norm(features, { groups = 8, weight = weight, bias = bias })
+```
+
+The functional forms are `sm.nn.group_norm(x, options)` and
+`sm.nn.instance_norm(x, options)`. They apply only the affine tensors
+supplied in `options`. Pass those tensors as arguments to the function
+you compile with `sm.jit`.
+
 ### Capture and restore module state
 
 `model:state_dict()` returns a plain table of independent tensors keyed by
@@ -608,6 +754,33 @@ if the tensor has no parameter name. Register distinct state tensors on
 separate storage so their values can be restored independently.
 
 ## Training examples
+
+### Load an indexed dataset
+
+`sm.data.batches(source, options)` makes one pass over a finite source.
+The source supplies `size` and `get_batch(indices)`. Snowmoon passes a dense
+array of one-based indices to `get_batch`, which returns the batch values
+in the requested order. The source owns decoding, padding, and device placement.
+
+```lua
+local loader = sm.data.batches(training, { batch_size = 128, seed = 9138 })
+for inputs, targets in loader do
+    train_step(inputs, targets)
+end
+```
+
+By default, the loader reads one sample per batch in sequential order and
+keeps a partial final batch. A `seed` from 1 through 2147483646 enables a
+deterministic shuffle without replacement. Use `drop_last = true` for full
+batches only. For a new epoch, construct a new iterator with that epoch's
+seed. The shuffled iterator keeps an index permutation in memory.
+
+To resume mid-epoch, implement `source:fingerprint()` and return a stable
+nonempty string identifying the dataset contents, sample order, and decoding
+recipe. Save the loader alongside the model and optimizer after a completed
+update. Reopen an equivalent source and construct the loader with the same
+settings before loading. Restoring the cursor calls no batch readers. A
+failed batch read leaves the iterator at that batch.
 
 ### Train an MNIST MLP on the CPU
 
@@ -649,15 +822,144 @@ local optimizer = sm.optim.AdamW({
 ```
 
 `step(rate)` overrides the rate for groups that inherit `lr`. A group with an
-explicit `lr` keeps its configured rate. Save a grouped optimizer directly
-with `sm.checkpoint.save` and recreate the groups and their parameter order
-before restoring. The checkpoint validates group counts, settings, and
-learning rate inheritance before applying the optimizer state.
+explicit `lr` keeps its configured rate. Save the optimizer and its model
+together with `sm.checkpoint.save`. The loader matches state by model
+parameter path and checks group membership, settings, and learning rate
+inheritance. When saving an optimizer by itself, recreate its parameter order
+before loading.
+
+### Classify tokens or pixels
+
+`sm.nn.cross_entropy(logits, targets, options)` interprets the last axis
+as classes. Set `axis` to a different one-based class axis for a
+channels-first layout. Integer class IDs match the logits shape with that
+axis removed. Floating-point probability targets match the full logits
+shape, with a distribution over classes per token or pixel. Gradients flow
+to floating-point targets when they track gradients. Use `targets:detach()`
+for a fixed target distribution from a second model.
+
+`label_smoothing` in `[0, 1]` mixes either target representation with a
+uniform distribution. Boolean and FP32 masks have the logits shape with
+the class axis removed. `ignore_index` applies to integer IDs. The default
+mean excludes masked or ignored entries and returns zero when all entries
+are excluded. `reduction = "none"` returns one loss per token or pixel.
+FP32 and BF16 inputs both produce an FP32 loss. Use `validate_targets = true`
+in eager mode to check active probability targets for finite values in
+`[0, 1]` and unit row sums. On CUDA the check synchronizes to report errors.
+
+`class_weight` takes one coefficient per class. `sample_weight` takes one
+coefficient per token, pixel, or example, with the same shape as the mask.
+Supply finite, nonnegative FP32 or BF16 weights on the logits device. Both
+are treated as fixed coefficients.
+
+Class weights scale the corresponding terms in the target distribution
+after label smoothing. Sample weights scale the resulting loss for each
+example. With `reduction = "mean"`, the default
+`normalization = "weight_sum"` divides by the total effective weight.
+For each example, its effective weight is the sample coefficient times the
+target-weighted sum of class coefficients. With no class weights, the class
+factor is one. A zero denominator returns zero.
+
+`normalization = "active_count"` divides by the number of examples that
+pass the mask and `ignore_index`, including examples with zero weight.
+Both modes omit masked and ignored examples. The normalization option
+applies only to the mean. `"sum"` and `"none"` return the weighted sum or
+per-example values.
+
+```lua
+local loss = sm.nn.cross_entropy(logits, targets, {
+    class_weight = class_weight,
+    normalization = "active_count",
+})
+```
+
+### Measure accuracy and IoU across batches
+
+Use `sm.metrics.accuracy{ top_k = 3 }` for top-k accuracy or
+`sm.metrics.iou{ num_classes = 4 }` for macro intersection over union. Call
+`metric:update(logits, targets)` for each batch and `metric:compute()` to
+read the result. `metric:reset()` clears the accumulated counts. Logits
+use the last class axis unless `axis` is supplied. For precomputed integer
+predictions, supply `num_classes` and use top-1. `ignore_index` is a constructor
+option. An update can also take `{ mask = mask }` with a target-shaped bool
+or FP32 tensor.
+
+IoU supports `average = "macro"`, `"micro"`, and `"none"`. Macro averages
+classes with a nonempty union. `"none"` returns a list in class order with
+zero for absent classes. An empty metric returns zero, or a list of zeros
+for per-class IoU. A CUDA update reads back counts, which synchronizes once
+per batch.
+
+### Schedule learning rates
+
+Use `sm.optim.schedules.warmup_cosine`, `cosine_decay`, or `step_decay`
+to create a function that takes the number of completed optimizer updates.
+Call it once per update, after any gradient accumulation. Save the schedule
+settings and completed update count with the run to reproduce its rates.
+
+```lua
+local rate = sm.optim.schedules.warmup_cosine{
+    peak_lr = 1e-3,
+    min_lr = 1e-4,
+    warmup_steps = 100,
+    total_steps = 5000,
+}
+
+optimizer:step(rate(completed_updates))
+```
+
+`total_steps` includes warmup. The curve reaches `peak_lr` at
+`warmup_steps` and holds `min_lr` from `total_steps` onward. A zero-length
+warmup starts at the peak. For `cosine_decay`, use `initial_lr`, `min_lr`,
+and `decay_steps`. For `step_decay`, use `initial_lr`, `step_size`, and
+an optional `gamma` (default `0.1`). A custom Lua function can be used in
+the same way.
+
+### Train on binary or multilabel targets
+
+Use `sm.nn.binary_cross_entropy_with_logits(logits, targets, options)` with
+raw logits and same-shaped floating-point targets in `[0, 1]`. This works
+for both hard labels and target probabilities. `weight` scales the whole
+element loss and `pos_weight` scales its positive term. Each may broadcast
+to the logits shape. The default `mean` divides by the element count. For
+uneven microbatches, request `reduction = "sum"` and divide each microbatch
+loss by the total number of elements in the effective batch. [DLRM comparison](../benchmarks/dlrm/README.md)
+
+### Clip gradients and step
+
+After the final backward call for an update, use one parameter list to set
+the scope of the global L2 norm. Clipping returns the norm before scaling.
+
+```lua
+local norm = sm.optim.clip_grad_norm_(optimizer:parameters(), 1)
+optimizer:step()
+```
+
+The in-place form ignores missing gradients and counts repeated parameter
+objects once. It requires separate storage for each active gradient and
+validates all inputs before changing any gradient. `max_norm` is finite
+and non-negative. A non-finite gradient norm raises an error.
+
+For explicit gradients, use a dense array in `optimizer:parameters()` order.
+Use `false` to skip a parameter. Both optimizer forms allow an optional
+learning rate override and use the same optimizer state.
+
+```lua
+local gradients = { sm.grad(loss)(unpack(optimizer:parameters())) }
+local clipped, norm = sm.optim.clip_by_global_norm(gradients, 1)
+optimizer:step_with_grads(clipped)
+```
+
+The functional form returns a new array and reuses unchanged tensors. It
+creates detached tensors for scaled gradients. `step_with_grads` sources its
+gradients from the array and leaves the parameter `.grad` fields untouched.
+Clipping is an eager operation. On CUDA its returned norm is read back as a
+Lua number.
 
 ### Save and resume a training run
 
-Bind stable names to modules, tensors, optimizers, random generators, and
-script-owned state. Save after a completed update and pass the same names
+Bind stable names to modules, tensors, optimizers, random generators, batch
+iterators, and script-owned state. Save after a completed update and pass the same names
 when loading into a newly constructed run.
 
 ```lua
@@ -695,8 +997,43 @@ Each checkpoint is published atomically. Pass `{ overwrite = true }` as
 the third argument to `save` to replace an existing file. Tensor destinations
 can be on CPU or CUDA. Exact continuation depends on the training recipe and
 runtime configuration. The named checkpoint format uses little-endian tensor
-bytes. The Shakespeare CLI wraps the same state format with its embedded
-settings, recipe, and validation score.
+bytes. The Shakespeare CLI saves its embedded settings, recipe, and validation
+score alongside the named model and optimizer components.
+
+Use `sm.checkpoint.load_weights("run.chk", model)` to initialize a model from
+the `model` component of a full checkpoint or a model-only file. Loading
+requires matching names, shapes, and dtypes. Construct a fresh optimizer for
+the new run.
+
+Use `sm.checkpoint.save_weights("model.safetensors", model)` to export weights
+and `sm.checkpoint.load_weights("model.safetensors", model)` to import them.
+Single-file Safetensors supports F32, BF16, I32, and I64. Pass
+`{ float16 = "float32" }` when importing F16 tensors into an FP32 model. For explicit renaming
+or layout conversion, read the named tensors with `sm.checkpoint.read_tensors`
+and pass the converted state to `model:load_state_dict`.
+
+To build a model directly from a Safetensors file, let its constructor accept
+a tensor reader. `with_tensors` reads only the named tensors requested by the
+constructor. `Linear`, `Embedding`, `LayerNorm`, and `RMSNorm` can register
+supplied weights directly. The tensors retain their gradient tracking.
+
+```lua
+local function build(read)
+    local weight = read and read("tokens.weight", { shape = { 256, 64 }, dtype = "float32" })
+    if weight then weight:requires_grad_() end
+    local tokens = sm.nn.Embedding(256, 64, { weight = weight })
+    local head = sm.nn.Linear(64, 256, { weight = tokens.weight, bias = false })
+    return sm.nn.Module(function(self, ids) return self.head(self.tokens(ids)) end)
+        :register_module("tokens", tokens):register_module("head", head)
+end
+
+local model = sm.checkpoint.with_tensors("model.safetensors", build)
+local optimizer = sm.optim.AdamW(model:parameters())
+```
+
+`build()` also initializes this model from scratch. Both paths tie the
+embedding to the output projection through one tensor object, so the
+optimizer updates it once.
 
 ### Train tiny GPT
 
@@ -757,6 +1094,13 @@ a new total. Pass `--checkpoint` to save subsequent progress. Use
 corpus, device, and microbatch size fixed for exact replay. Use
 `--checkpoint-every` for the save interval and `--best-checkpoint` with a
 separate path to track the best validation loss.
+
+Use `--init-from build/shakespeare.chk` to reuse its weights for a new run.
+The example starts at update zero with a fresh optimizer, data cursor, and
+dropout RNG. A Shakespeare training checkpoint must use the same character
+vocabulary as the new corpus. `--init-from` also accepts a Safetensors file.
+When using a portable weights file, use the character-to-token mapping that
+was used for training.
 
 The original positional Shakespeare command continues to serve the benchmark
 launchers.

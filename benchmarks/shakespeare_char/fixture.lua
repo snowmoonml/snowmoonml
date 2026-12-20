@@ -11,8 +11,9 @@ local network
 if arg[5] then
     assert(steps == 0, "checkpoint export requires a validation-only fixture")
     local training = require("examples.tiny_gpt.shakespeare_char_training")
+    local checkpoint = require("examples.tiny_gpt.shakespeare_checkpoint")
     local run = training(data, config, "cpu", 64, 8)
-    run:load(arg[5], 5000)
+    run:load(arg[5], 5000, checkpoint.settings(arg[5]))
     assert(run.step == 5000, "expected the completed checkpoint")
     network = run.model
 else

@@ -61,26 +61,41 @@ local int64 = {
     encode = encode_int64, decode = identity, integer = true,
 }
 
+local boolean = {
+    name = "bool", copy_code = 4, pointer = ffi.typeof("uint8_t *"), bytes = 1,
+    encode = function(value)
+        assert(type(value) == "boolean" or value == 0 or value == 1, "expected a boolean or 0 or 1")
+        return (value == true or value == 1) and 1 or 0
+    end,
+    decode = function(value) return value ~= 0 end,
+}
+
 local dtype = {}
-local formats = { float32 = float32, bfloat16 = bfloat16, int32 = int32, int64 = int64 }
+local formats = { float32 = float32, bfloat16 = bfloat16, int32 = int32, int64 = int64, bool = boolean }
 
 function dtype.resolve(name)
-    return assert(formats[name == nil and "float32" or name], "expected dtype 'float32', 'bfloat16', 'int32', or 'int64'")
+    return assert(formats[name == nil and "float32" or name], "expected dtype 'float32', 'bfloat16', 'int32', 'int64', or 'bool'")
 end
 
 function dtype.is_integer(name)
     return name == "int32" or name == "int64"
 end
 
+function dtype.is_floating(name)
+    return name == "float32" or name == "bfloat16"
+end
+
 function dtype.promote(left, right)
     if left == right then return left end
+    if left == "bool" then return right end
+    if right == "bool" then return left end
     if left == "float32" or right == "float32" then return "float32" end
     if left == "bfloat16" or right == "bfloat16" then return "bfloat16" end
     return "int64"
 end
 
 function dtype.can_cast_safely(source, target)
-    return source == target or (source == "bfloat16" and target == "float32")
+    return source == target or source == "bool" or (source == "bfloat16" and target == "float32")
         or (source == "int32" and target == "int64")
 end
 
@@ -104,6 +119,11 @@ end
 function dtype.copy_converter(source, target)
     if source == target then return identity end
     local decode = dtype.resolve(source).decode
+    if target == "bool" then return function(raw) return decode(raw) ~= 0 and 1 or 0 end end
+    if source == "bool" then
+        local encode = dtype.resolve(target).encode
+        return function(raw) return encode(raw ~= 0 and 1 or 0) end
+    end
     if target == "float32" or target == "bfloat16" then
         local encode = dtype.resolve(target).encode
         local to_float32 = source == "int64" and int64_to_float32 or dtype.scalar

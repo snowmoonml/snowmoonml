@@ -1,4 +1,4 @@
-local random = require("snowmoon.core.random")
+local identify = require("examples.data_fingerprint")
 local sm = require("snowmoon")
 
 local side = 28
@@ -17,22 +17,6 @@ local function uint32(bytes, position)
     return ((a * 256 + b) * 256 + c) * 256 + d
 end
 
-local function order(size, seed)
-    if seed == nil then
-        return nil
-    end
-    local draw = random(seed)
-    local indices = {}
-    for position = 1, size do
-        indices[position] = position
-    end
-    for position = size, 2, -1 do
-        local other = math.floor(draw() * position) + 1
-        indices[position], indices[other] = indices[other], indices[position]
-    end
-    return indices
-end
-
 return function(images_path, labels_path)
     local images, labels = read(images_path), read(labels_path)
     assert(uint32(images, 1) == 2051, "expected MNIST IDX images")
@@ -46,30 +30,31 @@ return function(images_path, labels_path)
     end
 
     local dataset = { size = count, features = features }
-    function dataset:batches(batch_size, seed)
-        assert(type(batch_size) == "number" and batch_size >= 1 and batch_size % 1 == 0,
-            "batch size must be a positive integer")
-        local indices = order(count, seed)
-        local cursor = 1
-        return function()
-            if cursor > count then
-                return nil
+    local fingerprint
+    function dataset:fingerprint()
+        fingerprint = fingerprint or ("mnist-idx-v1:%s:%s"):format(identify(images), identify(labels))
+        return fingerprint
+    end
+
+    function dataset:get_batch(indices)
+        local size = #indices
+        local inputs, targets = {}, {}
+        for row = 1, size do
+            local sample = indices[row]
+            assert(type(sample) == "number" and sample >= 1 and sample <= count and sample % 1 == 0,
+                "MNIST sample index is out of range")
+            local start = 16 + (sample - 1) * features
+            local offset = (row - 1) * features
+            for pixel = 1, features do
+                inputs[offset + pixel] = images:byte(start + pixel) / 255
             end
-            local size = math.min(batch_size, count - cursor + 1)
-            local inputs, targets = {}, {}
-            for row = 1, size do
-                local position = cursor + row - 1
-                local sample = indices and indices[position] or position
-                local start = 16 + (sample - 1) * features
-                local offset = (row - 1) * features
-                for pixel = 1, features do
-                    inputs[offset + pixel] = images:byte(start + pixel) / 255
-                end
-                targets[row] = labels:byte(8 + sample) + 1
-            end
-            cursor = cursor + size
-            return sm.tensor(inputs, { size, features }), sm.indices(targets)
+            targets[row] = labels:byte(8 + sample) + 1
         end
+        return sm.tensor(inputs, { size, features }), sm.indices(targets)
+    end
+
+    function dataset:batches(batch_size, seed)
+        return sm.data.batches(self, { batch_size = batch_size, seed = seed })
     end
     return dataset
 end

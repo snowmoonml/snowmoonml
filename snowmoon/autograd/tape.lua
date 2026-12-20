@@ -111,6 +111,7 @@ function tape.require_grad(value, enabled)
     assert(type(enabled) == "boolean", "requires_grad must be a boolean")
     assert(not enabled or not dtype.is_integer(state.buffer.dtype),
         "integer tensors cannot require gradients")
+    assert(not enabled or state.buffer.dtype ~= "bool", "boolean tensors cannot require gradients")
     attach(graph, value, enabled and leaf or nil)
     return value
 end

@@ -79,17 +79,19 @@ async function main() {
     shell("mkdir", ["-p", output]);
     const sources = hostProfiles.includes(mode) ? [
       "snowmoon.lua", "snowmoon", "third-party/luajit.commit", "build/tiny-shakespeare.txt",
-      "tests/check.lua", "tests/nn/layer_norm_test.lua", "examples/cli.lua", "examples/run_settings.lua",
+      "tests/check.lua", "tests/nn/layer_norm_test.lua", "examples/cli.lua", "examples/data_fingerprint.lua", "examples/run_settings.lua",
       "examples/training_checkpoint.lua", "examples/tiny_gpt/shakespeare_char.lua",
       "examples/tiny_gpt/shakespeare_char_training.lua", "examples/tiny_gpt/shakespeare_char_model.lua",
+      "examples/tiny_gpt/shakespeare_checkpoint.lua",
       "examples/tiny_gpt/shakespeare_data.lua", "benchmarks/shakespeare_char/compare_training.sh",
       "benchmarks/shakespeare_char/operation_profile.lua", "benchmarks/shakespeare_char/nvtx.c",
       ...(mode === "compare-gelu-replay" ? ["benchmarks/shakespeare_char/gelu_replay.lua"] : []),
     ] : mode === "matched-throughput" && extra === "context-512" ? [
       "snowmoon.lua", "snowmoon", "third-party/luajit.commit", "build/tiny-shakespeare.txt",
-      "examples/cli.lua", "examples/run_settings.lua", "examples/training_checkpoint.lua",
+      "examples/cli.lua", "examples/data_fingerprint.lua", "examples/run_settings.lua", "examples/training_checkpoint.lua",
       "examples/tiny_gpt/shakespeare_char.lua", "examples/tiny_gpt/shakespeare_char_training.lua",
       "examples/tiny_gpt/shakespeare_char_model.lua", "examples/tiny_gpt/shakespeare_data.lua",
+      "examples/tiny_gpt/shakespeare_checkpoint.lua",
       "benchmarks/shakespeare_char/matched_throughput.sh", "benchmarks/shakespeare_char/fixture.lua",
       "benchmarks/shakespeare_char/compare_losses.lua",
     ] : ["Makefile", "snowmoon.lua", "snowmoon", "tests", "examples", "third-party/luajit.commit",

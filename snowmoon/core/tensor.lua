@@ -79,8 +79,15 @@ function tensor.bump(state)
     state.buffer.version = state.buffer.version + 1
 end
 
-local function accepts_int64(value)
-    return ffi.istype("int64_t", value)
+local function extra_value(name)
+    if name == "int64" then return function(value) return ffi.istype("int64_t", value) end end
+    if name == "bool" then return function(value) return type(value) == "boolean" end end
+end
+
+local function accepts_scalar(name, value)
+    if type(value) == "number" then return true end
+    local accepts = extra_value(name)
+    return accepts and accepts(value)
 end
 
 local function creation_options(options, default_dtype)
@@ -97,7 +104,7 @@ end
 local function new(values, shape, options)
     capture.require_eager("tensor construction")
     local dtype_name = type(options) == "table" and options.dtype
-    local length = layout.dense_length(values, "values", dtype_name == "int64" and accepts_int64 or nil)
+    local length = layout.dense_length(values, "values", extra_value(dtype_name))
     if shape == nil then
         shape = { length }
     else
@@ -121,8 +128,7 @@ function tensor.full(shape, value, options)
     capture.require_eager("tensor construction")
     layout.dense_length(shape, "shape")
     local format, device_name = creation_options(options)
-    assert(type(value) == "number" or (format.name == "int64" and accepts_int64(value)),
-        "fill value must be a number or an exact int64 for an int64 tensor")
+    assert(accepts_scalar(format.name, value), "fill value must be a number or a scalar matching the dtype")
     return filled(layout.copy(shape), device_name, format, value)
 end
 
@@ -136,6 +142,7 @@ function tensor.arange(first, stop, step, options)
     if stop == nil then first, stop = 0, first end
     if step == nil then step = 1 end
     local format, device_name = creation_options(options, "int64")
+    assert(format.name ~= "bool", "arange does not support boolean tensors")
     local count, value_at, minimum, maximum = range.plan(first, stop, step, format)
     local output = tensor.empty({ count }, device_name, format.name)
     storage.sequence(views[output].buffer, count, format, value_at, minimum, maximum)
@@ -148,7 +155,7 @@ function tensor.new_indices(values, shape, options)
     for key in pairs(options) do
         assert(key == "dtype" or key == "device", "unknown index tensor option: " .. tostring(key))
     end
-    local name = options.dtype == nil and "int32" or options.dtype
+    local name = options.dtype == nil and "int64" or options.dtype
     assert(dtype.is_integer(name), "index tensors require int32 or int64")
     return new(values, shape, { dtype = name, device = options.device })
 end
@@ -175,8 +182,7 @@ end
 function tensor.set(self, value, ...)
     capture.require_eager("in-place tensor writes")
     local state = views[self]
-    assert(type(value) == "number" or (state.buffer.dtype == "int64" and accepts_int64(value)),
-        "value must be a number or an exact int64 for an int64 tensor")
+    assert(accepts_scalar(state.buffer.dtype, value), "value must be a number or a scalar matching the dtype")
     assert(not state.buffer.symbolic, "cannot write a symbolic tensor")
     tensor.assert_writable(state)
     storage.set(state.buffer, position(state, ...), value)

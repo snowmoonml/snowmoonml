@@ -1,0 +1,121 @@
+local Module = require("snowmoon.nn.module")
+local binding = require("snowmoon.nn.parameter_binding")
+local dtype = require("snowmoon.core.dtype")
+local layout = require("snowmoon.core.layout")
+local tape = require("snowmoon.autograd.tape")
+local tensor = require("snowmoon.core.tensor")
+
+local rms_norm = {}
+local functional_options = { normalized_shape = true, weight = true, epsilon = true }
+local module_options = { affine = true, device = true, dtype = true, epsilon = true, weight = true }
+
+local function options_for(options, fields)
+    assert(options == nil or type(options) == "table", "RMSNorm expects an options table")
+    options = options or {}
+    for field in pairs(options) do
+        assert(fields[field], "unknown RMSNorm option: " .. tostring(field))
+    end
+    return options
+end
+
+local function normalized_shape(value)
+    if type(value) == "number" then value = { value } end
+    local label = "RMSNorm normalized_shape"
+    assert(layout.dense_length(value, label) > 0, label .. " must be nonempty")
+    for _, extent in ipairs(value) do
+        assert(extent > 0 and extent < 2^53 and extent % 1 == 0, label .. " must contain positive integer extents")
+    end
+    local _, width = layout.contiguous(value)
+    return layout.copy(value), width
+end
+
+local function epsilon_value(value)
+    if value == nil then return 1e-5 end
+    assert(type(value) == "number", "RMSNorm epsilon must be positive and finite in float32")
+    value = dtype.scalar(value)
+    assert(value > 0 and value < math.huge, "RMSNorm epsilon must be positive and finite in float32")
+    return value
+end
+
+local function is_float(format)
+    return format == "float32" or format == "bfloat16"
+end
+
+local function in_float32(value)
+    return value:dtype() == "float32" and value or value:cast("float32")
+end
+
+local function normalize(input, normalized, width, epsilon, weight)
+    local state = tensor.state(input)
+    assert(state and #state.shape > 0 and is_float(state.buffer.dtype),
+        "RMSNorm input must be a float32 or bfloat16 tensor with at least one axis")
+    local shape = state.shape
+    if normalized == nil then
+        width = shape[#shape]
+        assert(width > 0, "RMSNorm final input dimension must be nonempty")
+        normalized = { width }
+    end
+    local first = #shape - #normalized + 1
+    local message = "RMSNorm normalized_shape must match the trailing input dimensions"
+    assert(first >= 1, message)
+    for axis, extent in ipairs(normalized) do assert(shape[first + axis - 1] == extent, message) end
+
+    if weight ~= nil then
+        local scale = tensor.state(weight)
+        assert(scale and is_float(scale.buffer.dtype) and scale.buffer.device == state.buffer.device,
+            "RMSNorm weight must be a float32 or bfloat16 tensor on the input device")
+        assert(layout.same_shape(scale.shape, normalized), "RMSNorm weight shape must match normalized_shape")
+    end
+
+    local wide = in_float32(input)
+    local squares = wide * wide
+    local mean
+    if #normalized == 1 then
+        mean = squares:mean(first, true)
+    else
+        local broadcast = layout.copy(shape)
+        for axis = first, #shape do broadcast[axis] = 1 end
+        mean = squares:reshape({ state.count / width, width }):mean(2, true):reshape(broadcast)
+    end
+    local output = wide * (1 / (mean + epsilon):sqrt())
+    if weight ~= nil then output = output * in_float32(weight) end
+    if state.buffer.dtype == "bfloat16" then output = output:cast("bfloat16") end
+    return output
+end
+
+function rms_norm.apply(input, options)
+    local config = options_for(options, functional_options)
+    local shape, width
+    if config.normalized_shape ~= nil then shape, width = normalized_shape(config.normalized_shape) end
+    return normalize(input, shape, width, epsilon_value(config.epsilon), config.weight)
+end
+
+local function forward(self, input)
+    return normalize(input, self._shape, self._width, self._epsilon, self.weight)
+end
+
+function rms_norm.module(shape, options)
+    local config = options_for(options, module_options)
+    local normalized, width = normalized_shape(shape)
+    assert(config.affine == nil or type(config.affine) == "boolean", "RMSNorm affine must be a boolean")
+    assert(config.affine ~= false or config.weight == nil, "RMSNorm weight requires affine=true")
+    local supplied = tensor.state(config.weight)
+    local format = config.dtype
+    if format == nil then format = supplied and supplied.buffer.dtype or "float32" end
+    assert(is_float(format), "RMSNorm dtype must be float32 or bfloat16")
+    local target = binding.device(config.device, config.weight)
+    local layer = Module(forward)
+    layer._shape, layer._width, layer._epsilon = normalized, width, epsilon_value(config.epsilon)
+    if config.affine ~= false then
+        local weight = config.weight
+        if weight == nil then
+            weight = tape.require_grad(tensor.full(normalized, 1, { device = target, dtype = format }), true)
+        else
+            weight = binding.tensor(weight, normalized, target, format, "RMSNorm weight")
+        end
+        layer:register_parameter("weight", weight)
+    end
+    return layer
+end
+
+return rms_norm

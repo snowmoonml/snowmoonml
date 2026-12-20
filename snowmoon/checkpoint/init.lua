@@ -1,10 +1,21 @@
 local capture = require("snowmoon.core.capture")
 local checkpoint_file = require("snowmoon.core.checkpoint_file")
 local codec = require("snowmoon.checkpoint.codec")
-
 local components_io = require("snowmoon.checkpoint.components")
+local safetensors = require("snowmoon.checkpoint.safetensors")
+local tape = require("snowmoon.autograd.tape")
 
 local checkpoint = {}
+
+local function weight_path(path)
+    assert(type(path) == "string" and not path:find("\0", 1, true), "expected a weight file path")
+    return path:lower():sub(-12) == ".safetensors"
+end
+
+local function require_model(model)
+    assert(type(model) == "table" and type(model.named_parameters) == "function"
+        and type(model.load_state_dict) == "function", "expected a model")
+end
 
 function checkpoint.save(path, components, options)
     capture.require_eager("saving a checkpoint")
@@ -26,6 +37,81 @@ function checkpoint.load(path, components)
     assert(type(path) == "string" and not path:find("\0", 1, true), "expected a checkpoint path")
     local saved = checkpoint_file.with_file(path, "rb", codec.read)
     components_io.restore(components, saved)
+end
+
+function checkpoint.load_weights(path, model, options)
+    capture.require_eager("loading model weights")
+    local portable = weight_path(path)
+    require_model(model)
+    assert(options == nil or type(options) == "table", "expected weight loading options")
+    if portable then
+        local tensors = checkpoint.read_tensors(path, options)
+        model:load_state_dict(tensors)
+        return model
+    end
+    local name = "model"
+    for key, value in pairs(options or {}) do
+        assert(key == "component" and type(value) == "string" and value:match("^[%w_][%w_.-]*$"),
+            "invalid weight loading option: " .. tostring(key))
+        name = value
+    end
+    local saved = checkpoint_file.with_file(path, "rb", function(file) return codec.read(file, { [name] = true }) end)
+    assert(saved[name] ~= nil, "missing checkpoint component " .. name)
+    model:load_state_dict(saved[name])
+    return model
+end
+
+function checkpoint.save_weights(path, model, options)
+    capture.require_eager("saving model weights")
+    local portable = weight_path(path)
+    require_model(model)
+    if portable then
+        return checkpoint.write_tensors(path, model:state_view(), options)
+    end
+    return checkpoint.save(path, { model = model }, options)
+end
+
+local function tensor_read_options(path, options)
+    weight_path(path)
+    assert(options == nil or type(options) == "table", "expected Safetensors read options")
+    for key, value in pairs(options or {}) do
+        assert(key == "float16" and value == "float32", "invalid Safetensors read option: " .. tostring(key))
+    end
+    return options and options.float16 == "float32"
+end
+
+function checkpoint.read_tensors(path, options)
+    capture.require_eager("reading Safetensors")
+    local widen_half = tensor_read_options(path, options)
+    local saved = checkpoint_file.with_file(path, "rb", function(file)
+        return safetensors.read(file, widen_half)
+    end)
+    return saved.tensors, saved.metadata
+end
+
+function checkpoint.with_tensors(path, operation, options)
+    capture.require_eager("reading Safetensors")
+    assert(type(operation) == "function", "expected a Safetensors reader callback")
+    local widen_half = tensor_read_options(path, options)
+    return checkpoint_file.with_file(path, "rb", function(file)
+        return safetensors.with_reader(file, widen_half, operation)
+    end)
+end
+
+function checkpoint.write_tensors(path, tensors, options)
+    capture.require_eager("writing Safetensors")
+    weight_path(path)
+    assert(options == nil or type(options) == "table", "expected Safetensors write options")
+    options = options or {}
+    for key, value in pairs(options) do
+        assert((key == "overwrite" and type(value) == "boolean") or (key == "metadata" and type(value) == "table"),
+            "invalid Safetensors write option: " .. tostring(key))
+    end
+    local destination = checkpoint_file.destination(path)
+    if not options.overwrite then checkpoint_file.require_new(destination) end
+    checkpoint_file.atomic_write(destination, function(file)
+        tape.no_grad(safetensors.write, file, tensors, options.metadata)
+    end, options.overwrite == true, true)
 end
 
 return checkpoint

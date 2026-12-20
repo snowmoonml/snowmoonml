@@ -1,0 +1,90 @@
+local Module = require("snowmoon.nn.module")
+local binding = require("snowmoon.nn.parameter_binding")
+local dtype = require("snowmoon.core.dtype")
+local normalize = require("snowmoon.ops.composites.group_norm")
+local tape = require("snowmoon.autograd.tape")
+local tensor = require("snowmoon.core.tensor")
+
+local group_norm = {}
+local functional_fields = { axis = true, epsilon = true, weight = true, bias = true, groups = true }
+local module_fields = { axis = true, epsilon = true, weight = true, bias = true, groups = true,
+    affine = true, device = true, dtype = true }
+
+local function positive_integer(value)
+    return type(value) == "number" and value > 0 and value < 2^53 and value % 1 == 0
+end
+
+local function options_for(options, fields, instance, name)
+    if options == nil then options = {} end
+    binding.options(options, fields, name)
+    local groups = options.groups
+    if instance then
+        assert(groups == nil, name .. " uses one group per channel")
+    else
+        assert(positive_integer(groups), name .. " groups must be a positive integer")
+    end
+    local axis = options.axis
+    assert(axis == nil or (positive_integer(axis) and axis > 1), name .. " axis must be a one-based non-batch axis")
+    local epsilon = options.epsilon
+    if epsilon == nil then epsilon = 1e-5 end
+    assert(type(epsilon) == "number", name .. " epsilon must be positive and finite in float32")
+    epsilon = dtype.scalar(epsilon)
+    assert(epsilon > 0 and epsilon < math.huge, name .. " epsilon must be positive and finite in float32")
+    return options, groups, axis, epsilon
+end
+
+local function functional(instance, name)
+    return function(input, options)
+        local config, groups, axis, epsilon = options_for(options, functional_fields, instance, name)
+        return normalize(input, nil, groups, axis, epsilon, config.weight, config.bias, name)
+    end
+end
+
+local function forward(self, input)
+    return normalize(input, self._channels, self._groups, self._axis, self._epsilon, self.weight, self.bias, self._name)
+end
+
+local function parameter(value, shape, options, initial, name)
+    if value ~= nil then return binding.tensor(value, shape, options.device, options.dtype, name) end
+    return tape.require_grad(tensor.full(shape, initial, options), true)
+end
+
+local function constructor(instance, name)
+    return function(channels, options)
+        assert(positive_integer(channels), name .. " channels must be a positive integer")
+        local config, groups, axis, epsilon = options_for(options, module_fields, instance, name)
+        assert(groups == nil or channels % groups == 0, name .. " groups must divide the channel count")
+        local affine = config.affine
+        if affine == nil then affine = not instance end
+        assert(type(affine) == "boolean", name .. " affine must be a boolean")
+        assert(affine or (config.weight == nil and (config.bias == nil or config.bias == false)),
+            name .. " supplied parameters require affine=true")
+
+        local supplied = tensor.state(config.weight) or tensor.state(config.bias)
+        local format = config.dtype
+        if format == nil then format = supplied and supplied.buffer.dtype or "float32" end
+        assert(format == "float32" or format == "bfloat16", name .. " dtype must be float32 or bfloat16")
+        local device = binding.device(config.device, config.weight, config.bias)
+
+        local layer = Module(forward)
+        layer._channels, layer._groups, layer._axis = channels, groups, axis
+        layer._epsilon, layer._name = epsilon, name
+        if affine then
+            local shape, settings = { channels }, { device = device, dtype = format }
+            layer:register_parameter("weight", parameter(config.weight, shape, settings, 1, name .. " weight"))
+            if config.bias ~= false then
+                local bias = config.bias
+                if bias == true then bias = nil end
+                layer:register_parameter("bias", parameter(bias, shape, settings, 0, name .. " bias"))
+            end
+        end
+        return layer
+    end
+end
+
+group_norm.GroupNorm = constructor(false, "GroupNorm")
+group_norm.InstanceNorm = constructor(true, "InstanceNorm")
+group_norm.group_norm = functional(false, "GroupNorm")
+group_norm.instance_norm = functional(true, "InstanceNorm")
+
+return group_norm
