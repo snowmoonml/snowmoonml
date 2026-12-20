@@ -6,6 +6,7 @@ LUAJIT := $(LUAJIT_PREFIX)/bin/luajit
 LUAROCKS ?= luarocks
 PREFIX ?= $(HOME)/.local
 ROCKSPEC := snowmoon-0.1.0-1.rockspec
+ROCK_VERSION := $(patsubst snowmoon-%,%,$(basename $(ROCKSPEC)))
 ROCK := $(abspath build/rocks/$(basename $(ROCKSPEC)).all.rock)
 ROCK_DEVICE ?= cpu
 RELEASE_DEVICE ?= $(ROCK_DEVICE)
@@ -84,10 +85,17 @@ rock: luajit
 check-install:
 	@./install --check-build "$(MAKE)" "$(LUAROCKS)" $(CC)
 
+# LuaRocks can reuse the old module manifest in a same-version forced install.
 install: check-install
 	$(MAKE) rock
-	"$(LUAROCKS)" --lua-dir="$(LUAJIT_PREFIX)" --lua-version=5.1 --tree="$(PREFIX)" \
-		install --force --keep --deps-mode=one "$(ROCK)"
+	@set -eu; \
+		rocks() { "$(LUAROCKS)" --lua-dir="$(LUAJIT_PREFIX)" --lua-version=5.1 --tree="$(PREFIX)" "$$@"; }; \
+		installed=$$(rocks list --porcelain snowmoon "$(ROCK_VERSION)"); \
+		if printf '%s\n' "$$installed" | awk -v version="$(ROCK_VERSION)" \
+			'$$1 == "snowmoon" && $$2 == version { found = 1 } END { exit !found }'; then \
+			rocks remove --force --deps-mode=one snowmoon "$(ROCK_VERSION)"; \
+		fi; \
+		rocks install --keep --deps-mode=one "$(ROCK)"
 	command -p install -d "$(PREFIX)/libexec/snowmoon"
 	command -p install -m 755 "$(LUAJIT)" "$(PREFIX)/libexec/snowmoon/luajit"
 
