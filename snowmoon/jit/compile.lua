@@ -1,6 +1,6 @@
 local capture = require("snowmoon.core.capture")
 local fusion = require("snowmoon.jit.fusion")
-local layout = require("snowmoon.core.layout")
+local capture_graph = require("snowmoon.jit.trace")
 local precision = require("snowmoon.core.precision")
 local replay_guard = require("snowmoon.core.replay")
 local registry = require("snowmoon.ops.registry")
@@ -27,71 +27,17 @@ local function signature(inputs, count)
     return table.concat(parts)
 end
 
-local function capture_graph(fn, inputs)
-    local slots, proxies, inputs_seen = {}, {}, {}
-    for index, value in ipairs(inputs) do
-        local state = tensor.state(value)
-        local proxy = inputs_seen[value]
-        if not proxy then
-            proxy = tensor.symbolic(state.shape, state.buffer.device, state.buffer.dtype, state.strides, state.count)
-            slots[proxy], inputs_seen[value] = index, proxy
-        end
-        proxies[index] = proxy
-    end
-
-    local nodes = {}
-    local function record(name, output, ...)
-        local count = select("#", ...)
-        local args, refs = {}, {}
-        local pointwise = registry.pointwise(name)
-        for index = 1, count do
-            local value = select(index, ...)
-            if type(value) == "table" then
-                local slot = slots[value]
-                if slot then
-                    refs[index] = slot
-                    if tensor.state(value).buffer.dtype == "bool" then pointwise = nil end
-                else
-                    assert(not tensor.state(value), "pass external tensors as sm.jit arguments")
-                    layout.dense_length(value, "sm.jit literal array")
-                    args[index] = layout.copy(value)
-                end
-            else
-                args[index] = value
-            end
-        end
-        local state = tensor.state(output)
-        nodes[#nodes + 1] = { name = name, count = count, args = args, refs = refs, shape = state.shape,
-            device = state.buffer.device, dtype = state.buffer.dtype, pointwise = pointwise }
-        slots[output] = #inputs + #nodes
-    end
-
-    local function outputs(...)
-        local count = select("#", ...)
-        assert(count > 0, "sm.jit functions must return tensors")
-        local result = {}
-        for index = 1, count do
-            result[index] = assert(slots[select(index, ...)], "sm.jit functions must return captured tensors")
-        end
-        return result
-    end
-
-    local graph = { nodes = nodes, inputs = #inputs, outputs = outputs(capture.run(record, fn, unpack(proxies))) }
-    graph.regions = fusion(graph)
-    return graph
-end
-
 local function records_gradients(values)
     if tape.recording() then
         for _, value in ipairs(values) do
-            if tape.requires_grad(value) then return true end
+            if tape.tracks(value) then return true end
         end
     end
     return false
 end
 
 local function replay(graph, values)
-    local regions = not records_gradients(values) and graph.regions
+    local regions = not registry.forward_active() and not records_gradients(values) and graph.regions
     local args, index = {}, 1
     while index <= #graph.nodes do
         local region = regions and regions[index]
@@ -104,7 +50,11 @@ local function replay(graph, values)
                 local ref = node.refs[slot]
                 args[slot] = ref and values[ref] or node.args[slot]
             end
-            values[graph.inputs + index] = registry.call(node.name, unpack(args, 1, node.count))
+            if node.extension then
+                values[graph.inputs + index] = registry.replay_extension(node.name, node.extension, unpack(args, 1, node.count))
+            else
+                values[graph.inputs + index] = registry.call(node.name, unpack(args, 1, node.count))
+            end
             index = index + 1
         end
     end
@@ -127,6 +77,7 @@ return function(fn)
             return replay(graph, inputs)
         end
         graph = capture_graph(fn, inputs)
+        graph.regions = fusion(graph)
         local function save(...)
             if keys[next_slot] then cache[keys[next_slot]] = nil end
             cache[key], keys[next_slot] = graph, key

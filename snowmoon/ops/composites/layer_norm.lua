@@ -29,7 +29,7 @@ return function(input, axis, width, epsilon, single_use, select_replay)
     local state = tensor.state(input)
     if state.buffer.device == "cuda" and state.buffer.dtype == "float32"
         and axis > 0 and axis <= 2 and state.count > 0 and width <= cuda.max_width
-        and not capture.current() and layout.is_contiguous(state) then
+        and not capture.current() and not registry.higher_order() and layout.is_contiguous(state) then
         local recompute = width > 128 and (single_use or (select_replay and select_replay("layer_norm", state.count * 4)))
         local operation = recompute and "layer_norm_recompute_rows" or "layer_norm_rows"
         return registry.call(operation, input, epsilon)

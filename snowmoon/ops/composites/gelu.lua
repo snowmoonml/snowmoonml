@@ -41,7 +41,7 @@ return function(input, approximation)
     assert(approximation == "none", "GELU approximation must be 'tanh' or 'none'")
     local state = tensor.state(input)
     if state and state.buffer.device == "cuda" and state.buffer.dtype == "float32" and state.count > 0
-        and layout.is_contiguous(state) and not capture.current() then
+        and layout.is_contiguous(state) and not capture.current() and not registry.higher_order() then
         return registry.call("gelu_exact", input)
     end
     return exact(input)

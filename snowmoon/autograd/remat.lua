@@ -1,5 +1,6 @@
 local backward = require("snowmoon.autograd.backward")
 local capture = require("snowmoon.core.capture")
+local forward_ad = require("snowmoon.autograd.forward")
 local custom = require("snowmoon.autograd.custom_gradient")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
@@ -41,13 +42,21 @@ function remat.differentiate(fn, args, parents, count, seed, modes, expected)
             inputs[i] = state and alias(state) or args[i]
             if parents[i] then tape.require_grad(inputs[i], true) end
         end
-        local result = precision.restore_modes(modes, invoke, outer, fn, unpack(inputs, 1, count))
+        local replay_modes = { matmul = modes.matmul, autocast = modes.autocast,
+            deterministic = modes.deterministic or precision.is_deterministic() }
+        local result = precision.restore_modes(replay_modes, invoke, outer, fn, unpack(inputs, 1, count))
         local state = tensor.state(result)
         if expected then
             assert(state.buffer.dtype == expected.dtype and state.buffer.device == expected.device
                 and layout.same_shape(state.shape, expected.shape), "remat replay returned different tensor metadata")
         end
-        local accumulated = tape.scope(graph, false, backward.run, graph, result, seed, nil, nil, true)
+        local accumulated
+        if replay_modes.deterministic and not precision.is_deterministic() then
+            accumulated = precision.deterministic(tape.scope, graph, false, backward.run,
+                graph, result, seed, nil, nil, true)
+        else
+            accumulated = tape.scope(graph, false, backward.run, graph, result, seed, nil, nil, true)
+        end
         local partials = {}
         for i = 1, count do
             partials[i] = parents[i] and accumulated[inputs[i]] or nil
@@ -67,7 +76,9 @@ function remat.wrap(fn)
     assert(type(fn) == "function", "remat expects a function")
     return function(...)
         capture.require_eager("remat")
+        assert(not forward_ad.active(), "jvp is unavailable for remat")
         replay.reject("nested remat")
+        assert(not tape.higher_order(), "higher-order differentiation is unavailable for remat")
         if not tape.recording() then return fn(...) end
         local outer = tape.graph()
         local arity, inputs, saved, tracked = select("#", ...), {}, {}, {}

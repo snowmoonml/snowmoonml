@@ -15,12 +15,13 @@ local transfer = {
 }
 
 registry.define{
-    name = "to", arity = 1, parameters = 1, bfloat16 = true, integer = true, boolean = true,
+    name = "to", arity = 1, parameters = 1, bfloat16 = true, integer = true, boolean = true, higher_order = true,
     shape = function(inputs, target)
         assert(target ~= nil, "to requires a device")
         return { shape = inputs[1].shape, device = device.normalize(target) }
     end,
     forward = transfer,
+    jvp = function(d, _, plan) return d[1]:to(plan.device) end,
     backward = function(g, node) return g:to(node.arguments[1]:device()) end,
 }
 
@@ -37,7 +38,7 @@ local function copy(output, plan, inputs)
 end
 
 registry.define{
-    name = "clone", arity = 1, parameters = 1, bfloat16 = true, integer = true, boolean = true, internal = true,
+    name = "clone", arity = 1, parameters = 1, bfloat16 = true, integer = true, boolean = true, internal = true, higher_order = true,
     shape = function(inputs, preserve)
         local input = inputs[1]
         local strides
@@ -46,6 +47,7 @@ registry.define{
             copy_storage = strides ~= nil or layout.is_contiguous(input) }
     end,
     forward = { cpu = copy, cuda = copy },
+    jvp = function(d, _, _, _, preserve) return registry.call("clone", d[1], preserve) end,
     backward = function(g) return g end,
 }
 
@@ -57,6 +59,7 @@ registry.define{
     name = "detach", arity = 1, view = true, bfloat16 = true, integer = true, boolean = true,
     shape = function(inputs) return inputs[1] end,
     forward = { cpu = detach, cuda = detach },
+    jvp = false,
 }
 
 local function clone(value, options)

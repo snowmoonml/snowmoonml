@@ -59,6 +59,7 @@ local function forward(implementation)
 end
 
 local scale = sm.register_op("test::scale", {
+    infer = function(input) return { shape = input:shape(), dtype = input:dtype() } end,
     forward = { cpu = forward(cpu_scale), cuda = forward(cuda_scale) },
     cuda_kernels = { scale_vector = cuda_source },
     backward = function(saved, dy) return dy * saved.factor, nil end,
@@ -72,7 +73,10 @@ check.tensor(x.grad, { 4 }, { 0, 15, 0, 21 })
 assert(x:version() == 0)
 check.fails("context is no longer active", function() escaped:read(x) end)
 check.tensor(scale(tensor({}, { 0 }), 2), { 0 }, {})
-check.gradient(function(v) return scale(v, 3) end, { tensor({ 2, 4, 6 }) })
+assert(sm.testing.gradcheck(scale, { x:slice(1, 2, 4, 2), 3 }))
+assert(sm.testing.opcheck(scale, { tensor({}, { 0 }), 2 }))
+assert(sm.testing.opcheck(scale, { x:slice(1, 2, 4, 2), 3 }))
+assert(x:version() == 0)
 
 local values = {}
 for i = 1, 259 do values[i] = i end
@@ -86,6 +90,7 @@ local view = sm.register_op("test::view", {
 })
 local matrix = tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }, true)
 local transposed = view(matrix)
+assert(sm.testing.opcheck(view, { matrix }))
 check.tensor(transposed, { 3, 2 }, { 1, 4, 2, 5, 3, 6 })
 transposed:backward(tensor({ 2, 4, 6, 8, 10, 12 }, { 3, 2 }))
 check.tensor(matrix.grad, { 2, 3 }, { 2, 6, 10, 4, 8, 12 })
@@ -104,6 +109,11 @@ local multiply_in_place = sm.register_op("test::multiply_", {
     mutates = { 1 }, aliases = { input = 1, kind = "identity" },
 })
 local mutable = tensor({ 2, 4 }, { 2 }, true)
+assert(sm.testing.opcheck(multiply_in_place, { mutable }))
+check.fails("tracked mutations require no_grad",
+    function() sm.testing.opcheck(multiply_in_place, { mutable }, { backward = true }) end)
+check.fails("writable input shares storage",
+    function() sm.testing.opcheck(multiply_in_place, { mutable, mutable:reshape({ 2 }) }) end)
 local stale = mutable:pow(2):sum()
 check.fails("tracked mutations require no_grad", function() multiply_in_place(mutable) end)
 assert(mutable:version() == 0 and mutable:get(1) == 2)
@@ -152,6 +162,12 @@ check.fails("operation already registered", function()
 end)
 check.fails("namespaced", function() sm.register_op("scale", {}) end)
 check.fails("reserved", function() sm.register_op("snowmoon::scale", {}) end)
-check.fails("unavailable inside sm.jit", function() sm.jit(function(v) return scale(v, 2) end)(ordinary) end)
+local compiled_scale = sm.jit(function(v) return scale(v, 2) end)
+check.tensor(compiled_scale(ordinary), { 2 }, { 2, 4 })
+check.tensor(compiled_scale(x:slice(1, 2, 4, 2)), { 2 }, { 8, 16 })
+check.tensor(sm.grad(function(v) return compiled_scale(v):sum() end)(ordinary), { 2 }, { 2, 2 })
+check.fails("unavailable inside sm.jit without an infer function", function()
+    sm.jit(function(v) return view(v) end)(matrix)
+end)
 
 print("PASS " .. device .. " named operators, native dispatch, gradients, and mutation/alias contracts")

@@ -4,7 +4,7 @@ local nonzero = require("snowmoon.backend.cuda.nonzero_source")
 
 local operations = { "identity", "add", "sub", "mul", "div", "pow", "maximum", "minimum",
     "neg", "exp", "log", "sqrt", "abs", "tanh", "eq", "lt", "le", "where", "erf", "silu", "silu_backward",
-    "log1p", "logaddexp", "weighted_log_probability" }
+    "log1p", "logaddexp", "weighted_log_probability", "expm1", "sigmoid", "sigmoid_backward", "softplus" }
 local codes, names = {}, {}
 for index, name in ipairs(operations) do
     codes[name], names[index] = index - 1, "op_" .. name
@@ -89,6 +89,7 @@ typedef struct {
     const sm_index *metadata;
     sm_index count, rank, reduction_rank, reduction_count, offset;
     int input_type, output_type;
+    int minimum, indices;
     sm_index inline_metadata[16];
 } sm_typed_reduction;
 typedef struct {
@@ -99,11 +100,23 @@ typedef struct {
     int standard_deviation;
 } sm_statistical_reduction;
 typedef struct {
+    sm_typed_reduction reduction;
+    sm_index inner;
+    int reverse;
+} sm_cumulative_sum;
+typedef struct {
     float *output;
     const float *input;
     sm_index count, reduction_count, output_stride, reduction_stride;
     int maximum;
 } sm_contiguous_reduction;
+typedef struct {
+    float *output;
+    const void *patches;
+    sm_index count, height, width, channels, in_h, in_w, kernel_h, kernel_w;
+    sm_index stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w, patch_strides[6];
+    int input_type;
+} sm_fold2d;
 typedef struct {
     float *output;
     const float *input;
@@ -199,6 +212,8 @@ typedef struct {
     sm_index count, rank;
     unsigned int threshold, seed;
     float scale;
+    sm_index random_offset;
+    unsigned int key_low, key_high;
     sm_index inline_metadata[16];
 } sm_dropout;
 typedef struct {
@@ -206,6 +221,22 @@ typedef struct {
     sm_index count, offset;
     unsigned int key_low, key_high;
 } sm_random;
+typedef struct {
+    void *output;
+    sm_index count, offset, first, width, threshold;
+    unsigned int key_low, key_high;
+    int index64;
+} sm_random_integer;
+typedef struct {
+    void *output;
+    const void *input;
+    const sm_index *metadata;
+    sm_index count, offset, rank, width, stride, samples;
+    unsigned int key_low, key_high;
+    int input_type, index64;
+    int *invalid;
+    sm_index inline_metadata[16];
+} sm_random_distribution;
 typedef struct {
     float *output;
     const void *positions;
@@ -233,8 +264,20 @@ typedef struct {
     int by_row, zero_padding, index64;
     int *invalid;
     sm_index *heads, *links;
+    const sm_index *token_bags;
+    const float *token_scales;
     sm_index inline_metadata[25];
 } sm_indexed;
+typedef struct {
+    float *output, *sample_gradient, *token_scales;
+    sm_index *token_bags;
+    const float *weight, *samples, *gradient;
+    const void *ids, *offsets;
+    int *invalid;
+    sm_index bags, tokens, width, classes, id_stride, offset_stride, sample_stride;
+    sm_index weight_row_stride, weight_column_stride, grad_row_stride, grad_column_stride;
+    int id64, offset64, mean, zero_padding;
+} sm_embedding_bag;
 typedef struct {
     void *output;
     const void *values, *indices;
@@ -243,6 +286,8 @@ typedef struct {
     int index64, value_bytes;
     int *status;
     unsigned int *written;
+    sm_index *heads, *links;
+    sm_index output_count;
     sm_index inline_metadata[32];
 } sm_axis_index;
 typedef struct {
@@ -322,6 +367,7 @@ __device__ double calculate(int operation, double a, double b)
     case op_exp: return exp(a);
     case op_log: return log(a);
     case op_log1p: return log1p(a);
+    case op_expm1: return expm1(a);
     case op_logaddexp:
         if (isnan(a) || isnan(b)) return a + b;
         if (a == b && isinf(a)) return a;
@@ -333,6 +379,16 @@ __device__ double calculate(int operation, double a, double b)
     case op_erf: return erf(a);
     case op_silu: return silu(a);
     case op_silu_backward: return silu_backward(a, b);
+    case op_sigmoid: {
+        const double tail = exp(-fabs(a));
+        return a >= 0.0 ? 1.0 / (1.0 + tail) : tail / (1.0 + tail);
+    }
+    case op_sigmoid_backward: {
+        const double tail = exp(-fabs(b));
+        const double denominator = 1.0 + tail;
+        return a * (tail / (denominator * denominator));
+    }
+    case op_softplus: return (a > 0.0 ? a : 0.0) + log1p(exp(-fabs(a)));
     case op_eq: return a == b;
     case op_lt: return a < b;
     case op_le: return a <= b;
@@ -460,45 +516,58 @@ extern "C" __global__ void sm_embedding_group_kernel(const __grid_constant__ sm_
     }
 }
 
-// Buckets contain one-based token positions. Merge their lists in place so
-// each gradient sums in token order regardless of GPU scheduling.
+// Buckets contain one-based input positions. Sorting each list fixes the
+// accumulation order regardless of GPU scheduling.
+__device__ sm_index order_token_list(sm_index head, sm_index *links)
+{
+    if (head == 0 || links[head - 1] == 0) return head;
+    for (sm_index width = 1; ; width *= 2) {
+        sm_index input = head, sorted = 0, tail = 0, merges = 0;
+        while (input != 0) {
+            ++merges;
+            sm_index left = input, right = input, left_count = 0, right_count = width;
+            while (left_count < width && right != 0) {
+                ++left_count;
+                right = links[right - 1];
+            }
+            while (left_count > 0 || (right_count > 0 && right != 0)) {
+                sm_index next;
+                if (left_count > 0 && (right_count == 0 || right == 0 || left < right)) {
+                    next = left;
+                    left = links[left - 1];
+                    --left_count;
+                } else {
+                    next = right;
+                    right = links[right - 1];
+                    --right_count;
+                }
+                if (tail != 0) links[tail - 1] = next;
+                else sorted = next;
+                tail = next;
+            }
+            input = right;
+        }
+        links[tail - 1] = 0;
+        head = sorted;
+        if (merges == 1) break;
+    }
+    return head;
+}
+
 extern "C" __global__ void sm_embedding_order_kernel(sm_indexed args)
 {
     SM_GRID_LOOP(row, args.classes) {
-        sm_index head = args.heads[row];
-        if (head == 0 || args.links[head - 1] == 0) continue;
-        for (sm_index width = 1; ; width *= 2) {
-            sm_index input = head, sorted = 0, tail = 0, merges = 0;
-            while (input != 0) {
-                ++merges;
-                sm_index left = input, right = input, left_count = 0, right_count = width;
-                while (left_count < width && right != 0) {
-                    ++left_count;
-                    right = args.links[right - 1];
-                }
-                while (left_count > 0 || (right_count > 0 && right != 0)) {
-                    sm_index next;
-                    if (left_count > 0 && (right_count == 0 || right == 0 || left < right)) {
-                        next = left;
-                        left = args.links[left - 1];
-                        --left_count;
-                    } else {
-                        next = right;
-                        right = args.links[right - 1];
-                        --right_count;
-                    }
-                    if (tail != 0) args.links[tail - 1] = next;
-                    else sorted = next;
-                    tail = next;
-                }
-                input = right;
-            }
-            args.links[tail - 1] = 0;
-            head = sorted;
-            if (merges == 1) break;
-        }
-        args.heads[row] = head;
+        const sm_index head = args.heads[row];
+        if (head != 0 && args.links[head - 1] != 0)
+            args.heads[row] = order_token_list(head, args.links);
     }
+}
+
+__device__ float embedding_gradient_value(const sm_indexed &args, sm_index item, sm_index channel)
+{
+    const sm_index bag = args.token_bags[item];
+    const float value = args.values[args.value_offset + bag * args.row_stride + channel];
+    return args.token_scales ? value * args.token_scales[item] : value;
 }
 
 extern "C" __global__ void sm_embedding_gradient_kernel(const __grid_constant__ sm_indexed args)
@@ -510,8 +579,11 @@ extern "C" __global__ void sm_embedding_gradient_kernel(const __grid_constant__ 
         const sm_index channel = (i % args.width) * args.column_stride;
         float total = 0;
         for (sm_index item = args.heads[row]; item != 0; item = args.links[item - 1]) {
-            const sm_index offset = position(item - 1, shape, gradient_strides, args.rank);
-            total += args.values[args.value_offset + offset + channel];
+            if (args.token_bags) total += embedding_gradient_value(args, item - 1, channel);
+            else {
+                const sm_index offset = position(item - 1, shape, gradient_strides, args.rank);
+                total += args.values[args.value_offset + offset + channel];
+            }
         }
         args.output[i] = total;
     }
@@ -528,7 +600,7 @@ extern "C" __global__ void sm_embedding_small_gradient_kernel(const __grid_const
     for (sm_index row = blockIdx.x; row < args.classes; row += gridDim.x) {
         for (sm_index item = threadIdx.x; item < tokens; item += blockDim.x) {
             const bool selected = class_index(args, shape, item) == row + 1;
-            offsets[item] = selected ? position(item, shape, gradient_strides, args.rank) + 1 : 0;
+            offsets[item] = selected ? (args.token_bags ? item : position(item, shape, gradient_strides, args.rank)) + 1 : 0;
         }
         __syncthreads();
 
@@ -544,14 +616,88 @@ extern "C" __global__ void sm_embedding_small_gradient_kernel(const __grid_const
         __syncthreads();
 
         for (sm_index column = threadIdx.x; column < args.width; column += blockDim.x) {
-            const sm_index base = args.value_offset + column * args.column_stride;
+            const sm_index channel = column * args.column_stride;
+            const sm_index base = args.value_offset + channel;
             float total = 0;
             for (unsigned int item = 0; item < matches; ++item) {
-                total += args.values[base + offsets[item]];
+                total += args.token_bags ? embedding_gradient_value(args, offsets[item], channel)
+                                         : args.values[base + offsets[item]];
             }
             args.output[row * args.width + column] = total;
         }
         __syncthreads();
+    }
+}
+
+__device__ long long bag_offset(const sm_embedding_bag &args, sm_index bag)
+{
+    return read_index(args.offsets, bag * args.offset_stride, args.offset64);
+}
+
+__device__ long long bag_id(const sm_embedding_bag &args, sm_index item)
+{
+    return read_index(args.ids, item * args.id_stride, args.id64);
+}
+
+extern "C" __global__ void sm_embedding_bag_forward(const __grid_constant__ sm_embedding_bag args)
+{
+    if (args.bags == 0) {
+        if (bag_offset(args, 0) != 0 || args.tokens != 0) atomicOr(args.invalid, 1);
+        return;
+    }
+    SM_GRID_LOOP(i, args.bags * args.width) {
+        const sm_index bag = i / args.width;
+        const sm_index column = (i % args.width) * args.weight_column_stride;
+        const long long first = bag_offset(args, bag), last = bag_offset(args, bag + 1);
+        if (first < 0 || last < first || (sm_index)last > args.tokens ||
+            (bag == 0 && first != 0) || (bag + 1 == args.bags && (sm_index)last != args.tokens)) {
+            atomicOr(args.invalid, 1);
+            continue;
+        }
+        double total = 0;
+        sm_index count = 0;
+        for (sm_index item = first; item < (sm_index)last; ++item) {
+            const long long id = bag_id(args, item);
+            if (id == 0 && args.zero_padding) continue;
+            if (id < 1 || (sm_index)id > args.classes) {
+                atomicOr(args.invalid, 2);
+                continue;
+            }
+            const double value = args.weight[(id - 1) * args.weight_row_stride + column];
+            total += args.samples ? value * args.samples[item * args.sample_stride] : value;
+            ++count;
+        }
+        args.output[i] = args.mean && count > 0 ? total / count : total;
+    }
+}
+
+extern "C" __global__ void sm_embedding_bag_backward_prepare(const __grid_constant__ sm_embedding_bag args)
+{
+    SM_GRID_LOOP(bag, args.bags) {
+        const sm_index first = bag_offset(args, bag), last = bag_offset(args, bag + 1);
+        sm_index count = last - first;
+        if (args.mean && args.zero_padding) {
+            for (sm_index item = first; item < last; ++item) count -= bag_id(args, item) == 0;
+        }
+        const float mean_scale = count > 0 ? (float)(1.0 / count) : 0;
+        for (sm_index item = first; item < last; ++item) {
+            if (args.token_bags) args.token_bags[item] = bag;
+            if (args.token_scales) {
+                args.token_scales[item] = args.samples ? args.samples[item * args.sample_stride] : mean_scale;
+            }
+            if (args.sample_gradient) {
+                const long long id = bag_id(args, item);
+                double total = 0;
+                if (id != 0) {
+                    const float *row = args.weight + (id - 1) * args.weight_row_stride;
+                    const float *gradient = args.gradient + bag * args.grad_row_stride;
+                    for (sm_index column = 0; column < args.width; ++column) {
+                        total += (double)row[column * args.weight_column_stride] * gradient[column * args.grad_column_stride];
+                    }
+                }
+                args.sample_gradient[item] = total;
+            }
+        }
     }
 }
 
@@ -622,6 +768,34 @@ extern "C" __global__ void sm_concat_copy_kernel(const __grid_constant__ sm_conc
     }
 }
 
+extern "C" __global__ void sm_fold2d_kernel(const __grid_constant__ sm_fold2d args)
+{
+    const sm_index *strides = args.patch_strides;
+    SM_GRID_LOOP(i, args.count) {
+        const sm_index sample = i / args.channels;
+        const sm_index y = sample / args.width % args.height + args.pad_h;
+        const sm_index x = sample % args.width + args.pad_w;
+        const sm_index batch = sample / (args.height * args.width);
+        const sm_index base = batch * strides[0] + i % args.channels * strides[5];
+        double total = 0;
+        for (sm_index ky = 0; ky < args.kernel_h; ++ky) {
+            const sm_index tap_y = ky * args.dilation_h;
+            if (tap_y > y) break;
+            const sm_index row = (y - tap_y) / args.stride_h;
+            if (row >= args.in_h || (y - tap_y) % args.stride_h != 0) continue;
+            const sm_index offset = base + row * strides[1] + ky * strides[3];
+            for (sm_index kx = 0; kx < args.kernel_w; ++kx) {
+                const sm_index tap_x = kx * args.dilation_w;
+                if (tap_x > x) break;
+                const sm_index col = (x - tap_x) / args.stride_w;
+                if (col >= args.in_w || (x - tap_x) % args.stride_w != 0) continue;
+                total += read_as_float(args.patches, offset + col * strides[2] + kx * strides[4], args.input_type);
+            }
+        }
+        args.output[i] = total;
+    }
+}
+
 extern "C" __global__ void sm_predicate_kernel(const __grid_constant__ sm_predicate args)
 {
     const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
@@ -683,6 +857,32 @@ extern "C" __global__ void sm_scatter_add_kernel(const __grid_constant__ sm_axis
     }
 }
 
+extern "C" __global__ void sm_scatter_group_kernel(const __grid_constant__ sm_axis_index args)
+{
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    SM_GRID_LOOP(item, args.count) {
+        sm_index at;
+        if (indexed_offset(args, shape, item, at))
+            args.links[item] = atomicExch(args.heads + at, item + 1);
+    }
+}
+
+extern "C" __global__ void sm_scatter_ordered_add_kernel(const __grid_constant__ sm_axis_index args)
+{
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    const sm_index *value_strides = shape + 3 * args.rank;
+    float *output = (float *)args.output;
+    const float *values = (const float *)args.values;
+    SM_GRID_LOOP(at, args.output_count) {
+        sm_index item = order_token_list(args.heads[at], args.links);
+        if (item == 0) continue;
+        float total = output[at];
+        for (; item != 0; item = args.links[item - 1])
+            total += values[position(item - 1, shape, value_strides, args.rank)];
+        output[at] = total;
+    }
+}
+
 extern "C" __global__ void sm_scatter_kernel(const __grid_constant__ sm_axis_index args)
 {
     const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
@@ -701,9 +901,10 @@ extern "C" __global__ void sm_scatter_kernel(const __grid_constant__ sm_axis_ind
     }
 }
 
-__device__ uint4 philox_block(sm_index position, unsigned int key_low, unsigned int key_high)
+__device__ uint4 philox_block(sm_index position, unsigned int key_low, unsigned int key_high,
+    unsigned int attempt = 0, unsigned int domain = 0)
 {
-    uint4 bits = make_uint4((unsigned int)position, (unsigned int)(position >> 32), 0, 0);
+    uint4 bits = make_uint4((unsigned int)position, (unsigned int)(position >> 32), attempt, domain);
     for (int round = 0; round < 10; ++round) {
         const unsigned int high0 = __umulhi(bits.x, 0xd2511f53u), low0 = bits.x * 0xd2511f53u;
         const unsigned int high1 = __umulhi(bits.z, 0xcd9e8d57u), low1 = bits.z * 0xcd9e8d57u;
@@ -752,6 +953,90 @@ extern "C" __global__ void sm_rand_kernel(const __grid_constant__ sm_random args
 extern "C" __global__ void sm_randn_kernel(const __grid_constant__ sm_random args)
 {
     sample_random<true>(args);
+}
+
+__device__ sm_index random_word(sm_index position, unsigned int low, unsigned int high,
+    unsigned int attempt, unsigned int domain)
+{
+    const uint4 bits = philox_block(position, low, high, attempt, domain);
+    return ((sm_index)bits.y << 32) | bits.x;
+}
+
+__device__ double uniform53(const sm_random_distribution &args, sm_index index, unsigned int domain)
+{
+    return (random_word(args.offset + index, args.key_low, args.key_high, 0, domain) >> 11)
+        * (1.0 / 9007199254740992.0);
+}
+
+__device__ bool bernoulli_coin(const sm_random_distribution &args, sm_index index, double p)
+{
+    unsigned int attempt = 0;
+    while (p > 0) {
+        const double scaled = p * 4294967296.0;
+        const sm_index limit = (sm_index)scaled;
+        const unsigned int word = (unsigned int)random_word(args.offset + index, args.key_low, args.key_high, attempt++, 3);
+        if (word != limit) return word < limit;
+        p = scaled - limit;
+    }
+    return false;
+}
+
+__device__ void write_random_index(void *output, sm_index index, sm_index value, int index64)
+{
+    if (index64) ((sm_index *)output)[index] = value;
+    else ((unsigned int *)output)[index] = (unsigned int)value;
+}
+
+extern "C" __global__ void sm_randint_kernel(const __grid_constant__ sm_random_integer args)
+{
+    SM_GRID_LOOP(index, args.count) {
+        const sm_index counter = args.offset + index;
+        unsigned int attempt = 0;
+        sm_index word;
+        do {
+            word = random_word(counter, args.key_low, args.key_high, attempt++, 2);
+        } while (word < args.threshold);
+        write_random_index(args.output, index, args.first + word % args.width, args.index64);
+    }
+}
+
+extern "C" __global__ void sm_bernoulli_kernel(const __grid_constant__ sm_random_distribution args)
+{
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    SM_GRID_LOOP(index, args.count) {
+        const sm_index at = position(index, shape, shape + args.rank, args.rank);
+        const float p = read_as_float(args.input, at, args.input_type);
+        if (p >= 0 && p <= 1) ((unsigned char *)args.output)[index] = bernoulli_coin(args, index, p);
+        else atomicExch(args.invalid, 1);
+    }
+}
+
+extern "C" __global__ void sm_categorical_kernel(const __grid_constant__ sm_random_distribution args)
+{
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    SM_GRID_LOOP(index, args.count) {
+        const sm_index base = position(index / args.samples, shape, shape + args.rank, args.rank);
+        double total = 0;
+        sm_index last = 0;
+        for (sm_index column = 0; column < args.width; ++column) {
+            const float weight = read_as_float(args.input, base + column * args.stride, args.input_type);
+            if (!(weight >= 0 && isfinite(weight))) { last = 0; break; }
+            total += weight;
+            if (weight > 0) last = column + 1;
+        }
+        if (last == 0) {
+            atomicExch(args.invalid, 1);
+            continue;
+        }
+        const double target = uniform53(args, index, 4) * total;
+        double cumulative = 0;
+        sm_index selected = last;
+        for (sm_index column = 0; column < last; ++column) {
+            cumulative += read_as_float(args.input, base + column * args.stride, args.input_type);
+            if (cumulative > target) { selected = column + 1; break; }
+        }
+        write_random_index(args.output, index, selected, args.index64);
+    }
 }
 
 extern "C" __global__ void sm_rope_tables_kernel(const __grid_constant__ sm_rope_tables args)
@@ -810,6 +1095,23 @@ extern "C" __global__ void sm_dropout_kernel(const __grid_constant__ sm_dropout 
     SM_GRID_LOOP(i, args.count) {
         const sm_index offset = args.rank == 0 ? i : position(i, shape, shape + args.rank, args.rank);
         args.output[i] = dropout_keep(i, args.seed, args.threshold) ? args.input[offset] * args.scale : 0.0f;
+    }
+}
+
+extern "C" __global__ void sm_philox_dropout_kernel(const __grid_constant__ sm_dropout args)
+{
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    SM_GRID_LOOP(block, (args.count + 3) / 4) {
+        const uint4 bits = philox_block(args.random_offset + block, args.key_low, args.key_high, 0, 5);
+        const unsigned int words[] = { bits.x, bits.y, bits.z, bits.w };
+        #pragma unroll
+        for (int lane = 0; lane < 4; ++lane) {
+            const sm_index i = block * 4 + lane;
+            if (i < args.count) {
+                const sm_index offset = args.rank == 0 ? i : position(i, shape, shape + args.rank, args.rank);
+                args.output[i] = words[lane] >= args.threshold ? args.input[offset] * args.scale : 0.0f;
+            }
+        }
     }
 }
 
@@ -958,40 +1260,41 @@ __device__ T reduction_value(T value) { return value; }
 __device__ float reduction_value(unsigned short value) { return decode_bfloat16(value); }
 
 template <typename T>
-__device__ sm_index argmax_index(const sm_typed_reduction &args, sm_index base,
+__device__ void write_extreme(const sm_typed_reduction &args, sm_index i, sm_index base,
         const sm_index *shape, const sm_index *strides)
 {
     const T *input = (const T *)args.input + base;
     auto best = reduction_value(input[0]);
     sm_index winner = 1;
+    sm_index winner_offset = 0;
     for (sm_index item = 1; item < args.reduction_count && best == best; ++item) {
         const sm_index offset = args.reduction_rank == 1 ? item * strides[0]
             : position(item, shape, strides, args.reduction_rank);
         const auto value = reduction_value(input[offset]);
-        if (value != value || value > best) {
+        if (value != value || (args.minimum ? value < best : value > best)) {
             best = value;
             winner = item + 1;
+            winner_offset = offset;
         }
     }
-    return winner;
+    if (!args.indices) ((T *)args.output)[i] = input[winner_offset];
+    else if (args.output_type == sm_int64) ((long long *)args.output)[i] = (long long)winner;
+    else ((int *)args.output)[i] = (int)winner;
 }
 
-extern "C" __global__ void sm_argmax_kernel(const __grid_constant__ sm_typed_reduction args)
+extern "C" __global__ void sm_extreme_kernel(const __grid_constant__ sm_typed_reduction args)
 {
     const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
     const sm_index *reduce_shape = shape + 2 * args.rank;
     const sm_index *reduce_strides = reduce_shape + args.reduction_rank;
     SM_GRID_LOOP(i, args.count) {
         const sm_index base = args.offset + position(i, shape, shape + args.rank, args.rank);
-        sm_index winner;
         switch (args.input_type) {
-            case sm_bfloat16: winner = argmax_index<unsigned short>(args, base, reduce_shape, reduce_strides); break;
-            case sm_int32: winner = argmax_index<int>(args, base, reduce_shape, reduce_strides); break;
-            case sm_int64: winner = argmax_index<long long>(args, base, reduce_shape, reduce_strides); break;
-            default: winner = argmax_index<float>(args, base, reduce_shape, reduce_strides); break;
+            case sm_bfloat16: write_extreme<unsigned short>(args, i, base, reduce_shape, reduce_strides); break;
+            case sm_int32: write_extreme<int>(args, i, base, reduce_shape, reduce_strides); break;
+            case sm_int64: write_extreme<long long>(args, i, base, reduce_shape, reduce_strides); break;
+            default: write_extreme<float>(args, i, base, reduce_shape, reduce_strides); break;
         }
-        if (args.output_type == sm_int64) ((long long *)args.output)[i] = (long long)winner;
-        else ((int *)args.output)[i] = (int)winner;
     }
 }
 
@@ -1085,6 +1388,49 @@ extern "C" __global__ void sm_statistics_kernel(const __grid_constant__ sm_stati
             statistics_slice<unsigned short>(stats, slice, base, reduce_shape, reduce_strides);
         else
             statistics_slice<float>(stats, slice, base, reduce_shape, reduce_strides);
+    }
+}
+
+template <typename T, typename Accumulator>
+__device__ void write_prefix(T *output, sm_index at, Accumulator value) { output[at] = (T)value; }
+
+__device__ void write_prefix(unsigned short *output, sm_index at, double value)
+{
+    output[at] = encode_bfloat16((float)value);
+}
+
+template <typename T, typename Output, typename Accumulator>
+__device__ void cumulative_slice(const sm_cumulative_sum &scan, sm_index slice, sm_index base, sm_index stride)
+{
+    const sm_typed_reduction &args = scan.reduction;
+    const T *input = (const T *)args.input + base;
+    const sm_index width = args.reduction_count;
+    const sm_index start = (slice / scan.inner) * width * scan.inner + slice % scan.inner;
+    Output *output = (Output *)args.output + start;
+    Accumulator total = 0;
+    for (sm_index item = 0; item < width; ++item) {
+        const sm_index position = scan.reverse ? width - 1 - item : item;
+        total += (Accumulator)reduction_value(input[position * stride]);
+        write_prefix(output, position * scan.inner, total);
+    }
+}
+
+extern "C" __global__ void sm_cumsum_kernel(const __grid_constant__ sm_cumulative_sum scan)
+{
+    const sm_typed_reduction &args = scan.reduction;
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    const sm_index stride = shape[2 * args.rank + 1];
+    SM_GRID_LOOP(slice, args.count) {
+        const sm_index base = args.offset + position(slice, shape, shape + args.rank, args.rank);
+        switch (args.input_type) {
+            case sm_bfloat16: cumulative_slice<unsigned short, unsigned short, double>(scan, slice, base, stride); break;
+            case sm_int32:
+                if (args.output_type == sm_int64) cumulative_slice<int, long long, unsigned long long>(scan, slice, base, stride);
+                else cumulative_slice<int, int, unsigned long long>(scan, slice, base, stride);
+                break;
+            case sm_int64: cumulative_slice<long long, long long, unsigned long long>(scan, slice, base, stride); break;
+            default: cumulative_slice<float, float, double>(scan, slice, base, stride); break;
+        }
     }
 }
 
@@ -1432,6 +1778,16 @@ __device__ void invalid_cross_entropy_row(const sm_cross_entropy &args, sm_index
     }
 }
 
+__device__ void finish_cross_entropy_row(const sm_cross_entropy &args, sm_index row,
+    float maximum, float selected, double other_sum)
+{
+    // Keep the tail when the selected class has weight one.
+    const float log_norm = selected == 0 ? log1p(other_sum) : log(exp((double)selected) + other_sum);
+    args.stats[2 * row] = maximum;
+    args.stats[2 * row + 1] = log_norm;
+    args.output[row] = log_norm - selected;
+}
+
 extern "C" __global__ void sm_cross_entropy_forward(sm_cross_entropy args)
 {
     SM_GRID_LOOP(row, args.rows) {
@@ -1445,18 +1801,14 @@ extern "C" __global__ void sm_cross_entropy_forward(sm_cross_entropy args)
         for (sm_index col = 0; col < args.classes; ++col) {
             maximum = combine_reduction(maximum, scores[col], 1);
         }
-        double sum = 0;
+        double other_sum = 0;
         for (sm_index col = 0; col < args.classes; ++col) {
+            if (col == label - 1) continue;
             const float shifted = scores[col] - maximum;
             const float weight = exp((double)shifted);
-            sum += weight;
+            other_sum += weight;
         }
-        const float denominator = sum;
-        const float log_norm = log((double)denominator);
-        const float selected = scores[label - 1] - maximum;
-        args.stats[2 * row] = maximum;
-        args.stats[2 * row + 1] = denominator;
-        args.output[row] = log_norm - selected;
+        finish_cross_entropy_row(args, row, maximum, scores[label - 1] - maximum, other_sum);
     }
 }
 
@@ -1466,10 +1818,10 @@ extern "C" __global__ void sm_cross_entropy_backward(sm_cross_entropy args)
         const sm_index row = i / args.classes;
         const sm_index col = i - row * args.classes;
         const float shifted = args.scores[i] - args.stats[2 * row];
-        const float weight = exp((double)shifted);
-        const float probability = weight / args.stats[2 * row + 1];
-        const float selected = col + 1 == (sm_index)read_index(args.labels, row, args.index64) ? 1.0f : 0.0f;
-        args.output[i] = args.upstream[row * args.upstream_stride] * (probability - selected);
+        const double log_probability = (double)shifted - args.stats[2 * row + 1];
+        const bool selected = col + 1 == (sm_index)read_index(args.labels, row, args.index64);
+        const float gradient = selected ? expm1(log_probability) : exp(log_probability);
+        args.output[i] = args.upstream[row * args.upstream_stride] * gradient;
     }
 }
 
@@ -1491,15 +1843,11 @@ extern "C" __global__ void sm_cross_entropy_rows(sm_cross_entropy args)
         const float maximum = ordered_row_max(values, args.classes, lane);
         for (sm_index col = lane; col < args.classes; col += 32) {
             const float shifted = values[col] - maximum;
-            values[col] = exp((double)shifted);
+            values[col] = col == label - 1 ? 0 : exp((double)shifted);
         }
-        const float denominator = ordered_row_sum(values, args.classes, lane);
+        const float other_sum = ordered_row_sum(values, args.classes, lane);
         if (lane == 0) {
-            const float log_norm = log((double)denominator);
-            const float selected = scores[label - 1] - maximum;
-            args.stats[2 * row] = maximum;
-            args.stats[2 * row + 1] = denominator;
-            args.output[row] = log_norm - selected;
+            finish_cross_entropy_row(args, row, maximum, scores[label - 1] - maximum, other_sum);
         }
     }
 }

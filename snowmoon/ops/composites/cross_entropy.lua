@@ -55,11 +55,12 @@ registry.define{
 local function row_losses(logits, targets, scores, labels)
     if scores.buffer.device == "cuda" and scores.buffer.dtype == "float32"
         and scores.shape[2] <= max_fused_classes
-        and not capture.current() and layout.is_contiguous(scores) and layout.is_contiguous(labels) then
+        and not capture.current() and not registry.higher_order()
+        and layout.is_contiguous(scores) and layout.is_contiguous(labels) then
         return op("cross_entropy_rows", logits, targets)
     end
     local shifted = logits - logits:max(2, true)
-    local log_norm = shifted:exp():sum(2):log()
+    local log_norm = shifted_log_sum(shifted, 2):reshape({ scores.shape[1] })
     return log_norm - op("select_class", shifted, targets)
 end
 
@@ -74,8 +75,8 @@ local function loss_options(options, rank)
     end
     local reduction, ignore, mask = options.reduction, options.ignore_index, options.mask
     if reduction == nil then reduction = "mean" end
-    assert(reduction == "none" or reduction == "sum" or reduction == "mean",
-        "cross_entropy reduction must be 'none', 'sum', or 'mean'")
+    assert(reduction == "none" or reduction == "sum" or reduction == "mean" or reduction == "parts",
+        "cross_entropy reduction must be 'none', 'sum', 'mean', or 'parts'")
     if ignore ~= nil then
         local ok, encoded = pcall(int64.encode, ignore)
         assert(ok, "cross_entropy ignore_index must be an exact signed integer")
@@ -112,7 +113,8 @@ local function select_weight(weight, targets)
 end
 
 local function distribution_losses(logits, targets, dense, smoothing, classes, class_weight, weight_mean)
-    local shifted = logits - logits:detach():max(2, true)
+    -- Track the shift so the winning logit's gradient retains the small tail.
+    local shifted = logits - logits:max(2, true)
     local logp = shifted - shifted_log_sum(shifted, 2)
     if dense then
         if smoothing == 1 then
@@ -165,7 +167,7 @@ return function(logits, targets, options)
         "cross_entropy logits must be float32 or bfloat16")
     local rank = #scores.shape
     local reduction, axis, ignore, mask, smoothing, validate, normalization = loss_options(options, rank)
-    local weight_mean = reduction == "mean" and normalization == "weight_sum"
+    local weight_mean = (reduction == "mean" or reduction == "parts") and normalization == "weight_sum"
     local target_shape, order = {}, {}
     for dimension, extent in ipairs(scores.shape) do
         if dimension ~= axis then
@@ -254,11 +256,18 @@ return function(logits, targets, options)
     if reduction == "none" then return packed_reshape(losses, target_shape) end
     local total = losses:sum()
     if reduction == "sum" then return total end
+    if mass and active then mass = op("where", active, mass, 0) end
+    local denominator = mass and mass:sum() or (active and active:sum() or samples)
+    if reduction == "parts" then
+        if type(denominator) == "number" then
+            -- Use the loss as the device anchor, including during JIT capture.
+            denominator = op("where", total:detach(), denominator, denominator)
+        end
+        return total, denominator
+    end
     if mass then
-        if active then mass = op("where", active, mass, 0) end
-        local denominator = mass:sum()
         local empty = denominator:eq(0)
         return op("where", empty, 0, total / op("where", empty, 1, denominator))
     end
-    return total / (active and op("maximum", active:sum(), 1) or samples)
+    return total / (active and op("maximum", denominator, 1) or denominator)
 end

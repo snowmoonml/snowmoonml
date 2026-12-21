@@ -1,5 +1,7 @@
 local cpu = require("snowmoon.backend.cpu.elementwise")
 local cuda = require("snowmoon.backend.cuda.cast")
+local cpu_fold = require("snowmoon.backend.cpu.fold2d")
+local cuda_fold = require("snowmoon.backend.cuda.fold2d")
 local layout = require("snowmoon.core.layout")
 local memory = require("snowmoon.core.memory")
 local registry = require("snowmoon.ops.registry")
@@ -47,41 +49,42 @@ local function forward(pack, copy)
     end
 end
 
-local function window_range(origin, stride, extent, windows)
-    return math.max(0, math.ceil((1 - origin) / stride)),
-        math.min(windows - 1, math.floor((extent - origin) / stride))
-end
-
-local function backward(gradient, node)
-    local plan, input = node.plan, node.arguments[1]
-    local result = tensor.full_like(input, 0)
-    if result:numel() == 0 or gradient:numel() == 0 then return result end
-    local _, height, width = unpack(input:shape())
-    local _, out_h, out_w, kernel_h, kernel_w = unpack(plan.shape)
-    for y = 1, kernel_h do
-        local row = (y - 1) * plan.dilation_h + 1 - plan.pad_h
-        local first_y, last_y = window_range(row, plan.stride_h, height, out_h)
-        if first_y <= last_y then
-            for x = 1, kernel_w do
-                local column = (x - 1) * plan.dilation_w + 1 - plan.pad_w
-                local first_x, last_x = window_range(column, plan.stride_w, width, out_w)
-                if first_x <= last_x then
-                    local target = result:slice(2, row + first_y * plan.stride_h, row + last_y * plan.stride_h, plan.stride_h)
-                        :slice(3, column + first_x * plan.stride_w, column + last_x * plan.stride_w, plan.stride_w)
-                    local values = gradient:select(5, x):select(4, y)
-                        :slice(2, first_y + 1, last_y + 1):slice(3, first_x + 1, last_x + 1)
-                    registry.add_gradient_slice(target, values)
-                end
-            end
-        end
-    end
-    return result
-end
-
 registry.define{
-    name = "unfold2d", arity = 1, parameters = 8, internal = true, shape = shape, backward = backward,
+    name = "unfold2d", arity = 1, parameters = 8, internal = true, shape = shape, higher_order = true,
+    jvp = function(d, _, _, _, ...) return registry.call("unfold2d", d[1], ...) end,
     forward = {
         cpu = forward(function(output, source) cpu.pack(output.buffer.data, source) end, cpu.copy),
         cuda = forward(function(output, source) cuda.forward(output, nil, { source }) end, cuda.scatter),
     },
+    backward = function(gradient, node)
+        local plan = node.plan
+        local _, height, width = unpack(node.arguments[1]:shape())
+        return registry.call("fold2d", gradient, height, width, plan.stride_h, plan.stride_w,
+            plan.pad_h, plan.pad_w, plan.dilation_h, plan.dilation_w)
+    end,
+}
+
+registry.define{
+    name = "fold2d", arity = 1, parameters = 8, internal = true, bfloat16 = true, higher_order = true,
+    jvp = function(d, _, _, _, ...) return registry.call("fold2d", d[1], ...) end,
+    shape = function(inputs, height, width, stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w)
+        local batch, _, _, _, _, channels = unpack(inputs[1].shape)
+        return {
+            shape = { batch, height, width, channels }, dtype = "float32",
+            stride_h = stride_h, stride_w = stride_w, pad_h = pad_h, pad_w = pad_w,
+            dilation_h = dilation_h, dilation_w = dilation_w,
+        }
+    end,
+    forward = { cpu = cpu_fold, cuda = cuda_fold },
+    backward = function(gradient, node)
+        local plan = node.plan
+        local _, in_h, in_w, kernel_h, kernel_w = unpack(node.arguments[1]:shape())
+        local patches = registry.call("unfold2d", gradient, kernel_h, kernel_w, plan.stride_h, plan.stride_w,
+            plan.pad_h, plan.pad_w, plan.dilation_h, plan.dilation_w)
+        -- Output padding can expose additional windows when it is at least the stride.
+        local _, rows, columns = unpack(patches:shape())
+        if rows ~= in_h then patches = patches:slice(2, 1, in_h) end
+        if columns ~= in_w then patches = patches:slice(3, 1, in_w) end
+        return patches
+    end,
 }

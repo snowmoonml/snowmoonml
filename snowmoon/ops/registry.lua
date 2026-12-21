@@ -10,8 +10,10 @@ local tensor = require("snowmoon.core.tensor")
 
 local registry = {}
 local operations, public, pointwise = {}, {}, {}
+local extensions = {}
 local copy = { cpu = cpu.copy, cuda = cuda.copy }
 local observer
+local forward_observer
 
 local function autocast_arguments(definition, arity, ...)
     local target
@@ -82,7 +84,7 @@ end
 local function tracks_inputs(arity, ...)
     if observer and observer.recording() then
         for index = 1, arity do
-            if observer.requires_grad(select(index, ...)) then return true end
+            if observer.tracks((select(index, ...))) then return true end
         end
     end
     return false
@@ -132,15 +134,25 @@ function registry.define(definition)
             local arity = definition.variadic and (select("#", ...) - definition.parameters) or definition.arity
             local record = capture.current()
             if record then
-                assert(not inplace, "in-place operators are unavailable inside sm.jit")
-                local _, plan, device, dtype = prepare(definition, arity, true, ...)
-                local result = tensor.symbolic(plan.shape, plan.device or device, plan.dtype or dtype,
-                    plan.strides, plan.count, plan.offset)
-                record(name, result, ...)
+                if inplace then capture.require_eager("using in-place operators") end
+                local inputs, plan, device, dtype = prepare(definition, arity, true, ...)
+                local result
+                if definition.view and inputs[1].buffer.symbolic then
+                    result = tensor.alias(inputs[1], plan.shape, plan.strides, plan.offset, plan.count)
+                else
+                    result = tensor.symbolic(plan.shape, plan.device or device, plan.dtype or dtype,
+                        plan.strides, plan.count, plan.offset)
+                end
+                record(name, result, nil, ...)
                 return result
             end
-            if definition.reference and tracks_inputs(arity, ...) then
-                return definition.reference(...)
+            if definition.reference then
+                if tracks_inputs(arity, ...) then return definition.reference(...) end
+                if forward_observer and forward_observer.active() then
+                    for i = 1, arity do
+                        if forward_observer.tracks((select(i, ...))) then return definition.reference(...) end
+                    end
+                end
             end
             if inplace and observer then
                 observer.before_write(arity, ...)
@@ -148,6 +160,9 @@ function registry.define(definition)
             local result, plan = execute(definition, arity, inplace, ...)
             if not inplace and observer and definition.backward then
                 observer.record(definition, arity, result, plan, ...)
+            end
+            if not inplace and forward_observer and forward_observer.active() then
+                forward_observer.record(definition, arity, result, plan, ...)
             end
             return result
         end
@@ -171,14 +186,27 @@ function registry.define(definition)
     end
 end
 
-function registry.register_extension(name, handler)
+function registry.register_extension(name, handler, replay_handler)
     assert(operations[name] == nil, "operation already registered: " .. name)
     operations[name] = handler
+    extensions[name] = replay_handler
     return handler
 end
 
 function registry.call(name, ...)
     return operations[name](...)
+end
+
+function registry.replay_extension(name, metadata, ...)
+    return extensions[name](metadata, ...)
+end
+
+function registry.higher_order()
+    return (observer and observer.higher_order()) or registry.forward_active()
+end
+
+function registry.forward_active()
+    return forward_observer and forward_observer.active()
 end
 
 -- Backward passes a selection from its own dense gradient as the destination.
@@ -230,6 +258,10 @@ registry.fuse = require("snowmoon.ops.fusion")
 
 function registry.observe(hooks)
     observer = hooks
+end
+
+function registry.observe_forward(hooks)
+    forward_observer = hooks
 end
 
 function registry.export(target)

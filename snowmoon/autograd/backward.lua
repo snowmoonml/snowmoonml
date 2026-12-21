@@ -1,3 +1,4 @@
+local forward = require("snowmoon.autograd.forward")
 local gradients = require("snowmoon.ops.gradients")
 local layout = require("snowmoon.core.layout")
 local precision = require("snowmoon.core.precision")
@@ -55,7 +56,7 @@ local function collection_indices(size, fractions)
     return indices
 end
 
-local function run(graph, result, seed, collect, fractions, release)
+local function run(graph, result, seed, collect, fractions, release, higher_order)
     local order = topological_order(graph, result)
     local accumulated = { [result] = seed_gradient(result, seed) }
     local owned = {}
@@ -77,14 +78,20 @@ local function run(graph, result, seed, collect, fractions, release)
             if node.output_version then
                 tape.verify_version(definition.name, "output", value, node.output_version)
             end
-            local accumulate = definition.accumulate_gradient
+            local rule = definition.backward
+            if higher_order then
+                local higher = definition.higher_order
+                assert(higher, "higher-order differentiation is unavailable for " .. definition.name)
+                if type(higher) == "function" then rule = higher end
+            end
+            local accumulate = not higher_order and definition.accumulate_gradient
             local input = accumulate and node.parents[1]
             if input and (owned[input] or not accumulated[input]) then
                 -- A unary scatter rule can write into a buffer only it has created.
                 accumulated[input] = accumulate(gradient, node, accumulated[input])
                 owned[input] = true
             else
-                local partials = { definition.backward(gradient, node, value) }
+                local partials = { rule(gradient, node, value) }
                 for slot = 1, node.arity do
                     local parent = node.parents[slot]
                     if parent then
@@ -141,6 +148,7 @@ local function apply(graph, result, seed, collect, fractions, release)
 end
 
 function backward.apply_with_collections(result, seed, collect, fractions, release)
+    assert(not forward.active(), "backward is unavailable inside jvp; use sm.grad")
     replay.reject("calling backward")
     local graph = tape.graph()
     assert(not graph.consumed, "single-use graph was already consumed")

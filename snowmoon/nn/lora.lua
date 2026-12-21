@@ -1,0 +1,210 @@
+local binding = require("snowmoon.nn.parameter_binding")
+local capture = require("snowmoon.core.capture")
+local Dropout = require("snowmoon.nn.dropout")
+local init = require("snowmoon.nn.init")
+local layout = require("snowmoon.core.layout")
+local linear = require("snowmoon.nn.linear")
+local Module = require("snowmoon.nn.module")
+local plan = require("snowmoon.ops.dropout_plan")
+local prng = require("snowmoon.core.prng")
+local replay = require("snowmoon.core.replay")
+local tape = require("snowmoon.autograd.tape")
+local tensor = require("snowmoon.core.tensor")
+
+local lora = {}
+local fields = { targets = true, rank = true, alpha = true, dropout = true, seed = true, generator = true }
+
+local function adapter_forward(self, input)
+    if self.dropout then input = self.dropout(input) end
+    return input:matmul(self.a:transpose(1, 2)):matmul(self.b:transpose(1, 2)) * self.scale
+end
+
+local function adapted_forward(self, input)
+    return linear.forward(self, input) + self.lora(input)
+end
+
+local function module_list(model)
+    assert(type(model) == "table" and type(model.named_modules) == "function", "expected a LoRA model")
+    local modules, names = {}, {}
+    for name, layer in model:named_modules() do
+        modules[name] = layer
+        names[#names + 1] = name
+    end
+    table.sort(names)
+    return modules, names
+end
+
+local function config(options)
+    binding.options(options, fields, "LoRA")
+    local rank = options.rank
+    assert(type(rank) == "number" and rank > 0 and rank < 2^53 and rank % 1 == 0,
+        "LoRA rank must be a positive integer")
+    local alpha = options.alpha == nil and rank or options.alpha
+    assert(type(alpha) == "number" and alpha > 0 and alpha < math.huge, "LoRA alpha must be positive and finite")
+    local dropout = options.dropout == nil and 0 or options.dropout
+    plan.validate_probability(dropout)
+    if options.seed ~= nil then prng.key(options.seed) end
+    local generator = options.generator
+    assert(generator == nil or (dropout > 0 and prng.is_generator(generator)),
+        "LoRA generator requires dropout and a random generator")
+    return { rank = rank, alpha = alpha, dropout = dropout, seed = options.seed, generator = generator }
+end
+
+local function targets(modules, names, selected)
+    local result, seen = {}, {}
+    if selected == "all-linear" then
+        for _, name in ipairs(names) do
+            if modules[name].forward == linear.forward then result[#result + 1] = name end
+        end
+    else
+        if selected == nil and modules[""].forward == linear.forward then selected = { "" } end
+        assert(selected ~= nil, 'LoRA requires target paths or targets = "all-linear"')
+        layout.dense_length(selected, "LoRA targets", function(value) return type(value) == "string" end)
+        for _, name in ipairs(selected) do
+            assert(type(name) == "string" and modules[name], "unknown LoRA target: " .. tostring(name))
+            assert(modules[name].forward == linear.forward, "LoRA target must be a Linear: " .. name)
+            assert(not seen[name], "duplicate LoRA target: " .. name)
+            seen[name] = true
+            result[#result + 1] = name
+        end
+        table.sort(result)
+    end
+    assert(#result > 0, "no Linear layers matched LoRA targets")
+    return result
+end
+
+local function adapter(layer, settings, generator, a, b)
+    local result = Module(adapter_forward):register_parameter("a", a):register_parameter("b", b)
+    result.rank, result.alpha, result.probability = settings.rank, settings.alpha, settings.dropout
+    result.scale = settings.alpha / settings.rank
+    if generator then result:register_module("dropout", Dropout(settings.dropout, { generator = generator })) end
+    return result:train(layer:training_mode() ~= false)
+end
+
+local function prefix(name) return name == "" and "lora." or name .. ".lora." end
+
+local function existing(modules, names)
+    local result = {}
+    for _, name in ipairs(names) do
+        if modules[name].forward == adapted_forward then result[#result + 1] = name end
+    end
+    return result
+end
+
+local function apply(model, modules, names, settings, saved)
+    local parameters = model:parameters()
+    for _, value in ipairs(parameters) do
+        assert(not tape.node(tape.graph(), value), "LoRA requires leaf base parameters")
+    end
+    local generator, key = settings.generator, nil
+    if not saved or (settings.dropout > 0 and not generator) then
+        local seed = settings.seed or math.random(0, 2^53 - 1)
+        if not saved then key = prng.key(seed) end
+        if settings.dropout > 0 and not generator then generator = prng.generator(seed) end
+    end
+    local prepared, seen = {}, {}
+    for index, name in ipairs(names) do
+        local layer = modules[name]
+        assert(layer.lora == nil, "Linear member lora is already in use: " .. name)
+        local o, i = unpack(layer.weight:shape())
+        local a_shape, b_shape = { settings.rank, i }, { o, settings.rank }
+        local device = layer.weight:device()
+        local a, b
+        if saved then
+            local key_prefix = prefix(name)
+            a = binding.tensor(saved[key_prefix .. "a"], a_shape, "cpu", "float32", key_prefix .. "a")
+            b = binding.tensor(saved[key_prefix .. "b"], b_shape, "cpu", "float32", key_prefix .. "b")
+            if device ~= "cpu" then a, b = a:to(device), b:to(device) end
+            seen[key_prefix .. "a"], seen[key_prefix .. "b"] = true, true
+        else
+            a = init.kaiming_uniform(a_shape, { source = prng.fold_in(key, index), gain = 1 / math.sqrt(3), device = device })
+            b = tensor.full(b_shape, 0, { device = device })
+        end
+        prepared[index] = adapter(layer, settings, generator, a:requires_grad_(), b:requires_grad_())
+    end
+    for name in pairs(saved or {}) do assert(seen[name], "unexpected LoRA tensor: " .. name) end
+
+    for _, value in ipairs(parameters) do value:requires_grad_(false):zero_grad() end
+    for index, name in ipairs(names) do
+        local layer = modules[name]
+        layer:register_module("lora", prepared[index])
+        layer.forward = adapted_forward
+    end
+    return model
+end
+
+function lora.attach(model, options)
+    capture.require_eager("attaching LoRA adapters")
+    replay.reject("attaching LoRA adapters")
+    local settings = config(options)
+    local modules, names = module_list(model)
+    assert(#existing(modules, names) == 0, "model already has LoRA adapters")
+    return apply(model, modules, targets(modules, names, options.targets), settings)
+end
+
+function lora.parameters(model)
+    local modules, names = module_list(model)
+    local result = {}
+    for _, name in ipairs(existing(modules, names)) do
+        local adapter = modules[name].lora
+        result[#result + 1] = adapter.a
+        result[#result + 1] = adapter.b
+    end
+    return result
+end
+
+function lora.snapshot(model)
+    local modules, names = module_list(model)
+    local selected = existing(modules, names)
+    assert(#selected > 0, "model has no LoRA adapters")
+    local settings, values = modules[selected[1]].lora, {}
+    for _, name in ipairs(selected) do
+        local adapter = modules[name].lora
+        assert(adapter.rank == settings.rank and adapter.alpha == settings.alpha
+            and adapter.probability == settings.probability, "LoRA adapters have different settings")
+        local key_prefix = prefix(name)
+        values[key_prefix .. "a"], values[key_prefix .. "b"] = adapter.a, adapter.b
+    end
+    return values, {
+        snowmoon_adapter = "lora-v1",
+        rank = ("%.0f"):format(settings.rank),
+        alpha = ("%.17g"):format(settings.alpha),
+        dropout = ("%.17g"):format(settings.probability),
+    }
+end
+
+function lora.restore(model, saved, metadata)
+    capture.require_eager("restoring LoRA adapters")
+    replay.reject("restoring LoRA adapters")
+    assert(metadata.snowmoon_adapter == "lora-v1", "unsupported Snowmoon LoRA adapter format")
+    local settings = config({ rank = tonumber(metadata.rank), alpha = assert(tonumber(metadata.alpha), "missing LoRA alpha"),
+        dropout = assert(tonumber(metadata.dropout), "missing LoRA dropout") })
+    local modules, names = module_list(model)
+    local current = existing(modules, names)
+    local selected = {}
+    for key in pairs(saved) do
+        local target = key:match("^(.*)%.lora%.a$")
+        if key == "lora.a" then target = "" end
+        if target then selected[#selected + 1] = target end
+    end
+    assert(#selected > 0, "LoRA checkpoint has no targets")
+    table.sort(selected)
+    if #current == 0 then return apply(model, modules, targets(modules, names, selected), settings, saved) end
+
+    assert(#current == #selected, "LoRA checkpoint targets differ from the attached adapters")
+    local commits, count = {}, 0
+    for index, name in ipairs(current) do
+        assert(name == selected[index], "LoRA checkpoint targets differ from the attached adapters")
+        local target = modules[name].lora
+        assert(target.rank == settings.rank and target.alpha == settings.alpha
+            and target.probability == settings.dropout, "LoRA checkpoint settings differ at " .. name)
+        local key_prefix = prefix(name)
+        commits[index] = target:prepare_load_state_dict({ a = saved[key_prefix .. "a"], b = saved[key_prefix .. "b"] })
+    end
+    for _ in pairs(saved) do count = count + 1 end
+    assert(count == 2 * #current, "unexpected LoRA tensors in checkpoint")
+    for _, commit in ipairs(commits) do commit() end
+    return model
+end
+
+return lora

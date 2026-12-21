@@ -1,4 +1,4 @@
-local Linear = require("snowmoon.nn.linear")
+local Linear = require("snowmoon.nn.linear").new
 local Module = require("snowmoon.nn.module")
 local attention = require("snowmoon.nn.scaled_dot_product_attention")
 local causal_mask = require("snowmoon.ops.composites.causal_mask")
@@ -20,10 +20,10 @@ end
 local function forward_options(options, seed)
     assert(seed == nil, "Attention forward options take seed in the table")
     for key in pairs(options) do
-        assert(key == "dropout" or key == "seed" or key == "padding_mask" or key == "attention_mask",
+        assert(key == "dropout" or key == "seed" or key == "padding_mask" or key == "attention_mask" or key == "cache",
             "unknown Attention forward option: " .. tostring(key))
     end
-    return options.dropout, options.seed, options.padding_mask, options.attention_mask
+    return options.dropout, options.seed, options.padding_mask, options.attention_mask, options.cache
 end
 
 local function mask_state(mask, device, name)
@@ -57,15 +57,24 @@ local function visibility(input, causal, padding_mask, attention_mask, batch, ti
     return allowed:reshape({ allowed:shape()[1], 1, time, time }), active, valid
 end
 
+local function project(self, attended, batch, time, width, shape)
+    return self._project(packed(attended:permute({ 1, 3, 2, 4 }), { batch * time, width })):reshape(shape)
+end
+
 local function forward(self, input, dropout, seed)
     local shape = input:shape()
     local batch, time = shape[1], shape[2]
     local width, heads, depth, context = self._width, self._heads, self._depth, self._context
     assert(#shape == 3 and batch > 0 and time > 0 and time <= context and shape[3] == width,
         "Attention expects [batch, time, width] within its context")
-    local padding_mask, attention_mask
+    local padding_mask, attention_mask, cache
     if type(dropout) == "table" and getmetatable(dropout) == nil then
-        dropout, seed, padding_mask, attention_mask = forward_options(dropout, seed)
+        dropout, seed, padding_mask, attention_mask, cache = forward_options(dropout, seed)
+    end
+    if cache ~= nil then
+        assert((dropout == nil or dropout == 0) and seed == nil and padding_mask == nil and attention_mask == nil,
+            "cached Attention supports dense causal chunks; use scaled_dot_product_attention for explicit masks")
+        assert(cache:length() + time <= context, "KV cache sequence exceeds Attention context")
     end
     local allowed, active, valid
     if padding_mask ~= nil or attention_mask ~= nil then
@@ -75,6 +84,11 @@ local function forward(self, input, dropout, seed)
     end
     local components = self._qkv(packed(input, { batch * time, width })):reshape({ batch, time, 3, heads, depth })
     local query, key, value = head(components, 1), head(components, 2), head(components, 3)
+    if cache ~= nil then
+        return attention.cached(query, key, value, cache, function(attended)
+            return project(self, attended, batch, time, width, shape)
+        end)
+    end
     local divisor = math.sqrt(depth)
     local attended
     if allowed then
@@ -85,8 +99,7 @@ local function forward(self, input, dropout, seed)
     else
         attended = self._scaled_attention(query, key, value, self._causal, divisor, dropout, seed)
     end
-    local merged = attended:permute({ 1, 3, 2, 4 })
-    local output = self._project(packed(merged, { batch * time, width })):reshape(shape)
+    local output = project(self, attended, batch, time, width, shape)
     if active then return op("where", active, output, 0) end
     return output
 end

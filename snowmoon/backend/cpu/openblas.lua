@@ -34,4 +34,4 @@ end
 
 -- Keep the mixed integer and float CBLAS call in the FFI interpreter on arm64.
 if jit.arch == "arm64" then jit.off(matmul) end
-return matmul
+return { matmul = matmul, library = blas }

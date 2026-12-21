@@ -101,7 +101,7 @@ function safetensors.read(file, widen_half)
     return { tensors = tensors, metadata = metadata }
 end
 
-function safetensors.with_reader(file, widen_half, operation)
+function safetensors.reader(file, widen_half)
     local entries, metadata, bytes, start = fields(file, widen_half)
     local indexed, names = {}, {}
     for index, entry in ipairs(entries) do
@@ -135,7 +135,7 @@ function safetensors.with_reader(file, widen_half, operation)
         if target ~= "cpu" then value = value:to(target) end
         return value
     end
-    return operation(read, names, metadata)
+    return read, names, metadata
 end
 
 local function sorted_keys(map)

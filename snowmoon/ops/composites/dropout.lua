@@ -1,19 +1,55 @@
 local cpu = require("snowmoon.backend.cpu.dropout")
 local cuda = require("snowmoon.backend.cuda.dropout")
+local capture = require("snowmoon.core.capture")
 local plan = require("snowmoon.ops.dropout_plan")
+local prng = require("snowmoon.core.prng")
 local registry = require("snowmoon.ops.registry")
+local tensor = require("snowmoon.core.tensor")
 
 registry.define{
-    name = "dropout", arity = 1, parameters = 2, internal = true,
+    name = "dropout", arity = 1, parameters = 2, internal = true, higher_order = true,
     shape = function(inputs, probability, seed)
-        return plan(inputs[1].shape, probability, seed)
+        return plan.seeded(inputs[1].shape, probability, seed)
     end,
-    forward = { cpu = cpu, cuda = cuda },
+    forward = { cpu = cpu.seeded, cuda = cuda.seeded },
+    jvp = function(d, _, config) return registry.call("dropout", d[1], config.probability, config.seed) end,
     backward = function(g, node)
         return registry.call("dropout", g, node.plan.probability, node.plan.seed)
     end,
 }
 
-return function(input, probability, seed)
-    return registry.call("dropout", input, probability, seed)
+registry.define{
+    name = "philox_dropout", arity = 1, parameters = 4, internal = true, higher_order = true,
+    shape = function(inputs, probability, low, high, position)
+        local config = plan.make(inputs[1].shape, probability)
+        config.key_low, config.key_high, config.position = low, high, position
+        return config
+    end,
+    forward = { cpu = cpu.philox, cuda = cuda.philox },
+    jvp = function(d, _, config)
+        return registry.call("philox_dropout", d[1], config.probability, config.key_low, config.key_high, config.position)
+    end,
+    backward = function(g, node)
+        local config = node.plan
+        return registry.call("philox_dropout", g, config.probability, config.key_low, config.key_high, config.position)
+    end,
+}
+
+return function(input, probability, source)
+    if type(source) == "number" or source == nil then
+        return registry.call("dropout", input, probability, source)
+    end
+    plan.validate_probability(probability)
+    local state = tensor.state(input)
+    local format = state and state.buffer.dtype
+    assert(format == "float32" or format == "bfloat16", "dropout expects a float32 or bfloat16 tensor")
+    assert(not capture.current() or prng.is_key(source), "dropout inside sm.jit requires an immutable random key")
+    local count = probability == 0 and 0 or state.count
+    local low, high, position, stream, next_position = prng.reserve(source, math.ceil(count / 4))
+    if count == 0 then return input end
+    local value = format == "bfloat16" and input:cast("float32") or input
+    local output = registry.call("philox_dropout", value, probability, low, high, position)
+    if format == "bfloat16" then output = output:cast("bfloat16") end
+    if stream then stream.position = next_position end
+    return output
 end

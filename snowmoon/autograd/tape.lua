@@ -1,5 +1,6 @@
 local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
+local forward = require("snowmoon.autograd.forward")
 local replay = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
 
@@ -17,11 +18,11 @@ local function pack(...)
     return { count = select("#", ...), ... }
 end
 
-local function with_scope(graph, recording, protection, fn, ...)
+local function with_scope(graph, recording, protection, parent, fn, ...)
     capture.require_eager("changing the autograd scope")
     local thread = coroutine.running() or main_thread
     local previous = scopes[thread]
-    scopes[thread] = { graph = graph, recording = recording, protection = protection }
+    scopes[thread] = { graph = graph, recording = recording, protection = protection, parent = parent }
     local result = pack(pcall(fn, ...))
     scopes[thread] = previous
     if not result[1] then
@@ -31,11 +32,26 @@ local function with_scope(graph, recording, protection, fn, ...)
 end
 
 function tape.scope(graph, recording, fn, ...)
-    return with_scope(graph, recording, current().protection, fn, ...)
+    return with_scope(graph, recording, current().protection, nil, fn, ...)
 end
 
 function tape.custom_callback(buffers, fn, ...)
-    return with_scope({}, false, { buffers = buffers, parent = current().protection }, fn, ...)
+    return with_scope({}, false, { buffers = buffers, parent = current().protection }, nil, fn, ...)
+end
+
+function tape.functional_scope(graph, fn, ...)
+    local outer = current()
+    local parent = outer.recording and outer.graph.functional and outer or nil
+    return with_scope(graph, true, outer.protection, parent, fn, ...)
+end
+
+function tape.functional_backward(fn, ...)
+    local inner = current()
+    local outer = inner.parent
+    if outer then
+        return with_scope(outer.graph, true, inner.protection, outer.parent, fn, true, ...)
+    end
+    return tape.scope(inner.graph, false, fn, false, ...)
 end
 
 function tape.graph()
@@ -44,6 +60,10 @@ end
 
 function tape.recording()
     return current().recording
+end
+
+function tape.higher_order()
+    return current().parent ~= nil
 end
 
 local function entry(graph, value)
@@ -98,6 +118,15 @@ function tape.requires_grad(value)
     return entry(tape.graph(), value) ~= nil
 end
 
+function tape.tracks(value)
+    local scope = current()
+    while scope and scope.recording do
+        if entry(scope.graph, value) then return true end
+        scope = scope.parent
+    end
+    return false
+end
+
 function tape.tracked_in(graph, value)
     return entry(graph, value) ~= nil
 end
@@ -135,6 +164,7 @@ function tape.assert_writes_allowed(value)
 end
 
 function tape.before_write(count, ...)
+    assert(not forward.active(), "in-place tensor writes are unavailable inside jvp")
     replay.reject("in-place tensor writes")
     local scope = current()
     if scope.protection then assert_writes_allowed(scope.protection, (...)) end
@@ -142,7 +172,7 @@ function tape.before_write(count, ...)
         return
     end
     for index = 1, count do
-        assert(entry(scope.graph, (select(index, ...))) == nil, "tracked in-place writes require no_grad")
+        assert(not tape.tracks((select(index, ...))), "tracked in-place writes require no_grad")
     end
 end
 
@@ -154,13 +184,7 @@ function tape.verify_version(name, label, value, expected)
     end
 end
 
-function tape.record(definition, arity, result, plan, ...)
-    local scope = current()
-    if not scope.recording or plan.stop_gradient then
-        return
-    end
-
-    local graph = scope.graph
+local function record(graph, definition, arity, result, plan, ...)
     local parents
     for index = 1, arity do
         local value = select(index, ...)
@@ -197,6 +221,34 @@ function tape.record(definition, arity, result, plan, ...)
         definition = definition, arity = arity, plan = plan, parents = parents, arguments = arguments, saved = saved,
         output_version = save_output and tensor.state(result).buffer.version or nil,
     })
+end
+
+function tape.record(definition, arity, result, plan, ...)
+    if plan.stop_gradient then return end
+    local scope = current()
+    while scope and scope.recording do
+        record(scope.graph, definition, arity, result, plan, ...)
+        scope = scope.parent
+    end
+end
+
+local alias = { name = "functional input", higher_order = true, backward = function(gradient) return gradient end }
+
+function tape.forward_input(value, state)
+    local root = tensor.alias(state, state.shape, state.strides, state.offset, state.count)
+    tape.record(alias, 1, root, {}, value)
+    return root
+end
+
+function tape.functional_input(input, root)
+    -- The inner graph treats each argument as independent. Outer graphs retain its origin.
+    local parent = current().parent
+    while parent do
+        record(parent.graph, alias, 1, root, {}, input)
+        parent = parent.parent
+    end
+    forward.alias(input, root)
+    return tape.require_grad(root, true)
 end
 
 return tape

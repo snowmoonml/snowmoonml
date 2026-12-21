@@ -24,6 +24,8 @@ if arg[2] then
     local function prefix()
         sm.rand({ 3, 17 }, rng, options)
         sm.randn({ 7 }, rng, options)
+        sm.randint(-10, 14, { 7 }, rng, options)
+        sm.nn.Dropout(0.25, { generator = rng })(sm.ones({ 3, 19 }, options))
     end
     if arg[2] == "save" then
         prefix()
@@ -41,6 +43,14 @@ if arg[2] then
         prefix()
     end
     print(bits(sm.randn({ 3, 65 }, rng, options)) .. bits(sm.rand({ 257 }, rng, options)))
+    local probabilities = sm.full({ 17 }, 0.25, options)
+    print(bits(sm.bernoulli(probabilities, rng):cast("float32")))
+    local categories = sm.categorical(sm.tensor({ 1, 3, 6 }, nil, options), rng, { samples = 17 })
+    for _, category in ipairs(categories:to_table({ flat = true })) do print(tostring(category)) end
+    local integers = sm.randint(-9007199254740993LL, 9007199254740993LL, { 17 }, rng, options)
+    for _, integer in ipairs(integers:to_table({ flat = true })) do print(tostring(integer)) end
+    local dropout = sm.nn.Dropout(0.25, { generator = rng })
+    print(bits(dropout(sm.ones({ 9, 17 }, options))))
     return
 end
 

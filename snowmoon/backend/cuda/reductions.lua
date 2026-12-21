@@ -55,10 +55,10 @@ local function reduce(maximum)
         end
         local input = inputs[1]
         local rank = #input.shape
-        if maximum == 0 and plan.axis == nil and input.count >= 4096 and layout.is_contiguous(input) then
+        if maximum == 0 and plan.axis == nil and not plan.axes and input.count >= 4096 and layout.is_contiguous(input) then
             return sum_all(output, input)
         end
-        if rank >= 1 and rank <= 2 and layout.is_contiguous(input) then
+        if rank >= 1 and rank <= 2 and not plan.axes and layout.is_contiguous(input) then
             return reduce_contiguous(output, plan, inputs, maximum)
         end
         local args = ffi.new("sm_reduction[1]")
@@ -102,6 +102,7 @@ local function reduce_typed(kernel)
     return function(output, plan, inputs)
         if output.count == 0 then return end
         local args = ffi.new("sm_typed_reduction[1]")
+        args[0].minimum, args[0].indices = plan.minimum and 1 or 0, plan.indices and 1 or 0
         launch_typed(kernel, args, args[0], output, plan, inputs)
     end
 end
@@ -120,6 +121,14 @@ local function statistics(output, plan, inputs)
     launch_typed("sm_statistics_kernel", args, params.reduction, output, plan, inputs)
 end
 
+local function cumsum(output, plan, inputs)
+    if output.count == 0 then return end
+    local args = ffi.new("sm_cumulative_sum[1]")
+    local params = args[0]
+    params.inner, params.reverse = plan.inner, plan.reverse and 1 or 0
+    launch_typed("sm_cumsum_kernel", args, params.reduction, output, plan, inputs)
+end
+
 local function mul_sum(output, plan, inputs)
     local gradient, operand = inputs[1], inputs[2]
     local axis, strides = plan.axis, plan.operand_strides
@@ -136,7 +145,14 @@ local function mul_sum(output, plan, inputs)
     compiler.enqueue("sm_mul_sum_kernel", output.count, args, output, inputs)
 end
 
+local max_float = reduce(1)
+local extreme = reduce_typed("sm_extreme_kernel")
+
 return {
-    sum = reduce(0), max = reduce(1), mean = reduce_typed("sm_mean_kernel"),
-    argmax = reduce_typed("sm_argmax_kernel"), statistics = statistics, mul_sum = mul_sum,
+    sum = reduce(0), mean = reduce_typed("sm_mean_kernel"),
+    max = function(output, plan, inputs)
+        if inputs[1].buffer.dtype == "float32" then return max_float(output, plan, inputs) end
+        return extreme(output, plan, inputs)
+    end,
+    extreme = extreme, statistics = statistics, cumsum = cumsum, mul_sum = mul_sum,
 }

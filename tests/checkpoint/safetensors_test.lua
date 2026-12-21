@@ -6,6 +6,7 @@ local device = arg[1] or "cpu"
 
 local prefix = os.tmpname()
 local path, copy = prefix .. ".safetensors", prefix .. ".copy.safetensors"
+local index_path = prefix .. ".safetensors.index.json"
 
 local function write_fixture(header, data)
     files.with_file(path, "wb", function(file)
@@ -177,14 +178,94 @@ local function fp16_import()
     assert(named:get(1, 3) == 2^-24 and named:get(1, 7) == -65504 and named:get(1, 11) ~= named:get(1, 11))
 end
 
+local function sharded_weights()
+    local json = require("snowmoon.checkpoint.header_json")
+    local first, second = json.quote(path:match("[^/]+$")), json.quote(copy:match("[^/]+$"))
+    local weight = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 })
+    local bias = sm.tensor({ 5, 6 })
+    local model = sm.nn.Linear(2, 2, 1, device)
+    local identity = model.weight
+    local function index(weight_map)
+        files.with_file(index_path, "wb", function(file)
+            assert(file:write('\n{ "metadata": { "total_size": 24 }, "weight_map": ', weight_map, ' }\n'))
+        end)
+    end
+    sm.checkpoint.write_tensors(path, { weight = weight }, { overwrite = true })
+    sm.checkpoint.write_tensors(copy, { bias = bias }, { overwrite = true })
+    local correct = '{"weight":' .. first .. ',"bias":' .. second .. '}'
+    index(correct)
+    local tensors, metadata = sm.checkpoint.read_tensors(index_path)
+    assert(metadata.total_size == 24)
+    check.tensor(tensors.weight, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+    check.tensor(tensors.bias, { 2 }, { 5, 6 }, 0)
+
+    local escaped
+    local value, allocations = check.allocations(function()
+        return sm.checkpoint.with_tensors(index_path, function(read, names, details)
+            escaped = read
+            assert(table.concat(names, ",") == "bias,weight" and details.total_size == 24)
+            check.fails("missing Safetensors tensor", function() read("unused") end)
+            return read("bias", { shape = { 2 }, source_dtype = "float32", device = device })
+        end)
+    end)
+    assert(allocations == (device == "cpu" and 1 or 2) and value:device() == device)
+    check.fails("reader is closed", function() escaped("bias") end)
+    check.fails("callback failure", function()
+        sm.checkpoint.with_tensors(index_path, function(read)
+            escaped = read
+            check.tensor(read("weight"), { 2, 2 }, { 1, 2, 3, 4 }, 0)
+            check.tensor(read("bias"), { 2 }, { 5, 6 }, 0)
+            check.tensor(read("weight"), { 2, 2 }, { 1, 2, 3, 4 }, 0)
+            error("callback failure")
+        end)
+    end)
+    check.fails("reader is closed", function() escaped("weight") end)
+
+    assert(sm.checkpoint.load_weights(index_path, model) == model and model.weight == identity)
+    check.tensor(model(sm.tensor({ 2, 3 }, { 1, 2 }, { device = device })), { 1, 2 }, { 13, 24 }, 0)
+    check.fails("index is read-only", function() sm.checkpoint.save_weights(index_path, model) end)
+    check.fails("index is read-only", function() sm.checkpoint.write_tensors(index_path, tensors) end)
+
+    local bad_maps = {
+        { '[]', "expected a nonempty" },
+        { '{"weight":' .. first .. ',"\\u0077eight":' .. second .. '}', "duplicate key" },
+        { '{"weight":"../external.safetensors"}', "invalid Safetensors shard path" },
+        { '{"weight":"/external.safetensors"}', "invalid Safetensors shard path" },
+        { '{"weight":"missing/' .. prefix:match("[^/]+$") .. '.safetensors"}', "missing/" },
+        { '{"weight":' .. second .. ',"bias":' .. first .. '}', "index expected tensor" },
+        { '{"weight":' .. first .. ',"bias":' .. second .. ',"extra":' .. second .. '}', "index expected tensor" },
+    }
+    for _, case in ipairs(bad_maps) do
+        index(case[1])
+        local _, invalid_allocations = check.allocations(function()
+            check.fails(case[2], function()
+                sm.checkpoint.with_tensors(index_path, function() error("invalid index reached the callback") end)
+            end)
+            check.fails(case[2], function() sm.checkpoint.load_weights(index_path, model) end)
+        end)
+        assert(invalid_allocations == 0, "invalid index allocated a tensor")
+    end
+
+    index(correct)
+    sm.checkpoint.write_tensors(path, { weight = sm.zeros({ 2, 3 }) }, { overwrite = true })
+    sm.checkpoint.write_tensors(copy, { bias = sm.zeros({ 2 }) }, { overwrite = true })
+    check.fails("shape mismatch", function() sm.checkpoint.load_weights(index_path, model) end)
+    check.tensor(model.bias, { 2 }, { 5, 6 }, 0)
+    check.tensor(model.weight, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+    sm.checkpoint.write_tensors(copy, { bias = bias, more = bias }, { overwrite = true })
+    check.fails("unlisted Safetensors tensor more", function() sm.checkpoint.read_tensors(index_path) end)
+end
+
 local ok, problem = pcall(function()
     formats()
     models()
     named_reader()
     invalid_files()
     fp16_import()
+    sharded_weights()
 end)
 os.remove(path)
 os.remove(copy)
+os.remove(index_path)
 assert(ok, problem)
-print("PASS " .. device .. " Safetensors bits, strict model loading, explicit conversion, and malformed headers")
+print("PASS " .. device .. " Safetensors bits, strict model loading, explicit conversion, sharded indexes, and malformed headers")

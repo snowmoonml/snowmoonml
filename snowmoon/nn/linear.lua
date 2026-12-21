@@ -5,13 +5,14 @@ local random = require("snowmoon.core.random")
 local tensor = require("snowmoon.core.tensor")
 
 local fields = { seed = true, device = true, weight = true, bias = true }
+local linear = {}
 
-local function forward(self, input)
+function linear.forward(self, input)
     local output = input:matmul(self.weight:transpose(1, 2))
     return self.bias and output + self.bias or output
 end
 
-return function(input_features, output_features, seed, device, use_bias)
+function linear.new(input_features, output_features, seed, device, use_bias)
     assert(type(input_features) == "number" and input_features >= 1 and input_features % 1 == 0,
         "Linear input features must be a positive integer")
     assert(type(output_features) == "number" and output_features >= 1 and output_features % 1 == 0,
@@ -42,7 +43,9 @@ return function(input_features, output_features, seed, device, use_bias)
     if not bias and use_bias ~= false then
         bias = tensor.full({ output_features }, 0, { device = device }):requires_grad_()
     end
-    local layer = Module(forward):register_parameter("weight", weight)
+    local layer = Module(linear.forward):register_parameter("weight", weight)
     if bias then layer:register_parameter("bias", bias) end
     return layer
 end
+
+return linear

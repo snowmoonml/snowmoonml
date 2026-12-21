@@ -28,7 +28,7 @@ return function(output, plan, inputs)
     end
     local left, right = inputs[1], inputs[2]
     local bfloat16 = left.buffer.dtype == "bfloat16"
-    if not bfloat16 and openblas and openblas(output, plan, left, right) then
+    if not bfloat16 and openblas and openblas.matmul(output, plan, left, right) then
         return
     end
     local dot = bfloat16 and dot_bfloat16 or dot_float32

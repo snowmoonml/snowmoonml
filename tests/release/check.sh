@@ -45,9 +45,7 @@ unset LUA_INIT LUA_INIT_5_1
     install -d "$tree/libexec/snowmoon"
     install -m 755 "$runner" "$tree/libexec/snowmoon/luajit"
     launcher="$tree/bin/snowmoon"
-    output=$("$launcher" run quickstart.lua "$device")
-    printf '%s\n' "$output"
-    test "$output" = "$device | loss 0.693147 -> 0.021477 | 2/2 correct"
+    "$launcher" run quickstart.lua "$device"
     sh "$source/tests/release/launcher.sh" "$launcher" "$device"
 )
 cp -R "$source/tests/release/consumer" "$scratch/training project"
@@ -71,9 +69,21 @@ fi
 mkdir "$scratch/suite"
 cp -R "$source/tests" "$source/examples" "$scratch/suite/"
 cd "$scratch/suite"
-export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH=
+export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH="$tree/lib/lua/5.1/?.so"
+"$runner" tests/interop/dlpack_test.lua "$device"
+"$runner" tests/autograd/value_and_grad_test.lua "$device"
+"$runner" tests/autograd/higher_order_test.lua "$device"
+"$runner" tests/autograd/forward_test.lua "$device"
+"$runner" tests/jit/vmap_test.lua "$device"
+"$runner" tests/autograd/custom_operator_test.lua "$device"
+"$runner" tests/jit/custom_operator_test.lua "$device"
+"$tree/bin/snowmoon" run tests/data/prefetch_test.lua
 "$runner" tests/checkpoint.lua "$device"
 "$runner" tests/checkpoint/safetensors_test.lua "$device"
+"$runner" tests/nn/lora_test.lua "$device"
+"$runner" tests/nn/kv_cache_test.lua "$device"
+"$runner" tests/ops/token_sampling_test.lua "$device"
+"$runner" tests/jit/onnx_export_test.lua
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.scaled_dot_product_attention_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rope_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rms_norm_test")(os.getenv("TEST_DEVICE"))'

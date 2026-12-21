@@ -4,6 +4,7 @@ local gelu = require("snowmoon.ops.composites.gelu")
 local layout = require("snowmoon.core.layout")
 local policy = require("snowmoon.autograd.remat_policy")
 local precision = require("snowmoon.core.precision")
+local registry = require("snowmoon.ops.registry")
 local remat = require("snowmoon.autograd.remat")
 local replay = require("snowmoon.core.replay")
 local tape = require("snowmoon.autograd.tape")
@@ -60,7 +61,7 @@ return function(input, weight, bias)
     if x and w and #x.shape == 2 and #w.shape == 2 and x.count > 0
         and x.buffer.dtype == "float32" and w.buffer.dtype == "float32" and x.buffer.device == w.buffer.device
         and (x.buffer.device == "cpu" or layout.is_contiguous(x))
-        and not capture.current() and not replay.current() and tape.recording()
+        and not capture.current() and not replay.current() and tape.recording() and not registry.higher_order()
         and precision.get("autocast") == "float32" and (tape.requires_grad(input) or tape.requires_grad(weight)) then
         local selected, workspace = policy.select("gelu", x.count * 4, true)
         if selected then

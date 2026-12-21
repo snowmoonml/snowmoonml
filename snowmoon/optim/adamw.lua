@@ -58,8 +58,13 @@ local function validate(settings)
     assert(settings.eps > 0, "AdamW eps must be positive")
 end
 
+local moments = { first = true, second = true }
+local function state_fields()
+    return moments
+end
+
 return function(parameters, options)
     local settings = optimizer.options({ lr = 0.001, beta1 = 0.9, beta2 = 0.999, eps = 1e-8,
         weight_decay = 0.01 }, options)
-    return optimizer.new(parameters, "AdamW", settings, update, try_fused, validate)
+    return optimizer.new(parameters, "AdamW", settings, update, try_fused, validate, state_fields)
 end

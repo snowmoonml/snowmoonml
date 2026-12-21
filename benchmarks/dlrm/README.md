@@ -3,8 +3,10 @@
 `make -s bench BENCH_CASE=dlrm` checks and times a small DLRM-style training
 workload. Add `BENCH_DEVICE=cuda` for CUDA. The fixed batch has 64 examples
 with 13 dense features and four categorical fields. Each field uses an
-embedding table with width 16 and bags of zero to six IDs. Bags share hot
-IDs across examples and can repeat an ID within one example.
+embedding table with width 16 and bags of zero to six IDs. Snowmoon packs
+each field's flat IDs and offsets for `EmbeddingBag`. The fixture retains
+its fixed-width format so the same inputs can be replayed against LibTorch.
+Bags share hot IDs across examples and can repeat an ID within one example.
 
 The model projects dense inputs through two linear layers, sum-pools the
 embeddings, and computes the ten unique pairwise dot products. A top MLP
@@ -100,6 +102,12 @@ case, the maximum absolute differences were `3.81e-6` in forward tensors,
 exact zero gradients on both devices. The fresh-process replay matched
 checkpoint bytes and the update trace at updates 14–32 on each device.
 
+The packed `EmbeddingBag` implementation passed both fixture sizes against
+LibTorch 2.9.1 on CPU and A10G. Across the fixed and stress runs, the largest
+absolute differences were `3.82e-6` in forward tensors, `8.35e-7` in
+gradients, and `1.79e-7` in weights. Restarted and uninterrupted packed
+runs matched checkpoint bytes and the update trace on each device.
+
 ## CUDA profile
 
 ```sh
@@ -128,11 +136,11 @@ token list before adding the zero contributions.
 | [Keras Embedding](https://github.com/keras-team/keras/blob/master/keras/src/layers/core/embedding.py) and [TensorFlow sparse embedding](https://www.tensorflow.org/api_docs/python/tf/nn/safe_embedding_lookup_sparse) | Keras propagates a zero-ID mask separately. TensorFlow's sparse lookup can return a zero vector for an empty feature. The LibTorch fixture checks pooled values and empty bags directly. |
 | [JAX segmented sum](https://docs.jax.dev/en/latest/_autosummary/jax.ops.segment_sum.html) | Repeated IDs, sortedness, and reduction order are separate concerns. Exercise duplicate-heavy and cancellation cases, and check validation after index storage changes. |
 
-The DLRM model now passes zero IDs to `Embedding` with `{ padding_index = 0 }`.
-The lookup writes zero for those slots, and backward omits them before
-building row groups. Real IDs retain their accumulation order. Tests use
-strided indices, fully padded inputs, NaN upstream values on padding,
-invalid IDs, and index mutations after forward.
+The original padded DLRM model passed zero IDs to `Embedding` with
+`{ padding_index = 0 }`. Those slots produced zero vectors and were
+excluded from backward row groups. The measurements below are from that
+padded version. The current benchmark feeds packed IDs to `EmbeddingBag`
+and retains input order when accumulating repeated-ID gradients.
 
 ### Padding comparison on A10G
 

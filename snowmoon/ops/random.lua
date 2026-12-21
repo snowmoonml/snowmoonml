@@ -2,30 +2,42 @@ local cpu = require("snowmoon.backend.cpu.random")
 local cuda = require("snowmoon.backend.cuda.random")
 local capture = require("snowmoon.core.capture")
 local device = require("snowmoon.core.device")
+local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local prng = require("snowmoon.core.prng")
+local reduction = require("snowmoon.ops.reduction")
+local replay = require("snowmoon.core.replay")
+local storage = require("snowmoon.core.storage")
 local tensor = require("snowmoon.core.tensor")
+local ffi = require("ffi")
 
-local function sample(shape, source, options, normal)
+local function draw(shape, source, target, format, block_size, sampler, ...)
     capture.require_eager("sampling random tensors")
-    layout.dense_length(shape, "random shape")
-    shape = layout.copy(shape)
     local _, count = layout.contiguous(shape)
+    local low, high, position, stream, next_position = prng.reserve(source, math.ceil(count / block_size))
+    local output = tensor.empty(shape, target, format)
+    if count > 0 then
+        local backend = target == "cuda" and cuda or cpu
+        backend[sampler](tensor.state(output), low, high, position, ...)
+    end
+    if stream then stream.position = next_position end
+    return output
+end
+
+local function shaped_options(shape, options)
+    layout.dense_length(shape, "random shape")
     assert(options == nil or type(options) == "table", "random options must be a table")
     options = options or {}
     for key in pairs(options) do
         assert(key == "device" or key == "dtype", "unknown random option: " .. tostring(key))
     end
+    return layout.copy(shape), options
+end
+
+local function sample(shape, source, options, normal)
+    shape, options = shaped_options(shape, options)
     assert(options.dtype == nil or options.dtype == "float32", "random sampling currently requires float32")
-    local target = device.normalize(options.device)
-    local low, high, position, stream, next_position = prng.reserve(source, math.ceil(count / 4))
-    local output = tensor.empty(shape, target, "float32")
-    if count > 0 then
-        local backend = target == "cuda" and cuda or cpu
-        backend(tensor.state(output), low, high, position, normal)
-    end
-    if stream then stream.position = next_position end
-    return output
+    return draw(shape, source, device.normalize(options.device), "float32", 4, "uniform", normal)
 end
 
 local function rand(shape, source, options)
@@ -36,4 +48,64 @@ local function randn(shape, source, options)
     return sample(shape, source, options, true)
 end
 
-return { rand = rand, randn = randn, key = prng.key, generator = prng.generator, fold_in = prng.fold_in }
+local function index_dtype(value)
+    if value == nil then return "int64" end
+    assert(value == "int32" or value == "int64", "integer sampling dtype must be int32 or int64")
+    return value
+end
+
+local function randint(first, stop, shape, source, options)
+    shape, options = shaped_options(shape, options)
+    local format = index_dtype(options.dtype)
+    local encode = dtype.resolve("int64").encode
+    first, stop = encode(first), encode(stop)
+    assert(first < stop, "randint requires low < high")
+    if format == "int32" then
+        assert(first >= -2147483648LL and stop <= 2147483648LL, "randint bounds exceed int32")
+    end
+    local start = ffi.cast("uint64_t", first)
+    return draw(shape, source, device.normalize(options.device), format, 1, "integers", start,
+        ffi.cast("uint64_t", stop) - start)
+end
+
+local function floating_input(value, name)
+    local input = tensor.state(value)
+    assert(input and (input.buffer.dtype == "float32" or input.buffer.dtype == "bfloat16"),
+        name .. " expects a float32 or bfloat16 tensor")
+    local check = replay.current()
+    if check then check(value) end
+    return input
+end
+
+local function bernoulli(probabilities, source)
+    local input = floating_input(probabilities, "bernoulli")
+    return draw(layout.copy(input.shape), source, input.buffer.device, "bool", 1, "bernoulli", input)
+end
+
+local function categorical(weights, source, options)
+    local input = floating_input(weights, "categorical")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "categorical options must be a table")
+    for key in pairs(options) do
+        assert(key == "axis" or key == "samples" or key == "dtype", "unknown categorical option: " .. tostring(key))
+    end
+    local axis = options.axis == nil and #input.shape or options.axis
+    layout.index(axis, #input.shape, "categorical class axis")
+    local plan = reduction(input, axis)
+    assert(plan.reduction_count > 0, "categorical requires a non-empty class axis")
+    local format = index_dtype(options.dtype)
+    assert(format ~= "int32" or plan.reduction_count < 2^31, "categorical index may exceed int32; use int64")
+    local count, shape = options.samples, layout.copy(plan.shape)
+    if count ~= nil then
+        assert(type(count) == "number" and count >= 0 and count < 2^53 and count % 1 == 0,
+            "categorical samples must be a non-negative integer")
+        shape[#shape + 1] = count
+    end
+    local result = draw(shape, source, input.buffer.device, format, 1, "categorical", input, plan, count or 1)
+    local output = tensor.state(result)
+    if output.count > 0 then storage.record_index_bounds(output.buffer, 1, plan.reduction_count) end
+    return result
+end
+
+return { rand = rand, randn = randn, randint = randint, bernoulli = bernoulli, categorical = categorical,
+    key = prng.key, generator = prng.generator, fold_in = prng.fold_in }

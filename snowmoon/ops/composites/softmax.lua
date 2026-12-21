@@ -45,7 +45,7 @@ registry.define{
         local dims = inputs[1].shape
         if probability ~= nil then
             assert(divisor, "softmax dropout requires causal rows")
-            local plan = dropout_plan(dims, probability, seed)
+            local plan = dropout_plan.seeded(dims, probability, seed)
             plan.width, plan.divisor = dims[#dims], divisor
             return plan
         end
@@ -61,7 +61,8 @@ registry.define{
 
 local function softmax(input, axis)
     local state = tensor.state(input)
-    if state and state.buffer.device == "cuda" and state.buffer.dtype == "float32" and not capture.current() then
+    if state and state.buffer.device == "cuda" and state.buffer.dtype == "float32"
+        and not capture.current() and not registry.higher_order() then
         local rank = #state.shape
         if rank >= 1 and rank <= 4 and (axis == nil or axis == rank) and state.count > 0
             and state.shape[rank] <= 256 and layout.is_contiguous(state) then

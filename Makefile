@@ -7,7 +7,9 @@ LUAROCKS ?= luarocks
 PREFIX ?= $(HOME)/.local
 ROCKSPEC := snowmoon-0.1.0-1.rockspec
 ROCK_VERSION := $(patsubst snowmoon-%,%,$(basename $(ROCKSPEC)))
-ROCK := $(abspath build/rocks/$(basename $(ROCKSPEC)).all.rock)
+ROCK_ARCH = $(shell $(LUAROCKS) config arch)
+ROCK = $(abspath build/rocks/$(basename $(ROCKSPEC)).$(ROCK_ARCH).rock)
+DLPACK := build/native/snowmoon/_dlpack.so
 ROCK_DEVICE ?= cpu
 RELEASE_DEVICE ?= $(ROCK_DEVICE)
 RELEASE_CORPUS ?= build/tiny-shakespeare.txt
@@ -41,7 +43,7 @@ export MACOSX_DEPLOYMENT_TARGET ?= 11.0
 endif
 
 .PHONY: luajit test test-ml test-cuda test-cuda-compile fuzz stability milestones cuda-bundle mnist tiny-gpt kws-fetch kws-features kws
-.PHONY: asr-features asr-train asr-evaluate asr-overfit asr-diagnose ctc-native
+.PHONY: asr-features asr-train asr-evaluate asr-overfit asr-diagnose ctc-native dlpack-native
 .PHONY: quickstart rock check-install install test-rock test-release
 .PHONY: performance bench
 .PHONY: test-cuda-allocator test-cuda-lifetime test-cuda-soak test-cuda-trim test-cuda-slow
@@ -70,12 +72,20 @@ build/libsnowmoon_ctc.so: native/cpu/ctc.c
 	mkdir -p "$(@D)"
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c99 -O3 -fPIC -fno-fast-math -pthread -shared $(LDFLAGS) "$<" -lm -o "$@"
 
+dlpack-native: $(DLPACK)
+
+$(DLPACK): native/dlpack.c
+	mkdir -p "$(@D)"
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c99 -O2 -fPIC -shared $(LDFLAGS) "$<" -o "$@"
+
 rock: luajit
 	mkdir -p build/rocks
 	@set -eu; \
 		staging=$$(mktemp -d); \
 		trap 'rm -rf "$$staging"' EXIT; \
 		cp "$(ROCKSPEC)" LICENSE snowmoon.lua "$$staging"; \
+		mkdir "$$staging/native"; \
+		cp native/dlpack.c "$$staging/native/"; \
 		cp -R bin snowmoon "$$staging"; \
 		cd "$$staging"; \
 		TMPDIR="$$staging" "$(LUAROCKS)" --lua-dir="$(LUAJIT_PREFIX)" --lua-version=5.1 --tree="$$staging/tree" \
@@ -109,29 +119,42 @@ test-release: $(if $(RELEASE_ROCK),luajit,rock)
 	sh tests/release/check.sh "$(LUAROCKS)" "$(LUAJIT_PREFIX)" "$(or $(RELEASE_ROCK),$(ROCK))" "$(CURDIR)" \
 		"$(RELEASE_DEVICE)" "$(RELEASE_CORPUS)" "$(RELEASE_BASELINE)"
 
-test-ml: luajit
+test-ml: luajit dlpack-native
 	"$(LUAJIT)" -v
 	"$(LUAJIT)" tests/runtime.lua
+	LUA_CPATH="$(CURDIR)/build/native/?.so;;" "$(LUAJIT)" tests/interop/dlpack_test.lua cpu
 	"$(LUAJIT)" tests/layers.lua
 	"$(LUAJIT)" tests/core/tensor_test.lua
 	"$(LUAJIT)" tests/core/to_table_test.lua cpu
 	"$(LUAJIT)" tests/core/creation_test.lua cpu
 	"$(LUAJIT)" tests/core/range_test.lua cpu
 	"$(LUAJIT)" tests/core/prng_test.lua cpu
+	"$(LUAJIT)" tests/ops/sampling_test.lua cpu
+	"$(LUAJIT)" tests/ops/token_sampling_test.lua cpu
 	sh tests/training/random_resume.sh "$(LUAJIT)" cpu
 	"$(LUAJIT)" tests/ops/primitives/concat_test.lua cpu
+	"$(LUAJIT)" tests/ops/primitives/pad_test.lua cpu
+	"$(LUAJIT)" tests/ops/primitives/split_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/stack_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/indexed_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/nonzero_test.lua cpu
 	"$(LUAJIT)" -e 'require("tests.ops.primitives.order_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.metrics.classification_test")("cpu")'
 	"$(LUAJIT)" tests/ops.lua
+	"$(LUAJIT)" tests/ops/primitives/reduction_axes_test.lua cpu
+	"$(LUAJIT)" tests/ops/primitives/cumsum_test.lua cpu
 	"$(LUAJIT)" -e 'require("tests.ops.composites.logsumexp_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.ops.composites.categorical_targets_test")("cpu")'
 	"$(LUAJIT)" tests/ops/clone_test.lua cpu
 	"$(LUAJIT)" tests/autograd.lua
+	"$(LUAJIT)" tests/autograd/value_and_grad_test.lua cpu
+	"$(LUAJIT)" tests/autograd/higher_order_test.lua cpu
+	"$(LUAJIT)" tests/autograd/forward_test.lua cpu
+	"$(LUAJIT)" tests/jit/vmap_test.lua cpu
 	"$(LUAJIT)" tests/autograd/custom_gradient_test.lua cpu
 	"$(LUAJIT)" tests/autograd/custom_operator_test.lua cpu
+	"$(LUAJIT)" tests/jit/custom_operator_test.lua cpu
+	"$(LUAJIT)" tests/autograd/testing_test.lua cpu
 	"$(LUAJIT)" tests/autograd/remat_test.lua cpu
 	"$(LUAJIT)" tests/autograd_graph.lua cpu
 	"$(LUAJIT)" tests/saved_versions.lua
@@ -140,17 +163,36 @@ test-ml: luajit
 	"$(LUAJIT)" tests/precision.lua cpu
 	"$(LUAJIT)" tests/module_lifetime.lua
 	"$(LUAJIT)" -e 'require("tests.nn.conv2d_test")("cpu")'
+	"$(LUAJIT)" tests/nn/conv_transpose_test.lua cpu
+	"$(LUAJIT)" tests/nn/volume_test.lua cpu
+	"$(LUAJIT)" tests/nn/adaptive_pool_test.lua cpu
+	"$(LUAJIT)" tests/nn/recurrent_test.lua cpu
+	"$(LUAJIT)" tests/nn/embedding_bag_test.lua cpu
+	"$(LUAJIT)" tests/nn/init_test.lua cpu
+	"$(LUAJIT)" tests/optim/adaptive_test.lua cpu
+	"$(LUAJIT)" tests/deterministic.lua cpu
+	sh tests/training/adaptive_resume.sh "$(LUAJIT)" cpu
 	"$(LUAJIT)" -e 'require("tests.nn.resize2d_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.nn.pool2d_test")("cpu")'
 	"$(LUAJIT)" tests/nn/group_norm_test.lua cpu
 	"$(LUAJIT)" tests/nn/binary_cross_entropy_test.lua cpu
+	"$(LUAJIT)" tests/nn/regression_loss_test.lua cpu
+	"$(LUAJIT)" tests/nn/kl_div_test.lua cpu
 	"$(LUAJIT)" tests/nn/parameter_binding_test.lua cpu
+	"$(LUAJIT)" tests/nn/lora_test.lua cpu
+	"$(LUAJIT)" tests/nn/kv_cache_test.lua cpu
+	"$(LUAJIT)" tests/jit/onnx_export_test.lua
 	"$(LUAJIT)" tests/training.lua
 	"$(LUAJIT)" tests/data/batches_test.lua
+	"$(LUAJIT)" tests/data/stream_test.lua
+	"$(LUAJIT)" tests/data/prefetch_test.lua
+	sh tests/data/stream_resume.sh "$(LUAJIT)" cpu
+	sh tests/data/stream_resume.sh "$(LUAJIT)" cpu prefetch
 	sh tests/data/mnist_resume.sh "$(LUAJIT)" cpu
 	"$(LUAJIT)" tests/optim/groups_test.lua cpu
 	"$(LUAJIT)" tests/optim/schedules_test.lua
 	"$(LUAJIT)" tests/optim/grad_clip_test.lua cpu
+	"$(LUAJIT)" tests/optim/accumulate_test.lua cpu
 	"$(LUAJIT)" tests/backend/cuda/allocator_test.lua
 	"$(LUAJIT)" tests/backend/cuda/compiler_test.lua
 	"$(LUAJIT)" tests/backend/cuda/runtime_test.lua
@@ -166,29 +208,52 @@ test-ml: luajit
 	"$(LUAJIT)" -e 'require("tests.bfloat16")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.asr")("cpu")'
 
-test-cuda: luajit
+test-cuda: luajit dlpack-native
+	sh tests/data/stream_resume.sh "$(LUAJIT)" cuda
+	sh tests/data/stream_resume.sh "$(LUAJIT)" cuda prefetch
 	"$(LUAJIT)" tests/cuda.lua
+	"$(LUAJIT)" tests/ops/primitives/reduction_axes_test.lua cuda
+	"$(LUAJIT)" tests/ops/primitives/cumsum_test.lua cuda
 	"$(LUAJIT)" tests/optim/groups_test.lua cuda
 	"$(LUAJIT)" tests/optim/grad_clip_test.lua cuda
+	"$(LUAJIT)" tests/optim/accumulate_test.lua cuda
 	"$(LUAJIT)" tests/core/to_table_test.lua cuda
 	"$(LUAJIT)" tests/ops/clone_test.lua cuda
 	"$(LUAJIT)" tests/core/creation_test.lua cuda
 	"$(LUAJIT)" tests/core/range_test.lua cuda
 	"$(LUAJIT)" tests/core/prng_test.lua cuda
+	"$(LUAJIT)" tests/ops/sampling_test.lua cuda
+	"$(LUAJIT)" tests/ops/token_sampling_test.lua cuda
 	sh tests/training/random_resume.sh "$(LUAJIT)" cuda
 	"$(LUAJIT)" tests/ops/primitives/concat_test.lua cuda
+	"$(LUAJIT)" tests/ops/primitives/pad_test.lua cuda
+	"$(LUAJIT)" tests/ops/primitives/split_test.lua cuda
 	"$(LUAJIT)" tests/ops/primitives/stack_test.lua cuda
 	"$(LUAJIT)" tests/ops/primitives/indexed_test.lua cuda
 	"$(LUAJIT)" tests/ops/primitives/nonzero_test.lua cuda
 	"$(LUAJIT)" tests/autograd_graph.lua cuda
 	"$(LUAJIT)" tests/autograd/custom_gradient_test.lua cuda
 	"$(LUAJIT)" tests/autograd/custom_operator_test.lua cuda
+	"$(LUAJIT)" tests/jit/custom_operator_test.lua cuda
+	"$(LUAJIT)" tests/autograd/testing_test.lua cuda
 	"$(LUAJIT)" tests/autograd/remat_test.lua cuda
 	"$(LUAJIT)" -e 'require("tests.nn.conv2d_test")("cuda")'
+	"$(LUAJIT)" tests/nn/conv_transpose_test.lua cuda
+	"$(LUAJIT)" tests/nn/volume_test.lua cuda
+	"$(LUAJIT)" tests/nn/adaptive_pool_test.lua cuda
+	"$(LUAJIT)" tests/nn/recurrent_test.lua cuda
+	"$(LUAJIT)" tests/nn/embedding_bag_test.lua cuda
+	"$(LUAJIT)" tests/nn/init_test.lua cuda
+	"$(LUAJIT)" tests/optim/adaptive_test.lua cuda
+	"$(LUAJIT)" tests/deterministic.lua cuda
+	sh tests/training/adaptive_resume.sh "$(LUAJIT)" cuda
+	"$(LUAJIT)" tests/ops/sigmoid_softplus_test.lua cuda
 	"$(LUAJIT)" -e 'require("tests.nn.resize2d_test")("cuda")'
 	"$(LUAJIT)" -e 'require("tests.nn.pool2d_test")("cuda")'
 	"$(LUAJIT)" tests/nn/group_norm_test.lua cuda
 	"$(LUAJIT)" tests/nn/binary_cross_entropy_test.lua cuda
+	"$(LUAJIT)" tests/nn/regression_loss_test.lua cuda
+	"$(LUAJIT)" tests/nn/kl_div_test.lua cuda
 	"$(LUAJIT)" tests/nn/parameter_binding_test.lua cuda
 	"$(LUAJIT)" tests/backend/cuda/allocator_integration_test.lua
 	"$(LUAJIT)" tests/dtype_reference.lua cuda
@@ -198,6 +263,14 @@ test-cuda: luajit
 	"$(LUAJIT)" tests/gpt_reference.lua cuda
 	"$(LUAJIT)" tests/checkpoint.lua cuda
 	"$(LUAJIT)" tests/checkpoint/safetensors_test.lua cuda
+	"$(LUAJIT)" tests/nn/lora_test.lua cuda
+	"$(LUAJIT)" tests/nn/kv_cache_test.lua cuda
+	"$(LUAJIT)" tests/jit/onnx_export_test.lua cuda
+	"$(LUAJIT)" tests/autograd/value_and_grad_test.lua cuda
+	"$(LUAJIT)" tests/autograd/higher_order_test.lua cuda
+	"$(LUAJIT)" tests/autograd/forward_test.lua cuda
+	"$(LUAJIT)" tests/jit/vmap_test.lua cuda
+	LUA_CPATH="$(CURDIR)/build/native/?.so;;" "$(LUAJIT)" tests/interop/dlpack_test.lua cuda
 	sh tests/data/mnist_resume.sh "$(LUAJIT)" cuda
 	sh tests/training/shakespeare_char.sh "$(LUAJIT)" cuda
 	"$(LUAJIT)" tests/stability.lua cuda
@@ -228,7 +301,7 @@ cuda-bundle:
 	@set -eu; \
 		scratch=$$(mktemp -d build/.cuda-bundle.XXXXXX); \
 		trap 'rm -rf "$$scratch"' EXIT; \
-		COPYFILE_DISABLE=1 tar --no-xattrs -cf "$$scratch/source.tar" Makefile LICENSE third-party/luajit.commit snowmoon.lua snowmoon tests \
+		COPYFILE_DISABLE=1 tar --no-xattrs -cf "$$scratch/source.tar" Makefile LICENSE third-party/luajit.commit snowmoon.lua snowmoon tests native/dlpack.c \
 		benchmarks/clock.lua benchmarks/train_steps.lua benchmarks/train_steps.sh benchmarks/dlrm/workload.lua \
 		examples/mnist examples/tiny_gpt examples/kws examples/asr examples/cli.lua examples/data_fingerprint.lua examples/run_settings.lua examples/training_checkpoint.lua examples/quickstart.lua; \
 		gzip -n -c "$$scratch/source.tar" > "$$scratch/source.tar.gz"; \

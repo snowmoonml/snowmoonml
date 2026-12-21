@@ -12,4 +12,4 @@ if [ "$uninterrupted" != "$restarted" ]; then
     printf '%s\n' "Random draws diverged after a fresh-process restart on $device" >&2
     exit 1
 fi
-printf '%s\n' "PASS $device fresh-process Philox resume reproduces uniform and normal draws byte for byte"
+printf '%s\n' "PASS $device fresh-process Philox resume reproduces continuous draws, discrete draws, and dropout"

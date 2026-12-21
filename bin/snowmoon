@@ -170,6 +170,7 @@ configure_runtime() {
         revision=$(cat "$prefix/third-party/luajit.commit")
         runtime="$prefix/build/luajit/$revision/install/bin/luajit"
         modules="$prefix"
+        export LUA_CPATH="$prefix/build/native/?.so;${LUA_CPATH:-;}"
     else
         runtime="$prefix/libexec/snowmoon/luajit"
         modules="$prefix/share/lua/5.1"

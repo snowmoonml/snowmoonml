@@ -1,6 +1,46 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
 
+local function confident_targets(tensor, ids)
+    local ce = sm.nn.cross_entropy
+    local compiled = sm.jit(function(scores, targets, weights)
+        return ce(scores, targets, { sample_weight = weights, reduction = "sum" })
+    end)
+    local weights = tensor({ 81 })
+    for _, classes in ipairs({ 2, 129, 1025 }) do
+        local shape = { 1, classes }
+        local hard, probabilities = ids({ classes }), {}
+        local values, gradient = {}, {}
+        for index = 1, classes do
+            values[index], probabilities[index], gradient[index] = -math.huge, 0, 0
+        end
+        values[classes], probabilities[classes] = 0, 1
+        local one_hot = tensor(probabilities, shape)
+        for _, gap in ipairs({ 12.75, 20, 40 }) do
+            local tail = math.exp(-gap)
+            -- log(1 + tail) using a series that keeps the 40-point tail.
+            local expected = 81 * tail * (1 - tail / 2 + tail^2 / 3)
+            local derivative = 81 * tail / (1 + tail)
+            values[1], gradient[1], gradient[classes] = -gap, derivative, -derivative
+            local tolerance = expected * 3e-6
+            for _, target in ipairs({ hard, one_hot }) do
+                local scores = tensor(values, shape):requires_grad_()
+                local loss = ce(scores, target, { sample_weight = weights, reduction = "sum" })
+                check.tensor(loss, {}, { expected }, tolerance)
+                loss:backward()
+                check.tensor(scores.grad:to("cpu"), shape, gradient, tolerance)
+                if classes == 2 then
+                    scores:zero_grad()
+                    local replayed = compiled(scores, target, weights)
+                    check.tensor(replayed, {}, { expected }, tolerance)
+                    replayed:backward()
+                    check.tensor(scores.grad:to("cpu"), shape, gradient, tolerance)
+                end
+            end
+        end
+    end
+end
+
 local function weighted_targets(tensor, ids)
     local ce = sm.nn.cross_entropy
     local a, b = math.log(4 / 3), math.log(4)
@@ -148,5 +188,6 @@ return function(device)
     local compiled = sm.jit(function(x, y) return ce(x, y, { label_smoothing = 0.2 }) end)
     check.tensor(compiled(logits, targets), {}, { ce(logits, targets, { label_smoothing = 0.2 }):get() }, 1e-6)
     weighted_targets(tensor, ids)
+    confident_targets(tensor, ids)
     print("PASS " .. device .. " categorical targets, weighting, normalization, masks, BF16, JIT, and gradients")
 end

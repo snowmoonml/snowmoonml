@@ -15,6 +15,7 @@ end
 
 registry.define{
     name = "attention_causal_mask", arity = 1, parameters = 3, internal = true, bfloat16 = true,
+    jvp = false,
     shape = function(_, queries, keys, offset)
         return { shape = { queries, keys }, offset = offset, dtype = "float32" }
     end,

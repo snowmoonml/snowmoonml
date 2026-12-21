@@ -1,4 +1,6 @@
 local capture = require("snowmoon.core.capture")
+local forward_ad = require("snowmoon.autograd.forward")
+local precision = require("snowmoon.core.precision")
 local replay = require("snowmoon.core.replay")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
@@ -40,6 +42,7 @@ local function protect(buffers, value)
 end
 
 local function run_backward(name, callback, gradient, node, output)
+    precision.require_builtin_cuda(gradient:device(), name .. " backward")
     local buffers, saved = {}, {}
     protect(buffers, gradient)
     protect(buffers, output)
@@ -96,16 +99,20 @@ function custom.wrap(forward, backward)
     local definition = custom.rule("custom_gradient", backward)
     return function(...)
         capture.require_eager("custom_gradient")
+        assert(not forward_ad.active(), "jvp is unavailable for custom_gradient")
         replay.reject("custom_gradient callbacks")
         local arity, buffers = select("#", ...), {}
         for index = 1, arity do
             local value = select(index, ...)
-            assert(protect(buffers, value) or value == nil or scalar(value),
+            local input = protect(buffers, value)
+            if input then precision.require_builtin_cuda(input.buffer.device, definition.name) end
+            assert(input or value == nil or scalar(value),
                 "custom_gradient arguments must be tensors, scalar values, or nil")
         end
 
         local results = pack(tape.custom_callback(buffers, forward, ...))
         local state = custom.validate_forward(definition.name, results)
+        precision.require_builtin_cuda(state.buffer.device, definition.name)
         assert(dtype.is_floating(state.buffer.dtype), "custom_gradient forward output must be a floating-point tensor")
         assert(not buffers[state.buffer], "custom_gradient forward output must not alias an input")
         return custom.record(definition, state, results[2], ...)

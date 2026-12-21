@@ -14,4 +14,15 @@ function spatial.pair(value, minimum, label)
     return height, width
 end
 
+function spatial.triple(value, minimum, label)
+    local depth, height, width = value, value, value
+    if type(value) == "table" then
+        for key in pairs(value) do assert(key == 1 or key == 2 or key == 3, label .. " expects a triple") end
+        depth, height, width = value[1], value[2], value[3]
+    end
+    assert(spatial.integer(depth, minimum) and spatial.integer(height, minimum) and spatial.integer(width, minimum),
+        "invalid " .. label)
+    return { depth, height, width }
+end
+
 return spatial

@@ -34,6 +34,11 @@ function prng.block(x0, x1, x2, x3, k0, k1)
     return tonumber(ffi.cast("uint32_t", x0)), x1, tonumber(ffi.cast("uint32_t", x2)), x3
 end
 
+function prng.block_at(position, low, high, attempt, domain)
+    local x0, x1 = words(position)
+    return prng.block(x0, x1, attempt, domain, low, high)
+end
+
 function prng.counter(low, high)
     return ffi.cast("uint64_t", high) * word_range + ffi.cast("uint64_t", low)
 end
@@ -58,6 +63,10 @@ end
 
 function prng.is_key(value)
     return keys[value] ~= nil
+end
+
+function prng.is_generator(value)
+    return generators[value] ~= nil
 end
 
 function prng.fold_in(key, identifier)

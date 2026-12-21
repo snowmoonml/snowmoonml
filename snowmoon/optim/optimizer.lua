@@ -9,6 +9,10 @@ local methods = {}
 
 local function validate_option(defaults, name, value)
     assert(defaults[name] ~= nil, "unknown optimizer option: " .. tostring(name))
+    if type(defaults[name]) == "boolean" then
+        assert(type(value) == "boolean", name .. " must be a boolean")
+        return
+    end
     assert(type(value) == "number" and value >= 0 and value < math.huge,
         name .. " must be a finite non-negative number")
 end
@@ -40,7 +44,7 @@ local function array_size(values, label)
     return length
 end
 
-function optimizer.new(parameters, kind, settings, update, try_fused, validate)
+function optimizer.new(parameters, kind, settings, update, try_fused, validate, state_fields)
     array_size(parameters, "optimizer expects a dense parameter array")
     local grouped = type(parameters[1]) == "table" and not tensor.state(parameters[1])
     local specifications = grouped and parameters or { { params = parameters } }
@@ -58,6 +62,7 @@ function optimizer.new(parameters, kind, settings, update, try_fused, validate)
         local options = grouped and optimizer.options(settings, overrides) or settings
         if grouped and validate then validate(options) end
         local group = { parameters = {}, settings = options, uses_default_lr = overrides.lr == nil }
+        if state_fields then group.state_fields = state_fields(options) end
         groups[index] = group
         for _, value in ipairs(spec.params) do
             local state = tensor.state(value)
@@ -87,18 +92,34 @@ local function copy_moment(value, parameter)
     return value:to(target.buffer.device)
 end
 
-local function copy_state(state, parameter)
-    return { step = state.step, first = copy_moment(state.first, parameter),
-        second = copy_moment(state.second, parameter) }
+local function copy_state(state, parameter, fields)
+    assert(fields and type(state) == "table" and type(state.step) == "number"
+        and state.step >= 1 and state.step < 2^53 and state.step % 1 == 0, "invalid optimizer state")
+    local result = { step = state.step }
+    for name in pairs(state) do
+        assert(name == "step" or fields[name], "unexpected optimizer state field: " .. tostring(name))
+    end
+    for name in pairs(fields) do result[name] = copy_moment(state[name], parameter) end
+    return result
+end
+
+local function each_parameter(self, names, visit)
+    local index = 0
+    for _, group in ipairs(self._groups) do
+        for _, parameter in ipairs(group.parameters) do
+            index = index + 1
+            visit(parameter, names and names[parameter] or index, group.state_fields)
+        end
+    end
 end
 
 local function state_dict(self, names, membership)
     return tape.no_grad(function()
         local result = { kind = self._kind, settings = optimizer.options(self._settings), states = {} }
-        for index, parameter in ipairs(self._parameters) do
+        each_parameter(self, names, function(parameter, key, fields)
             local state = self._state[parameter]
-            result.states[names and names[parameter] or index] = state and copy_state(state, parameter) or false
-        end
+            result.states[key] = state and copy_state(state, parameter, fields) or false
+        end)
         result.parameter_groups = membership
         if self._grouped then
             result.groups = {}
@@ -172,14 +193,12 @@ local function prepare_load_state_dict(self, data, names, membership)
     end
     local states = tape.no_grad(function()
         local result = {}
-        for index, parameter in ipairs(self._parameters) do
-            local state = data.states[names and names[parameter] or index]
+        each_parameter(self, names, function(parameter, key, fields)
+            local state = data.states[key]
             if state ~= false then
-                assert(self._kind == "AdamW" and type(state) == "table" and type(state.step) == "number"
-                    and state.step >= 1 and state.step < 2^53 and state.step % 1 == 0, "invalid optimizer state")
-                result[parameter] = copy_state(state, parameter)
+                result[parameter] = copy_state(state, parameter, fields)
             end
-        end
+        end)
         return result
     end)
     return function() self._state = states end

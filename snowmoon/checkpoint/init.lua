@@ -2,14 +2,18 @@ local capture = require("snowmoon.core.capture")
 local checkpoint_file = require("snowmoon.core.checkpoint_file")
 local codec = require("snowmoon.checkpoint.codec")
 local components_io = require("snowmoon.checkpoint.components")
+local lora = require("snowmoon.nn.lora")
 local safetensors = require("snowmoon.checkpoint.safetensors")
+local sharded = require("snowmoon.checkpoint.sharded")
 local tape = require("snowmoon.autograd.tape")
 
 local checkpoint = {}
 
 local function weight_path(path)
     assert(type(path) == "string" and not path:find("\0", 1, true), "expected a weight file path")
-    return path:lower():sub(-12) == ".safetensors"
+    local lower = path:lower()
+    if lower:sub(-12) == ".safetensors" then return "single" end
+    if lower:sub(-23) == ".safetensors.index.json" then return "sharded" end
 end
 
 local function require_model(model)
@@ -65,6 +69,7 @@ function checkpoint.save_weights(path, model, options)
     capture.require_eager("saving model weights")
     local portable = weight_path(path)
     require_model(model)
+    assert(portable ~= "sharded", "Safetensors index is read-only; export to a .safetensors file")
     if portable then
         return checkpoint.write_tensors(path, model:state_view(), options)
     end
@@ -72,35 +77,39 @@ function checkpoint.save_weights(path, model, options)
 end
 
 local function tensor_read_options(path, options)
-    weight_path(path)
+    local format = weight_path(path)
     assert(options == nil or type(options) == "table", "expected Safetensors read options")
     for key, value in pairs(options or {}) do
         assert(key == "float16" and value == "float32", "invalid Safetensors read option: " .. tostring(key))
     end
-    return options and options.float16 == "float32"
+    return options and options.float16 == "float32", format
 end
 
 function checkpoint.read_tensors(path, options)
     capture.require_eager("reading Safetensors")
-    local widen_half = tensor_read_options(path, options)
-    local saved = checkpoint_file.with_file(path, "rb", function(file)
-        return safetensors.read(file, widen_half)
-    end)
+    local widen_half, format = tensor_read_options(path, options)
+    local saved
+    if format == "sharded" then
+        saved = sharded.read(path, widen_half)
+    else
+        saved = checkpoint_file.with_file(path, "rb", function(file) return safetensors.read(file, widen_half) end)
+    end
     return saved.tensors, saved.metadata
 end
 
 function checkpoint.with_tensors(path, operation, options)
     capture.require_eager("reading Safetensors")
     assert(type(operation) == "function", "expected a Safetensors reader callback")
-    local widen_half = tensor_read_options(path, options)
+    local widen_half, format = tensor_read_options(path, options)
+    if format == "sharded" then return sharded.with_reader(path, widen_half, operation) end
     return checkpoint_file.with_file(path, "rb", function(file)
-        return safetensors.with_reader(file, widen_half, operation)
+        return operation(safetensors.reader(file, widen_half))
     end)
 end
 
 function checkpoint.write_tensors(path, tensors, options)
     capture.require_eager("writing Safetensors")
-    weight_path(path)
+    assert(weight_path(path) ~= "sharded", "Safetensors index is read-only; export to a .safetensors file")
     assert(options == nil or type(options) == "table", "expected Safetensors write options")
     options = options or {}
     for key, value in pairs(options) do
@@ -112,6 +121,24 @@ function checkpoint.write_tensors(path, tensors, options)
     checkpoint_file.atomic_write(destination, function(file)
         tape.no_grad(safetensors.write, file, tensors, options.metadata)
     end, options.overwrite == true, true)
+end
+
+function checkpoint.save_adapter(path, model, options)
+    capture.require_eager("saving a LoRA adapter")
+    assert(weight_path(path) == "single", "LoRA adapter path must end in .safetensors")
+    assert(options == nil or type(options) == "table", "expected LoRA adapter save options")
+    for key, value in pairs(options or {}) do
+        assert(key == "overwrite" and type(value) == "boolean", "invalid LoRA adapter option: " .. tostring(key))
+    end
+    local values, metadata = lora.snapshot(model)
+    return checkpoint.write_tensors(path, values, { overwrite = options and options.overwrite, metadata = metadata })
+end
+
+function checkpoint.load_adapter(path, model)
+    capture.require_eager("loading a LoRA adapter")
+    assert(weight_path(path) == "single", "LoRA adapter path must end in .safetensors")
+    local tensors, metadata = checkpoint.read_tensors(path)
+    return lora.restore(model, tensors, metadata)
 end
 
 return checkpoint

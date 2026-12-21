@@ -18,7 +18,7 @@ registry.define{
         assert(groups * padded <= 65535 * 4, "tiled attention exceeds its grid size")
         return { shape = shape, heads = heads, time = time, groups = groups, padded = padded, scale = scale,
             normalize = normalize, row_sum = row_sum,
-            dropout = dropout_plan(shape, probability or 0, probability == nil and 0 or seed) }
+            dropout = dropout_plan.seeded(shape, probability or 0, probability == nil and 0 or seed) }
     end,
     forward = { cuda = cuda.forward },
     backward = function(gradient, node, output)

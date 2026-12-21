@@ -1,6 +1,9 @@
 local capture = require("snowmoon.core.capture")
+local forward_ad = require("snowmoon.autograd.forward")
+local precision = require("snowmoon.core.precision")
 local replay = require("snowmoon.core.replay")
 local context = require("snowmoon.autograd.operator_context")
+local inference = require("snowmoon.autograd.operator_inference")
 local custom = require("snowmoon.autograd.custom_gradient")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
@@ -8,7 +11,8 @@ local registry = require("snowmoon.ops.registry")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
-local fields = { forward = true, backward = true, mutates = true, aliases = true, cuda_kernels = true }
+local fields = { forward = true, backward = true, mutates = true, aliases = true, cuda_kernels = true, infer = true }
+local contracts = setmetatable({}, { __mode = "k" })
 
 local function position(value)
     return type(value) == "number" and value >= 1 and value < 2^53 and value % 1 == 0
@@ -58,7 +62,7 @@ local function prepare(name, mutations, arguments, definition)
             assert(call.device == nil or call.device == buffer.device, name .. " requires tensors on the same device")
             call.device, call.dtype = buffer.device, call.dtype or buffer.dtype
             call.inputs[buffer] = true
-            call.tracked = call.tracked or (tape.recording() and tape.requires_grad(value))
+            call.tracked = call.tracked or tape.tracks(value)
             if mutations[index] then
                 tape.assert_writes_allowed(value)
                 tensor.assert_writable(state)
@@ -96,7 +100,7 @@ local function validate_alias(name, aliases, aliased, input_buffers, output, sta
     end
 end
 
-return function(name, specification)
+local function register(name, specification)
     capture.require_eager("registering an operator")
     assert(type(name) == "string" and name:match("^[%a_][%w_]*::[%a_][%w_]*$"),
         "operator name must be namespaced as 'package::name'")
@@ -113,17 +117,20 @@ return function(name, specification)
     assert(next(implementations), "operator requires a forward implementation")
     assert(specification.backward == nil or type(specification.backward) == "function",
         "operator backward must be a function")
+    local infer = specification.infer
+    assert(infer == nil or type(infer) == "function", "operator infer must be a function")
     local definition = specification.backward and custom.rule(name, specification.backward)
     local mutations = copy_mutations(specification.mutates)
     local aliases = copy_alias(specification.aliases, mutations)
     local kernels, compiled = copy_kernels(specification.cuda_kernels), {}
     assert(next(kernels) == nil or implementations.cuda, "operator CUDA kernels require a CUDA implementation")
 
-    return registry.register_extension(name, function(...)
-        capture.require_eager(name)
+    local function execute(expected, ...)
+        assert(not forward_ad.active(), "jvp is unavailable for custom operator " .. name)
         replay.reject("custom operator callbacks")
         local arguments = custom.pack(...)
         local call = prepare(name, mutations, arguments, definition)
+        precision.require_builtin_cuda(call.device, name)
         local forward = assert(implementations[call.device], name .. " is unavailable on " .. call.device)
         local aliased = aliases and arguments[aliases.input]
         assert(not aliases or tensor.state(aliased), name .. " alias requires a tensor at the declared input")
@@ -139,10 +146,28 @@ return function(name, specification)
         local state = custom.validate_forward(name, results)
         assert(state.buffer.device == call.device, name .. " must return a tensor on its input device")
         validate_alias(name, aliases, aliased, call.inputs, results[1], state)
+        if expected then inference.verify(name, expected, state, tensor.state(aliased)) end
         if call.tracked then
             assert(dtype.is_floating(state.buffer.dtype), name .. " backward requires a floating-point output")
             return custom.record(definition, state, results[2], ...)
         end
         return results[1]
-    end)
+    end
+
+    local operation = registry.register_extension(name, function(...)
+        local record, transform = capture.current()
+        if not record then return execute(nil, ...) end
+        if transform ~= "sm.jit" then capture.require_eager(name) end
+        local args = custom.pack(...)
+        local call = prepare(name, mutations, args, definition)
+        assert(implementations[call.device], name .. " is unavailable on " .. call.device)
+        assert(not aliases or tensor.state(args[aliases.input]), name .. " alias requires a tensor at its declared input")
+        local output, metadata = inference.capture(name, infer, aliases, args, call.device, call.dtype)
+        record(name, output, metadata, ...)
+        return output
+    end, execute)
+    contracts[operation] = { name = name, mutates = mutations, backward = definition ~= nil }
+    return operation
 end
+
+return { register = register, contracts = contracts }

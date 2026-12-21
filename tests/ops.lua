@@ -10,8 +10,13 @@ end
 table.sort(names)
 assert(#names > 0, "no CPU primitives found")
 
-local boolean_tests = { all = true, any = true, isfinite = true, isinf = true, isnan = true }
+local shared_tests = {
+    all = "boolean", any = "boolean", isfinite = "boolean", isinf = "boolean", isnan = "boolean",
+    log1p = "small_argument", expm1 = "small_argument",
+    sigmoid = "sigmoid_softplus", softplus = "sigmoid_softplus",
+    argmin = "min",
+}
 for _, name in ipairs(names) do
-    require("tests.ops." .. (boolean_tests[name] and "boolean" or name) .. "_test")
+    require("tests.ops." .. (shared_tests[name] or name) .. "_test")
 end
 print(("PASS %d primitives, generated in-place variants, and differentiable primitive gradient checks"):format(#names))

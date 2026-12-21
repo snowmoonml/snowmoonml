@@ -46,8 +46,15 @@ end
 
 registry.define{
     name = "concat", variadic = true, parameters = 3, internal = true,
-    mixed_dtypes = true, integer = true, bfloat16 = true, boolean = true, shape = shape,
+    mixed_dtypes = true, integer = true, bfloat16 = true, boolean = true, shape = shape, higher_order = true,
     forward = { cpu = cpu, cuda = cuda },
+    jvp = function(d, _, plan, ...)
+        local count = #plan.segments
+        local parts = { ... }
+        for i = 1, count do parts[i] = d[i] or tensor.full_like(parts[i], 0, "float32") end
+        parts[count + 1], parts[count + 2], parts[count + 3] = plan.axis, "float32", false
+        return registry.call("concat", unpack(parts, 1, count + 3))
+    end,
     backward = function(gradient, node)
         local results = {}
         for slot = 1, node.arity do
@@ -66,7 +73,7 @@ end
 
 registry.define{
     name = "stack_axis", arity = 1, parameters = 1, internal = true,
-    integer = true, bfloat16 = true, boolean = true, view = true,
+    integer = true, bfloat16 = true, boolean = true, view = true, higher_order = true,
     shape = function(inputs, axis)
         local input = inputs[1]
         local shape, strides = layout.copy(input.shape), layout.copy(input.strides)
@@ -75,6 +82,7 @@ registry.define{
         return { shape = shape, strides = strides, offset = input.offset, count = input.count, axis = axis }
     end,
     forward = { cpu = stack_axis, cuda = stack_axis },
+    jvp = function(d, _, plan) return registry.call("stack_axis", d[1], plan.axis) end,
     backward = function(gradient, node) return gradient:select(node.plan.axis, 1) end,
 }
 

@@ -4,14 +4,39 @@ local cpu = require("snowmoon.backend.cpu.elementwise")
 local cuda = require("snowmoon.backend.cuda.elementwise")
 local dtype = require("snowmoon.core.dtype")
 local gradients = require("snowmoon.ops.gradients")
+local layout = require("snowmoon.core.layout")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
 local op = registry.call
 ffi.cdef "double erf(double x);"
-ffi.cdef "double log1p(double x);"
+ffi.cdef[[
+double log1p(double x);
+double expm1(double x);
+]]
+
+-- These rules multiply by an elementwise partial before reverse-mode unbroadcasting.
+-- The same local partial acts on the corresponding forward tangent.
+local function directional(rule, arity, mask)
+    return function(tangents, result, plan, ...)
+        local node = { arguments = { ... }, plan = plan }
+        local total
+        for slot = 1, arity do
+            if tangents[slot] and slot ~= mask then
+                node.parents = { [slot] = true }
+                local partials = { rule(tangents[slot], node, result) }
+                local partial = partials[slot]
+                total = total and total + partial or partial
+            end
+        end
+        if not total then return tensor.full_like(result, 0, "float32") end
+        local shape = result:shape()
+        return layout.same_shape(total:shape(), shape) and total or total:expand(shape)
+    end
+end
 
 local function register(name, arity, forward, options)
     options = options or {}
+    local derivative = type(options.higher_order) == "function" and options.higher_order or options.backward
     registry.define{
         name = name,
         arity = arity,
@@ -22,6 +47,8 @@ local function register(name, arity, forward, options)
         inplace = options.inplace,
         metamethod = options.metamethod,
         backward = options.backward,
+        jvp = derivative and directional(derivative, arity, options.mask_argument) or false,
+        higher_order = options.higher_order,
         save_inputs = options.save_inputs,
         save_output = options.save_output,
         mask_argument = options.mask_argument,
@@ -32,11 +59,13 @@ end
 
 local function binary(name, operation, options)
     options.inplace, options.pointwise = true, operation
+    if options.higher_order == nil then options.higher_order = true end
     register(name, 2, cpu.binary(operation), options)
 end
 
 local function unary(name, operation, options)
     options.inplace, options.pointwise = true, operation
+    options.higher_order = true
     register(name, 1, cpu.unary(operation), options)
 end
 
@@ -68,6 +97,10 @@ binary("sub", function(a, b) return a - b end, {
 })
 binary("mul", function(a, b) return a * b end, {
     metamethod = "__mul", save_inputs = gradients.save_other,
+    higher_order = function(g, node)
+        local a, b = unpack(node.arguments)
+        return node.parents[1] and g * b, node.parents[2] and g * a
+    end,
     backward = function(g, node)
         local state = tensor.state(g)
         if state.buffer.device == "cuda" and state.buffer.dtype == "float32" and #state.shape == 2
@@ -131,15 +164,18 @@ binary("minimum", function(a, b) return (a ~= a or a <= b) and a or b end, {
 unary("neg", function(a) return -a end, { metamethod = "__unm", backward = function(g) return -g end })
 unary("exp", math.exp, { save_output = true, backward = function(g, _, output) return g * output end })
 unary("log", math.log, { save_inputs = { 1 }, backward = function(g, node) return g / node.arguments[1] end })
-register("log1p", 1, cpu.unary(ffi.C.log1p), {
-    internal = true, save_inputs = { 1 }, backward = function(g, node) return g / (1 + node.arguments[1]) end,
+unary("log1p", ffi.C.log1p, {
+    save_inputs = { 1 }, backward = function(g, node) return g / (1 + node.arguments[1]) end,
+})
+unary("expm1", ffi.C.expm1, {
+    save_inputs = { 1 }, backward = function(g, node) return g * node.arguments[1]:exp() end,
 })
 register("logaddexp", 2, cpu.binary(function(a, b)
     if a ~= a or b ~= b then return 0 / 0 end
     if a == b and math.abs(a) == math.huge then return a end
     return math.max(a, b) + ffi.C.log1p(math.exp(-math.abs(a - b)))
 end), {
-    save_inputs = { 1, 2 },
+    save_inputs = { 1, 2 }, higher_order = true,
     backward = function(g, node)
         local a, b = unpack(node.arguments)
         return node.parents[1] and g * (-op("logaddexp", 0, b - a)):exp(),
@@ -150,7 +186,7 @@ register("weighted_log_probability", 2, cpu.binary(function(weight, logp)
     if weight == 0 and logp == -math.huge then return 0 end
     return weight * logp
 end), {
-    internal = true, save_inputs = gradients.save_other,
+    internal = true, save_inputs = gradients.save_other, higher_order = true,
     backward = function(g, node)
         local weight, logp = unpack(node.arguments)
         return node.parents[1] and g * logp, node.parents[2] and g * weight
@@ -158,6 +194,34 @@ end), {
 })
 unary("sqrt", math.sqrt, { save_output = true, backward = function(g, _, output) return g / (2 * output) end })
 unary("tanh", math.tanh, { save_output = true, backward = function(g, _, output) return g * (1 - output * output) end })
+local function sigmoid_backward(gradient, input)
+    local tail = math.exp(-math.abs(input))
+    local denominator = 1 + tail
+    return gradient * (tail / (denominator * denominator))
+end
+
+register("sigmoid_backward", 2, cpu.binary(sigmoid_backward), {
+    internal = true, pointwise = sigmoid_backward, higher_order = true, save_inputs = { 1, 2 },
+    backward = function(g, node)
+        local seed, input = unpack(node.arguments)
+        local slope = op("sigmoid_backward", 1, input)
+        return node.parents[1] and g * slope,
+            node.parents[2] and g * seed * slope * (1 - 2 * input:sigmoid())
+    end,
+})
+unary("sigmoid", function(input)
+    local tail = math.exp(-math.abs(input))
+    return input >= 0 and 1 / (1 + tail) or tail / (1 + tail)
+end, {
+    save_inputs = { 1 },
+    backward = function(g, node) return op("sigmoid_backward", g, node.arguments[1]) end,
+})
+unary("softplus", function(input)
+    return (input > 0 and input or 0) + ffi.C.log1p(math.exp(-math.abs(input)))
+end, {
+    save_inputs = { 1 },
+    backward = function(g, node) return g * node.arguments[1]:sigmoid() end,
+})
 unary("erf", function(value) return ffi.C.erf(value) end, {
     save_inputs = { 1 },
     backward = function(g, node)
@@ -181,7 +245,7 @@ comparison("lt", function(a, b) return a < b and 1 or 0 end)
 comparison("le", function(a, b) return a <= b and 1 or 0 end)
 register("where", 3, cpu.where, {
     pointwise = function(mask, yes, no) return mask ~= 0 and yes or no end,
-    mask_argument = 1, boolean_mask = true, save_inputs = { 1 },
+    mask_argument = 1, boolean_mask = true, save_inputs = { 1 }, higher_order = true,
     backward = function(g, node)
         local mask = node.arguments[1]
         return nil, node.parents[2] and op("where", mask, g, 0), node.parents[3] and op("where", mask, 0, g)

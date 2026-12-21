@@ -6,8 +6,10 @@ local softmax = require("snowmoon.ops.composites.softmax").softmax
 local tiled_attention = require("snowmoon.ops.composites.tiled_attention")
 local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
+local kv_cache = require("snowmoon.nn.kv_cache")
 local layout = require("snowmoon.core.layout")
-local op = require("snowmoon.ops.registry").call
+local registry = require("snowmoon.ops.registry")
+local op = registry.call
 local tensor = require("snowmoon.core.tensor")
 local tape = require("snowmoon.autograd.tape")
 
@@ -20,7 +22,8 @@ local function packed(value, shape)
 end
 
 function attention.causal(query, key, value, causal, divisor, dropout, seed)
-    if dropout == nil and not capture.current() and not tape.recording() and inference.supported(query)
+    if dropout == nil and not capture.current() and not tape.recording() and not registry.forward_active()
+        and inference.supported(query)
         and layout.same_shape(query:shape(), value:shape()) then
         return inference.call(query, key, value, divisor)
     end
@@ -36,7 +39,8 @@ function attention.causal(query, key, value, causal, divisor, dropout, seed)
 end
 
 function attention.tiled(query, key, value, causal, divisor, dropout, seed)
-    if not capture.current() and tape.recording() and (dropout == nil or type(dropout) == "number") then
+    if not capture.current() and tape.recording() and not registry.higher_order()
+        and (dropout == nil or type(dropout) == "number") then
         return tiled_attention.call(query, key, value, divisor, dropout, seed, true, true)
     end
     return attention.causal(query, key, value, causal, divisor, dropout, seed)
@@ -90,7 +94,7 @@ local function validate_options(options)
     options = options or {}
     for field in pairs(options) do
         assert(field == "causal" or field == "query_offset" or field == "attention_mask" or field == "bias"
-            or field == "scale" or field == "dropout" or field == "seed",
+            or field == "scale" or field == "dropout" or field == "seed" or field == "cache",
             "unknown scaled_dot_product_attention option: " .. tostring(field))
     end
     assert(options.causal == nil or type(options.causal) == "boolean", "attention causal must be a boolean")
@@ -104,6 +108,10 @@ local function validate_options(options)
     assert((seed == nil and (probability == nil or probability == 0))
         or (type(seed) == "number" and seed >= 0 and seed < 2^32 and seed % 1 == 0),
         "attention dropout seed must be an unsigned 32-bit integer")
+    if options.cache ~= nil then
+        assert(options.causal ~= false and offset == nil and (probability == nil or probability == 0) and seed == nil,
+            "KV cache attention requires causal attention with an automatic offset and no dropout")
+    end
     return options
 end
 
@@ -122,8 +130,7 @@ local function score_operand(value, shape, device, name)
     return dims == canonical and value or packed(value, canonical)
 end
 
-function attention.run(query, key, value, options)
-    local config = validate_options(options)
+local function run(query, key, value, config, cache_offset)
     local q, k, v = state(query, "query"), state(key, "key"), state(value, "value")
     local batch, heads, queries, depth = unpack(q.shape)
     local _, kv_heads, keys = unpack(k.shape)
@@ -136,7 +143,8 @@ function attention.run(query, key, value, options)
     assert(device == k.buffer.device and device == v.buffer.device, "attention tensors must share a device")
     assert((format == "float32" or format == "bfloat16") and k.buffer.dtype == format and v.buffer.dtype == format,
         "attention expects matching float32 or bfloat16 Q, K and V")
-    assert(not config.causal or queries == keys or config.query_offset ~= nil,
+    local causal = config.causal or cache_offset ~= nil
+    assert(not causal or queries == keys or config.query_offset ~= nil or cache_offset ~= nil,
         "causal attention with different query and key lengths requires query_offset")
 
     local score_shape = { batch, heads, queries, keys }
@@ -144,13 +152,13 @@ function attention.run(query, key, value, options)
     local bias = score_operand(config.bias, score_shape, device, "bias")
     local divisor = math.sqrt(depth)
     local dropout = config.dropout and config.dropout > 0 and config.dropout or nil
-    local offset = config.query_offset or 0
-    if config.causal and queries == keys and offset == 0 and heads == kv_heads
+    local offset = cache_offset or config.query_offset or 0
+    if causal and queries == keys and offset == 0 and heads == kv_heads
         and format == "float32" and not mask and not bias and config.scale == nil then
         return attention.causal(query, key, value, nil, divisor, dropout, config.seed)
     end
     local allowed = mask and mask:eq(0)
-    if config.causal then
+    if causal and offset < keys - 1 then
         allowed = intersect(allowed, causal_mask(query, queries, keys, offset):reshape({ 1, 1, queries, keys }))
     end
     if format == "bfloat16" then value = value:cast("float32") end
@@ -159,12 +167,31 @@ function attention.run(query, key, value, options)
     if heads ~= kv_heads then
         local group = heads / kv_heads
         query = packed(query, { batch, kv_heads, group, queries, depth })
-        key = packed(key, { batch, kv_heads, 1, keys, depth })
-        value = packed(value, { batch, kv_heads, 1, keys, value_depth })
+        key = op("stack_axis", key, 3)
+        value = op("stack_axis", value, 3)
         plan.group_shape = { batch, kv_heads, group, queries, keys }
         plan.output_shape = { batch, heads, queries, value_depth }
     end
     return attention.apply(query, key, value, plan)
+end
+
+local function run_cached(query, key, value, config, project)
+    assert(state(query, "query").shape[3] == state(key, "key").shape[3],
+        "query and key chunk lengths must match with a KV cache")
+    return kv_cache.with_append(config.cache, key, value, function(all_keys, all_values, offset)
+        local output = run(query, all_keys, all_values, config, offset)
+        return project and project(output) or output
+    end)
+end
+
+function attention.run(query, key, value, options)
+    local config = validate_options(options)
+    if config.cache ~= nil then return run_cached(query, key, value, config) end
+    return run(query, key, value, config)
+end
+
+function attention.cached(query, key, value, cache, project)
+    return run_cached(query, key, value, { cache = cache }, project)
 end
 
 return attention

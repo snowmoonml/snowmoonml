@@ -108,3 +108,34 @@ The initial BF16 run exceeded a fixed absolute tolerance of `3` for intermediate
 The BF16 projection run matched all 12 highest-logit IDs and the tied parameter was updated once. It exceeded the training comparison limits for the gradients, moments, and update deltas. The matched LibTorch loss was `12.172684 → 12.055946`. Peak allocated memory increased by `29.7%` for this workload. An earlier policy that also stored intermediate outputs in BF16 reached `1.96%` relative L2 on the shared gradient and `15.0%` on the sampled AdamW deltas. Both policies kept FP32 master weights and optimizer state.
 
 A CPU forward diagnostic for the projection-only policy measured `0.428%` logit relative L2 end to end. Feeding each block the LibTorch residual reduced the worst block error from `1.04%` to `0.0122%` and produced identical logits when the head received the reference residual. The diagnostic used the unchanged checkpoint weights, whose BF16 values widen exactly to FP32. This isolates the effect of accumulated forward differences on CPU. Backward still needs a matched-input comparison.
+
+## Incremental decoding
+
+Compare all cached logits with the full-sequence result on the published model.
+The probe prefills four tokens, decodes one token, then appends multi-token
+chunks. It resets the same buffers and repeats with a different prompt.
+
+```sh
+snowmoon run benchmarks/smollm2/verify_cache.lua "$out/model.safetensors" \
+    benchmarks/smollm2/tokens.txt cpu
+snowmoon run benchmarks/smollm2/verify_sampling.lua "$out/model.safetensors" \
+    benchmarks/smollm2/tokens.txt cpu
+```
+
+The sampling probe uses temperature, top-k, and top-p together to compare
+eight seeded draws from cached decoding and full-prefix recomputation.
+
+## ONNX export
+
+Export the fixed six-token FP32 forward pass and compare every logit with
+ONNX Runtime. Set `ONNX_RUNTIME` to the absolute path of an extracted ONNX
+Runtime C++ SDK for your platform.
+
+```sh
+mkdir -p "$out/onnx"
+snowmoon run benchmarks/smollm2/verify_onnx.lua "$out/model.safetensors" \
+    benchmarks/smollm2/tokens.txt "$out/onnx"
+c++ -std=c++17 -O2 -I"$ONNX_RUNTIME/include" tests/jit/onnx_runtime.cpp \
+    -L"$ONNX_RUNTIME/lib" -Wl,-rpath,"$ONNX_RUNTIME/lib" -lonnxruntime -o "$out/verify-onnx"
+"$out/verify-onnx" "$out/onnx" 0.003
+```

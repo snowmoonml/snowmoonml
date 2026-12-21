@@ -11,6 +11,7 @@ local backends = { cpu = cpu, cuda = cuda }
 
 registry.define{
     name = "nonzero_fixed", arity = 1, parameters = 1, internal = true,
+    jvp = false,
     bfloat16 = true, integer = true, boolean = true,
     shape = function(inputs, capacity)
         local _, coordinates = layout.contiguous({ capacity, #inputs[1].shape })

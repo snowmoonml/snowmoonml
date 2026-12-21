@@ -86,7 +86,8 @@ function checkpoint.load(path, run, updates, expected_settings)
 end
 
 function checkpoint.init_from(path, run)
-    if path:lower():sub(-12) == ".safetensors" then
+    local lower = path:lower()
+    if lower:match("%.safetensors$") or lower:match("%.safetensors%.index%.json$") then
         return sm.checkpoint.load_weights(path, run.model)
     end
     local saved = read(path, { model = true, training = true })

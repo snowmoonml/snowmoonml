@@ -69,6 +69,7 @@ function tensor.bind(name, fn, metamethod)
 end
 
 function tensor.assert_writable(state)
+    assert(not state.buffer.readonly, "cannot write to read-only tensor storage")
     for axis, extent in ipairs(state.shape) do
         assert(state.count == 0 or extent <= 1 or state.strides[axis] ~= 0,
             "cannot write to an overlapping tensor view")

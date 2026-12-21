@@ -8,13 +8,18 @@ local function alias(input, plan)
     return tensor.alias(input, plan.shape, plan.strides, plan.offset, plan.count)
 end
 
-local function register(name, parameters, shape, backward, accumulate_gradient)
+local function register(name, parameters, shape, backward, accumulate_gradient, higher_order)
     registry.define{
         name = name,
         arity = 1,
         parameters = parameters,
         shape = shape,
         backward = backward,
+        jvp = function(d, _, _, _, ...)
+            if name == "reshape" then return gradients.reshape(d[1], ...) end
+            return registry.call(name, d[1], ...)
+        end,
+        higher_order = higher_order or true,
         accumulate_gradient = accumulate_gradient,
         forward = { cpu = alias, cuda = alias },
         view = true,
@@ -76,6 +81,20 @@ local function add_selected_gradient(g, node, destination)
     return result
 end
 
+local function pad_axis(g, target, axis, first)
+    local widths = {}
+    for i = 1, #target do widths[2 * i - 1], widths[2 * i] = 0, 0 end
+    widths[2 * axis - 1] = first - 1
+    widths[2 * axis] = target[axis] - (first - 1) - g:shape()[axis]
+    return registry.call("pad", g, widths, 0)
+end
+
+local function selected_higher(g, node)
+    local axis = node.plan.axis
+    local expanded = registry.call("stack_axis", g, axis)
+    return pad_axis(expanded, node.arguments[1]:shape(), axis, node.plan.index)
+end
+
 register("select", 2, function(inputs, axis, index)
     local input = inputs[1]
     layout.index(axis, #input.shape, "dimension")
@@ -88,7 +107,19 @@ register("select", 2, function(inputs, axis, index)
     return { shape = shape, strides = strides, offset = offset, count = input.count / extent, axis = axis, index = index }
 end, function(g, node)
     return add_selected_gradient(g, node)
-end, add_selected_gradient)
+end, add_selected_gradient, selected_higher)
+
+local function sliced_higher(g, node)
+    local plan, input = node.plan, node.arguments[1]
+    if g:numel() == 0 then return tensor.full_like(input, 0, g:dtype()) end
+    if plan.step == 1 then return pad_axis(g, input:shape(), plan.axis, plan.first) end
+    local shape, coordinates = g:shape(), {}
+    for axis = 1, #shape do coordinates[axis] = 1 end
+    coordinates[plan.axis] = shape[plan.axis]
+    local indices = tensor.arange(plan.first, plan.last + 1, plan.step, { device = g:device() })
+    indices = indices:reshape(coordinates):expand(shape)
+    return registry.call("scatter_add", tensor.full_like(input, 0, g:dtype()), indices, g, plan.axis)
+end
 
 register("slice", 4, function(inputs, axis, first, last, step)
     local input = inputs[1]
@@ -116,7 +147,7 @@ end, function(g, node)
     local plan = node.plan
     result:slice(plan.axis, plan.first, plan.last, plan.step):add_(g)
     return result
-end)
+end, nil, sliced_higher)
 
 register("expand", 1, function(inputs, shape)
     local input = inputs[1]

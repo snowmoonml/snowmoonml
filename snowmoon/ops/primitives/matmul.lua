@@ -88,7 +88,12 @@ end
 registry.define{
     name = "matmul", arity = 2, bfloat16 = true, autocast_matmul = true,
     shape = shape, forward = { cpu = forward, cuda = cuda.forward },
-    save_inputs = gradients.save_other, backward = backward,
+    save_inputs = gradients.save_other, backward = backward, higher_order = true,
+    jvp = function(d, _, _, a, b)
+        local left = d[1] and d[1]:matmul(b)
+        local right = d[2] and a:matmul(d[2])
+        return left and right and left + right or left or right
+    end,
 }
 
 return shape

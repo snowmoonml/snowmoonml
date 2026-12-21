@@ -2,11 +2,10 @@ local sm = require("snowmoon")
 local check = require("tests.check")
 
 return function(device)
-    for name, value in pairs({ groups = 2, bias = false }) do
-        check.fails("unknown Conv1d option: " .. name, function()
-            sm.nn.Conv1d(2, 2, 3, { device = device, [name] = value })
-        end)
-    end
+    check.fails("groups must be a positive integer", function() sm.nn.Conv1d(2, 2, 3, { groups = 0 }) end)
+    check.fails("groups must divide", function() sm.nn.Conv1d(3, 4, 3, { groups = 2 }) end)
+    check.fails("groups must divide", function() sm.nn.Conv1d(4, 3, 3, { groups = 2 }) end)
+    check.fails("bias must be a boolean", function() sm.nn.Conv1d(2, 2, 3, { bias = 1 }) end)
     check.fails("expected Conv1d options table", function() sm.nn.Conv1d(1, 2, 3, false) end)
     check.fails("Conv1d stride", function() sm.nn.Conv1d(1, 2, 3, { stride = false }) end)
     check.fails("Conv1d padding", function() sm.nn.Conv1d(1, 2, 3, { padding = false }) end)
@@ -36,4 +35,48 @@ return function(device)
     output:sum():backward()
     check.tensor(signal.grad:to("cpu"), { 1, 5, 1 }, { 0, 5, 0, 5, 0 })
     check.tensor(dilated.weight.grad:to("cpu"), { 1, 2, 1 }, { 6, 6 })
+
+    local frames = sm.arange(48, { device = device, dtype = "float32" })
+        :reshape({ 2, 4, 6 }):transpose(2, 3):requires_grad_()
+    for _, groups in ipairs({ 2, 4 }) do
+        local use_bias = groups == 2
+        local grouped = sm.nn.Conv1d(4, 8, 3,
+            { groups = groups, stride = 2, padding = 2, dilation = 2, bias = use_bias, device = device, seed = 71 })
+        assert(grouped.groups == groups and (grouped.bias ~= nil) == use_bias)
+        local input_width, output_width = 4 / groups, 8 / groups
+        local reference, layers = {}, {}
+        local separate = frames:clone():detach():requires_grad_()
+        for group = 1, groups do
+            local layer = sm.nn.Conv1d(input_width, output_width, 3,
+                { stride = 2, padding = 2, dilation = 2, bias = use_bias, device = device, seed = 71 })
+            local first, last = (group - 1) * output_width + 1, group * output_width
+            sm.no_grad(layer.weight.copy_, layer.weight, grouped.weight:slice(1, first, last))
+            if use_bias then
+                sm.no_grad(grouped.bias:slice(1, first, last).add_, grouped.bias:slice(1, first, last), group)
+                sm.no_grad(layer.bias.copy_, layer.bias, grouped.bias:slice(1, first, last))
+            end
+            layers[group] = layer
+            reference[group] = layer(separate:slice(3, (group - 1) * input_width + 1, group * input_width))
+        end
+        local expected, actual = sm.concat(reference, 3), grouped(frames)
+        check.tensor(actual:to("cpu"), { 2, 3, 8 }, expected:to_table({ flat = true }), 2e-6)
+        frames:zero_grad()
+        actual:sum():backward()
+        expected:sum():backward()
+        check.tensor(frames.grad:to("cpu"), frames:shape(), separate.grad:to_table({ flat = true }), 2e-6)
+        for group, layer in ipairs(layers) do
+            local first, last = (group - 1) * output_width + 1, group * output_width
+            check.tensor(grouped.weight.grad:slice(1, first, last):to("cpu"), layer.weight.grad:shape(),
+                layer.weight.grad:to_table({ flat = true }), 2e-6)
+            if use_bias then
+                check.tensor(grouped.bias.grad:slice(1, first, last):to("cpu"), layer.bias.grad:shape(),
+                    layer.bias.grad:to_table({ flat = true }))
+            end
+        end
+        local short = sm.zeros({ 0, 6, 4 }, { device = device }):requires_grad_()
+        local empty = grouped(short)
+        check.tensor(empty:to("cpu"), { 0, 3, 8 }, {})
+        empty:sum():backward()
+        check.tensor(short.grad:to("cpu"), { 0, 6, 4 }, {})
+    end
 end

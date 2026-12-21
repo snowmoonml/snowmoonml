@@ -1,14 +1,28 @@
 local broadcast = require("snowmoon.ops.broadcast")
 local cpu = require("snowmoon.backend.cpu.indexed")
 local cuda = require("snowmoon.backend.cuda.indexed")
+local gradients = require("snowmoon.ops.gradients")
 local layout = require("snowmoon.core.layout")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
+
+local function select_class_higher(g, node)
+    local input, labels = unpack(node.arguments)
+    local rows = labels:numel()
+    return registry.call("scatter_add", tensor.full_like(input, 0, "float32"),
+        registry.call("stack_axis", labels, 2), gradients.reshape(g, { rows, 1 }), 2)
+end
 
 local function define(name, label, by_row)
     registry.define{
         name = name, arity = 2, parameters = by_row and 0 or 1, internal = true,
         index_argument = 2, mask_argument = 2, save_inputs = { 2 },
+        higher_order = by_row and select_class_higher or nil,
+        jvp = function(d, _, _, input, indices, padding)
+            local tangent = d[1] or tensor.full_like(input, 0, "float32")
+            if by_row then return registry.call(name, tangent, indices) end
+            return registry.call(name, tangent, indices, padding)
+        end,
         shape = function(inputs, zero_padding)
             local matrix, indices = inputs[1], inputs[2]
             assert(#matrix.shape == 2, label .. " expects a matrix")
@@ -56,6 +70,13 @@ end
 registry.define{
     name = "gather", arity = 2, parameters = 1, internal = true, index_argument = 2, mask_argument = 2,
     save_inputs = { 2 }, bfloat16 = true, integer = true, boolean = true,
+    jvp = function(d, _, plan, input, indices)
+        return registry.call("gather", d[1] or tensor.full_like(input, 0, "float32"), indices, plan.axis)
+    end,
+    higher_order = function(g, node)
+        return registry.call("scatter_add", tensor.full_like(node.arguments[1], 0, "float32"),
+            node.arguments[2], g, node.plan.axis)
+    end,
     shape = function(inputs, axis)
         local source, indices = inputs[1], inputs[2]
         local plan = index_plan("gather", source, indices, axis, source.strides)
@@ -100,6 +121,10 @@ local function define_scatter(name, add)
     registry.define{
         name = name, arity = 3, parameters = 1, internal = true, index_argument = 2, mask_argument = 2,
         save_inputs = { 2 }, bfloat16 = not add, integer = not add, boolean = not add,
+        jvp = function(d, _, plan, input, indices, source)
+            return registry.call(name, d[1] or tensor.full_like(input, 0, "float32"), indices,
+                d[3] or tensor.full_like(source, 0, "float32"), plan.axis)
+        end,
         shape = function(inputs, axis)
             local target, indices, source = inputs[1], inputs[2], inputs[3]
             assert(layout.same_shape(indices.shape, source.shape), name .. " requires matching source and index shapes")
@@ -109,6 +134,7 @@ local function define_scatter(name, add)
         end,
         forward = { cpu = cpu.scatter, cuda = cuda.scatter },
         backward = scatter_backward,
+        higher_order = add,
     }
 end
 

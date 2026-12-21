@@ -120,12 +120,41 @@ train --config "$scratch/config.lua" --init-from "$latest" --steps 1 --checkpoin
     > "$scratch/initialized.log"
 grep -Fq 'Validation 0 |' "$scratch/initialized.log"
 grep -Fq 'Validation 1 |' "$scratch/initialized.log"
+mkdir -p "$scratch/weights/shards"
+"$runner" -e 'local sm = require("snowmoon")
+    local files = require("snowmoon.core.checkpoint_file")
+    local codec = require("snowmoon.checkpoint.codec")
+    local json = require("snowmoon.checkpoint.header_json")
+    local model = files.with_file(arg[1], "rb", codec.read).model
+    local index, tokens = {}, { ["tokens.weight"] = assert(model["tokens.weight"]) }
+    model["tokens.weight"] = nil
+    sm.checkpoint.write_tensors(arg[2] .. "/tokens.safetensors", tokens)
+    sm.checkpoint.write_tensors(arg[2] .. "/weights/shards/rest.safetensors", model)
+    index[#index + 1] = [["tokens.weight":"shards/tokens.safetensors"]]
+    for name in pairs(model) do
+        index[#index + 1] = json.quote(name) .. [[:"shards/rest.safetensors"]]
+    end
+    files.with_file(arg[2] .. "/weights/model.safetensors.index.json", "w", function(file)
+        assert(file:write([[{"weight_map":{]], table.concat(index, ","), "}}\n"))
+    end)' - "$latest" "$scratch" </dev/null
+ln -s ../../tokens.safetensors "$scratch/weights/shards/tokens.safetensors"
+ln -s shards/rest.safetensors "$scratch/weights/model.safetensors"
+train --config "$scratch/config.lua" --init-from "$scratch/weights/model.safetensors.index.json" --steps 1 \
+    --checkpoint "$scratch/shards.chk" > "$scratch/shards.log"
 "$runner" -e 'local files = require("snowmoon.core.checkpoint_file")
     local codec = require("snowmoon.checkpoint.codec")
-    local state = files.with_file(arg[1], "rb", codec.read)
-    assert(state.training.step == 1 and state.training.position == 4)
-    for _, moment in pairs(state["optimizer.1"].states) do assert(moment.step == 1) end' \
-    - "$scratch/initialized.chk" </dev/null
+    local native = files.with_file(arg[1], "rb", codec.read)
+    assert(native.training.step == 1 and native.training.position == 4)
+    for _, moment in pairs(native["optimizer.1"].states) do assert(moment.step == 1) end
+    local function training_bytes(path, checkpoint)
+        checkpoint.training.settings = nil
+        files.with_file(path, "wb", function(file) codec.write(file, checkpoint) end)
+        return files.with_file(path, "rb", function(file) return file:read("*a") end)
+    end
+    local sharded = files.with_file(arg[2], "rb", codec.read)
+    assert(training_bytes(arg[1] .. ".state", native) == training_bytes(arg[2] .. ".state", sharded),
+        "initializing from shards changed training state")' \
+    - "$scratch/initialized.chk" "$scratch/shards.chk" </dev/null
 "$runner" -e 'local files = require("snowmoon.core.checkpoint_file")
     local corpus = files.with_file(arg[1], "rb", function(file) return file:read("*a") end)
     io.write((corpus:gsub("a", "z")))' - "$corpus" </dev/null > "$scratch/different-vocabulary.txt"

@@ -1,4 +1,5 @@
 local capture = require("snowmoon.core.capture")
+local replay = require("snowmoon.core.replay")
 
 local precision = {}
 local scopes = setmetatable({}, { __mode = "k" })
@@ -7,6 +8,16 @@ local main_thread = {}
 function precision.get(kind)
     local scope = scopes[coroutine.running() or main_thread]
     return scope and scope[kind] or "float32"
+end
+
+function precision.is_deterministic()
+    local scope = scopes[coroutine.running() or main_thread]
+    return scope ~= nil and scope.deterministic == true
+end
+
+function precision.require_builtin_cuda(device, operation)
+    assert(device ~= "cuda" or not precision.is_deterministic(),
+        operation .. " has no verified deterministic implementation on cuda")
 end
 
 local function restore(thread, previous, ok, ...)
@@ -21,10 +32,19 @@ function precision.scope(kind, dtype, fn, ...)
     assert(type(fn) == "function", "precision scope expects a function")
     local thread = coroutine.running() or main_thread
     local previous = scopes[thread]
-    local next_scope = { matmul = precision.get("matmul"), autocast = precision.get("autocast") }
+    local next_scope = precision.modes()
     next_scope[kind] = dtype
     scopes[thread] = next_scope
     return restore(thread, previous, pcall(fn, ...))
+end
+
+function precision.deterministic(fn, ...)
+    capture.require_eager("changing CUDA determinism")
+    replay.reject("changing CUDA determinism")
+    assert(type(fn) == "function", "CUDA determinism scope expects a function")
+    local modes = precision.modes()
+    modes.deterministic = true
+    return precision.restore_modes(modes, fn, ...)
 end
 
 function precision.restore_modes(modes, fn, ...)
@@ -35,7 +55,8 @@ function precision.restore_modes(modes, fn, ...)
 end
 
 function precision.modes()
-    return { matmul = precision.get("matmul"), autocast = precision.get("autocast") }
+    return { matmul = precision.get("matmul"), autocast = precision.get("autocast"),
+        deterministic = precision.is_deterministic() }
 end
 
 return precision

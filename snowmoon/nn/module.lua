@@ -76,6 +76,24 @@ function methods:named_buffers()
     return named_members(self, "_buffers")
 end
 
+function methods:named_modules()
+    local entries, seen = {}, {}
+    local function visit(module, name)
+        if seen[module] then return end
+        seen[module] = true
+        entries[#entries + 1] = { name, module }
+        local prefix = name == "" and "" or name .. "."
+        for _, child in ipairs(module._children) do visit(child.value, prefix .. child.name) end
+    end
+    visit(self, "")
+    local index = 0
+    return function()
+        index = index + 1
+        local entry = entries[index]
+        if entry then return unpack(entry) end
+    end
+end
+
 local function set_training(module, mode, seen)
     if seen[module] then return end
     seen[module] = true

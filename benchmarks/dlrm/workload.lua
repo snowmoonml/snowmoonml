@@ -12,7 +12,7 @@ local function forward(self, batch, observe)
     local features = { dense }
     if observe then observe("dense projection", dense) end
     for field, embedding in ipairs(self.embeddings) do
-        local pooled = embedding(batch.ids[field]):sum(2)
+        local pooled = embedding(batch.ids[field], batch.offsets[field])
         features[field + 1] = pooled
         if observe then observe("pooled field " .. field, pooled) end
     end
@@ -43,7 +43,7 @@ function workload.model(device)
     local output = nn.Linear(32, 1, 1734, device)
     local embeddings, children = {}, { dense_in, dense_out, top, output }
     for field, size in ipairs(workload.table_sizes) do
-        local embedding = nn.Embedding(size, width, 1740 + field, device, { padding_index = 0 })
+        local embedding = nn.EmbeddingBag(size, width, { seed = 1740 + field, device = device, mode = "sum" })
         embeddings[field], children[#children + 1] = embedding, embedding
     end
     local model = nn.Module(forward, nil, children)
@@ -86,10 +86,19 @@ function workload.bind(batch, batch_size, device)
     local packed = {
         dense = sm.tensor(batch.dense, { batch_size, workload.dense_features }, options),
         labels = sm.tensor(batch.labels, { batch_size, 1 }, options),
-        ids = {},
+        ids = {}, offsets = {},
     }
     for field, ids in ipairs(batch.ids) do
-        packed.ids[field] = sm.indices(ids, { batch_size, workload.slots }, options)
+        local values, offsets = {}, { 0 }
+        for row = 1, batch_size do
+            for slot = 1, workload.slots do
+                local id = ids[(row - 1) * workload.slots + slot]
+                if id ~= 0 then values[#values + 1] = id end
+            end
+            offsets[row + 1] = #values
+        end
+        packed.ids[field] = sm.indices(values, nil, options)
+        packed.offsets[field] = sm.indices(offsets, nil, options)
     end
     return packed
 end

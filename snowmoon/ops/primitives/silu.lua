@@ -25,13 +25,27 @@ end
 registry.define{
     name = "silu_backward", arity = 2, internal = true, shape = broadcast.shape,
     forward = { cpu = cpu.binary(backward), cuda = cuda.operation("silu_backward") },
+    scalars = true, save_inputs = { 1, 2 }, higher_order = true,
+    jvp = function(d, _, _, seed, input)
+        local left = d[1] and registry.call("silu_backward", d[1], input)
+        local right = d[2] and registry.call("sigmoid_backward", d[2] * seed, input)
+            * (2 + input * (1 - 2 * input:sigmoid()))
+        return left and right and left + right or left or right
+    end,
+    backward = function(g, node)
+        local seed, input = unpack(node.arguments)
+        local slope = registry.call("sigmoid_backward", 1, input)
+        return node.parents[1] and g * registry.call("silu_backward", 1, input),
+            node.parents[2] and g * seed * slope * (2 + input * (1 - 2 * input:sigmoid()))
+    end,
 }
 
 registry.define{
     name = "silu", arity = 1, internal = true, shape = broadcast.shape,
     forward = { cpu = cpu.unary(silu), cuda = cuda.operation("silu") },
     pointwise = silu,
-    save_inputs = { 1 },
+    save_inputs = { 1 }, higher_order = true,
+    jvp = function(d, _, _, input) return registry.call("silu_backward", d[1], input) end,
     backward = function(gradient, node)
         return registry.call("silu_backward", gradient, node.arguments[1])
     end,

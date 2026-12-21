@@ -35,6 +35,9 @@ function gradients.reshape(value, shape)
 end
 
 function gradients.reduced_shape(value, plan)
+    if plan.axes and #plan.axes > 0 and not plan.keepdim then
+        return gradients.reshape(value, plan.kept_shape)
+    end
     if plan.axis and not plan.keepdim then
         local shape = layout.copy(tensor.state(value).shape)
         table.insert(shape, plan.axis, 1)

@@ -45,7 +45,7 @@ function json.quote(value)
     end) .. '"'
 end
 
-function json.decode(source)
+function json.decode(source, document)
     local pos = 1
     local function next_token()
         local _, last = source:find("^[ \t\r\n]*", pos)
@@ -123,8 +123,10 @@ function json.decode(source)
         pos = pos + 1
         return result
     end
-    assert(source:sub(1, 1) == "{", "expected Safetensors header object")
+    if document then next_token() end
+    assert(source:sub(pos, pos) == "{", "expected Safetensors header object")
     local result = read(0)
+    if document then next_token() end
     assert(source:find("^ *$", pos), "unexpected data after Safetensors header")
     return result
 end

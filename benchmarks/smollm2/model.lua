@@ -39,7 +39,7 @@ local function add(left, right)
     return round(round(left, "float32") + round(right, "float32"), dtype)
 end
 
-local function block(self, input, rotary, observe, prefix)
+local function block(self, input, rotary, observe, prefix, cache)
     local batch, time = unpack(input:shape())
     local norm = self.input_layernorm(input)
     local attn = self.self_attn
@@ -49,7 +49,7 @@ local function block(self, input, rotary, observe, prefix)
     local q = nn.rope(split(attn.q_proj, heads), rotary)
     local k = nn.rope(split(attn.k_proj, kv_heads), rotary)
     local v = split(attn.v_proj, kv_heads)
-    local attention = nn.scaled_dot_product_attention(q, k, v, { causal = true })
+    local attention = nn.scaled_dot_product_attention(q, k, v, { causal = true, cache = cache })
     local projected = attn.o_proj(attention:transpose(2, 3):to(input:device()):reshape({ batch, time, width }))
     local residual = add(input, projected)
     local post_norm = self.post_attention_layernorm(residual)
@@ -64,6 +64,56 @@ local function block(self, input, rotary, observe, prefix)
         return observe(prefix .. "residual", output) or output
     end
     return output
+end
+
+local function forward(self, ids, observe, observe_embedding, caches, offset)
+    offset = offset or 0
+    local time, context = ids:shape()[2], self.rotary:shape()[1]
+    assert(time and time > 0 and offset + time <= context, "SmolLM2 input exceeds its rotary context")
+    local rotary = { tables = self.rotary:slice(1, offset + 1, offset + time) }
+    local hidden = self.model.embed_tokens(ids)
+    if observe then observe("embedding", hidden) end
+    if observe_embedding then hidden = observe_embedding(hidden) end
+    for i = 0, depth - 1 do
+        hidden = self.model.layers[tostring(i)](hidden, rotary, observe, i .. "/", caches and caches[i + 1])
+    end
+    local normalized = self.model.norm(hidden):reshape({ ids:numel(), width })
+    local logits = self.lm_head(normalized)
+    if observe then
+        observe("normalized", normalized)
+        observe("logits", logits)
+    end
+    return logits, normalized
+end
+
+local function new_cache(self, batch, capacity)
+    local context = self.rotary:shape()[1]
+    capacity = capacity or context
+    assert(capacity <= context, "SmolLM2 cache capacity exceeds its rotary context")
+    local caches = {}
+    for i = 1, depth do
+        caches[i] = nn.KVCache({ batch = batch, heads = kv_heads, key_depth = head_width, capacity = capacity,
+            device = self.lm_head.weight:device(), dtype = self.lm_head.weight:dtype() })
+    end
+    return caches
+end
+
+local function decode(self, ids, caches)
+    assert(type(caches) == "table" and #caches == depth, "SmolLM2 expects one cache per layer")
+    local offset = caches[1]:length()
+    local seen = {}
+    for i = 1, depth do
+        local cache = caches[i]
+        assert(cache and not seen[cache], "SmolLM2 requires a distinct cache for each layer")
+        assert(cache:length() == offset, "SmolLM2 cache lengths differ across layers")
+        seen[cache] = true
+    end
+    local ok, logits, normalized = pcall(sm.no_grad, forward, self, ids, nil, nil, caches, offset)
+    if not ok then
+        for _, cache in ipairs(caches) do cache:truncate(offset) end
+        error(logits, 0)
+    end
+    return logits, normalized
 end
 
 local function build(time, device, use_bf16, train, read, names)
@@ -121,22 +171,13 @@ local function build(time, device, use_bf16, train, read, names)
     end
     backbone:register_module("norm", norm("model.norm"))
     for _, name in ipairs(names or {}) do assert(used[name], "unexpected SmolLM2 checkpoint tensor " .. name) end
-    local rotary = { tables = nn.rope_tables(time, { dims = head_width, base = 100000, device = device }) }
+    local rotary = nn.rope_tables(time, { dims = head_width, base = 100000, device = device })
     local head = use_bf16 and explicit_precision(linear, embedding.weight)
         or nn.Linear(width, vocabulary, { weight = embedding.weight, bias = false })
-    return nn.Module(function(self, ids, observe, observe_embedding)
-        local hidden = self.model.embed_tokens(ids)
-        if observe then observe("embedding", hidden) end
-        if observe_embedding then hidden = observe_embedding(hidden) end
-        for i = 0, depth - 1 do hidden = self.model.layers[tostring(i)](hidden, rotary, observe, i .. "/") end
-        local normalized = self.model.norm(hidden):reshape({ ids:numel(), width })
-        local logits = self.lm_head(normalized)
-        if observe then
-            observe("normalized", normalized)
-            observe("logits", logits)
-        end
-        return logits, normalized
-    end):register_module("model", backbone):register_module("lm_head", head)
+    local model = nn.Module(forward):register_module("model", backbone):register_module("lm_head", head)
+        :register_buffer("rotary", rotary, { persistent = false })
+    model.new_cache, model.decode = new_cache, decode
+    return model
 end
 
 return function(path, time, device, use_bf16, train)

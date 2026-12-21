@@ -142,8 +142,9 @@ it with the pinned LuaJIT. To try the same script on a GPU, run it with that
 LuaJIT and pass `cuda`.
 
 With LuaRocks installed, `make rock` builds the local package at
-`build/rocks/snowmoon-0.1.0-1.all.rock`. The package contains Snowmoon's Lua
-modules and uses the pinned LuaJIT already built by this repository.
+`build/rocks/snowmoon-0.1.0-1.<platform>.rock`. The package contains Snowmoon's
+Lua modules and its native DLPack deleters and uses the pinned LuaJIT already
+built by this repository.
 `make test-rock` installs it into an empty LuaRocks tree and runs the
 quickstart and a standalone training project outside the checkout. The
 training project registers a custom activation, uses seeded dropout, and
@@ -180,8 +181,7 @@ local totals = (x + bias):sum(2)
 print(totals:get(1), totals:get(2)) -- 66  75
 ```
 
-`sum` and `max` take an optional dimension and a `keepdim` boolean. `matmul`
-accepts vectors, matrices, and broadcastable batches. Use explicit extents
+`matmul` accepts vectors, matrices, and broadcastable batches. Use explicit extents
 with `reshape` on contiguous data. `slice(axis, first, last, step)` uses
 one-based inclusive bounds and a positive step. Views share storage.
 In-place arithmetic such as `add_` preserves the destination shape and
@@ -265,6 +265,23 @@ Set `casting = "safe"` to require a lossless conversion. An explicit
 Float-to-integer conversion truncates toward zero. Integer outputs reject
 out-of-range values and do not track gradients.
 
+`sm.pad(x, widths, options)` or `x:pad(widths, options)` adds constant padding.
+Give one `{before, after}` pair per axis in tensor order. Widths are
+non-negative integers. The default fill is zero. Set `value` to another
+constant of the input dtype. The result keeps the input's device and dtype.
+
+```lua
+local padded = x:pad({ {0, 0}, {2, 4} })
+```
+
+`x:split(size, axis)` returns a list of views of the requested size, with
+a shorter final view when needed. Pass a size list such as `{2, 1, 3}`
+to choose every section explicitly. The sizes must sum to the axis extent.
+`x:chunk(count, axis)` always returns `count` views. Earlier views get one
+extra element when the division is uneven, and the last views can be empty.
+Both operations default to axis 1. Their views share storage and version
+counters with the input and work with autograd.
+
 ### Check tensors for nonfinite values
 
 `isfinite`, `isnan`, and `isinf` return tensors with dtype `bool`.
@@ -282,7 +299,41 @@ local cleaned = sm.where(activations:isfinite(), activations, 0)
 tensor as a condition in `where` or as a mask in `sm.nn.cross_entropy`.
 Comparisons such as `eq`, `lt`, and `le` return FP32 masks.
 
+### Apply sigmoid or softplus
+
+`sm.sigmoid(x)` maps each value to a probability. `sm.softplus(x)` computes
+`log(1 + exp(x))` with a stable formula for large logits. Both take FP32
+tensors, preserve shape, and support backward and JIT on CPU and CUDA.
+The same operators are available as `x:sigmoid()` and `x:softplus()`.
+Use `x:sigmoid_()` or `x:softplus_()` to write in place under the usual
+autograd mutation rules.
+
+### Reduce over one or more axes
+
+`sum`, `mean`, `min`, `max`, `var`, `std`, `all`, `any`, and `logsumexp`
+accept a one-based axis or a list of distinct axes. Omit the axis to
+reduce every dimension. An empty list keeps the input shape and treats each
+element as its own group. Pass `keepdim = true` to keep reduced dimensions
+at size one. `x:mean({1, 3}, true)` keeps axis 2 and reduces axes 1 and 3
+together. `var` and `std` apply the correction to the total size of each group.
+
+`x:cumsum(axis, dtype)` returns a running sum and preserves the shape.
+Omit the axis for vectors. Multidimensional inputs require one axis.
+`int32` values accumulate into `int64` by default, and other input dtypes
+are preserved. Pass a dtype to change the output. Integer sums wrap at the
+output dtype's limits. Floating-point prefixes accumulate at higher
+precision before rounding each result to its output dtype.
+
 ### Select or order tensor values
+
+`x:min(axis, keepdim)` and `x:max(axis, keepdim)` return minimum and maximum
+values and preserve the input dtype. Their floating-point gradients split
+equally across ties. `x:argmin(axis, keepdim, dtype)` and
+`x:argmax(axis, keepdim, dtype)` return the first matching one-based index.
+Omit `axis` to reduce the whole tensor in logical row-major order. The
+index dtype defaults to `int64`. Pass `"int32"` for compact indices.
+Floating-point NaNs propagate for value reductions, and the first NaN
+wins for index reductions.
 
 `x:topk(k, axis, options)` returns selected values and their one-based indices,
 largest first. Set `largest = false` to return the smallest first.
@@ -307,6 +358,10 @@ FP32 and BF16 inputs produce FP32 results.
 tensors or tensor and scalar operands, with broadcasting. For example,
 `sm.logaddexp(log_a, log_b)` adds two probabilities given in log space.
 
+`sm.log1p(x)` and `x:log1p()` compute `log(1 + x)`. `sm.expm1(x)` and
+`x:expm1()` compute `exp(x) - 1`. Both preserve small FP32 inputs near zero
+and support autograd, JIT, and the standard in-place variants.
+
 ### Seeded random tensors
 
 `sm.rand` samples uniform float32 values in `[0, 1)`. `sm.randn` samples
@@ -327,15 +382,38 @@ local sample_key = sm.random.fold_in(epoch_key, 42)
 local noise = sm.randn({2, 3}, sample_key)
 ```
 
+`sm.randint(low, high, shape, source, options)` draws integers from
+`[low, high)`. It defaults to `int64`. Set `dtype = "int32"` for compact indices
+and `device` to choose where to sample. Give large signed bounds as LuaJIT
+`LL` literals to preserve every bit.
+
+`sm.bernoulli(probabilities, source)` returns a boolean tensor with the
+shape and device of `probabilities`. Use a tensor of probabilities in `[0, 1]`.
+`sm.categorical(weights, source, options)` draws one one-based `int64` class
+index per distribution. Give finite non-negative weights, with at least one
+positive weight per distribution. The last axis contains classes by default.
+Set `axis` to change it, `samples` to append an axis of independent draws with
+replacement, or `dtype = "int32"` for compact indices.
+
+```lua
+local rng = sm.random.generator(12)
+local dice = sm.randint(1, 7, {32}, rng)
+local mask = sm.bernoulli(sm.full({32}, 0.25), rng)
+local labels = sm.categorical(sm.tensor({1, 3, 0, 6}), rng, { samples = 32 })
+```
+
 Generator state is a plain Lua table containing the algorithm, version, key,
 and next counter position. Save that table at your training checkpoint.
-Each draw reserves one Philox block per four elements, including a partial
-final block. Empty tensors leave the position unchanged. A key is immutable.
+Uniform and normal tensor draws reserve one Philox block per four elements,
+including a partial final block. Integer, Bernoulli, and categorical draws
+reserve one block per element. Empty draws leave the position unchanged.
+A key is immutable.
 Using the same key repeats the draw, so derive a new key with `fold_in` for
 each logical sample or step. Use LuaJIT `ULL` literals for seeds or IDs
 above the exact Lua-number range.
 
-Uniform draws match bit for bit on CPU and CUDA. Normal draws reproduce
+Uniform, integer, Bernoulli, and categorical draws match bit for bit on CPU
+and CUDA. The categorical sampler uses a 53-bit uniform draw. Normal draws reproduce
 exactly on the same tested backend and configuration. CPU and CUDA normal
 draws can differ slightly because the transform uses device math. Sampling
 is available in eager execution.
@@ -380,6 +458,124 @@ retrying. Fresh forwards can still accumulate into the same parameter
 `.grad` fields across
 microbatches. When scalar losses share a forward and you want the sum of
 their gradients, use `(loss_a + loss_b):backward()`.
+
+### Get the loss and gradients in one pass
+
+`sm.value_and_grad(f)` runs `f` once and returns its single-element loss
+tensor followed by a dense gradient array. Like `sm.grad`, it differentiates
+every tensor argument by default, returns zeros for unused inputs, and
+leaves `.grad` fields alone.
+
+```lua
+local function objective(weight, bias, images, labels)
+    local logits = images:matmul(weight) + bias
+    return sm.nn.cross_entropy(logits, labels), logits
+end
+
+local evaluate = sm.value_and_grad(objective, { argnums = { 1, 2 }, has_aux = true })
+local loss, gradients, logits = evaluate(weight, bias, images, labels)
+optimizer:step_with_grads(gradients)
+```
+
+`argnums` accepts a 1-based integer or a nonempty list of distinct positions.
+Gradients follow the selected order, so use the optimizer's parameter order
+when calling `step_with_grads`. Arguments outside `argnums` pass through to
+`f`, including integer labels or Lua values. With `has_aux = true`, the
+second result from `f` comes back as a third return value. Only the loss
+contributes to the gradients. At the outermost call, the loss and gradient
+tensors are detached from autograd.
+
+### Differentiate a gradient
+
+Nest `sm.grad` to take repeated derivatives of a single-element objective.
+An enclosing transform records the inner backward operations, so a gradient
+can be combined with another tensor before differentiating it. Inside a
+transform, the results of `sm.value_and_grad` can also contribute to
+the outer derivative.
+
+```lua
+local function loss(x) return (x * x * x):sum() end
+local first = sm.grad(loss)
+local function hessian_vector_product(x, direction)
+    return sm.grad(function(value) return (first(value) * direction):sum() end)(x)
+end
+```
+
+Higher-order reverse mode covers supported tensor arithmetic, matrix products,
+broadcasts and views, and softmax and cross-entropy through their composition
+paths. It follows each primitive's derivative convention at ties and kinks.
+An opaque backward rule such as a custom callback or rematerialized region
+raises an error when the enclosing transform would need to differentiate it.
+
+### Compute a directional derivative
+
+`sm.jvp(fn, primals, tangents)` evaluates `fn` once and returns its value
+and the Jacobian-vector product in the supplied direction. Pass two dense
+lists of equal length. Each differentiated input and its tangent must be
+FP32 tensors with the same shape and device. Pass `false` for a fixed
+input, such as integer labels. For multiple tensor returns, Snowmoon
+returns two lists in return order. An independent FP32 result has a zero
+tangent. Discrete and other fixed non-FP32 results have a `false` tangent.
+
+```lua
+local function loss(w)
+    return sm.nn.cross_entropy(inputs:matmul(w), labels)
+end
+
+local value, directional_derivative = sm.jvp(loss, { weights }, { direction })
+local gradient, hessian_vector = sm.jvp(sm.grad(loss), { weights }, { direction })
+```
+
+The transform composes with `sm.grad` in either order when the operations
+involved provide the required derivative rules. `sm.no_grad` controls
+reverse-mode recording. Use `:detach()` to stop the forward tangent too.
+JIT functions use registry replay so their operators can propagate tangents.
+Dropout applies the primal mask to the tangent and advances its generator
+once. Operators without a forward rule report an error when given a
+tangent-bearing input.
+
+The current scope supports one forward transform at a time. Use functional
+`sm.grad` for higher derivatives. In-place writes, custom callbacks, and
+rematerialized regions cannot run inside `sm.jvp`.
+
+### Batch a function with `sm.vmap`
+
+`sm.vmap(fn, options)` returns a function that applies `fn` across a
+batch. Write `fn` for one example. Its shape queries and reductions see
+only the example axes. Snowmoon traces it once per invocation and runs
+supported operations on the whole batch.
+
+```lua
+local function example_loss(x, label, weight)
+    return sm.nn.cross_entropy(x:matmul(weight), label)
+end
+
+local batch_loss = sm.vmap(example_loss, { in_axes = { 1, 1, false } })
+local losses = batch_loss(inputs, labels, weight)
+local weight_grad = sm.grad(function(w)
+    return batch_loss(inputs, labels, w):mean()
+end)(weight)
+```
+
+`in_axes` defaults to `1` for each input. Set it to a 1-based axis or give
+one entry per argument. Use `false` for a shared tensor or Lua value.
+All mapped inputs must have the same batch length. If every input is
+shared, provide `axis_size` explicitly.
+
+`out_axes` defaults to `1`. A single axis applies to every tensor return,
+or give one entry per return value. Set an entry to `false` for a result
+that does not depend on a mapped input. A fixed result with a numeric
+output axis is broadcast across the batch.
+
+Maps can nest. Use `sm.jit(sm.vmap(fn, options))` to reuse the lowered
+program, `sm.grad` to differentiate a batched objective, or `sm.jvp` to
+differentiate along a batched direction. For independent parameter
+gradients, map a parameter tensor with one slice per example and
+differentiate the sum of those losses with respect to that tensor.
+
+The traced function must return tensors. Data reads into Lua, in-place
+writes, randomness, and `sm.vmap(sm.grad(fn))` are unsupported. When a
+mapped operator has no batching rule, Snowmoon raises an error naming it.
 
 ### Recompute activations during backward
 
@@ -453,7 +649,7 @@ their views. Snowmoon checks stored tensor versions before running backward.
 
 ### Register a named operator
 
-`sm.register_op("package::name", specification)` returns an eager callable.
+`sm.register_op("package::name", specification)` returns a callable operator.
 `forward` maps `cpu` or `cuda` to functions invoked as `(context, ...)`.
 Snowmoon picks the implementation from the device of the tensor arguments.
 An optional `backward(saved, dy)` uses the same saved-table and gradient
@@ -461,6 +657,7 @@ rules as `sm.custom_gradient`.
 
 ```lua
 local twice = sm.register_op("example::twice", {
+    infer = function(x) return { shape = x:shape(), dtype = x:dtype() } end,
     forward = {
         cpu = function(ctx, x)
             local y = ctx:empty(x:shape(), "float32")
@@ -474,6 +671,8 @@ local twice = sm.register_op("example::twice", {
 })
 local x = sm.tensor({1, 2, 3}) -- one-dimensional float32 input for this kernel
 local y = twice(x) -- {2, 4, 6}
+local compiled = sm.jit(function(value) return twice(value) + 1 end)
+local z = compiled(x) -- {3, 5, 7}
 ```
 
 For native implementations, `ctx:read` gives a read-only pointer and
@@ -491,6 +690,60 @@ writes to argument 1. If the output shares that storage, declare
 returning the mutated tensor itself. Calls that mutate tracked inputs
 require `sm.no_grad`. Snowmoon updates the shared storage version when a
 callback takes a writable native pointer to that storage.
+
+### Replay a custom operator with JIT
+
+Provide `infer(...)` to describe the result during capture. It receives
+the same positional arguments as `forward`, without the operator context.
+Tensor arguments are symbolic. Use their shapes, dtypes, devices, and
+strides in the inference function. The selected CPU or CUDA callback runs
+only during replay.
+
+`infer` returns either a symbolic tensor or a plain metadata table. The
+table requires `shape` and accepts `dtype`, `strides`, and `offset`.
+The defaults are the first tensor's dtype, contiguous element strides,
+and zero offset. For an alias, the dtype comes from the declared input
+and the offset is relative to that input's first logical element.
+For a view, a symbolic return such as `return x:slice(1, 2)` can derive
+the metadata from the same view operation used by `forward`.
+An identity alias can omit `infer` because its output is the declared
+input itself.
+
+Replay runs callbacks in program order, including mutations whose
+results are unused. The eager mutation, alias, and autograd checks still
+apply. Wrap a compiled call in `sm.no_grad` when it updates tracked
+parameters. Replay verifies each output's shape, dtype, device, strides,
+and offset against the inference result. Keep metadata independent of
+tensor values, and declare every input write and returned input alias.
+
+### Check a custom operator
+
+```lua
+local input = sm.tensor({ 0.25, -0.75, 2 })
+sm.testing.opcheck(twice, { input })
+sm.testing.gradcheck(twice, { input })
+```
+
+`opcheck` takes a callable returned by `sm.register_op`. It runs the
+eager dispatch on private copies, checks the mutation and alias contract,
+and exercises the backward registration when present. Set
+`{ backward = false }` for a forward-only case, or `{ backward = true }`
+to require a backward rule. Run it with representative inputs on each
+supported device, including strided and empty tensors.
+
+`gradcheck` accepts a function with one FP32 tensor result. It compares
+each backward Jacobian entry against central finite differences and checks
+the zero upstream gradient case. By default all FP32 tensor arguments are
+checked. Use `argnums` to select one-based positions. Other arguments
+remain fixed. FP32 defaults are `eps = 0.002`, `atol = 0.001`, and
+`rtol = 0.003`. Use small inputs, avoid nondifferentiable points, and keep
+random draws fixed across probes. Selected inputs need independent,
+nonoverlapping storage. Caller-owned input tensors and their gradients
+are preserved.
+
+Both return `true` or raise an error. For output values, compare against
+a separate reference. Use `sm.jit` with representative inputs to check
+the operator's inference metadata and replay behavior.
 
 ### Use bfloat16 matrix inputs
 
@@ -552,6 +805,36 @@ operand casts for that block. Use an explicit FP32 cast if the block takes
 an existing BF16 activation and needs an FP32 input. The BF16 activation
 policy currently requires Ampere or newer and eager execution.
 
+### Require deterministic CUDA updates
+
+```lua
+local loss = sm.cuda.deterministic(function()
+    optimizer:zero_grad()
+    local objective = loss_fn(model(inputs), targets)
+    objective:backward()
+    optimizer:step()
+    return objective
+end)
+```
+
+The scope applies to the current Lua coroutine and restores its prior
+setting on return or error. `sm.cuda.is_deterministic()` reports whether
+the scope is active. Wrap forward and backward together. A cached JIT
+function uses the active mode on replay. Activation recomputation
+preserves strict execution if it was active at capture or during backward.
+
+CUDA `scatter_add` and `gather` backward accumulate repeated destinations
+in input order in this scope. The ordered path uses temporary storage
+proportional to the number of updates and destination elements. Custom
+operator and custom gradient callbacks on CUDA raise an error naming the
+operation. Outside the scope CUDA uses its usual kernel selection.
+
+To reproduce a training run, restore its random generators, model, optimizer,
+and data position. Use the same Snowmoon build, GPU configuration, CUDA
+toolkit, and precision settings. Snowmoon submits to a single CUDA stream.
+Record the mode with the run settings and enter the scope again after
+loading a checkpoint.
+
 ### Embedding padding
 
 ```lua
@@ -565,6 +848,67 @@ above reserves ID 0 for padding. It yields a zero vector and contributes
 zero to the weight gradient. The second pooled row in this example is zero.
 Other out-of-range IDs raise an error. CUDA excludes padded IDs before
 grouping gradients and accumulates repeated real IDs in their input order.
+
+### Pool variable-length embeddings
+
+```lua
+local pool = sm.nn.EmbeddingBag(100, 16, { mode = "sum", seed = 1729 })
+local ids = sm.indices({ 1, 3, 3, 8 })
+local offsets = sm.indices({ 0, 2, 2, 3, 4 })
+local pooled = pool(ids, offsets) -- {4, 16}, with an empty second bag
+```
+
+IDs select rows numbered 1 through `classes`. Offsets count how many IDs
+precede each bag, so they start at 0 and end at the total ID count. Use
+one flat `int32` or `int64` tensor for each. Repeating an offset makes an
+empty bag, which produces zeros. Repeating an ID contributes once per
+occurrence. With `padding_index = 0`, zero IDs are skipped and excluded
+from the mean denominator.
+
+`mode = "mean"` is the default. In `"sum"` mode an optional third argument
+is a flat FP32 tensor with one weight per ID. Backward computes dense
+gradients for the embedding table and gradients for the per-sample weights.
+Use `sm.nn.embedding_bag(weight, ids, offsets, options)` with a caller-owned
+table and `options.per_sample_weights`. Pooling supports strided inputs,
+CPU, CUDA, and JIT, and writes pooled rows directly.
+
+### Initialize weights
+
+```lua
+local init = sm.nn.init
+local weight = init.xavier_uniform({ 32, 64 }, { seed = 17, requires_grad = true })
+local layer = sm.nn.Linear(64, 32, { weight = weight })
+init.kaiming_normal_(layer.weight, { seed = 23, mode = "fan_in" })
+
+local rng = sm.random.generator(41)
+local recurrent_weight = init.orthogonal({ 64, 64 }, { source = rng })
+```
+
+Use `xavier_uniform`, `xavier_normal`, `kaiming_uniform`, `kaiming_normal`,
+or `orthogonal` to create a tensor. Set `device`, `dtype`, or `requires_grad`
+to change the default CPU FP32 tensor with gradient recording disabled.
+Use the suffix `_` to fill an existing tensor under `no_grad`. This preserves
+its identity and gradient setting and increments the storage version.
+Layer constructors use their own initializers when no weight is supplied.
+
+Use `seed` or an immutable random key as `source` to reproduce a draw.
+Pass a mutable generator as `source` to advance a reusable stream across
+layers. Save the generator state alongside a checkpoint to resume that
+stream.
+
+Xavier and Kaiming infer fans from the weight layout `{out, in, ...}`.
+Use `out_axis` and `in_axis` for other layouts. For example, a Snowmoon
+`Conv2d` weight uses `{out_channels, kernel_h, kernel_w, in_channels_per_group}`,
+so pass `{ out_axis = 1, in_axis = 4 }`. Use `fan_in` and `fan_out` to specify
+effective per-group fans directly. Kaiming uses ReLU gain by default.
+Choose `mode = "fan_out"` to scale by the output fan, or pass `gain` directly.
+`init.calculate_gain("leaky_relu", slope)` computes a gain from the activation.
+
+Orthogonal initialization flattens every axis except `row_axis`, which
+defaults to 1. It returns scaled orthonormal columns for a tall matrix and
+scaled orthonormal rows for a wide matrix. QR runs on the CPU, using
+OpenBLAS LAPACK when configured and available. CUDA placement transfers the
+initialized weights to the device.
 
 ### Capture a tensor function
 
@@ -620,6 +964,44 @@ convolution with stride 1 and no padding, contiguous input goes directly
 to matmul as a view. If backward needs that view for the weight gradient,
 keep the input and its aliases unmodified until backward completes.
 
+### Temporal convolution
+
+`sm.nn.Conv1d(in_channels, out_channels, kernel, options)` accepts
+`[batch, time, channels]`. Its `stride`, `padding`, and `dilation` are
+single integers. `groups` defaults to 1 and must divide both channel
+counts. Weights are shaped `[out_channels, kernel, in_channels / groups]`.
+Set `groups = in_channels` for depthwise convolution and choose an output
+channel count that is a multiple of the input channel count. Set
+`bias = false` to omit the bias parameter.
+
+### Learned upsampling
+
+`sm.nn.ConvTranspose1d(in_channels, out_channels, kernel, options)` upsamples
+`[batch, time, channels]` tensors. `sm.nn.ConvTranspose2d` takes the same
+arguments for `[batch, height, width, channels]` tensors. Both return
+channels-last tensors with gradients for inputs, weights, and bias.
+
+`stride` and `dilation` default to 1. `padding` and `output_padding` default
+to 0. The 2D layer accepts integers or `{height, width}` pairs for the kernel
+and spatial options. `groups` defaults to 1 and must divide both channel
+counts. Pass `bias = false` to omit bias.
+
+```lua
+local upsample = sm.nn.ConvTranspose1d(8, 4, 16, { stride = 8, padding = 4 })
+local waveform_features = upsample(temporal_features)
+local upsample_image = sm.nn.ConvTranspose2d(8, 4, 3, { stride = 2, padding = 1 })
+local larger = upsample_image(image_features, {31, 42}) -- for a 16 × 21 input
+```
+
+Each output axis has size `(input - 1) * stride - 2 * padding + dilation * (kernel - 1) + 1 + output_padding`.
+On each axis, `output_padding` must be smaller than stride or dilation.
+At call time, an explicit length or `{height, width}` overrides
+`output_padding`. Each requested extent can range from the size at zero
+output padding through that size plus `stride - 1`.
+
+Weights are shaped `[in_channels, kernel, out_channels / groups]` for 1D
+and `[in_channels, kernel_height, kernel_width, out_channels / groups]` for 2D.
+
 ### Resize spatial tensors
 
 `sm.nn.resize2d(input, { height, width }, options)` accepts HWC and NHWC
@@ -642,6 +1024,75 @@ Max pooling ignores pad positions and routes the gradient to the first
 maximum in row-major order. Average pooling includes padded zeros in its
 divisor by default. Set `count_include_pad = false` to divide by the number
 of valid pixels. Gradients add together when pooling windows overlap.
+
+### Volumetric convolution and pooling
+
+`sm.nn.Conv3d(in_channels, out_channels, kernel, options)` accepts float32
+volumes shaped `[batch, depth, height, width, channels]`. Use the depth axis
+for time when passing video clips. The kernel, `stride`, `padding`, and
+`dilation` each accept an integer or a `{depth, height, width}` triple.
+Stride and dilation default to 1, and padding defaults to 0. `groups` defaults
+to 1 and must divide both channel counts. The weight shape is
+`[out_channels, kernel_depth, kernel_height, kernel_width, in_channels / groups]`.
+Set `bias = false` to omit bias.
+
+`sm.nn.MaxPool3d(kernel, options)` and `sm.nn.AvgPool3d(kernel, options)`
+preserve channels and use the same spatial ordering. They default to the
+kernel size for stride. Set `ceil_mode = true` to include a final partial
+window. Max pooling accepts `dilation` and routes gradients to the first
+maximum. Average pooling accepts `count_include_pad = false` to divide by
+the valid input count, or `divisor_override` to supply the denominator.
+
+```lua
+local stem = sm.nn.Conv3d(3, 16, {3, 7, 7}, {
+    stride = {1, 2, 2}, padding = {1, 3, 3}, bias = false,
+})
+local features = stem(clips)
+local clip_summary = sm.nn.AdaptiveAvgPool3d(1)(features)
+```
+
+### Pool to a fixed output size
+
+`AdaptiveAvgPool2d`, `AdaptiveMaxPool2d`, `AdaptiveAvgPool3d`, and
+`AdaptiveMaxPool3d` take an output size as a scalar, pair, or triple.
+A scalar applies the same size to every spatial axis. Leave an axis unset
+in the size table to preserve its input extent. For example,
+`sm.nn.AdaptiveAvgPool2d({ [2] = 7 })` preserves the height and returns width 7.
+Inputs and outputs use the same batched channels-last layouts as ordinary pooling.
+Uneven bins can overlap. Backward adds every contributing bin gradient.
+All four layers support CPU, CUDA, and JIT replay.
+
+### Run an LSTM or GRU
+
+```lua
+local lstm = sm.nn.LSTM(8, 16, { seed = 17 })
+local first, hidden, cell = lstm(first_chunk)
+local second, next_hidden, next_cell = lstm(second_chunk, hidden, cell)
+
+local gru = sm.nn.GRU(8, 16, { seed = 17, bias = false })
+local sequence, final_hidden = gru(input)
+```
+
+Both sequence layers run a single forward direction. Inputs are FP32 tensors
+shaped `{batch, time, input_features}`. Outputs are shaped
+`{batch, time, hidden_features}`, and every state is shaped
+`{batch, hidden_features}` on the input device. The default state is zero.
+Pass both states to an LSTM to continue from an earlier chunk. A GRU takes
+only its hidden state. An empty time axis returns an empty sequence and the
+initial state. Call `:detach()` on state at a chunk boundary to stop gradients
+from crossing it.
+
+`LSTMCell(input_features, hidden_features, options)` and
+`GRUCell(input_features, hidden_features, options)` take one
+`{batch, input_features}` step and return only the updated state. All four
+constructors accept `seed`, `device`, and `bias`. The bias defaults to enabled.
+State is owned by the caller.
+
+Weights are stored as `weight_ih` and `weight_hh`, in rows of hidden units per
+gate. Bias vectors use `bias_ih` and `bias_hh`. The gate order is input, forget,
+candidate, output for LSTM and reset, update, candidate for GRU. The GRU applies
+reset after the recurrent affine transform. The parameter layout matches
+PyTorch's cells and the first forward layer of its sequence modules.
 
 ### Register module buffers
 
@@ -685,6 +1136,38 @@ It returns `true`, `false`, or `nil` if no mode was set. Gradient recording
 is controlled independently with `sm.no_grad`. Set the desired mode after
 loading a checkpoint. Forward mode selection and mode-dependent layers
 currently run in eager code outside `sm.jit` and `sm.remat` regions.
+
+### Drop activations during training
+
+```lua
+local drop = sm.nn.Dropout(0.2, { seed = 17 })
+local masked = drop(activations)
+local saved = drop.generator:state_dict()
+local predictions = drop:call({ training = false }, activations)
+
+local restored = sm.nn.Dropout(0.2)
+restored.generator:load_state_dict(saved)
+local next_masked = restored(activations) -- matches the next call to drop
+```
+
+`Dropout(probability, options)` defaults to probability 0.5 and starts in
+training mode. A training call zeroes selected elements and scales the
+survivors by `1 / (1 - probability)`. Evaluation returns the input tensor
+directly. Evaluation, zero probability, and empty inputs leave the generator
+unchanged. The module accepts FP32 and BF16 on CPU and CUDA.
+
+Each module has a Philox generator. Provide `{ seed = ... }` to reproduce
+its stream, or `{ generator = rng }` to share a caller-owned stream. Save
+the generator state separately from the module's tensor state for exact
+training resume. You can also call `drop(x, key)` or `drop(x, rng)` to use a
+different stream for one training forward. Reusing an immutable key repeats
+the mask. Use `sm.random.fold_in` with a step or sample ID for a new mask.
+Backward reuses the forward mask and leaves the generator unchanged.
+
+For a fixed-mode JIT or remat region, write `sm.nn.dropout(x, probability, key)`.
+The functional form always applies dropout and also accepts an explicit
+generator in eager mode. When passing an unsigned 32-bit integer seed, it
+uses the original seeded FP32 mask.
 
 ### Normalize channels with BatchNorm
 
@@ -782,6 +1265,71 @@ update. Reopen an equivalent source and construct the loader with the same
 settings before loading. Restoring the cursor calls no batch readers. A
 failed batch read leaves the iterator at that batch.
 
+### Resume a sequential data stream
+
+```lua
+local source = sm.data.lines("records.txt")
+local loader = sm.data.stream(source, { batch_size = 64 })
+local lines = loader()
+sm.checkpoint.save("run.chk", { model = model, optimizer = optimizer, data = loader })
+source:close()
+```
+
+For resume, open the equivalent source, build the loader with matching
+options, and load it alongside the model and optimizer. The next batch
+starts at the saved cursor. `drop_last = true` omits a partial final
+batch. Specify `collate = function(records) ... end` and a stable
+`collate_id` to decode, pad, or place tensors on a device.
+
+A custom sequential source implements `initial_cursor()`, `read(cursor)`,
+and `fingerprint()`. Give each function a `self` argument. `read` returns
+one record and the next cursor, or `nil` at EOF. A cursor contains plain
+checkpoint data. Include any decoder or ordering state needed to reproduce
+the next record. An optional `validate_cursor(cursor)` raises on invalid
+state during restore. The source must be able to read again from a supplied
+cursor, since errors leave the loader at the previous batch boundary.
+
+The local line reader saves a byte offset and reads forward from there.
+By default it fingerprints the entire file with bounded memory when opened,
+so identical content can move paths and edited content is rejected on restore.
+For a source whose content identity is verified externally, pass
+`{ fingerprint = stable_id }` to skip that scan. Keep source files immutable
+while reading. The default fingerprint detects accidental content changes.
+
+### Prefetch input batches
+
+```lua
+local loader = sm.data.prefetch(descriptors, {
+    map = "project.load_batch",
+    map_id = "training-decode-v1",
+    workers = 2,
+})
+for inputs, targets in loader do
+    train_step(inputs:to(device), targets:to(device))
+end
+loader:close()
+```
+
+The source is a checkpointable loader such as `sm.data.batches` or
+`sm.data.stream`. Have it produce lightweight descriptors, such as paths,
+record IDs, or source records. The module named by `map` must return a
+function. Each worker calls that function on one source batch, so file
+reads and CPU decoding in the mapping function can overlap training.
+Stock prefetch workers run separate LuaJIT processes on macOS and Linux.
+Move returned CPU tensors to CUDA in the training process.
+
+Each worker can have one batch outstanding. Results are yielded in source
+order. Save the prefetch loader as the data component after an optimizer
+update. Its checkpoint records the source state at the last delivered
+batch. Restart regenerates pending work and can use a different worker count.
+Keep the mapping reproducible from its inputs and update `map_id` when
+changing the decoding or augmentation recipe. For randomized transforms,
+derive keys from stable sample or batch IDs.
+
+After a worker error, retry restarts from the last delivered batch. Call
+`close()` if leaving the loop early. The loader stops workers at EOF.
+The source loader is owned by the prefetch loader while it is in use.
+
 ### Train an MNIST MLP on the CPU
 
 Run `make mnist` from the repository root. It downloads the four checksum-verified
@@ -810,7 +1358,7 @@ entry contains `step`, `first`, and `second`. Restore the snapshot with
 parameter order and settings. Save the model weights and training progress
 alongside the optimizer state when writing your own checkpoint.
 
-SGD and AdamW also accept an array of parameter groups. Every group has a
+SGD, AdamW, RMSprop, and Adagrad accept an array of parameter groups. Every group has a
 `params` array and can override the constructor settings. The script decides
 which tensors belong to each group.
 
@@ -827,6 +1375,45 @@ together with `sm.checkpoint.save`. The loader matches state by model
 parameter path and checks group membership, settings, and learning rate
 inheritance. When saving an optimizer by itself, recreate its parameter order
 before loading.
+
+### Train with RMSprop or Adagrad
+
+```lua
+local optimizer = sm.optim.RMSprop(model:parameters(), {
+    lr = 0.001, alpha = 0.95, momentum = 0.9, centered = true,
+})
+optimizer:zero_grad()
+loss:backward()
+optimizer:step()
+```
+
+Both take dense FP32 parameters and gradients and run on CPU and CUDA.
+They support parameter groups, `step(rate)`, and `step_with_grads`.
+A parameter without a gradient keeps its state and step count.
+For both optimizers, `weight_decay` adds a scaled parameter to the
+gradient before updating the accumulator. `maximize = true` reverses the
+objective gradient before adding that penalty.
+
+RMSprop keeps a moving squared-gradient average with smoothing factor
+`alpha` (default 0.99). Centering adds a mean-gradient buffer and uses
+the gradient variance. Roundoff below zero is clamped to zero before
+taking the square root. Momentum adds a buffer of normalized updates.
+The current learning rate scales this buffer after the momentum update.
+
+Adagrad keeps a cumulative sum of squared gradients. Its optional
+`lr_decay` divides the current rate by `1 + completed_parameter_updates * lr_decay`.
+The first update uses the full rate.
+
+Both default to `lr = 0.01` and `initial_accumulator_value = 0`.
+RMSprop defaults to `eps = 1e-8` and Adagrad to `1e-10`. Their default
+denominator is `sqrt(v) + eps`, as in PyTorch. Use `eps_in_sqrt = true` for
+`sqrt(v + eps)`, as in Keras and Optax defaults. When matching another
+recipe, also compare its starting accumulator, learning rate, weight decay,
+and RMSprop momentum convention.
+
+Save the optimizer alongside the model in a checkpoint to restore per-parameter
+counters and accumulator tensors. Recreate matching settings and group
+membership before loading.
 
 ### Classify tokens or pixels
 
@@ -863,8 +1450,10 @@ factor is one. A zero denominator returns zero.
 `normalization = "active_count"` divides by the number of examples that
 pass the mask and `ignore_index`, including examples with zero weight.
 Both modes omit masked and ignored examples. The normalization option
-applies only to the mean. `"sum"` and `"none"` return the weighted sum or
-per-example values.
+controls the divisor for `"mean"` and `"parts"`. `"sum"` and `"none"`
+return the weighted sum or per-example values. `reduction = "parts"`
+returns two FP32 scalar tensors on the input device. They hold the loss
+sum and the divisor before any zero-denominator handling.
 
 ```lua
 local loss = sm.nn.cross_entropy(logits, targets, {
@@ -872,6 +1461,38 @@ local loss = sm.nn.cross_entropy(logits, targets, {
     normalization = "active_count",
 })
 ```
+
+### Regress values and match distributions
+
+`sm.nn.mse_loss(predictions, targets, options)` computes squared error.
+`sm.nn.l1_loss(predictions, targets, options)` computes absolute error.
+`sm.nn.huber_loss(predictions, targets, options)` uses half the squared
+error up to `delta` and grows linearly with slope `delta` past that point.
+Set `delta` for Huber to change the transition from its default of `1`.
+These functions require matching input shapes and compute in FP32 from
+FP32 or BF16 inputs. Use `expand` to make intentional broadcasting explicit.
+
+```lua
+local loss = sm.nn.huber_loss(predictions, targets, { delta = 0.5 })
+loss:backward()
+```
+
+`sm.nn.kl_div(log_predictions, targets, options)` computes the KL divergence
+from the target distribution to the predicted distribution. Supply normalized
+log probabilities for predictions and probabilities for targets. Set
+`log_target = true` if the targets are also log probabilities. Classes occupy
+the last axis by default. Use `axis` to set a different one-based class axis.
+Classes with zero target mass contribute zero and receive zero gradient.
+
+```lua
+local log_predictions = sm.nn.log_softmax(student_logits)
+local loss = sm.nn.kl_div(log_predictions, teacher_probabilities:detach())
+```
+
+These losses default to `reduction = "mean"`. Regression averages over
+elements and KL averages over distributions after summing along the class axis.
+Use `"none"` for each element or distribution, `"sum"` for a scalar total,
+or `"parts"` for the scalar sum and count used by `accumulate_gradients`.
 
 ### Measure accuracy and IoU across batches
 
@@ -926,6 +1547,35 @@ uneven microbatches, request `reduction = "sum"` and divide each microbatch
 loss by the total number of elements in the effective batch. [DLRM comparison](../benchmarks/dlrm/README.md)
 
 ### Clip gradients and step
+
+Use `sm.optim.accumulate_gradients(parameters, batches, objective)` for
+one update across uneven microbatches. Supply a function that returns the
+next batch or `nil` at the update boundary. The objective receives that
+batch and returns its scalar loss sum and a nonnegative weight. The weight
+may be a number or an FP32 scalar tensor independent of gradients.
+
+```lua
+local mean, gradients = sm.optim.accumulate_gradients(optimizer:parameters(), next_batch, function(batch)
+    return sm.nn.cross_entropy(model(batch.inputs), batch.targets, {
+        ignore_index = -100,
+        reduction = "parts",
+    })
+end)
+if gradients then
+    local clipped = sm.optim.clip_by_global_norm(gradients, 1)
+    optimizer:step_with_grads(clipped)
+end
+```
+
+The helper backpropagates each loss sum in its own graph, then divides the
+combined gradients by the total weight. It returns the mean loss, a
+gradient array in parameter order, and the total weight. The array uses
+`false` for unused parameters. A zero total weight returns `0, nil, 0`
+so the caller can skip the update. Parameters and loss sums share one
+device, and existing `.grad` values are independent of the result.
+The objective must decompose into microbatch loss sums. BatchNorm and
+objectives that compare examples across a batch still need their own
+batching rules.
 
 After the final backward call for an update, use one parameter list to set
 the scope of the global L2 norm. Clipping returns the norm before scaling.
@@ -1007,12 +1657,19 @@ the new run.
 
 Use `sm.checkpoint.save_weights("model.safetensors", model)` to export weights
 and `sm.checkpoint.load_weights("model.safetensors", model)` to import them.
-Single-file Safetensors supports F32, BF16, I32, and I64. Pass
+Safetensors supports F32, BF16, I32, I64, and BOOL. Pass
 `{ float16 = "float32" }` when importing F16 tensors into an FP32 model. For explicit renaming
 or layout conversion, read the named tensors with `sm.checkpoint.read_tensors`
 and pass the converted state to `model:load_state_dict`.
 
-To build a model directly from a Safetensors file, let its constructor accept
+For a sharded model, pass `"model.safetensors.index.json"` to `load_weights`,
+`read_tensors`, or `with_tensors`. Keep the shards at the paths listed in the
+index, relative to the index file. Snowmoon validates the tensor names against
+the listed shard headers before reading tensor data. `read_tensors` and
+`with_tensors` return the index metadata for sharded weights. Export weights
+with a `.safetensors` file path.
+
+To build a model directly from Safetensors, let its constructor accept
 a tensor reader. `with_tensors` reads only the named tensors requested by the
 constructor. `Linear`, `Embedding`, `LayerNorm`, and `RMSNorm` can register
 supplied weights directly. The tensors retain their gradient tracking.
@@ -1034,6 +1691,153 @@ local optimizer = sm.optim.AdamW(model:parameters())
 `build()` also initializes this model from scratch. Both paths tie the
 embedding to the output projection through one tensor object, so the
 optimizer updates it once.
+
+### Decode with a KV cache
+
+Create one `sm.nn.KVCache` per attention layer and decoding batch. It allocates
+space up to `capacity` and accepts projected keys and values in
+`[batch, heads, time, depth]` order. `heads` counts KV heads, so grouped-query
+attention can use fewer KV heads than query heads. `value_depth` defaults to
+`key_depth`, and `dtype` defaults to `"float32"`.
+
+```lua
+local cache = sm.nn.KVCache({ batch = 1, heads = 2, key_depth = 64, capacity = 512 })
+local y = sm.no_grad(function()
+    local offset = cache:length()
+    local q = sm.nn.rope(query, { position_offset = offset })
+    local k = sm.nn.rope(key, { position_offset = offset })
+    return sm.nn.scaled_dot_product_attention(q, k, value, { cache = cache })
+end)
+```
+
+Pass the current token chunk on each call, starting with the prompt. Cached
+attention applies causal masking automatically. The queries, keys, and values
+must contain the same number of new tokens. The optional `attention_mask` and
+`bias` use the current queries and the full populated key prefix. Cache length
+advances after a successful call. Use `cache:truncate(n)` to keep the first
+`n` tokens or `cache:reset()` to start another prompt using the same buffers.
+Each row of a batch advances by the same number of tokens. Keep the cache with
+the model and sequence that produced its keys and values.
+
+For the built-in causal `sm.nn.Attention` layer, call
+`layer(input, { cache = cache })` inside `sm.no_grad`. That shortcut accepts
+dense chunks. Use the projected-tensor API above for explicit masks or RoPE.
+
+### Sample tokens from logits
+
+`sm.sample_token(logits)` picks the highest-scoring token. Pass a generator
+or random key as `source` to sample. Each vocabulary row produces one 1-based
+token ID, with the vocabulary axis removed. The axis defaults to the last
+dimension and the output dtype defaults to `"int64"`. Pass `dtype = "int32"`
+to use narrower indices.
+
+```lua
+local rng = sm.random.generator(1337)
+local options = { source = rng, temperature = 0.8, top_k = 40, top_p = 0.9 }
+local token = sm.sample_token(last_logits, options)
+```
+
+Sampling scales the logits by inverse temperature, keeps the `top_k` highest
+scores, then keeps the smallest sorted prefix whose probability reaches
+`top_p` within those candidates. Ties favor lower token IDs. `top_k = 0` and
+`top_p = 1` disable their filters. Sampling defaults to temperature `1` when
+you supply a source or request filtering. `temperature = 0` or `top_k = 1`
+selects greedily and leaves the generator's position unchanged. Stochastic
+sampling consumes one draw per vocabulary row. Use `-math.huge` to mask a
+token and keep at least one finite logit in each row.
+
+### Exchange tensors through DLPack
+
+Use `sm.to_dlpack` and `sm.from_dlpack` with a native library in the same
+process. The default ABI is `DLManagedTensorVersioned`. Pass `legacy = true`
+for a library that uses `DLManagedTensor`. DLPack supports Snowmoon's FP32,
+BF16, INT32, INT64, and boolean tensors with nonnegative element strides.
+
+```lua
+local handle = sm.to_dlpack(sm.tensor({ 1, 2, 3 }))
+local tensor = sm.from_dlpack(handle)
+```
+
+For a native consumer, pass `handle:take()` to its importer and let it call
+the deleter. An untransferred handle releases its allocation when collected
+or when you call `handle:close()`. For a native producer, cast its managed
+tensor pointer to `void *` using LuaJIT FFI and pass it to `sm.from_dlpack`.
+Specify `legacy = true` for an untyped pointer to the legacy ABI. A successful
+import consumes the pointer. An import that raises leaves it with the caller.
+
+Exports produce independent CPU snapshots, including when the Snowmoon tensor
+is on CUDA. Imports copy by default to the producer's device. Pass
+`device = "cpu"` or `device = "cuda"` to choose the destination. CUDA imports
+accept pointers on Snowmoon's active CUDA device and synchronize the transfer
+before releasing the producer. Pass `copy = false` for a read-only CPU view.
+Its views keep the producer's storage alive. Keep all other aliases read-only
+for the lifetime of the shared storage.
+
+`make install` includes the native export bridge. From a checkout, `make
+dlpack-native` builds it for `bin/snowmoon run`.
+
+### Export an inference graph to ONNX
+
+Load the weights and set your model to evaluation mode before export. Give
+`sm.export_onnx` a forward function or callable module and one example tensor
+per input, in argument order. The export stores weights in the `.onnx` file
+and uses ONNX opset 18.
+
+```lua
+model:eval()
+sm.export_onnx("classifier.onnx", model, { sm.zeros({ 1, 784 }) }, {
+    input_names = { "images" },
+    output_names = { "logits" },
+})
+```
+
+The file specializes to the example input shapes and dtypes. Use a forward
+function with supported tensor operations, fixed shapes, and valid 1-based
+indices for embedding or gather inputs. The exporter covers FP32 arithmetic,
+matmul, common activations, reductions, views, embedding and gather, plus the
+operations used by SmolLM2's full-sequence forward. Pure Lua decisions on
+shapes and other static configuration are resolved during capture. Export
+through the default FP32 precision policy. An unsupported operation or a
+branch that reads tensor values fails before the file is published.
+
+Pass `{ overwrite = true }` to replace an existing file. The
+[SmolLM2 ONNX check](../benchmarks/smollm2/README.md#onnx-export) shows how to
+verify it in ONNX Runtime using its C++ SDK.
+
+### Fine-tune with LoRA
+
+Load the pretrained weights into the base model, then attach adapters before
+creating an optimizer or compiling the model. `targets` accepts exact module
+paths from `model:named_modules()` or `"all-linear"`, which includes every
+`sm.nn.Linear` in the model. For a single `sm.nn.Linear`, omit `targets`.
+
+```lua
+sm.nn.lora.attach(model, {
+    targets = { "encoder.query", "encoder.value" },
+    rank = 4,
+    alpha = 8,
+    dropout = 0.05,
+    seed = 1337,
+})
+local optimizer = sm.optim.AdamW(sm.nn.lora.parameters(model), { lr = 3e-4 })
+```
+
+Each adapter adds `(input × Aᵀ) × Bᵀ` scaled by `alpha / rank` to the
+projection. Alpha defaults to the rank. `B` starts at zero, so the initial
+forward pass has the base model's output. Dropout defaults to zero and follows
+the model's training mode. `attach` freezes the base parameters in place and
+keeps shared weight objects intact. The adapter tensors are FP32.
+
+Use `sm.checkpoint.save_adapter("adapter.safetensors", model)` to save the
+two factors for each target and the adapter settings in one file. Load the
+same base weights into a fresh model and call
+`sm.checkpoint.load_adapter("adapter.safetensors", model)` to recreate the
+adapters. Loading also updates a matching set of already attached adapters
+in place. The file uses Snowmoon's adapter layout and carries only the adapter
+weights and configuration. For training continuation, save the optimizer and
+training state in a full checkpoint. With dropout, pass an explicit
+`generator = sm.random.generator(seed)` to `attach` and include that generator
+as a checkpoint component to restore its position.
 
 ### Train tiny GPT
 
@@ -1098,7 +1902,7 @@ separate path to track the best validation loss.
 Use `--init-from build/shakespeare.chk` to reuse its weights for a new run.
 The example starts at update zero with a fresh optimizer, data cursor, and
 dropout RNG. A Shakespeare training checkpoint must use the same character
-vocabulary as the new corpus. `--init-from` also accepts a Safetensors file.
+vocabulary as the new corpus. `--init-from` also accepts a Safetensors file or shard index.
 When using a portable weights file, use the character-to-token mapping that
 was used for training.
 
