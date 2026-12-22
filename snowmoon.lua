@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local capture = require("snowmoon.core.capture")
+local dtype = require("snowmoon.core.dtype")
 local tensor = require("snowmoon.core.tensor")
 local memory = require("snowmoon.core.memory")
 local precision = require("snowmoon.core.precision")
@@ -31,7 +32,8 @@ local conv_transpose = require("snowmoon.nn.conv_transpose")
 local pooling = require("snowmoon.nn.pool2d")
 local volume_pooling = require("snowmoon.nn.pool3d")
 local resize2d = require("snowmoon.nn.resize2d")
-local ReLU = require("snowmoon.nn.activation").ReLU
+local activation = require("snowmoon.nn.activation")
+local container = require("snowmoon.nn.container")
 local embedding = require("snowmoon.nn.embedding")
 local LayerNorm = require("snowmoon.nn.layer_norm")
 local BatchNorm = require("snowmoon.nn.batch_norm")
@@ -52,6 +54,10 @@ local dropout = require("snowmoon.ops.composites.dropout")
 local Dropout = require("snowmoon.nn.dropout")
 local gelu = require("snowmoon.ops.composites.gelu")
 local silu = require("snowmoon.ops.primitives.silu")
+local activations = require("snowmoon.ops.composites.activations")
+local comparisons = require("snowmoon.ops.composites.comparisons")
+local transforms = require("snowmoon.ops.composites.transforms")
+local shape_ops = require("snowmoon.ops.composites.shape")
 local activation_linear = require("snowmoon.nn.activation_linear")
 local softmax = require("snowmoon.ops.composites.softmax")
 local logsumexp = require("snowmoon.ops.composites.logsumexp").apply
@@ -125,6 +131,26 @@ tensor.bind("zero_grad", function(value)
     rawset(value, "grad", nil)
     return value
 end)
+tensor.bind("item", function(value)
+    local state = assert(tensor.state(value), "item expects a tensor")
+    assert(state.count == 1, "item expects a tensor with one element")
+    if #state.shape == 0 then return value:get() end
+    local indices = {}
+    for axis = 1, #state.shape do indices[axis] = 1 end
+    return value:get(unpack(indices))
+end)
+tensor.bind("clamp", transforms.clamp)
+tensor.bind("clip", transforms.clip)
+tensor.bind("square", transforms.square)
+tensor.bind("rsqrt", transforms.rsqrt)
+tensor.bind("gt", comparisons.gt)
+tensor.bind("ge", comparisons.ge)
+tensor.bind("ne", comparisons.ne)
+tensor.bind("flatten", shape_ops.flatten)
+tensor.bind("relu", activations.relu)
+tensor.bind("leaky_relu", activations.leaky_relu)
+tensor.bind("elu", activations.elu)
+tensor.bind("selu", activations.selu)
 
 local function empty_cache()
     capture.require_eager("empty_cache")
@@ -174,11 +200,108 @@ local function full(shape, value, options)
     return construct(tensor.full, shape, value, options)
 end
 
+local function like_options(value, options, name)
+    local state = assert(tensor.state(value), name .. " expects a tensor")
+    options = options or {}
+    assert(type(options) == "table", name .. " options must be a table")
+    for key in pairs(options) do
+        assert(key == "dtype" or key == "device" or key == "requires_grad",
+            "unknown tensor option: " .. tostring(key))
+    end
+    assert(options.requires_grad == nil or type(options.requires_grad) == "boolean",
+        "requires_grad must be a boolean")
+    return state, options
+end
+
+local function filled_like(value, fill, options, name)
+    local state, opts = like_options(value, options, name)
+    return construct(tensor.full, value:shape(), fill, {
+        dtype = opts.dtype or state.buffer.dtype,
+        device = opts.device or state.buffer.device,
+        requires_grad = opts.requires_grad,
+    })
+end
+
+local function zeros_like(value, options)
+    return filled_like(value, 0, options, "zeros_like")
+end
+
+local function ones_like(value, options)
+    return filled_like(value, 1, options, "ones_like")
+end
+
+local function full_like(value, fill, options)
+    return filled_like(value, fill, options, "full_like")
+end
+
+local function sampled_like(value, source, options, normal, name)
+    local state, opts = like_options(value, options, name)
+    assert(source ~= nil, name .. " requires a random generator or key")
+    local format = dtype.resolve(opts.dtype or state.buffer.dtype).name
+    assert(dtype.is_floating(format), name .. " requires a floating-point dtype")
+    local draw = normal and random.randn or random.rand
+    local result = draw(value:shape(), source, {
+        dtype = "float32",
+        device = opts.device or state.buffer.device,
+    })
+    if format ~= "float32" then result = result:cast(format) end
+    if opts.requires_grad then return tape.require_grad(result, true) end
+    return result
+end
+
+local function rand_like(value, source, options)
+    return sampled_like(value, source, options, false, "rand_like")
+end
+
+local function randn_like(value, source, options)
+    return sampled_like(value, source, options, true, "randn_like")
+end
+
+local function linspace(start, stop, steps, options)
+    if type(steps) == "table" and options == nil then
+        options, steps = steps, nil
+    end
+    if steps == nil then steps = 100 end
+    assert(type(start) == "number" and start == start and math.abs(start) < math.huge,
+        "linspace start must be a finite number")
+    assert(type(stop) == "number" and stop == stop and math.abs(stop) < math.huge,
+        "linspace stop must be a finite number")
+    assert(type(steps) == "number" and steps >= 0 and steps < 2^53 and steps % 1 == 0,
+        "linspace steps must be a non-negative integer")
+    options = options or {}
+    assert(type(options) == "table", "linspace options must be a table")
+    for key in pairs(options) do
+        assert(key == "dtype" or key == "device" or key == "requires_grad",
+            "unknown tensor option: " .. tostring(key))
+    end
+    assert(options.requires_grad == nil or type(options.requires_grad) == "boolean",
+        "requires_grad must be a boolean")
+    local format = dtype.resolve(options.dtype).name
+    assert(dtype.is_floating(format), "linspace requires a floating-point dtype")
+    local values = {}
+    if steps == 1 then
+        values[1] = start
+    elseif steps > 1 then
+        local span = stop - start
+        for index = 1, steps do
+            values[index] = start + span * ((index - 1) / (steps - 1))
+        end
+    end
+    local result = tensor.new(values, { steps }, { dtype = format, device = options.device })
+    if options.requires_grad then return tape.require_grad(result, true) end
+    return result
+end
+
 return registry.export({
     tensor = function(values, shape, options) return construct(tensor.new, values, shape, options) end,
     zeros = function(shape, options) return full(shape, 0, options) end,
     ones = function(shape, options) return full(shape, 1, options) end,
     full = full,
+    zeros_like = zeros_like, ones_like = ones_like, full_like = full_like,
+    rand_like = rand_like, randn_like = randn_like, linspace = linspace,
+    clamp = transforms.clamp, clip = transforms.clip, square = transforms.square, rsqrt = transforms.rsqrt,
+    gt = comparisons.gt, ge = comparisons.ge, ne = comparisons.ne,
+    flatten = shape_ops.flatten,
     arange = tensor.arange,
     logsumexp = logsumexp,
     cumsum = cumsum,
@@ -209,7 +332,13 @@ return registry.export({
         quantize_linear = require("snowmoon.nn.quantized_linear").from_weight,
         init = require("snowmoon.nn.init"),
         lora = { attach = lora.attach, parameters = lora.parameters },
-        Module = Module, Linear = Linear, Conv1d = Conv1d, Conv2d = Conv2d, Conv3d = Conv3d, ReLU = ReLU,
+        Module = Module, Sequential = container.Sequential, Identity = container.Identity, Flatten = container.Flatten,
+        Linear = Linear, Conv1d = Conv1d, Conv2d = Conv2d, Conv3d = Conv3d,
+        ReLU = activation.ReLU, LeakyReLU = activation.LeakyReLU, ELU = activation.ELU, SELU = activation.SELU,
+        GELU = activation.GELU, SiLU = activation.SiLU, Sigmoid = activation.Sigmoid, Tanh = activation.Tanh,
+        Softmax = activation.Softmax, LogSoftmax = activation.LogSoftmax,
+        relu = activation.relu, leaky_relu = activation.leaky_relu, elu = activation.elu, selu = activation.selu,
+        sigmoid = activation.sigmoid, tanh = activation.tanh,
         LSTM = recurrent.LSTM, LSTMCell = recurrent.LSTMCell, GRU = recurrent.GRU, GRUCell = recurrent.GRUCell,
         ConvTranspose1d = conv_transpose.ConvTranspose1d, ConvTranspose2d = conv_transpose.ConvTranspose2d,
         MaxPool2d = pooling.MaxPool2d, AvgPool2d = pooling.AvgPool2d, resize2d = resize2d,

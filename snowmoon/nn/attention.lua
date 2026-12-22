@@ -75,6 +75,7 @@ local function forward(self, input, dropout, seed)
         dropout, seed, padding_mask, attention_mask, cache = forward_options(dropout, seed)
     end
     if cache ~= nil then
+        assert(self._causal_flag, "cached Attention requires causal attention")
         assert((dropout == nil or dropout == 0) and seed == nil and padding_mask == nil and attention_mask == nil,
             "cached Attention supports dense causal chunks; use scaled_dot_product_attention for explicit masks")
         assert(cache:length() + time <= context, "KV cache sequence exceeds Attention context")
@@ -84,6 +85,10 @@ local function forward(self, input, dropout, seed)
         allowed, active, valid = visibility(input, self._causal, padding_mask, attention_mask, batch, time)
         -- Remove padded values before projection, including NaN or infinity in unused input slots.
         if valid then input = op("where", valid:reshape({ batch, time, 1 }), input, 0) end
+    elseif not self._causal_flag then
+        allowed = self._causal:shape()[1] == time and self._causal
+            or self._causal:slice(1, 1, time):slice(2, 1, time)
+        allowed = allowed:contiguous():reshape({ 1, 1, time, time })
     end
     local components = self._qkv(packed(input, { batch * time, width })):reshape({ batch, time, 3, heads, depth })
     local query, key, value = head(components, 1), head(components, 2), head(components, 3)
@@ -94,13 +99,20 @@ local function forward(self, input, dropout, seed)
     end
     local divisor = math.sqrt(depth)
     local attended
-    if allowed then
-        local rows = active:reshape({ active:shape()[1], 1, time, 1 })
+    if self._causal_flag then
+        if allowed then
+            local rows = active:reshape({ active:shape()[1], 1, time, 1 })
+            attended = attention.apply(query, key, value, {
+                allowed = allowed, rows = rows, divisor = divisor, dropout = dropout, seed = seed,
+            })
+        else
+            attended = self._scaled_attention(query, key, value, self._causal, divisor, dropout, seed)
+        end
+    else
+        local rows = active and active:reshape({ active:shape()[1], 1, time, 1 })
         attended = attention.apply(query, key, value, {
             allowed = allowed, rows = rows, divisor = divisor, dropout = dropout, seed = seed,
         })
-    else
-        attended = self._scaled_attention(query, key, value, self._causal, divisor, dropout, seed)
     end
     local output = project(self, attended, batch, time, width, shape)
     if active then return op("where", active, output, 0) end
@@ -111,11 +123,15 @@ return function(width, options)
     assert(type(options) == "table", "Attention expects heads and context options")
     for key in pairs(options) do
         assert(key == "heads" or key == "context" or key == "seed" or key == "device"
-            or key == "bias" or key == "tiled_attention", "unknown Attention option: " .. tostring(key))
+            or key == "bias" or key == "tiled_attention" or key == "causal",
+            "unknown Attention option: " .. tostring(key))
     end
     assert(options.bias == nil or type(options.bias) == "boolean", "Attention bias must be a boolean")
     assert(options.tiled_attention == nil or type(options.tiled_attention) == "boolean",
         "Attention tiled_attention must be a boolean")
+    assert(options.causal == nil or type(options.causal) == "boolean", "Attention causal must be a boolean")
+    local causal = options.causal ~= false
+    assert(not options.tiled_attention or causal, "Attention tiled_attention requires causal=true")
     local heads, context = options.heads, options.context
     assert(type(width) == "number" and width >= 1 and width % 1 == 0, "Attention width must be a positive integer")
     assert(type(heads) == "number" and heads >= 1 and heads % 1 == 0 and width % heads == 0,
@@ -128,14 +144,16 @@ return function(width, options)
         assert(tiled_attention.supported(), "tiled attention requires an Ampere or newer CUDA target")
     end
     local qkv = Linear(width, 3 * width, options.seed, options.device, options.bias)
-    local causal = causal_mask(qkv.weight, context, context, 0)
+    local visibility_mask = causal_mask(qkv.weight, context, context, causal and 0 or context)
     local projection_seed = options.seed and options.seed % 2147483646 + 1
     local project = Linear(width, width, projection_seed, options.device, options.bias)
 
     local layer = Module(forward):register_module("qkv", qkv):register_module("project", project)
-        :register_buffer("_causal", causal, { persistent = false })
+        :register_buffer("_causal", visibility_mask, { persistent = false })
     layer._width, layer._heads, layer._depth, layer._context = width, heads, depth, context
     layer._qkv, layer._project = qkv, project
+    layer._causal_flag = causal
+    layer.causal = causal
     layer._scaled_attention = options.tiled_attention and attention.tiled or attention.causal
     return layer
 end

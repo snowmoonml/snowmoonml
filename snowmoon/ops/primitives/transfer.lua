@@ -146,6 +146,13 @@ local function to_table(value, options)
     return nested_values(input, format.decode)
 end
 
+local function contiguous(value)
+    local input = assert(tensor.state(value), "contiguous expects a tensor")
+    if layout.is_contiguous(input) then return value end
+    return registry.call("clone", value, false)
+end
+
 tensor.bind("clone", clone)
 tensor.bind("to_table", to_table)
-return { clone = clone, to_table = to_table }
+tensor.bind("contiguous", contiguous)
+return { clone = clone, to_table = to_table, contiguous = contiguous }

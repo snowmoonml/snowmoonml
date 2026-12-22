@@ -18,6 +18,8 @@ local shared_tests = {
     log1p = "small_argument", expm1 = "small_argument",
     sigmoid = "sigmoid_softplus", softplus = "sigmoid_softplus",
     argmin = "min",
+    squeeze = "flatten",
+    unsqueeze = "flatten",
 }
 for _, name in ipairs(names) do
     require("tests.ops." .. (shared_tests[name] or name) .. "_test")

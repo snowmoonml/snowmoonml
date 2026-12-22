@@ -23,6 +23,12 @@ Dedicated tests use the library path with a `_test.lua` suffix, such as
 under `tests/ops/` use the public op name. Shared workloads such as Tiny GPT
 and fuzzing live directly under `tests/`.
 
+`tests/models.lua` runs a deterministic conformance suite across model
+families without downloading datasets: linear regression, an MLP classifier,
+a CNN with BatchNorm, an MLP autoencoder, a VAE, LSTM and GRU sequence
+classifiers, a non-causal Transformer encoder, and a GAN with alternating
+updates. It is part of `make test-ml` and completes in a few seconds on CPU.
+
 `make test-cuda-allocator` runs 1,000 Tiny GPT training steps with two
 alternating shapes. It checks post-collection live bytes, steady reserved
 bytes after warmup, and reuse of cached blocks. The workload collects at each
@@ -297,7 +303,8 @@ local cleaned = sm.where(activations:isfinite(), activations, 0)
 
 `sm.tensor` accepts boolean values with `dtype = "bool"`. Use a boolean
 tensor as a condition in `where` or as a mask in `sm.nn.cross_entropy`.
-Comparisons such as `eq`, `lt`, and `le` return FP32 masks.
+Comparisons `eq`, `ne`, `gt`, `ge`, `lt`, and `le` return FP32 masks.
+`ne` returns 1 for unordered pairs such as `NaN` compared with `NaN`.
 
 ### Apply sigmoid or softplus
 
@@ -307,6 +314,75 @@ tensors, preserve shape, and support backward and JIT on CPU and CUDA.
 The same operators are available as `x:sigmoid()` and `x:softplus()`.
 Use `x:sigmoid_()` or `x:softplus_()` to write in place under the usual
 autograd mutation rules.
+
+### Clamp, square, and reciprocal square root
+
+`sm.clamp(x, minimum, maximum)` and its `clip` alias limit values to a lower
+and/or upper bound. Pass `nil` to omit one bound; at least one is required.
+Bounds may be numbers or broadcastable tensors, and numeric bounds must not
+be reversed or NaN. NaNs in the input propagate. `x:clamp(...)` and
+`x:clip(...)` are the tensor-method forms. With numeric bounds, values at or beyond a bound saturate to that bound and
+receive zero input gradient at the exact boundary; tensor bounds use
+maximum/minimum semantics and split gradients on ties.
+
+`sm.square(x)` returns `x * x`. `sm.rsqrt(x)` returns `1 / sqrt(x)`. Both
+have method forms and ordinary autograd behavior. All of these composite
+operations work on CPU and CUDA because they are built from registered ops,
+and they can be traced by `sm.jit`.
+
+### Common tensor conveniences
+
+Comparison functions `sm.gt`, `sm.ge`, and `sm.ne` complement `lt`, `le`,
+and `eq`; they accept tensors or Lua scalars with broadcasting and return
+FP32 masks. Methods such as `x:gt(0)` and `x:ne(y)` are available.
+
+`sm.zeros_like(x)`, `sm.ones_like(x)`, and `sm.full_like(x, value)` preserve
+the input shape, dtype, and device unless `options` overrides them. `options`
+accepts `dtype`, `device`, and `requires_grad`. `sm.rand_like(x, source)` and
+`sm.randn_like(x, source)` take an explicit generator or key, sample in
+float32, and cast to the requested floating dtype.
+
+`sm.linspace(start, stop, steps, options)` produces evenly spaced values with
+both endpoints included. `steps` defaults to 100 and may be zero or one.
+The dtype must be floating and defaults to `float32`; `requires_grad` and
+`device` are accepted. `x:item()` reads the single value of any one-element
+tensor, including a scalar created with `sm.full({}, value)`.
+
+`x:contiguous()` returns `x` when it is already contiguous and otherwise a
+contiguous copy in logical order. `sm.flatten(x, start_axis, end_axis)` and
+`x:flatten(...)` merge an inclusive one-based axis range (defaults: all axes;
+negative end axes count from the right), packing non-contiguous inputs first.
+`sm.squeeze(x, axis)` removes extent-one axes and `sm.unsqueeze(x, axis)`
+inserts one; both are view operations with autograd and JIT support, and
+negative axes count from the right. All of these are useful when porting
+PyTorch or JAX code that reshapes attention outputs or flattens convolution
+features.
+
+### Activations, containers, and encoder attention
+
+`sm.nn.relu`, `leaky_relu`, `elu`, `selu`, `sigmoid`, and `tanh` are
+functional activations; `x:relu()`, `x:leaky_relu(...)`, `x:elu(...)`, and
+`x:selu()` are method forms. Parameter-free module wrappers are
+`sm.nn.ReLU`, `LeakyReLU`, `ELU`, `SELU`, `GELU`, `SiLU`, `Sigmoid`, `Tanh`,
+`Softmax`, and `LogSoftmax`. `LeakyReLU` defaults to slope 0.01, `ELU` to
+alpha 1, and `GELU` to the tanh approximation; pass `"none"` to `GELU` for
+the erf form. All are composed from registry operations and support autograd
+and JIT where the primitives do.
+
+`sm.nn.Sequential(...)` accepts layers positionally or as a dense array. It
+registers children as `"1"`, `"2"`, and so on, preserves parameter order in
+`state_dict` and `named_parameters`, propagates `train()`/`eval()`, works with
+`sm.jit` inference, and returns its input when empty. `sm.nn.Identity()`
+returns its input. `sm.nn.Flatten(start_axis, end_axis)` flattens after the
+batch axis by default using `flatten`; all axes are one-based, and negative
+end axes count from the right.
+
+`sm.nn.Attention` accepts `causal = false` for bidirectional encoder
+attention. Non-causal layers use the same projections and mask options with
+masked softmax over the whole visible context; `padding_mask` and
+`attention_mask` still zero blocked rows and propagate gradients correctly.
+KV-cache decoding and the tiled-attention path require causal attention.
+`layer.causal` records the selected mode.
 
 ### Reduce over one or more axes
 
@@ -1935,7 +2011,10 @@ moments, and the completed step. Set `GPT_RESUME` to that path and set
 settings when resuming.
 
 The example uses `sm.nn.Embedding`, `LayerNorm`, causal `Attention`, `gelu`,
-and AdamW. Set `GPT_STEPS` for a shorter check. The Modal launcher accepts
+and AdamW. Set `causal = false` on `sm.nn.Attention` for a bidirectional
+encoder; `tests/nn/attention_encoder_test.lua` covers masked non-causal
+attention, gradients, JIT, and an encoder classification task. Set `GPT_STEPS`
+for a shorter check. The Modal launcher accepts
 `--plan-gpt`, `--prepare-gpt`, and `--run-gpt`. Its CPU image downloads and
 verifies the corpus before the GPU sandbox starts. Set
 `SNOWMOON_GPT_VERIFY_STEPS` with `--verify-gpt IMAGE_ID` to run a longer
@@ -2097,6 +2176,51 @@ Pass `true` as the fourth argument to also receive a second array with the
 number of blank frames for each sample.
 `sm.data.word_errors(reference, hypothesis)` returns the edit count and
 reference word count so callers can compute corpus-level WER.
+
+## Comparison with PyTorch and JAX
+
+Snowmoon matches the common eager training surface used by PyTorch and JAX
+programs: dense tensors and views, broadcasting, reverse-mode autograd and
+selected higher-order/forward-mode transforms, `vmap`, custom gradients and
+operators, `Module` state management, convolution/pooling/normalization,
+recurrent cells, causal and bidirectional attention, losses, optimizers with
+parameter groups and schedules, gradient clipping/accumulation, mixed
+precision, checkpointing, DLPack, ONNX export, and JIT replay.
+`tests/models.lua` exercises simple through composite training loops on CPU,
+and the existing reference tests compare numerical gradients and full model
+forward/backward results with LibTorch where available.
+
+Important conventions when porting code:
+
+- Indices, axes, and class labels are one-based. Image and sequence tensors
+  are channels/last-axis oriented (`{batch, height, width, channels}` and
+  `{batch, time, features}`), while convolution weights keep output-first
+  shapes and recurrent cell weights match PyTorch's gate layout.
+- Devices are selected at construction time (`{ device = "cuda" }`) rather
+  than by mutating a module afterward. Random draws require an explicit
+  `sm.random.generator` or immutable key; use `fold_in` for reproducible
+  logical subkeys.
+- Optimizers use Snowmoon's documented defaults; save named state with
+  `sm.checkpoint` and validate tensor names, shapes, and dtypes on load.
+- `sm.jit` is a replay compiler over eager operations, not a Python-level
+  source translator. Keep Lua control flow driven by shapes or static values
+  and use `sm.where` for tensor-driven choices.
+
+Deliberate gaps still worth knowing when choosing Snowmoon for a new project:
+there are no general linear-algebra decompositions (`svd`, `qr`, `eigh`,
+`inv`, `solve`) or complex/named `einsum` notation; high-level Transformer
+encoder/decoder containers are not built in (compose `Attention` or
+`scaled_dot_product_attention` with `Sequential`/`Module`, as the encoder test
+does); recurrent layers are single-layer and unidirectional (stack modules
+for depth or bidirectionality); modules do not expose an in-place `to(device)`
+migration; optimizers cover SGD, AdamW, RMSprop, and Adagrad but not coupled
+Adam, LBFGS, or Adamax; classification metrics cover accuracy/top-k and IoU
+plus audio word error rate/CTC metrics rather than a broad metric library;
+and distributed execution targets data-parallel/sharded single-host training
+rather than multi-node tensor/pipeline parallelism. These are documented
+scope choices and candidates for follow-up work, not silent failures: extra
+convenience helpers such as `clamp`, activations, containers, non-causal
+attention, and like constructors are covered by tests in `make test-ml`.
 
 ## Apple Metal
 

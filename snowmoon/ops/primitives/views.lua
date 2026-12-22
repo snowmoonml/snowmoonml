@@ -160,3 +160,41 @@ register("expand", 1, function(inputs, shape)
     local strides = broadcast.to(input, shape)
     return { shape = shape, strides = strides, offset = input.offset, count = count }
 end, function(g) return g end)
+
+register("squeeze", 1, function(inputs, axis)
+    local input = inputs[1]
+    local shape, strides = layout.copy(input.shape), layout.copy(input.strides)
+    if axis == nil then
+        for dimension = #shape, 1, -1 do
+            if shape[dimension] == 1 then
+                table.remove(shape, dimension)
+                table.remove(strides, dimension)
+            end
+        end
+    else
+        assert(type(axis) == "number" and axis % 1 == 0, "squeeze axis must be an integer")
+        if axis < 0 then axis = #shape + axis + 1 end
+        assert(axis >= 1 and axis <= #shape, "dimension out of range")
+        if shape[axis] == 1 then
+            table.remove(shape, axis)
+            table.remove(strides, axis)
+        end
+    end
+    return { shape = shape, strides = strides, offset = input.offset, count = input.count }
+end, function(g, node)
+    return gradients.reshape(g, node.arguments[1]:shape())
+end)
+
+register("unsqueeze", 1, function(inputs, axis)
+    local input = inputs[1]
+    local rank = #input.shape
+    assert(type(axis) == "number" and axis % 1 == 0, "unsqueeze axis must be an integer")
+    if axis < 0 then axis = rank + 2 + axis end
+    assert(axis >= 1 and axis <= rank + 1, "unsqueeze axis is out of range")
+    local shape, strides = layout.copy(input.shape), layout.copy(input.strides)
+    table.insert(shape, axis, 1)
+    table.insert(strides, axis, 1)
+    return { shape = shape, strides = strides, offset = input.offset, count = input.count }
+end, function(g, node)
+    return gradients.reshape(g, node.arguments[1]:shape())
+end)

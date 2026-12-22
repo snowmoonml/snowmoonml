@@ -154,6 +154,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/core/float64_test.lua cpu
 	"$(LUAJIT)" tests/core/to_table_test.lua cpu
 	"$(LUAJIT)" tests/core/creation_test.lua cpu
+	"$(LUAJIT)" tests/core/like_test.lua cpu
 	"$(LUAJIT)" tests/core/range_test.lua cpu
 	"$(LUAJIT)" tests/core/prng_test.lua cpu
 	"$(LUAJIT)" tests/jit/random_test.lua cpu
@@ -169,6 +170,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" -e 'require("tests.ops.primitives.order_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.metrics.classification_test")("cpu")'
 	"$(LUAJIT)" tests/ops.lua
+	"$(LUAJIT)" tests/ops/extras_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/reduction_axes_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/cumsum_test.lua cpu
 	"$(LUAJIT)" -e 'require("tests.ops.composites.logsumexp_test")("cpu")'
@@ -185,6 +187,9 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/distributed/data_parallel_test.lua cpu
 	"$(LUAJIT)" tests/nn/batch_norm_remat_test.lua cpu
 	"$(LUAJIT)" tests/nn/activation_linear_test.lua cpu
+	"$(LUAJIT)" tests/nn/activation_modules_test.lua cpu
+	"$(LUAJIT)" tests/nn/sequential_test.lua cpu
+	"$(LUAJIT)" tests/nn/attention_encoder_test.lua cpu
 	"$(LUAJIT)" tests/nn/quantized_linear_test.lua cpu
 	"$(LUAJIT)" tests/autograd/custom_gradient_test.lua cpu
 	"$(LUAJIT)" tests/autograd/custom_operator_test.lua cpu
@@ -237,6 +242,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/backend/cuda/compiler_test.lua
 	"$(LUAJIT)" tests/backend/cuda/runtime_test.lua
 	"$(LUAJIT)" tests/transformer.lua
+	"$(LUAJIT)" tests/models.lua cpu
 	"$(LUAJIT)" tests/gpt_reference.lua cpu
 	"$(LUAJIT)" tests/checkpoint.lua cpu
 	"$(LUAJIT)" tests/checkpoint/safetensors_test.lua cpu

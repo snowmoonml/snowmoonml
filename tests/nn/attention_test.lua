@@ -193,8 +193,8 @@ local function attention_masks(device)
 end
 
 return function(device)
-    check.fails("unknown Attention option: causal", function()
-        sm.nn.Attention(4, { heads = 2, context = 3, device = device, causal = false })
+    check.fails("Attention causal must be a boolean", function()
+        sm.nn.Attention(4, { heads = 2, context = 3, device = device, causal = "no" })
     end)
     check.fails("Attention bias must be a boolean", function()
         sm.nn.Attention(4, { heads = 2, context = 3, device = device, bias = "false" })
