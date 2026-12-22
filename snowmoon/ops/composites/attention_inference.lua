@@ -31,14 +31,15 @@ local function shape(inputs, divisor)
         buffer = key.buffer, offset = key.offset }
     local product = matmul_shape({ query, transposed_key })
     local strides, count = layout.contiguous(product.shape)
-    local scores = { shape = product.shape, strides = strides, offset = 0, count = count }
+    local scores = { shape = product.shape, strides = strides, offset = 0, count = count,
+        buffer = { dtype = product.dtype, device = query.buffer.device } }
     return { shape = query.shape, key = transposed_key, product = product, scores = scores,
         weighted = matmul_shape({ scores, value }), divisor = divisor }
 end
 
 local function forward(output, plan, inputs)
     local scores = plan.scores
-    scores.buffer = { dtype = "float32", data = memory.allocate(scores.count, float32, "cuda") }
+    scores.buffer.data = memory.allocate(scores.count, float32, "cuda")
     matmul.forward(scores, plan.product, { inputs[1], plan.key })
     softmax.normalize_causal_scratch(scores, plan.product.columns, plan.divisor)
     matmul.forward(output, plan.weighted, { scores, inputs[3] })
