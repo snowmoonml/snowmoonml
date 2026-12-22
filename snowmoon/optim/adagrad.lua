@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local adaptive = require("snowmoon.optim.adaptive")
 local optimizer = require("snowmoon.optim.optimizer")
 

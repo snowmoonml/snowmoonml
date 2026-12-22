@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 local capture = require("snowmoon.core.capture")
 local device = require("snowmoon.core.device")
@@ -37,7 +40,7 @@ void *dlsym(void *handle, const char *symbol);
 ]]
 
 local dlpack = {}
-local formats = { float32 = { 2, 32 }, bfloat16 = { 4, 16 }, int32 = { 0, 32 },
+local formats = { float32 = { 2, 32 }, float64 = { 2, 64 }, float16 = { 2, 16 }, bfloat16 = { 4, 16 }, int32 = { 0, 32 },
     int64 = { 0, 64 }, bool = { 6, 8 } }
 local tags = {}
 for name, tag in pairs(formats) do tags[tag[1] * 256 + tag[2]] = name end

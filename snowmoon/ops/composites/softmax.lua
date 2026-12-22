@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.softmax")
 local cuda = require("snowmoon.backend.cuda.softmax")
 local capture = require("snowmoon.core.capture")
@@ -61,6 +64,9 @@ registry.define{
 
 local function softmax(input, axis)
     local state = tensor.state(input)
+    if state and (state.buffer.dtype == "float64" or state.buffer.device == "metal" or state.buffer.device == "rocm") then
+        return reference(input, axis)
+    end
     if state and state.buffer.device == "cuda" and state.buffer.dtype == "float32"
         and not capture.current() and not registry.higher_order() then
         local rank = #state.shape

@@ -1,21 +1,44 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
 local replay = require("snowmoon.core.replay")
+local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
 local tape = require("snowmoon.autograd.tape")
 
 local methods = {}
 local forward_modes = setmetatable({}, { __mode = "k" })
+local jit_scopes = setmetatable({}, { __mode = "k" })
+local shard_scopes = setmetatable({}, { __mode = "k" })
+local shard_slots = setmetatable({}, { __mode = "k" })
 local main_thread = {}
+local function jit_scope() return jit_scopes[coroutine.running() or main_thread] end
+
+local function bound(value)
+    if shard_slots[value] then
+        local bindings = shard_scopes[coroutine.running() or main_thread]
+        assert(bindings and bindings[value], "sharded parameters are available inside a sharded model call")
+        return bindings[value]
+    end
+    local scope = jit_scope()
+    return scope and scope.tensors[value] or value
+end
+
 local metatable = {
     __index = function(self, name)
-        return self._members[name] or methods[name]
+        return bound(self._members[name]) or methods[name]
     end,
     __newindex = function(self, name, value)
         assert(self._members[name] == nil, "cannot replace registered module member: " .. tostring(name))
         rawset(self, name, value)
     end,
-    __call = function(self, ...) return self:forward(...) end,
+    __call = function(self, ...)
+        local scope = jit_scope()
+        assert(not scope or scope.modules[self], "register child modules before calling them inside sm.jit")
+        return self:forward(...)
+    end,
 }
 local function is_module(value) return getmetatable(value) == metatable end
 
@@ -51,14 +74,14 @@ end
 
 function methods:parameters()
     local result = {}
-    collect(self, "_parameters", function(entry) result[#result + 1] = entry.value end, {}, {})
+    collect(self, "_parameters", function(entry) result[#result + 1] = bound(entry.value) end, {}, {})
     return result
 end
 
 local function named_members(module, list, seen_tensors)
     local entries = {}
     collect(module, list, function(entry, name)
-        entries[#entries + 1] = { name, entry.value, entry.persistent }
+        entries[#entries + 1] = { name, bound(entry.value), entry.persistent }
     end, {}, seen_tensors, "")
     local index = 0
     return function()
@@ -117,7 +140,12 @@ function methods:eval()
 end
 
 function methods:training_mode()
-    capture.require_eager("reading module training mode")
+    local scope = jit_scope()
+    if scope then
+        assert(scope.modules[self], "register child modules before reading their mode inside sm.jit")
+    else
+        capture.require_eager("reading module training mode")
+    end
     replay.reject("reading module training mode")
     local mode = forward_modes[coroutine.running() or main_thread]
     if mode ~= nil then return mode end
@@ -130,24 +158,83 @@ local function finish_call(thread, previous, ok, ...)
     return ...
 end
 
-function methods:call(options, ...)
-    capture.require_eager("setting a forward mode")
-    replay.reject("setting a forward mode")
+local function call_mode(options)
     assert(type(options) == "table" and type(rawget(options, "training")) == "boolean",
         "module call expects { training = true } or { training = false }")
     for key in next, options do
         assert(key == "training", "unknown module call option: " .. tostring(key))
     end
+    return options.training
+end
+
+function methods:call(options, ...)
+    local scope = jit_scope()
+    if scope then
+        assert(scope.modules[self], "register child modules before overriding their mode inside sm.jit")
+    else
+        capture.require_eager("setting a forward mode")
+    end
+    replay.reject("setting a forward mode")
     local thread = coroutine.running() or main_thread
     local previous = forward_modes[thread]
-    forward_modes[thread] = options.training
+    forward_modes[thread] = call_mode(options)
     return finish_call(thread, previous, pcall(self.forward, self, ...))
+end
+
+function methods:_jit_state(options)
+    assert(is_module(self), "sm.jit expects a function or module")
+    local override
+    if options ~= nil then override = call_mode(options)
+    else override = forward_modes[coroutine.running() or main_thread] end
+
+    local modules, tensors, seen, guards, modes = {}, {}, {}, {}, {}
+    local function add(value)
+        if seen[value] then return end
+        seen[value] = true
+        tensors[#tensors + 1] = value
+    end
+    for _, module in self:named_modules() do
+        assert(not module._sharded, "sm.jit cannot compile a sharded module")
+        modules[module] = true
+        guards[#guards + 1] = module
+        guards[#guards + 1] = module.forward
+        guards[#guards + 1] = module._jit_revision or 0
+        local mode = override
+        if mode == nil then mode = module._training end
+        modes[#modes + 1] = mode == nil and "u" or (mode and "t" or "e")
+        for _, entry in ipairs(module._parameters) do add(entry.value) end
+        for _, entry in ipairs(module._buffers) do add(entry.value) end
+    end
+    return tensors, table.concat(modes), guards, function(count, ...)
+        local args, bindings = { ... }, {}
+        for i, value in ipairs(tensors) do bindings[value] = args[count + i] end
+        local thread = coroutine.running() or main_thread
+        jit_scopes[thread], forward_modes[thread] = { tensors = bindings, modules = modules }, override
+        local function finish(ok, ...)
+            jit_scopes[thread], forward_modes[thread] = nil, nil
+            if not ok then error((...), 0) end
+            return ...
+        end
+        return finish(pcall(self, unpack(args, 1, count)))
+    end
+end
+
+function methods:update_buffer(name, value)
+    for _, entry in ipairs(self._buffers) do
+        if not entry.positional and entry.name == name then
+            local scope = jit_scope()
+            assert(not capture.current() or (scope and scope.modules[self]),
+                "buffer updates inside sm.jit require a compiled module")
+            return registry.update_buffer(bound(entry.value), value)
+        end
+    end
+    error("module has no registered buffer named " .. tostring(name), 2)
 end
 
 local function state_tensors(module)
     local values, names, storage = {}, {}, {}
     local function add(entry, name)
-        local value = entry.value
+        local value = bound(entry.value)
         local buffer = tensor.state(value).buffer
         local first = storage[buffer]
         if first then
@@ -224,6 +311,11 @@ function methods:prepare_load_state_dict(saved)
         error("module state is incompatible:\n" .. table.concat(failures, "\n"), 2)
     end
 
+    for path, module in self:named_modules() do
+        local validate = rawget(module, "_validate_state")
+        if validate then validate(saved, path == "" and "" or path .. ".") end
+    end
+
     local sources = tape.no_grad(function()
         local prepared = {}
         for _, name in ipairs(names) do
@@ -261,16 +353,19 @@ local function contains(module, target, seen)
 end
 
 local function register(self, entries, name, value, persistent)
+    capture.require_eager("registering module members")
+    assert(not self._sharded, "cannot add members to a sharded module")
     assert(type(name) == "string" and name ~= "" and not name:find(".", 1, true),
         "module member name must be a nonempty string without dots")
     local existing = rawget(self, name)
     assert(not self._members[name] and not methods[name] and name ~= "forward"
         and name ~= "_members" and name ~= "_parameters" and name ~= "_buffers" and name ~= "_children"
-        and name ~= "_training"
+        and name ~= "_training" and name ~= "_jit_revision" and name ~= "_sharded"
         and (existing == nil or existing == value),
         "module member name is already in use: " .. name)
     rawset(self, name, nil)
     self._members[name] = value
+    self._jit_revision = (self._jit_revision or 0) + 1
     for _, entry in ipairs(entries) do
         if entry.positional and entry.value == value then
             entry.name, entry.positional = name, nil
@@ -305,6 +400,42 @@ function methods:register_module(name, child)
     assert(is_module(child), "register_module expects a module")
     assert(not contains(child, self, {}), "register_module would create a module cycle")
     return register(self, self._children, name, child)
+end
+
+-- Prepare a topology change without modifying the model until its shard
+-- allocations and the distributed schema check have both succeeded.
+function methods:_prepare_parameter_shards()
+    local modules, slots = {}, {}
+    for _, module in self:named_modules() do
+        assert(not module._sharded, "model already has sharded parameters")
+        modules[#modules + 1] = module
+        for _, entry in ipairs(module._parameters) do
+            assert(not entry.positional, "sharded parameters must be registered by name")
+            slots[entry.value] = slots[entry.value] or {}
+        end
+    end
+    return slots, function()
+        for _, module in ipairs(modules) do
+            module._sharded = true
+            for _, entry in ipairs(module._parameters) do
+                local slot = slots[entry.value]
+                shard_slots[slot] = true
+                entry.value, module._members[entry.name] = slot, slot
+            end
+        end
+    end
+end
+
+function methods:_with_parameter_shards(bindings, fn, ...)
+    local thread = coroutine.running() or main_thread
+    assert(not shard_scopes[thread], "cannot nest sharded model calls")
+    shard_scopes[thread] = bindings
+    local function finish(ok, ...)
+        shard_scopes[thread] = nil
+        if not ok then error((...), 0) end
+        return ...
+    end
+    return finish(pcall(fn, self, ...))
 end
 
 return function(forward, parameters, children)

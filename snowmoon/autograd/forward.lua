@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
 local tensor = require("snowmoon.core.tensor")
@@ -25,10 +28,15 @@ function forward.alias(source, target)
     if scope and not scope.paused then scope.tangents[target] = scope.tangents[source] end
 end
 
+local function supports_tangents(name)
+    return name == "float32" or name == "float64"
+end
+
 local function check_tangent(primal, tangent, name)
     local state = tensor.state(tangent)
-    assert(state and primal.buffer.dtype == "float32" and state.buffer.dtype == "float32",
-        name .. " requires a float32 primal and tangent")
+    local dtype = primal.buffer.dtype
+    assert(state and supports_tangents(dtype) and state.buffer.dtype == dtype,
+        name .. " requires a float32 primal and tangent or a float64 primal and tangent")
     assert(state.buffer.device == primal.buffer.device and layout.same_shape(state.shape, primal.shape),
         name .. " requires matching primal and tangent shapes and devices")
 end
@@ -79,7 +87,7 @@ local function evaluate(scope, alias, fn, primals, tangents, count)
         local value = values[i]
         local state = assert(tensor.state(value), "jvp expects tensor results")
         derivatives[i] = scope.tangents[value]
-            or (state.buffer.dtype == "float32" and tensor.full_like(value, 0, "float32"))
+            or (supports_tangents(state.buffer.dtype) and tensor.full_like(value, 0))
     end
     if values.n == 1 then return values[1], derivatives[1] end
     values.n = nil

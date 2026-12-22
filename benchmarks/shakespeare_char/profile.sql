@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 .headers on
 .mode column
 SELECT COUNT(*) AS launches, ROUND(SUM(end - start) / 1e6, 3) AS gpu_ms,

@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local dtype = require("snowmoon.core.dtype")
 local elementwise = require("snowmoon.backend.cpu.elementwise")
 local layout = require("snowmoon.core.layout")

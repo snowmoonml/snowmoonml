@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 return function(command, help, positional, named_only, switches)
     local function fail(message)
         io.stderr:write(command, ": ", message, "\nUse --help to see available options.\n")

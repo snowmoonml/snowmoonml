@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 local sm = require("snowmoon")
 local check = require("tests.check")
@@ -23,6 +26,7 @@ local function formats()
     local tensors = {
         weight = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }, { device = device }):transpose(1, 2),
         empty = sm.zeros({ 2, 0 }, { device = device }),
+        wide = sm.tensor({ 1 + 2^-40, -0.0 }, nil, { device = device, dtype = "float64" }),
         scalar = sm.tensor({ 42 }, {}, { device = device, dtype = "int32" }),
         ["\226\152\131\n\"\\"] = sm.tensor({ 1.5, -0.5 }, { 2 }, { device = device, dtype = "bfloat16" }),
         counter = sm.tensor({ 9007199254740993LL }, { 1 }, { device = device, dtype = "int64" }),
@@ -35,6 +39,8 @@ local function formats()
     assert(actual.weight:device() == "cpu" and actual.empty:numel() == 0)
     assert(actual.scalar:dtype() == "int32" and #actual.scalar:shape() == 0 and actual.scalar:get() == 42)
     assert(actual.counter:get(1) == 9007199254740993LL)
+    assert(actual.wide:dtype() == "float64" and actual.wide:get(1) == 1 + 2^-40)
+    assert(1 / actual.wide:get(2) == -math.huge)
     assert(actual.valid:dtype() == "bool")
     check.tensor(actual.valid, { 2 }, { true, false })
     check.tensor(actual["\226\152\131\n\"\\"], { 2 }, { 1.5, -0.5 }, 0)
@@ -124,7 +130,6 @@ local function invalid_files()
 
     local cases = {
         { '{"a":' .. scalar .. [=[,"\u0061":]=] .. scalar .. '}', "duplicate key" },
-        { '{"a":{"dtype":"F16","shape":[],"data_offsets":[0,2]}}', "unsupported Safetensors dtype F16" },
         { '{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,4]}}', "byte count does not match" },
         { '{"a":{"dtype":"F32","shape":[],"data_offsets":[1,5]}}', "invalid Safetensors offsets" },
         { '{"a":{"dtype":"F32","shape":[0],"data_offsets":[1,1]}}', "gap or overlap" },
@@ -159,7 +164,8 @@ local function fp16_import()
     })
     write_fixture('{"weight":{"dtype":"F16","shape":[1,11],"data_offsets":[0,22]}}',
         ffi.string(codes, ffi.sizeof(codes)))
-    check.fails("unsupported Safetensors dtype F16", function() sm.checkpoint.read_tensors(path) end)
+    local native = sm.checkpoint.read_tensors(path).weight
+    assert(native:dtype() == "float16" and native:get(1, 3) == 2^-24)
     check.fails("invalid Safetensors read option", function() sm.checkpoint.read_tensors(path, { float16 = "bfloat16" }) end)
     local values = sm.checkpoint.read_tensors(path, { float16 = "float32" }).weight
     assert(values:dtype() == "float32")

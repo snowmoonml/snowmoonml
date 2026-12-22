@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local Module = require("snowmoon.nn.module")
 local binding = require("snowmoon.nn.parameter_binding")
 local dtype = require("snowmoon.core.dtype")

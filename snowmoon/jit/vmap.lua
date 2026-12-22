@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local batch = require("snowmoon.jit.batch_rules")
 local layout = require("snowmoon.core.layout")
 local precision = require("snowmoon.core.precision")

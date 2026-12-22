@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local matmul = require("snowmoon.backend.cuda.matmul")
 local softmax = require("snowmoon.backend.cuda.softmax")
 local dtype = require("snowmoon.core.dtype")

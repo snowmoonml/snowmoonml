@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 local bit = require("bit")
 
@@ -21,11 +24,49 @@ local function decode_bfloat16(bits)
     return ffi.new(float_bits, { bits = bits * 65536 }).value
 end
 
+local function round_even(value)
+    local whole = math.floor(value)
+    local remainder = value - whole
+    if remainder > 0.5 or (remainder == 0.5 and whole % 2 == 1) then return whole + 1 end
+    return whole
+end
+
+local function encode_float16(value)
+    if value ~= value then return 0x7e00 end
+    local sign = (value < 0 or (value == 0 and 1 / value < 0)) and 0x8000 or 0
+    local magnitude = math.abs(value)
+    if magnitude >= 65520 then return sign + 0x7c00 end
+    if magnitude < 2^-14 then return sign + round_even(magnitude * 2^24) end
+    local fraction, exponent = math.frexp(magnitude)
+    return sign + (exponent + 13) * 1024 + round_even(fraction * 2048)
+end
+
+local function decode_float16(bits)
+    local sign = bits >= 0x8000 and -1 or 1
+    local exponent = math.floor(bits / 1024) % 32
+    local fraction = bits % 1024
+    if exponent == 0 then
+        if fraction == 0 then return sign == -1 and -0.0 or 0.0 end
+        return math.ldexp(sign * fraction, -24)
+    end
+    if exponent == 31 then return fraction == 0 and sign * math.huge or 0 / 0 end
+    return sign * math.ldexp(1024 + fraction, exponent - 25)
+end
+
 local float32 = {
     name = "float32",
     copy_code = 0,
     pointer = ffi.typeof("float *"),
     bytes = ffi.sizeof("float"),
+    encode = identity,
+    decode = identity,
+}
+
+local float64 = {
+    name = "float64",
+    copy_code = 5,
+    pointer = ffi.typeof("double *"),
+    bytes = ffi.sizeof("double"),
     encode = identity,
     decode = identity,
 }
@@ -37,6 +78,15 @@ local bfloat16 = {
     bytes = ffi.sizeof("uint16_t"),
     encode = encode_bfloat16,
     decode = decode_bfloat16,
+}
+
+local float16 = {
+    name = "float16",
+    copy_code = 6,
+    pointer = ffi.typeof("uint16_t *"),
+    bytes = ffi.sizeof("uint16_t"),
+    encode = encode_float16,
+    decode = decode_float16,
 }
 
 local function encode_int32(value)
@@ -71,10 +121,10 @@ local boolean = {
 }
 
 local dtype = {}
-local formats = { float32 = float32, bfloat16 = bfloat16, int32 = int32, int64 = int64, bool = boolean }
+local formats = { float32 = float32, float64 = float64, float16 = float16, bfloat16 = bfloat16, int32 = int32, int64 = int64, bool = boolean }
 
 function dtype.resolve(name)
-    return assert(formats[name == nil and "float32" or name], "expected dtype 'float32', 'bfloat16', 'int32', 'int64', or 'bool'")
+    return assert(formats[name == nil and "float32" or name], "expected dtype 'float32', 'float64', 'float16', 'bfloat16', 'int32', 'int64', or 'bool'")
 end
 
 function dtype.is_integer(name)
@@ -82,21 +132,33 @@ function dtype.is_integer(name)
 end
 
 function dtype.is_floating(name)
-    return name == "float32" or name == "bfloat16"
+    return name == "float32" or name == "float64" or dtype.is_narrow_float(name)
+end
+
+function dtype.is_narrow_float(name)
+    return name == "bfloat16" or name == "float16"
+end
+
+function dtype.gradient(name)
+    return name == "float64" and "float64" or "float32"
 end
 
 function dtype.promote(left, right)
     if left == right then return left end
     if left == "bool" then return right end
     if right == "bool" then return left end
+    if left == "float64" or right == "float64" then return "float64" end
     if left == "float32" or right == "float32" then return "float32" end
+    if dtype.is_narrow_float(left) and dtype.is_narrow_float(right) then return "float32" end
     if left == "bfloat16" or right == "bfloat16" then return "bfloat16" end
+    if left == "float16" or right == "float16" then return "float16" end
     return "int64"
 end
 
 function dtype.can_cast_safely(source, target)
-    return source == target or source == "bool" or (source == "bfloat16" and target == "float32")
+    return source == target or source == "bool" or (dtype.is_narrow_float(source) and target == "float32")
         or (source == "int32" and target == "int64")
+        or (target == "float64" and (source == "float32" or dtype.is_narrow_float(source) or source == "int32"))
 end
 
 local function int64_to_float32(value)
@@ -124,6 +186,8 @@ function dtype.copy_converter(source, target)
         local encode = dtype.resolve(target).encode
         return function(raw) return encode(raw ~= 0 and 1 or 0) end
     end
+    if target == "float64" then return function(raw) return tonumber(decode(raw)) end end
+    if target == "float16" then return function(raw) return encode_float16(tonumber(decode(raw))) end end
     if target == "float32" or target == "bfloat16" then
         local encode = dtype.resolve(target).encode
         local to_float32 = source == "int64" and int64_to_float32 or dtype.scalar
@@ -140,7 +204,8 @@ function dtype.copy_converter(source, target)
     end
 end
 
-function dtype.scalar(value)
+function dtype.scalar(value, name)
+    if name == "float64" then return value end
     return tonumber(ffi.cast("float", value))
 end
 

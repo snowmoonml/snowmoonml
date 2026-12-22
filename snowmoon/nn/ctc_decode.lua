@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local capture = require("snowmoon.core.capture")
 local ctc_shape = require("snowmoon.ops.ctc_shape")
 local tensor = require("snowmoon.core.tensor")

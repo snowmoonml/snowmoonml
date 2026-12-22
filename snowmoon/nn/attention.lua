@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local Linear = require("snowmoon.nn.linear").new
 local Module = require("snowmoon.nn.module")
 local attention = require("snowmoon.nn.scaled_dot_product_attention")

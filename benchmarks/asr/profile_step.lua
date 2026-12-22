@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local milliseconds = require("benchmarks.clock")
 
 local kernel_report = arg[3] and arg[3] ~= "" and assert(io.open(arg[3], "w"))

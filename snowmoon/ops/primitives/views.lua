@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local broadcast = require("snowmoon.ops.broadcast")
 local gradients = require("snowmoon.ops.gradients")
 local layout = require("snowmoon.core.layout")
@@ -21,9 +24,9 @@ local function register(name, parameters, shape, backward, accumulate_gradient, 
         end,
         higher_order = higher_order or true,
         accumulate_gradient = accumulate_gradient,
-        forward = { cpu = alias, cuda = alias },
+        forward = { cpu = alias, cuda = alias, metal = alias, rocm = alias },
         view = true,
-        bfloat16 = true,
+        bfloat16 = true, float16 = true, float64 = true,
         integer = true,
         boolean = true,
     }

@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.nonzero")
 local cuda = require("snowmoon.backend.cuda.nonzero")
 local capture = require("snowmoon.core.capture")

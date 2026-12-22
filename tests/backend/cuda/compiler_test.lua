@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local compiler = require("snowmoon.backend.cuda.compiler")
 local check = require("tests.check")
 

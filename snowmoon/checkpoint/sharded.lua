@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local files = require("snowmoon.core.checkpoint_file")
 local json = require("snowmoon.checkpoint.header_json")
 local safetensors = require("snowmoon.checkpoint.safetensors")

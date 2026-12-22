@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 require("tests.nn.module_test")
 require("tests.nn.linear_test")
 require("tests.nn.activation_test")

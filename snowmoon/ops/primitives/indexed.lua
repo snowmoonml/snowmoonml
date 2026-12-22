@@ -1,6 +1,11 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local broadcast = require("snowmoon.ops.broadcast")
 local cpu = require("snowmoon.backend.cpu.indexed")
 local cuda = require("snowmoon.backend.cuda.indexed")
+local metal = require("snowmoon.backend.metal.ops")
+local rocm = require("snowmoon.backend.rocm.ops")
 local gradients = require("snowmoon.ops.gradients")
 local layout = require("snowmoon.core.layout")
 local registry = require("snowmoon.ops.registry")
@@ -36,13 +41,21 @@ local function define(name, label, by_row)
             return { shape = shape, by_row = by_row, label = label, zero_padding = zero_padding,
                 classes = by_row and columns or rows, width = by_row and 1 or columns }
         end,
-        forward = { cpu = cpu.forward, cuda = cuda.forward },
+        forward = { cpu = cpu.forward, cuda = cuda.forward, metal = by_row and metal.select_class or nil,
+            rocm = by_row and rocm.select_class or nil },
         backward = function(g, node)
             local source = tensor.state(node.arguments[1])
             local device = source.buffer.device
             local result = tensor.empty(source.shape, device, "float32")
-            local backend = device == "cuda" and cuda or cpu
-            backend.backward(tensor.state(result), node.plan, tensor.state(node.arguments[2]), tensor.state(g))
+            local target, indices, gradient = tensor.state(result), tensor.state(node.arguments[2]), tensor.state(g)
+            if device == "metal" then
+                metal.select_class_backward(target, node.plan, indices, gradient)
+            elseif device == "rocm" then
+                rocm.select_class_backward(target, node.plan, indices, gradient)
+            else
+                local backend = device == "cuda" and cuda or cpu
+                backend.backward(target, node.plan, indices, gradient)
+            end
             return result
         end,
     }

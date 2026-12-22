@@ -1,7 +1,11 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local capture = require("snowmoon.core.capture")
 local replay = require("snowmoon.core.replay")
 
 local policy = {}
+local modes = { off = true, auto = true, gelu = true, relu = true, silu = true, batch_norm = true }
 local scopes = setmetatable({}, { __mode = "k" })
 local main_thread = {}
 
@@ -14,7 +18,7 @@ function policy.scope(options, fn, ...)
         assert(key == "mode" or key == "min_bytes" or key == "report", "unknown remat option: " .. tostring(key))
     end
     local mode = options.mode
-    assert(mode == "off" or mode == "gelu" or mode == "auto", "expected off, gelu, or auto remat mode")
+    assert(modes[mode], "expected off, auto, gelu, relu, silu, or batch_norm remat mode")
     local min_bytes = options.min_bytes == nil and 2^20 or options.min_bytes
     assert(type(min_bytes) == "number" and min_bytes >= 0 and min_bytes < 2^53 and min_bytes % 1 == 0,
         "remat min_bytes must be a nonnegative integer")

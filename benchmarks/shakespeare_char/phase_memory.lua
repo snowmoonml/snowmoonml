@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 -- Load with LuaJIT -l before running the six-layer training example.
 local allocator_module = "snowmoon.backend.cuda.allocator"
 local allocator = require(allocator_module)

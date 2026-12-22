@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local inference = require("snowmoon.ops.composites.attention_inference")
 local causal_mask = require("snowmoon.ops.composites.causal_mask")
 local causal_softmax = require("snowmoon.ops.composites.causal_softmax")

@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 return function(output, predictions, targets, mask, plan)
     local result = output.buffer.data
     local ids, labels = predictions.buffer.data, targets.buffer.data

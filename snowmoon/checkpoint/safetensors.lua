@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 local device = require("snowmoon.core.device")
 local dtype = require("snowmoon.core.dtype")
@@ -7,7 +10,7 @@ local json = require("snowmoon.checkpoint.header_json")
 local payload = require("snowmoon.checkpoint.tensor_bytes")
 
 local safetensors = {}
-local formats = { F32 = "float32", BF16 = "bfloat16", I32 = "int32", I64 = "int64", BOOL = "bool" }
+local formats = { F32 = "float32", F64 = "float64", F16 = "float16", BF16 = "bfloat16", I32 = "int32", I64 = "int64", BOOL = "bool" }
 local tags = {}
 for tag, name in pairs(formats) do tags[name] = tag end
 local max_header = 100000000
@@ -50,10 +53,7 @@ local function fields(file, widen_half)
         assert(getmetatable(info) == json.object and type(info.dtype) == "string"
             and getmetatable(info.shape) == json.array and getmetatable(info.data_offsets) == json.array,
             "invalid Safetensors tensor descriptor: " .. name)
-        local half = info.dtype == "F16"
-        if half then
-            assert(widen_half, "unsupported Safetensors dtype F16 for " .. name .. "; pass { float16 = \"float32\" } to import")
-        end
+        local half = info.dtype == "F16" and widen_half
         local format = assert(half and "float32" or formats[info.dtype],
             "unsupported Safetensors dtype " .. info.dtype .. " for " .. name)
         for _, extent in ipairs(info.shape) do
@@ -126,8 +126,7 @@ function safetensors.reader(file, widen_half)
             "Safetensors source dtype mismatch for " .. name)
         local target = device.normalize(options.device)
         local format = dtype.resolve(options.dtype == nil and entry.dtype or options.dtype).name
-        assert(format == entry.dtype or ((format == "float32" or format == "bfloat16")
-            and (entry.dtype == "float32" or entry.dtype == "bfloat16")),
+        assert(format == entry.dtype or (dtype.is_floating(format) and dtype.is_floating(entry.dtype)),
             "Safetensors dtype conversion requires floating-point tensors: " .. name)
         assert(file:seek("set", start + entry.start))
         local value = read_entry(bytes, entry, format)

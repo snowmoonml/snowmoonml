@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local sm = require("snowmoon")
 local check = require("tests.check")
 
@@ -17,7 +20,7 @@ copy:set_(2, 1, 1)
 assert(copy:get(1, 1) == 2 and rounded:get(1, 1) == 1)
 assert(sm.tensor({}, { 2, 0 }):cast("bfloat16"):numel() == 0)
 check.fails("cast requires a dtype", function() x:cast() end)
-check.fails("expected dtype", function() x:cast("float16") end)
+check.fails("expected dtype", function() x:cast("unsupported") end)
 
 local function objective(value)
     return value:cast("bfloat16"):cast("float32") * 3

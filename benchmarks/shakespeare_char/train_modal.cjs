@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+// SPDX-License-Identifier: Apache-2.0
+
 const { spawnSync } = require("node:child_process");
 const { mkdtempSync, readFileSync, rmSync } = require("node:fs");
 const { createRequire } = require("node:module");

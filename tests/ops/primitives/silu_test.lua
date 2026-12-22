@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local sm = require("snowmoon")
 local check = require("tests.check")
 local dtype = require("snowmoon.core.dtype")
@@ -89,7 +92,7 @@ return function(device)
     local saved = silu(tracked)
     sm.no_grad(function() tracked:set_(3, 1) end)
     check.fails("silu saved input 1 was modified in place", function() saved:backward() end)
-    check.fails("SiLU expects a float32 or bfloat16 tensor", function()
+    check.fails("SiLU expects a floating-point tensor", function()
         silu(sm.indices({ 1 }, nil, { device = device }))
     end)
     print("PASS " .. device .. " SiLU LibTorch values and gradients, FP64 tail, all finite BF16 inputs, and JIT")

@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+# SPDX-License-Identifier: Apache-2.0
+
 set -eu
 launcher=$1
 device=$2

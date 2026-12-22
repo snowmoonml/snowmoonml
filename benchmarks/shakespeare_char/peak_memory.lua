@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local allocator_module = "snowmoon.backend.cuda.allocator"
 local allocator = require(allocator_module)
 local regions = {

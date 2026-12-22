@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 return function(output, plan, inputs)
     if output.count == 0 then return end
     local source = plan.explicit and inputs[1]

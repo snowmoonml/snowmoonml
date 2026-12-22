@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local sm = require("snowmoon")
 local clock = require("benchmarks.clock")
 local settings = require("examples.run_settings")

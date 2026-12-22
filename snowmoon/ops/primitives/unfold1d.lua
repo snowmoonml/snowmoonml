@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.unfold1d")
 local cuda = require("snowmoon.backend.cuda.elementwise")
 local layout = require("snowmoon.core.layout")

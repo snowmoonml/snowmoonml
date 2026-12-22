@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
 local forward = require("snowmoon.autograd.forward")

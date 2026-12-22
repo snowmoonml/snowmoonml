@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 local sm = require("snowmoon")
 local tensor = require("snowmoon.core.tensor")
@@ -6,6 +9,13 @@ local device = arg[1] or "cpu"
 
 local input = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }, { device = device })
 local view = input:transpose(1, 2):slice(1, 2, 3)
+local wide = sm.tensor({ 1 + 2^-40 }, { 1 }, { device = device, dtype = "float64" })
+local restored = sm.from_dlpack(sm.to_dlpack(wide), { device = device })
+assert(restored:dtype() == "float64" and restored:get(1) == 1 + 2^-40)
+local half = sm.tensor({ 2^-24 }, { 1 }, { device = device, dtype = "float16" })
+local imported_half = sm.from_dlpack(sm.to_dlpack(half), { device = device })
+assert(imported_half:dtype() == "float16" and imported_half:get(1) == 2^-24)
+
 local exported = sm.to_dlpack(view)
 input:set_(99, 1, 2)
 local copied = sm.from_dlpack(exported, { device = device })

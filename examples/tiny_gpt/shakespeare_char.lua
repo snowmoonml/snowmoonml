@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cli = require("examples.cli")("shakespeare_char", [[
 Usage: luajit examples/tiny_gpt/shakespeare_char.lua [options]
 

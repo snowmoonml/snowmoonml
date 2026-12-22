@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local sm = require("snowmoon")
 local check = require("tests.check")
 local speech_checkpoint = require("examples.asr.asr_checkpoint")

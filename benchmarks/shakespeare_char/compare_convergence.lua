@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local target, interval, tokens_per_update = 1750, 250, 64 * 256
 
 local function read_trial(path)

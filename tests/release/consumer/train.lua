@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local sm = require("snowmoon")
 
 local device, total, output, resume = arg[1], tonumber(arg[2]), arg[3], arg[4]

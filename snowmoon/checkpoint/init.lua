@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local capture = require("snowmoon.core.capture")
 local checkpoint_file = require("snowmoon.core.checkpoint_file")
 local codec = require("snowmoon.checkpoint.codec")

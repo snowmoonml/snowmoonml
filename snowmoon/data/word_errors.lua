@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local function words(text)
     local result = {}
     for word in text:gmatch("%S+") do result[#result + 1] = word end

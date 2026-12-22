@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.volume")
 local cuda = require("snowmoon.backend.cuda.volume")
 local registry = require("snowmoon.ops.registry")

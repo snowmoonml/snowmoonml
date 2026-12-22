@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local indexed = require("snowmoon.ops.primitives.indexed")
 local registry = require("snowmoon.ops.registry")
 local spatial = require("snowmoon.nn.spatial")

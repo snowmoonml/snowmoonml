@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local bit = require("bit")
 local ffi = require("ffi")
 local capture = require("snowmoon.core.capture")
@@ -65,13 +68,32 @@ function prng.is_key(value)
     return keys[value] ~= nil
 end
 
+function prng.symbolic_key()
+    local key = setmetatable({}, key_mt)
+    keys[key] = { symbolic = true }
+    return key
+end
+
+function prng.is_symbolic_key(value)
+    local key = keys[value]
+    return key and key.symbolic
+end
+
 function prng.is_generator(value)
     return generators[value] ~= nil
 end
 
 function prng.fold_in(key, identifier)
     local parent = assert(keys[key], "fold_in expects a random key")
-    local low, high = words(unsigned64(identifier, "random identifier"))
+    identifier = unsigned64(identifier, "random identifier")
+    if parent.symbolic then
+        local record, transform = capture.current()
+        assert(record and transform == "sm.jit", "symbolic random key used outside sm.jit")
+        local result = prng.symbolic_key()
+        record("random_fold_in", result, nil, key, identifier)
+        return result
+    end
+    local low, high = words(identifier)
     -- The third counter word separates key derivation from tensor draws.
     local a, b = prng.block(low, high, 1, 0, parent.low, parent.high)
     return new_key(a, b)
@@ -129,6 +151,7 @@ function prng.reserve(source, blocks)
     local generator = generators[source]
     if generator then replay.reject("drawing from a mutable random generator; use a random key") end
     local stream = assert(generator or keys[source], "expected a random generator or key")
+    assert(not stream.symbolic, "symbolic random key used outside sm.jit")
     local position = generator and generator.position or 0ULL
     local amount = ffi.cast("uint64_t", blocks)
     assert(position <= max_counter - amount, "random generator counter exhausted")

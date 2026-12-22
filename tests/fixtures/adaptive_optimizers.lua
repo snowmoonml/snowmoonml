@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 -- LibTorch 2.9.1 CPU float32 using the settings and gradients in tests/optim/adaptive_test.lua.
 return {
     RMSprop = {

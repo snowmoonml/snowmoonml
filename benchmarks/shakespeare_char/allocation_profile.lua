@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cuda = require("snowmoon.backend.cuda.device")
 local data = require("examples.tiny_gpt.shakespeare_data")(assert(arg[1]))
 local training = require("examples.tiny_gpt.shakespeare_char_training")

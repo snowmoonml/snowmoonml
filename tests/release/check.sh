@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+# SPDX-License-Identifier: Apache-2.0
+
 set -eu
 
 rocks=$1
@@ -34,6 +37,9 @@ tree="$scratch/installed tree"
     install --deps-mode=one "$rock"
 
 installed="$tree/share/lua/5.1"
+for name in LICENSE LICENSE-BSD-3-Clause; do
+    cmp "$source/$name" "$tree/lib/luarocks/rocks-5.1/snowmoon"/*/doc/"$name"
+done
 diff -r "$source/snowmoon" "$installed/snowmoon"
 cmp "$source/snowmoon.lua" "$installed/snowmoon.lua"
 
@@ -71,10 +77,21 @@ cp -R "$source/tests" "$source/examples" "$scratch/suite/"
 cd "$scratch/suite"
 export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH="$tree/lib/lua/5.1/?.so"
 "$runner" tests/interop/dlpack_test.lua "$device"
+"$runner" tests/core/float64_test.lua "$device"
+"$runner" tests/precision.lua "$device"
+"$runner" tests/core/float16_test.lua "$device"
+"$runner" tests/optim/grad_scaler_test.lua "$device"
 "$runner" tests/autograd/value_and_grad_test.lua "$device"
 "$runner" tests/autograd/higher_order_test.lua "$device"
 "$runner" tests/autograd/forward_test.lua "$device"
 "$runner" tests/jit/vmap_test.lua "$device"
+"$runner" tests/jit/module_test.lua "$device"
+"$runner" tests/jit/cuda_graph_test.lua "$device"
+"$runner" tests/backend/cuda/stream_test.lua "$device"
+"$runner" tests/jit/random_test.lua "$device"
+"$runner" tests/nn/batch_norm_remat_test.lua "$device"
+"$runner" tests/nn/activation_linear_test.lua "$device"
+"$runner" tests/nn/quantized_linear_test.lua "$device"
 "$runner" tests/autograd/custom_operator_test.lua "$device"
 "$runner" tests/jit/custom_operator_test.lua "$device"
 "$tree/bin/snowmoon" run tests/data/prefetch_test.lua

@@ -1,6 +1,11 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local broadcast = require("snowmoon.ops.broadcast")
 local cpu = require("snowmoon.backend.cpu.elementwise")
 local cuda = require("snowmoon.backend.cuda.elementwise")
+local layout = require("snowmoon.core.layout")
+local precision = require("snowmoon.core.precision")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
 
@@ -23,7 +28,7 @@ local function backward(gradient, input)
 end
 
 registry.define{
-    name = "silu_backward", arity = 2, internal = true, shape = broadcast.shape,
+    name = "silu_backward", arity = 2, float64 = true, internal = true, shape = broadcast.shape,
     forward = { cpu = cpu.binary(backward), cuda = cuda.operation("silu_backward") },
     scalars = true, save_inputs = { 1, 2 }, higher_order = true,
     jvp = function(d, _, _, seed, input)
@@ -40,23 +45,50 @@ registry.define{
     end,
 }
 
+local forward_cuda = cuda.operation("silu")
 registry.define{
-    name = "silu", arity = 1, internal = true, shape = broadcast.shape,
-    forward = { cpu = cpu.unary(silu), cuda = cuda.operation("silu") },
+    name = "silu", arity = 1, float64 = true, bfloat16 = true, internal = true,
+    shape = function(inputs)
+        local plan = broadcast.shape(inputs)
+        plan.contiguous = layout.is_contiguous(inputs[1])
+        return plan
+    end,
+    autocast_output = function(plan) return plan.contiguous end,
+    forward = { cpu = cpu.unary(silu), cuda = function(output, plan, inputs)
+        local implementation = output.buffer.dtype == "bfloat16" and cuda.silu_bfloat16 or forward_cuda
+        return implementation(output, plan, inputs)
+    end },
     pointwise = silu,
     save_inputs = { 1 }, higher_order = true,
     jvp = function(d, _, _, input) return registry.call("silu_backward", d[1], input) end,
     backward = function(gradient, node)
-        return registry.call("silu_backward", gradient, node.arguments[1])
+        local input = node.arguments[1]
+        if input:dtype() == "bfloat16" then
+            local seed = tensor.state(gradient)
+            if input:device() == "cuda" and node.plan.contiguous and seed.buffer.dtype == "float32"
+                and layout.is_contiguous(seed) and not registry.higher_order() then
+                local result = tensor.empty(seed.shape, "cuda", "float32")
+                cuda.silu_backward_bfloat16(tensor.state(result), tensor.state(input), seed)
+                return result
+            end
+            input = input:cast("float32")
+        end
+        return registry.call("silu_backward", gradient, input)
     end,
 }
 
 return function(input)
     local state = tensor.state(input)
     local format = state and state.buffer.dtype
-    assert(format == "float32" or format == "bfloat16", "SiLU expects a float32 or bfloat16 tensor")
+    if format == "float16" then return registry.call("silu", input:cast("float32")) end
+    assert(format == "float32" or format == "float64" or format == "bfloat16", "SiLU expects a floating-point tensor")
     if format == "bfloat16" then
-        return registry.call("silu", input:cast("float32")):cast("bfloat16")
+        if state.buffer.device == "cuda" and precision.get("activations") == "bfloat16"
+            and not registry.higher_order() and layout.is_contiguous(state) then
+            return registry.call("silu", input)
+        end
+        local result = registry.call("silu", input:cast("float32"))
+        return result:dtype() == "bfloat16" and result or result:cast("bfloat16")
     end
     return registry.call("silu", input)
 end

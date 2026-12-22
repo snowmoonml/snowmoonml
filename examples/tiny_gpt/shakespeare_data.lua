@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local random = require("snowmoon.core.random")
 local identify = require("examples.data_fingerprint")
 local sm = require("snowmoon")

@@ -1,6 +1,10 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cuda = require("snowmoon.backend.cuda.gelu")
 local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
+local precision = require("snowmoon.core.precision")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
 
@@ -17,7 +21,7 @@ local function exact(input)
 end
 
 registry.define{
-    name = "gelu_exact", arity = 1, internal = true, save_inputs = { 1 },
+    name = "gelu_exact", arity = 1, internal = true, save_inputs = { 1 }, bfloat16 = true,
     autocast_output = function() return true end,
     shape = function(inputs) return { shape = inputs[1].shape } end,
     forward = { cuda = cuda.forward },
@@ -29,6 +33,7 @@ registry.define{
             cuda.backward(tensor.state(result), tensor.state(input), gradient_state)
             return result
         end
+        if input:dtype() == "bfloat16" then input = input:cast("float32") end
         local z = input / sqrt_two
         local direct = gradient * (0.5 + 0.5 * z:erf())
         local through_erf = (gradient * input) * 0.5 * (2 / math.sqrt(math.pi))
@@ -40,8 +45,10 @@ return function(input, approximation)
     if approximation == nil or approximation == "tanh" then return approximate(input) end
     assert(approximation == "none", "GELU approximation must be 'tanh' or 'none'")
     local state = tensor.state(input)
-    if state and state.buffer.device == "cuda" and state.buffer.dtype == "float32" and state.count > 0
-        and layout.is_contiguous(state) and not capture.current() and not registry.higher_order() then
+    local native_dtype = state and (state.buffer.dtype == "float32"
+        or (state.buffer.dtype == "bfloat16" and precision.get("activations") == "bfloat16"))
+    if native_dtype and state.buffer.device == "cuda" and state.count > 0 and layout.is_contiguous(state)
+        and not capture.current() and not registry.higher_order() then
         return registry.call("gelu_exact", input)
     end
     return exact(input)

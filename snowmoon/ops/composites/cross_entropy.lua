@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cuda = require("snowmoon.backend.cuda.cross_entropy")
 local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
@@ -163,8 +166,8 @@ end
 return function(logits, targets, options)
     local scores, labels = tensor.state(logits), tensor.state(targets)
     assert(scores and #scores.shape >= 1 and scores.count > 0, "cross_entropy expects non-empty logits with a class axis")
-    assert(scores.buffer.dtype == "float32" or scores.buffer.dtype == "bfloat16",
-        "cross_entropy logits must be float32 or bfloat16")
+    assert(scores.buffer.dtype == "float32" or dtype.is_narrow_float(scores.buffer.dtype),
+        "cross_entropy logits must be float32, bfloat16, or float16")
     local rank = #scores.shape
     local reduction, axis, ignore, mask, smoothing, validate, normalization = loss_options(options, rank)
     local weight_mean = (reduction == "mean" or reduction == "parts") and normalization == "weight_sum"
@@ -206,7 +209,7 @@ return function(logits, targets, options)
         logits = logits:permute(order)
         if dense then targets = targets:permute(order) end
     end
-    if scores.buffer.dtype == "bfloat16" then logits = logits:cast("float32") end
+    if dtype.is_narrow_float(scores.buffer.dtype) then logits = logits:cast("float32") end
     logits = packed_reshape(logits, { samples, classes })
     if label_type == "bfloat16" then targets = targets:cast("float32") end
     targets = packed_reshape(targets, dense and { samples, classes } or { samples })

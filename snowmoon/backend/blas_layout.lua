@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 -- Describe each logical matrix as a dense row-major matrix or its transpose.
 return function(rows, columns, row_stride, column_stride)
     if (columns == 1 or column_stride == 1) and (rows == 1 or row_stride >= columns) then

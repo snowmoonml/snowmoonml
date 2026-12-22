@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local sm = require("snowmoon")
 local TinyGPT = require("examples.tiny_gpt.tiny_gpt_model")
 local random = require("snowmoon.core.random")(1729)

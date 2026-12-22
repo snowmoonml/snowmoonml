@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local broadcast = require("snowmoon.ops.broadcast")
 local cpu = require("snowmoon.backend.cpu.fused")
 local cuda = require("snowmoon.backend.cuda.fused")

@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.binary_cross_entropy")
 local cuda = require("snowmoon.backend.cuda.binary_cross_entropy")
 local broadcast = require("snowmoon.ops.broadcast")

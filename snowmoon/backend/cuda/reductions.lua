@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 local compiler = require("snowmoon.backend.cuda.compiler")
 local dtype = require("snowmoon.core.dtype")
@@ -145,11 +148,17 @@ local function mul_sum(output, plan, inputs)
     compiler.enqueue("sm_mul_sum_kernel", output.count, args, output, inputs)
 end
 
+local sum_float = reduce(0)
+local sum_double = reduce_typed("sm_double_sum_kernel")
 local max_float = reduce(1)
 local extreme = reduce_typed("sm_extreme_kernel")
 
 return {
-    sum = reduce(0), mean = reduce_typed("sm_mean_kernel"),
+    sum = function(output, plan, inputs)
+        if output.buffer.dtype == "float64" then return sum_double(output, plan, inputs) end
+        return sum_float(output, plan, inputs)
+    end,
+    mean = reduce_typed("sm_mean_kernel"),
     max = function(output, plan, inputs)
         if inputs[1].buffer.dtype == "float32" then return max_float(output, plan, inputs) end
         return extreme(output, plan, inputs)

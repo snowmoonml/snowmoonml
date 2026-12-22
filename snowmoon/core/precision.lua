@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local capture = require("snowmoon.core.capture")
 local replay = require("snowmoon.core.replay")
 
@@ -28,14 +31,26 @@ end
 
 function precision.scope(kind, dtype, fn, ...)
     capture.require_eager("changing precision")
-    assert(dtype == "float32" or dtype == "bfloat16", "expected float32 or bfloat16 precision")
+    assert(dtype == "float32" or dtype == "bfloat16" or (kind == "matmul" and dtype == "float16"),
+        "expected float32 or bfloat16 precision")
     assert(type(fn) == "function", "precision scope expects a function")
     local thread = coroutine.running() or main_thread
     local previous = scopes[thread]
     local next_scope = precision.modes()
     next_scope[kind] = dtype
+    if kind == "autocast" then next_scope.activations = "float32" end
     scopes[thread] = next_scope
     return restore(thread, previous, pcall(fn, ...))
+end
+
+function precision.activation_scope(dtype, fn, ...)
+    capture.require_eager("changing precision")
+    assert(dtype == "float32" or dtype == "bfloat16" or dtype == "float16",
+        "expected float32, bfloat16, or float16 activation storage")
+    assert(type(fn) == "function", "precision scope expects a function")
+    local modes = precision.modes()
+    modes.autocast, modes.activations = dtype, dtype
+    return precision.restore_modes(modes, fn, ...)
 end
 
 function precision.deterministic(fn, ...)
@@ -56,6 +71,7 @@ end
 
 function precision.modes()
     return { matmul = precision.get("matmul"), autocast = precision.get("autocast"),
+        activations = precision.get("activations"),
         deterministic = precision.is_deterministic() }
 end
 

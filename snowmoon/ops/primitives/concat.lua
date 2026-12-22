@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.concat")
 local cuda = require("snowmoon.backend.cuda.concat")
 local dtype = require("snowmoon.core.dtype")
@@ -46,13 +49,13 @@ end
 
 registry.define{
     name = "concat", variadic = true, parameters = 3, internal = true,
-    mixed_dtypes = true, integer = true, bfloat16 = true, boolean = true, shape = shape, higher_order = true,
+    mixed_dtypes = true, integer = true, bfloat16 = true, float16 = true, float64 = true, boolean = true, shape = shape, higher_order = true,
     forward = { cpu = cpu, cuda = cuda },
     jvp = function(d, _, plan, ...)
         local count = #plan.segments
         local parts = { ... }
-        for i = 1, count do parts[i] = d[i] or tensor.full_like(parts[i], 0, "float32") end
-        parts[count + 1], parts[count + 2], parts[count + 3] = plan.axis, "float32", false
+        for i = 1, count do parts[i] = d[i] or tensor.full_like(parts[i], 0, dtype.gradient(parts[i]:dtype())) end
+        parts[count + 1], parts[count + 2], parts[count + 3] = plan.axis, plan.dtype, true
         return registry.call("concat", unpack(parts, 1, count + 3))
     end,
     backward = function(gradient, node)
@@ -73,7 +76,7 @@ end
 
 registry.define{
     name = "stack_axis", arity = 1, parameters = 1, internal = true,
-    integer = true, bfloat16 = true, boolean = true, view = true, higher_order = true,
+    integer = true, bfloat16 = true, float16 = true, float64 = true, boolean = true, view = true, higher_order = true,
     shape = function(inputs, axis)
         local input = inputs[1]
         local shape, strides = layout.copy(input.shape), layout.copy(input.strides)

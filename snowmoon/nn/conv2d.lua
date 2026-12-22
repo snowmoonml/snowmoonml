@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local Module = require("snowmoon.nn.module")
 local depthwise = require("snowmoon.ops.primitives.depthwise2d")
 local layout = require("snowmoon.core.layout")

@@ -1,5 +1,9 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local create_allocator = require("snowmoon.backend.cuda.allocator")
 local runtime = require("snowmoon.backend.cuda.runtime")
+local stream = require("snowmoon.backend.cuda.stream")
 
 local cuda = { is_available = runtime.is_available }
 local allocator
@@ -21,8 +25,10 @@ end
 function cuda.copy(destination, destination_device, source, source_device, bytes)
     local api = runtime.load()
     local kind = destination_device == source_device and 3 or (destination_device == "cuda" and 1 or 2)
-    if kind == 3 then
-        api.check(api.cudart.cudaMemcpyAsync(destination, source, bytes, kind, nil), "cudaMemcpyAsync device-to-device")
+    local handle = stream.handle()
+    if kind == 3 or handle ~= nil then
+        api.check(api.cudart.cudaMemcpyAsync(destination, source, bytes, kind, handle), "cudaMemcpyAsync")
+        if kind ~= 3 then stream.synchronize() end
     else
         api.check(api.cudart.cudaMemcpy(destination, source, bytes, kind), "cudaMemcpy")
     end
@@ -30,7 +36,7 @@ end
 
 function cuda.zero(destination, bytes)
     local api = runtime.load()
-    api.check(api.cudart.cudaMemsetAsync(destination, 0, bytes, nil), "cudaMemsetAsync")
+    api.check(api.cudart.cudaMemsetAsync(destination, 0, bytes, stream.handle()), "cudaMemsetAsync")
 end
 
 function cuda.stats()

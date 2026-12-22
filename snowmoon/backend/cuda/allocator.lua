@@ -1,5 +1,9 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 local memory = require("snowmoon.core.memory")
+local stream = require("snowmoon.backend.cuda.stream")
 
 local sample_interval = 256 * 1024 * 1024
 
@@ -13,6 +17,63 @@ return function(api, observer)
     local cache_hits, allocations, releases, released_bytes = 0, 0, 0, 0
     local proactive_collections, pressure_collections, limit_rejections = 0, 0, 0
     local allocator = {}
+    local multistream, retired, pending, pending_bytes = false, {}, nil, 0
+
+    local function retire(bin, capacity, raw)
+        retired[#retired + 1] = { bin = bin, capacity = capacity, pointer = raw }
+        pending_bytes = pending_bytes + capacity
+    end
+
+    local function reclaim(blocks)
+        for _, block in ipairs(blocks) do
+            local bin = block.bin
+            bin[#bin + 1] = block.pointer
+            pending_bytes = pending_bytes - block.capacity
+        end
+    end
+
+    local function publish_pending()
+        if pending.fences then stream.release_fence(pending.fences) end
+        reclaim(pending.blocks)
+        pending = nil
+    end
+
+    local function publish_all()
+        if pending then publish_pending() end
+        reclaim(retired)
+        retired = {}
+    end
+
+    local function update_stream_mode()
+        local active = stream.multistream()
+        if multistream == active then return end
+        multistream = active
+        if not active then
+            -- Side streams synchronize before closing. Remaining work is ordered
+            -- with future reuse on the default stream.
+            publish_all()
+            return
+        end
+        -- Legacy bins can contain buffers still being used by default-stream work.
+        for capacity, bin in pairs(bins) do
+            while #bin > 0 do
+                local raw = bin[#bin]
+                bin[#bin] = nil
+                retire(bin, capacity, raw)
+            end
+        end
+    end
+
+    local function poll()
+        if pending and pending.fences and stream.fence_ready(pending.fences) then publish_pending() end
+        if not pending and #retired > 0 then
+            pending, retired = { blocks = retired }, {}
+        end
+        if pending and not pending.fences then
+            pending.fences = stream.fence()
+            if stream.fence_ready(pending.fences) then publish_pending() end
+        end
+    end
 
     local function release_block(bin, bytes)
         api.check(api.cudart.cudaFree(bin[#bin]), "cudaFree")
@@ -24,12 +85,13 @@ return function(api, observer)
 
     local function trim_cache(bytes_to_release)
         if bytes_to_release <= 0 or reserved == allocated then return end
+        api.check(api.cudart.cudaDeviceSynchronize(), "cudaDeviceSynchronize before trimming CUDA memory")
+        publish_all()
         local capacities = {}
         for bytes, bin in pairs(bins) do
             if #bin > 0 then capacities[#capacities + 1] = bytes end
         end
         table.sort(capacities)
-        api.check(api.cudart.cudaDeviceSynchronize(), "cudaDeviceSynchronize before trimming CUDA memory")
         for _, bytes in ipairs(capacities) do
             if bytes >= bytes_to_release then
                 release_block(bins[bytes], bytes)
@@ -99,6 +161,7 @@ return function(api, observer)
         if collected then
             proactive_collections = proactive_collections + 1
             memory.collect()
+            if multistream then poll() end
             local raw = take_cached(bin)
             if raw ~= nil then return raw end
             if allocated + capacity > limit then reject_limit(capacity) end
@@ -114,6 +177,7 @@ return function(api, observer)
                 pressure_collections = pressure_collections + 1
                 memory.collect()
             end
+            if multistream then poll() end
             local raw = take_cached(bin)
             if raw ~= nil then return raw end
             trim_cache(math.huge)
@@ -127,6 +191,7 @@ return function(api, observer)
     end
 
     function allocator.allocate(bytes, pointer_type)
+        update_stream_mode()
         local capacity = 256
         while capacity < bytes do
             capacity = capacity * 2
@@ -143,6 +208,7 @@ return function(api, observer)
         end
         local result
         -- Creating the result slot can collect garbage and put a block back in the bin.
+        if multistream and #bin == 0 then poll() end
         if #bin == 0 then result = ffi.new("void *[1]") end
         local raw = take_cached(bin)
         if raw == nil then raw = allocate_fresh(result, bin, capacity) end
@@ -157,10 +223,9 @@ return function(api, observer)
         if observer then origin = observer.allocate(bytes, capacity, requested, allocated, reserved) end
         -- Account for the block before boxing the result pointer can run LuaJIT's collector.
         if raw == nil then raw = result[0] end
-        -- All GPU users of a recycled block are ordered on the default stream.
-        -- Returning a block to the driver goes through empty_cache's fence.
         return ffi.gc(ffi.cast(pointer_type, raw), function()
-            bin[#bin + 1] = raw
+            if multistream then retire(bin, capacity, raw)
+            else bin[#bin + 1] = raw end
             bin.live_blocks = bin.live_blocks - 1
             allocated = allocated - capacity
             requested = requested - bytes
@@ -170,6 +235,7 @@ return function(api, observer)
 
     function allocator.stats()
         return { allocated_bytes = allocated, reserved_bytes = reserved, cached_bytes = reserved - allocated,
+            pending_bytes = pending_bytes,
             requested_bytes = requested, peak_requested_bytes = peak_requested,
             peak_allocated_bytes = peak, peak_reserved_bytes = peak_reserved, pressure_retries = retries,
             limit_bytes = limit < math.huge and limit or nil,

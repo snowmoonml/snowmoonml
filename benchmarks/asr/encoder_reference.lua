@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 -- Evaluate the fixed speech recipe with Lua numbers and flat arrays. The
 -- convolution reads the original signal directly, without materializing windows.
 local kernel, stride, padding, width = 25, 2, 12, 64

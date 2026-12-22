@@ -1,8 +1,14 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.reductions")
 local cuda = require("snowmoon.backend.cuda.reductions")
+local metal = require("snowmoon.backend.metal.ops")
+local rocm = require("snowmoon.backend.rocm.ops")
 local dtype = require("snowmoon.core.dtype")
 local gradients = require("snowmoon.ops.gradients")
 local layout = require("snowmoon.core.layout")
+local precision = require("snowmoon.core.precision")
 local reduction = require("snowmoon.ops.reduction")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
@@ -12,7 +18,8 @@ local function shape(inputs, axis, keepdim)
 end
 
 registry.define{
-    name = "sum", arity = 1, parameters = 2, shape = shape, forward = { cpu = cpu.sum, cuda = cuda.sum }, higher_order = true,
+    name = "sum", arity = 1, float64 = true, parameters = 2, shape = shape,
+    forward = { cpu = cpu.sum, cuda = cuda.sum, metal = metal.reduction(0), rocm = rocm.reduction(0) }, higher_order = true,
     jvp = function(d, _, plan) return d[1]:sum(plan.axes or plan.axis, plan.keepdim) end,
     backward = function(g, node)
         return gradients.reduced_shape(g, node.plan):expand(node.arguments[1]:shape())
@@ -21,6 +28,8 @@ registry.define{
 local function define_extreme(name, minimum, indices)
     local forward = { cpu = cpu.extreme, cuda = cuda.extreme }
     if name == "max" then forward = { cpu = cpu.max, cuda = cuda.max } end
+    forward.metal = metal.reduction(minimum and 3 or 2)
+    forward.rocm = rocm.reduction(minimum and 3 or 2)
     local function directional(d, output, plan, input)
         if plan.axes and #plan.axes == 0 then return d[1] end
         local mask = registry.call("eq", input, gradients.reduced_shape(output, plan))
@@ -28,7 +37,7 @@ local function define_extreme(name, minimum, indices)
         return registry.call("where", mask, d[1], 0):sum(axis, plan.keepdim) / mask:sum(axis, plan.keepdim)
     end
     registry.define{
-        name = name, arity = 1, parameters = indices and 3 or 2, integer = true, bfloat16 = true,
+        name = name, arity = 1, parameters = indices and 3 or 2, integer = true, bfloat16 = true, float64 = true,
         forward = forward, save_inputs = not indices and { 1 } or nil, save_output = not indices, higher_order = not indices,
         jvp = not indices and directional,
         shape = function(inputs, axis, keepdim, output_type)
@@ -61,15 +70,18 @@ define_extreme("min", true, false)
 define_extreme("argmax", false, true)
 define_extreme("argmin", true, true)
 registry.define{
-    name = "mean", arity = 1, parameters = 3, integer = true, bfloat16 = true, higher_order = true,
+    name = "mean", arity = 1, float64 = true, parameters = 3, integer = true, bfloat16 = true, higher_order = true,
     jvp = function(d, output, plan) return d[1]:mean(plan.axes or plan.axis, plan.keepdim, output:dtype()) end,
-    forward = { cpu = cpu.mean, cuda = cuda.mean },
+    forward = { cpu = cpu.mean, cuda = cuda.mean, metal = metal.reduction(1), rocm = rocm.reduction(1) },
     shape = function(inputs, axis, keepdim, output_type)
         local input_type = inputs[1].buffer.dtype
         assert(output_type ~= nil or not dtype.is_integer(input_type),
             "mean requires a floating-point input or an explicit floating-point dtype")
-        output_type = output_type == nil and input_type or output_type
-        assert(output_type == "float32" or output_type == "bfloat16", "mean output dtype must be float32 or bfloat16")
+        if output_type == nil then
+            local autocast = input_type == "bfloat16" and inputs[1].buffer.device == "cuda" and precision.get("autocast") == "bfloat16"
+            output_type = autocast and "float32" or input_type
+        end
+        assert(dtype.is_floating(output_type), "mean output dtype must be floating-point")
         local plan = shape(inputs, axis, keepdim)
         plan.dtype = output_type
         return plan
@@ -95,14 +107,14 @@ end
 local statistics = { cpu = cpu.statistics, cuda = cuda.statistics }
 registry.define{
     name = "statistics_gradient", arity = 2, parameters = 4, internal = true,
-    bfloat16 = true, mixed_dtypes = true, forward = statistics,
+    bfloat16 = true, float64 = true, mixed_dtypes = true, forward = statistics,
     shape = function(inputs, axis, keepdim, correction, standard_deviation)
         local plan = statistics_plan(inputs, axis, keepdim, correction, standard_deviation)
         local input_shape = inputs[1].shape
         local strides = layout.contiguous(input_shape)
         plan.inner = plan.axis and strides[plan.axis] or 1
         plan.slices = inputs[2].count
-        plan.shape, plan.dtype = input_shape, "float32"
+        plan.shape, plan.dtype = input_shape, dtype.gradient(inputs[1].buffer.dtype)
         return plan
     end,
 }
@@ -136,11 +148,11 @@ end
 
 local function define_statistic(name, standard_deviation)
     registry.define{
-        name = name, arity = 1, parameters = 3, bfloat16 = true,
+        name = name, arity = 1, parameters = 3, bfloat16 = true, float64 = true, autocast_float32 = true,
         forward = statistics, save_inputs = { 1 },
         jvp = function(d, output, plan, input)
             if plan.reduction_count == 0 or plan.divisor <= 0 then
-                return tensor.full_like(output, 0 / 0, "float32")
+                return tensor.full_like(output, 0 / 0)
             end
             local axis = plan.axes or plan.axis
             local centered = input - input:mean(axis, true)
@@ -166,7 +178,7 @@ define_statistic("var", false)
 define_statistic("std", true)
 
 registry.define{
-    name = "cumsum", arity = 1, parameters = 3, internal = true, bfloat16 = true, integer = true, higher_order = true,
+    name = "cumsum", arity = 1, parameters = 3, internal = true, bfloat16 = true, float64 = true, integer = true, higher_order = true,
     jvp = function(d, output, plan) return registry.call("cumsum", d[1], plan.axis, plan.reverse, output:dtype()) end,
     shape = function(inputs, axis, reverse, output_type)
         local input = inputs[1]
@@ -199,8 +211,7 @@ return function(value, axis, output_type)
     local kind = input.buffer.dtype
     assert(kind ~= "bool", "cumsum expects a numeric tensor")
     if output_type == nil then output_type = kind == "int32" and "int64" or kind end
-    assert(output_type == "float32" or output_type == "bfloat16" or dtype.is_integer(output_type),
-        "cumsum output dtype must be float32, bfloat16, int32, or int64")
+    assert(dtype.is_floating(output_type) or dtype.is_integer(output_type), "cumsum output dtype must be numeric")
     if kind == "int32" and output_type == "int64" then
         return registry.call("cumsum", value, axis, false, output_type)
     end

@@ -1,7 +1,8 @@
 # Snowmoon ML
 
 Snowmoon is a machine learning framework for LuaJIT with tensors, automatic
-differentiation, neural network layers, and optimizers for CPU and NVIDIA GPUs.
+differentiation, neural network layers, and optimizers. It runs on CPU,
+NVIDIA CUDA, and Apple Metal with a subset of FP32 training operations.
 
 ## Install
 
@@ -13,7 +14,8 @@ Run this from the checkout.
 
 Works on 64-bit macOS and Linux. The installer checks build tools and shows
 how to install anything missing. Add `~/.local/bin` to `PATH` if needed.
-See the [CUDA setup guide](docs/guide.md#cuda-verification) for GPU use.
+See the [CUDA](docs/guide.md#cuda-verification) and
+[Apple Metal](docs/guide.md#apple-metal) guides for GPU use.
 
 ## Usage
 
@@ -69,4 +71,6 @@ layout. [DESIGN.md](DESIGN.md) covers the architecture and milestones.
 
 ## License
 
-Snowmoon uses the [BSD 3-Clause license](LICENSE).
+Snowmoon is licensed under the [Apache License 2.0](LICENSE). The
+[original BSD 3-Clause notice](LICENSE-BSD-3-Clause) is preserved from
+the early notebook kernel. LuaJIT ships with its own copyright notice.

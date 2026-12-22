@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.grad_clip")
 local cuda = require("snowmoon.backend.cuda.grad_clip")
 local capture = require("snowmoon.core.capture")
@@ -18,6 +21,8 @@ end
 local function gradient_state(value)
     local state = tensor.state(value)
     assert(state and state.buffer.dtype == "float32", "gradient clipping expects float32 tensors")
+    assert(state.buffer.device == "cpu" or state.buffer.device == "cuda",
+        "gradient clipping is unavailable on " .. state.buffer.device)
     return state
 end
 

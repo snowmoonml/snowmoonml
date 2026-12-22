@@ -1,20 +1,100 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local Module = require("snowmoon.nn.module")
 local binding = require("snowmoon.nn.parameter_binding")
+local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
+local policy = require("snowmoon.autograd.remat_policy")
+local registry = require("snowmoon.ops.registry")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
 local fields = { affine = true, device = true, epsilon = true, momentum = true }
 
-local function update_statistics(self, mean, variance, count)
-    local rate = self._momentum
+local function update_statistics(running_mean, running_var, mean, variance, count, rate)
     local corrected_variance = variance * (count / (count - 1))
-    local next_mean = self.running_mean * (1 - rate) + mean * rate
-    local next_variance = self.running_var * (1 - rate) + corrected_variance * rate
-    self.running_mean:copy_(next_mean)
-    self.running_var:copy_(next_variance)
+    registry.copy_into(running_mean, running_mean * (1 - rate) + mean * rate)
+    registry.copy_into(running_var, running_var * (1 - rate) + corrected_variance * rate)
 end
+
+local function channels(value, width)
+    local state = tensor.state(value)
+    if state.buffer.dtype == "bfloat16" then
+        value = value:cast("float32")
+    elseif not layout.is_contiguous(state) then
+        value = value:clone({ memory_format = "contiguous" })
+    end
+    return value:reshape({ state.count / width, width })
+end
+
+local function normalize(input, width, weight, bias, epsilon, mean, variance)
+    local x = channels(input, width)
+    mean = mean or x:mean(1)
+    local centered = x - mean
+    variance = variance or (centered * centered):mean(1)
+    local divisor = (variance + epsilon):sqrt()
+    local output = centered / divisor
+    if weight then output = output * weight + bias end
+    output = output:reshape(input:shape())
+    if input:dtype() == "bfloat16" then output = output:cast("bfloat16") end
+    return output, mean, variance, divisor
+end
+
+local recompute = {
+    name = "batch_norm_recompute",
+    save_inputs = function(parents)
+        if parents[1] then return { 1, 2 } end
+        if parents[2] then return { 1 } end
+    end,
+    backward = function(gradient, node)
+        local input, weight = unpack(node.arguments)
+        local plan = node.plan
+        local dy = channels(gradient, plan.width)
+        local total = dy:sum(1)
+        local normalized = (channels(input, plan.width) - plan.mean) / plan.divisor
+        local weighted = (dy * normalized):sum(1)
+        local dx
+        if node.parents[1] then
+            dx = (dy - total / plan.count - normalized * (weighted / plan.count)) / plan.divisor
+            if weight then dx = dx * weight end
+            dx = dx:reshape(input:shape())
+        end
+        return dx, node.parents[2] and weighted, node.parents[3] and total
+    end,
+}
+
+local function training_forward(input, weight, bias, running_mean, running_var, rate, epsilon)
+    local state = tensor.state(input)
+    local width = state.shape[#state.shape]
+    local count = state.count / width
+    local selected = tape.recording() and not registry.higher_order()
+        and (tape.tracks(input) or tape.tracks(weight)) and policy.select("batch_norm", state.count * 4)
+    local output, mean, variance, divisor
+    if selected then
+        output, mean, variance, divisor = tape.no_grad(normalize, input, width, weight, bias, epsilon)
+        tape.record(recompute, 3, output, { mean = mean, divisor = divisor, width = width, count = count },
+            input, weight, bias)
+    else
+        output, mean, variance = normalize(input, width, weight, bias, epsilon)
+    end
+    if rate ~= 0 then
+        tape.no_grad(update_statistics, running_mean, running_var, mean, variance, count, rate)
+    end
+    return output
+end
+
+-- Keep the running-stat writes ordered in a compiled training forward. Select
+-- the backward policy during replay, when the caller's tape and policy are active.
+local train = registry.register_extension("batch_norm_training", function(input, ...)
+    local record, transform = capture.current()
+    if not record then return training_forward(input, ...) end
+    assert(transform == "sm.jit", "BatchNorm training capture requires sm.jit")
+    local output = tensor.symbolic(input:shape(), input:device(), input:dtype())
+    record("batch_norm_training", output, nil, input, ...)
+    return output
+end)
 
 local function forward(self, input)
     local training = self:training_mode()
@@ -30,26 +110,10 @@ local function forward(self, input)
     local count = state.count / width
     assert(not training or count > 1, "BatchNorm training requires more than one value per channel")
 
-    local x = input
-    if format == "bfloat16" then
-        x = input:cast("float32")
-    elseif not layout.is_contiguous(state) then
-        x = input:clone({ memory_format = "contiguous" })
+    if training then
+        return train(input, self.weight, self.bias, self.running_mean, self.running_var, self._momentum, self._epsilon)
     end
-    x = x:reshape({ count, width })
-
-    local mean = training and x:mean(1) or self.running_mean
-    local centered = x - mean
-    local variance = training and (centered * centered):mean(1) or self.running_var
-    local output = centered / (variance + self._epsilon):sqrt()
-    if self.weight then output = output * self.weight + self.bias end
-    output = output:reshape(shape)
-    if format == "bfloat16" then output = output:cast("bfloat16") end
-
-    if training and self._momentum ~= 0 then
-        tape.no_grad(update_statistics, self, mean, variance, count)
-    end
-    return output
+    return (normalize(input, width, self.weight, self.bias, self._epsilon, self.running_mean, self.running_var))
 end
 
 return function(width, options)

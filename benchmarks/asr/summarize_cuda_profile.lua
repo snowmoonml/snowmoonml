@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local directory, destination = assert(arg[1]), assert(arg[2])
 local modes = arg[3] == "device" and { "threaded", "device" } or { "lua", "native", "threaded" }
 

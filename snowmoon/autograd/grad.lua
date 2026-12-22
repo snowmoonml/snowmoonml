@@ -1,4 +1,8 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local backward = require("snowmoon.autograd.backward")
+local dtype = require("snowmoon.core.dtype")
 local forward = require("snowmoon.autograd.forward")
 local layout = require("snowmoon.core.layout")
 local tape = require("snowmoon.autograd.tape")
@@ -26,7 +30,7 @@ local function differentiate(graph, fn, config, ...)
         local gradients = {}
         for slot, root in ipairs(roots) do
             local gradient = accumulated[root]
-            gradients[slot] = gradient and gradient * 1 or tensor.full_like(root, 0, "float32")
+            gradients[slot] = gradient and gradient * 1 or tensor.full_like(root, 0, dtype.gradient(root:dtype()))
         end
         if config.with_value then
             local value = composed and result or result:detach()

@@ -415,8 +415,23 @@ above the exact Lua-number range.
 Uniform, integer, Bernoulli, and categorical draws match bit for bit on CPU
 and CUDA. The categorical sampler uses a 53-bit uniform draw. Normal draws reproduce
 exactly on the same tested backend and configuration. CPU and CUDA normal
-draws can differ slightly because the transform uses device math. Sampling
-is available in eager execution.
+draws can differ slightly because the transform uses device math.
+
+`sm.jit` accepts immutable keys as arguments. A new key changes the draw
+without retracing at the same input metadata. You can derive subkeys with
+`fold_in` during replay, or close over a fixed key for repeatable draws.
+On the same device, compiled and eager calls give the same bits for an
+identical key and inputs. Mutable generators remain eager-only.
+
+```lua
+local noisy = sm.jit(function(input, key)
+    local noise_key = sm.random.fold_in(key, 1)
+    local noise = sm.randn(input:shape(), noise_key, { device = input:device() })
+    return input + noise * 0.01
+end)
+
+local batch = noisy(inputs, sm.random.fold_in(sm.random.key(1337), step))
+```
 
 ### Gradients
 
@@ -609,12 +624,22 @@ in the same scope. Use `sm.remat_scope("off", fn, ...)` to disable this
 choice or `sm.remat_scope("gelu", fn, ...)` to enable it for eligible
 projections regardless of their size.
 
-`sm.remat_scope("auto", fn, ...)` selects eligible GELU projections and
-recomputes centered CUDA LayerNorm inputs when the FP32 activation occupies
-at least 1 MiB. The policy applies to those built-in regions. To change
+`sm.nn.relu_linear(x, weight, bias)` and
+`sm.nn.silu_linear(x, weight, bias)` use the same projection convention.
+For eligible eager FP32 calls, backward reconstructs the activation for
+the weight gradient. It uses the original preactivation for the input
+gradient. Each wrapper enables recomputation by default. Use
+`sm.remat_scope("relu", fn, ...)` or `sm.remat_scope("silu", fn, ...)`
+to target one activation. JIT and higher-order transforms use the ordinary
+activation and matrix multiplication.
+
+`sm.remat_scope("auto", fn, ...)` selects eligible activation projections,
+CUDA LayerNorm, and BatchNorm regions when the FP32 activation occupies
+at least 1 MiB. To change
 the threshold or count the regions it selects, pass
 `{ mode = "auto", min_bytes = 2^20, report = counts }` as the first
-argument. The table receives counts under `gelu` and `layer_norm`.
+argument. The table receives counts under `gelu`, `relu`, `silu`,
+`layer_norm`, and `batch_norm`.
 The specialized GELU projection uses ordinary eager operations when BF16
 activation storage is enabled.
 
@@ -782,14 +807,17 @@ can restore full-precision arithmetic for a block. Scopes restore the
 previous state when they return or raise an error.
 
 Use `sm.autocast` separately to choose which activations use BF16 storage.
-The current eager CUDA policy covers contiguous exact GELU and fused
-causal attention probabilities. BF16 inputs are widened for built-in
+The eager CUDA policy stores contiguous exact GELU, contiguous SiLU, and
+fused causal attention probabilities in BF16. Mean returns FP32 inside the scope
+unless the caller requests another output dtype. BF16 inputs are widened for built-in
 operations that require FP32. In-place operations and custom operator
 dispatch follow their usual dtype contracts. Forward
 matmul widens a BF16 activation for an FP32 weight by default. With BF16
-matmul precision also enabled, it can cast the other operand down and
-multiply the BF16 pair. Backward runs with FP32 gradient storage, and
-optimizers keep FP32 parameters and state.
+matmul precision also enabled, it uses a temporary BF16 operand and
+recreates its rounded values if backward needs them. Eligible matrix
+products in backward can reuse BF16 activation storage when that matmul
+mode is active. Backward returns FP32 gradients, and optimizers keep FP32
+parameters and state.
 
 ```lua
 sm.matmul_precision("bfloat16", function()
@@ -1134,8 +1162,35 @@ local next_logits = model(next_train_images)
 Custom layers can read the resolved mode with `self:training_mode()`.
 It returns `true`, `false`, or `nil` if no mode was set. Gradient recording
 is controlled independently with `sm.no_grad`. Set the desired mode after
-loading a checkpoint. Forward mode selection and mode-dependent layers
-currently run in eager code outside `sm.jit` and `sm.remat` regions.
+loading a checkpoint.
+
+### Compile a module
+
+Pass a module directly to `sm.jit`. The compiled function specializes
+for the active modes of the model and its registered children. It reads
+the current parameters and buffers on every call, including after an
+optimizer step or state restore.
+
+```lua
+local forward = sm.jit(model)
+model:train()
+local logits = forward(train_images)
+
+model:eval()
+local predictions = sm.no_grad(forward, validation_images)
+```
+
+Use `sm.jit(model, { training = false })` for a compiled entry point with
+an explicit mode. Like `model:call`, it leaves the stored mode alone.
+Register each child, parameter, and buffer the compiled forward uses.
+Keep other Lua configuration fixed for the lifetime of the compiled function.
+
+In a custom module, `self:update_buffer("name", value)` writes a
+registered buffer with gradient recording disabled. During capture it
+records the update, which runs in program order on each replay. Ordinary
+in-place operators remain unavailable during capture. Mode-dependent
+layers remain unavailable inside `sm.remat`. Pass an immutable random
+key as a forward argument to compile a module that uses Dropout.
 
 ### Drop activations during training
 
@@ -1165,6 +1220,8 @@ the mask. Use `sm.random.fold_in` with a step or sample ID for a new mask.
 Backward reuses the forward mask and leaves the generator unchanged.
 
 For a fixed-mode JIT or remat region, write `sm.nn.dropout(x, probability, key)`.
+For module Dropout, `sm.jit(drop)(x, key)` follows the module's mode,
+uses the explicit key in training, and passes the input through in evaluation.
 The functional form always applies dropout and also accepts an explicit
 generator in eager mode. When passing an unsigned 32-bit integer seed, it
 uses the original seeded FP32 mask.
@@ -1187,7 +1244,22 @@ the running statistics fixed.
 
 The running mean starts at zero and the running variance starts at one.
 Both are persistent FP32 buffers. The affine parameters are FP32 and the
-output preserves the input dtype for FP32 and BF16 inputs.
+output preserves the input dtype for FP32 and BF16 inputs. BatchNorm
+updates its buffers once per compiled training forward. Evaluation
+reads the latest buffers without writing them.
+
+Use `sm.remat_scope("batch_norm", fn, ...)` to reduce saved activation
+memory for first-order BatchNorm training, in eager code or with
+`sm.jit(model)`. Backward reconstructs the normalized activation from
+the input and two per-channel tensors saved by that forward. Later
+batches and mode switches leave those saved statistics intact. Running
+statistics are updated by the original training forward only.
+
+```lua
+local forward = sm.jit(model:train())
+local logits = sm.remat_scope("batch_norm", forward, images)
+sm.nn.cross_entropy(logits, labels):backward()
+```
 
 ### Normalize each sample with GroupNorm or InstanceNorm
 
@@ -2026,6 +2098,69 @@ number of blank frames for each sample.
 `sm.data.word_errors(reference, hypothesis)` returns the edit count and
 reference word count so callers can compute corpus-level WER.
 
+## Apple Metal
+
+On an Apple silicon Mac, select `device = "metal"` for FP32 training with
+supported operations. An installed macOS LuaRock includes the native bridge.
+`sm.metal.is_available()` checks whether the bridge can open a GPU.
+
+```lua
+local sm = require("snowmoon")
+local available, reason = sm.metal.is_available()
+assert(available, reason)
+local x = sm.tensor({ 2, 3 }, nil, { device = "metal", requires_grad = true })
+local loss = (x * x):sum()
+loss:backward()
+print(x.grad:get(2))
+```
+
+The verified training path includes Linear, ReLU, indexed cross-entropy,
+and AdamW. Supported tensor operations include FP32 elementwise math,
+matmul, views, reductions, and transfers. Use `to("cpu")` for work that
+needs operations or dtypes outside the Metal subset. CPU reads wait for
+pending GPU work. Use `sm.metal.synchronize()` before stopping a timer
+and `sm.metal.stats()` to inspect the driver's memory footprint.
+
+From the checkout, run `MTL_DEBUG_LAYER=1 make test-metal` to build the
+bridge and run the GPU suite with Metal API Validation. See the
+[Metal validation notes](../DESIGN.md#metal-runtime-validation) for
+the memory budget and MNIST results.
+
+## AMD ROCm preview
+
+The ROCm implementation selects the first GPU visible to HIP on x86-64
+Linux. It loads HIP, HIPRTC, and rocBLAS from the system loader. Set
+`SNOWMOON_ROCM_LIB_DIR` to the directory containing all three libraries
+when they are outside the loader's search path.
+
+Use `device = "rocm"` for tensors. `sm.rocm.is_available()` checks the
+runtime and libraries, `sm.rocm.info()` reports the GPU and HIP runtime
+version, and `sm.rocm.synchronize()` waits for queued work.
+
+The preview implements FP32 tensor arithmetic, reductions, matmul, and
+indexed cross-entropy for a Linear and ReLU classifier with AdamW. It uses
+integer tensors for labels and exposes FP32 training through the ordinary
+Snowmoon APIs. Hardware validation is pending.
+
+```sh
+make test-rocm
+make test-rocm-compile ROCM_ARCH=gfx942
+sh examples/mnist/fetch_mnist.sh
+make test-rocm-mnist
+```
+
+`test-rocm` needs a supported AMD GPU. The compile check needs HIPRTC
+and AMD's device libraries. It compiles for the named architecture
+without opening a GPU.
+
+`test-rocm-mnist` runs the device suite before training LeNet-300-100 for
+one epoch on ROCm and CPU. Both runs use the same seed and evaluate all
+10,000 test examples. The limits are 0.01 for test loss and 0.30 percentage
+points for accuracy. GNU `timeout` allows 60 seconds for device parity
+and 180 seconds per training run. Set `MNIST_DATA` to use a different
+dataset directory. On a slow host, set `SNOWMOON_OPENBLAS` to the path
+of a shared OpenBLAS library to speed up the single-threaded CPU reference.
+
 ## CUDA verification
 
 On a Linux machine with an NVIDIA GPU of compute capability 7.5 or newer, a compatible driver,
@@ -2039,6 +2174,13 @@ NVRTC selects a target for the active GPU. Bfloat16 matmul uses the CUDA
 fallback kernel on Turing and can use cuBLAS on Ampere and newer cards.
 `make test-cuda-compile` checks that NVRTC can compile the kernels on a Linux
 CPU machine with CUDA 12.x or 13.x NVRTC installed.
+
+For replicated training, see [CUDA data parallel training](../DESIGN.md#cuda-data-parallel-training).
+For rank-local weights, gradients, and optimizer state, see [CUDA sharded training](../DESIGN.md#cuda-sharded-training).
+Run `make test-cuda-distributed` on Linux with two visible NVIDIA GPUs and
+NCCL 2.19 or newer. The suite compares replicated and sharded AdamW updates
+with single-GPU references, checks sharded checkpoint restore, and measures
+live bytes held by each rank between updates.
 
 For causal attention with head width 64, set `tiled_attention = true` in
 the options passed to `sm.nn.Attention`. CUDA BF16 Tensor Cores handle the

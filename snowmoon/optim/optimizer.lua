@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
 local replay = require("snowmoon.core.replay")
@@ -67,7 +70,8 @@ function optimizer.new(parameters, kind, settings, update, try_fused, validate, 
         for _, value in ipairs(spec.params) do
             local state = tensor.state(value)
             assert(state and not tape.node(graph, value), "optimizer parameters must be leaf tensors")
-            assert(state.buffer.dtype == "float32", "optimizer parameters must be float32")
+            assert(state.buffer.dtype == "float32" or state.buffer.dtype == "float64",
+                "optimizer parameters must be float32 or float64")
             if grouped then
                 assert(not seen[value], "optimizer parameter appears more than once")
                 local owner = storage[state.buffer]
@@ -87,7 +91,7 @@ end
 
 local function copy_moment(value, parameter)
     local source, target = tensor.state(value), tensor.state(parameter)
-    assert(source and source.buffer.dtype == "float32" and layout.same_shape(source.shape, target.shape),
+    assert(source and source.buffer.dtype == target.buffer.dtype and layout.same_shape(source.shape, target.shape),
         "optimizer moment must match its parameter shape and dtype")
     return value:to(target.buffer.device)
 end

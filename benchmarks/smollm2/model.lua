@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local sm = require("snowmoon")
 local nn = sm.nn
 
@@ -116,14 +119,14 @@ local function decode(self, ids, caches)
     return logits, normalized
 end
 
-local function build(time, device, use_bf16, train, read, names)
+local function build(time, device, use_bf16, train, read, names, quantization)
     local compute_dtype = use_bf16 and "bfloat16" or "float32"
     local parameter_dtype = train and "float32" or compute_dtype
     local used = {}
-    local function take(name, shape)
+    local function take(name, shape, target)
         if not read then return nil end
         name = name .. ".weight"
-        local weight = read(name, { shape = shape, source_dtype = "bfloat16", dtype = parameter_dtype, device = device })
+        local weight = read(name, { shape = shape, source_dtype = "bfloat16", dtype = parameter_dtype, device = target or device })
         used[name] = true
         if train then weight:requires_grad_() end
         return weight
@@ -134,6 +137,11 @@ local function build(time, device, use_bf16, train, read, names)
         return module
     end
     local function project(name, input, output)
+        if quantization then
+            local weight = take(name, { output, input }, "cpu")
+            return nn.quantize_linear(weight, { bits = quantization.bits, group_size = quantization.group_size,
+                device = device })
+        end
         local weight = take(name, { output, input })
         if use_bf16 then return explicit_precision(linear, weight) end
         return nn.Linear(input, output, { weight = weight, device = device, bias = false })
@@ -180,12 +188,14 @@ local function build(time, device, use_bf16, train, read, names)
     return model
 end
 
-return function(path, time, device, use_bf16, train)
+return function(path, time, device, use_bf16, train, quantization)
+    assert(not quantization or (path and not use_bf16 and not train),
+        "SmolLM2 quantization requires an inference checkpoint and FP32 activations")
     if path == nil then
         assert(not use_bf16, "SmolLM2 initialization uses FP32 parameters")
         return build(time, device, false, train)
     end
     return sm.checkpoint.with_tensors(path, function(read, names)
-        return build(time, device, use_bf16, train, read, names)
+        return build(time, device, use_bf16, train, read, names, quantization)
     end)
 end

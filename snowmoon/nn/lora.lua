@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local binding = require("snowmoon.nn.parameter_binding")
 local capture = require("snowmoon.core.capture")
 local Dropout = require("snowmoon.nn.dropout")

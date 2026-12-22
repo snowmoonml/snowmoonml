@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 -- Safetensors headers use objects, arrays, strings, and unsigned integers.
 local json = {}
 json.object, json.array = {}, {}

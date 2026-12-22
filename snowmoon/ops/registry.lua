@@ -1,5 +1,10 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.elementwise")
 local cuda = require("snowmoon.backend.cuda.elementwise")
+local metal = require("snowmoon.backend.metal.ops")
+local rocm = require("snowmoon.backend.rocm.ops")
 local capture = require("snowmoon.core.capture")
 local datatype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
@@ -11,31 +16,41 @@ local tensor = require("snowmoon.core.tensor")
 local registry = {}
 local operations, public, pointwise = {}, {}, {}
 local extensions = {}
-local copy = { cpu = cpu.copy, cuda = cuda.copy }
+local copy = { cpu = cpu.copy, cuda = cuda.copy, metal = metal.copy, rocm = rocm.copy }
 local observer
 local forward_observer
 
 local function autocast_arguments(definition, arity, ...)
-    local target
+    local force_float32 = definition.autocast_float32 and precision.get("activations") ~= "float32"
+    if definition.bfloat16 and definition.float16 and not force_float32 then return ... end
+    local arguments
     for index = 1, arity do
-        local state = tensor.state(select(index, ...))
-        if state and state.buffer.device == "cuda" and state.buffer.dtype == "bfloat16" then
-            if not definition.bfloat16 then target = "float32"
-            elseif definition.autocast_matmul and precision.get("matmul") == "bfloat16" then target = "bfloat16" end
-            break
+        local value = select(index, ...)
+        local state = tensor.state(value)
+        if state and state.buffer.device == "cuda" then
+            local name = state.buffer.dtype
+            if datatype.is_narrow_float(name) and (force_float32 or not definition[name]) then
+                assert(index ~= definition.index_argument, "indices must be integer tensors")
+                arguments = arguments or { ... }
+                arguments[index] = operations.cast(value, "float32")
+            end
         end
     end
-    if not target then return ... end
-    local arguments = { ... }
-    local source = target == "bfloat16" and "float32" or "bfloat16"
-    for index = 1, arity do
-        local state = tensor.state(arguments[index])
-        if state and state.buffer.device == "cuda" and state.buffer.dtype == source then
-            assert(index ~= definition.index_argument, "indices must be integer tensors")
-            arguments[index] = operations.cast(arguments[index], target)
-        end
-    end
+    if not arguments then return ... end
     return unpack(arguments, 1, select("#", ...))
+end
+
+local function half_matmul_arguments(a, b)
+    local left, right = tensor.state(a), tensor.state(b)
+    if left and right and left.buffer.device == "cuda" and right.buffer.device == "cuda" then
+        local lhs, rhs = left.buffer.dtype, right.buffer.dtype
+        if (lhs == "float32" or datatype.is_narrow_float(lhs))
+            and (rhs == "float32" or datatype.is_narrow_float(rhs)) then
+            if lhs ~= "float16" then a = operations.cast(a, "float16") end
+            if rhs ~= "float16" then b = operations.cast(b, "float16") end
+        end
+    end
+    return a, b
 end
 
 local function prepare(definition, arity, tracing, ...)
@@ -44,6 +59,7 @@ local function prepare(definition, arity, tracing, ...)
         "wrong number of arguments for " .. definition.name)
     local inputs, device, dtype = {}, nil, nil
     local check_replay = replay.current()
+    local has_scalar
     for index = 1, arity do
         local value = select(index, ...)
         local state = tensor.state(value)
@@ -53,6 +69,12 @@ local function prepare(definition, arity, tracing, ...)
             assert(tracing or not buffer.symbolic, "symbolic tensor used outside sm.jit capture")
             assert(device == nil or device == buffer.device, "tensor devices must match")
             device = buffer.device
+            if buffer.dtype == "float64" then
+                assert(definition.float64, definition.name .. " does not support float64 tensors")
+            end
+            if buffer.dtype == "float16" then
+                assert(definition.float16, definition.name .. " requires float32 tensors; use cast('float32')")
+            end
             local boolean_mask = definition.boolean_mask and index == definition.mask_argument and buffer.dtype == "bool"
             if index == definition.index_argument then
                 assert(datatype.is_integer(buffer.dtype), definition.name .. " expects int32 or int64 indices; use sm.indices")
@@ -70,14 +92,22 @@ local function prepare(definition, arity, tracing, ...)
         else
             assert(definition.scalars and type(value) == "number",
                 definition.name .. " expects a tensor at argument " .. index)
-            inputs[index] = { scalar = datatype.scalar(value), shape = {}, strides = {}, offset = 0 }
+            has_scalar = true
+            inputs[index] = { scalar = value, shape = {}, strides = {}, offset = 0 }
         end
     end
     assert(dtype ~= "bfloat16" or definition.bfloat16,
         definition.name .. " requires float32 tensors; use cast('float32')")
     assert(not datatype.is_integer(dtype) or definition.integer,
         definition.name .. " does not support integer tensors")
+    if has_scalar and dtype ~= "float64" then
+        for _, input in ipairs(inputs) do
+            if input.scalar ~= nil then input.scalar = datatype.scalar(input.scalar) end
+        end
+    end
     local plan = definition.shape(inputs, select(arity + 1, ...))
+    assert(plan.dtype ~= "float16" or definition.float16, definition.name .. " does not support float16 output")
+    assert(plan.dtype ~= "float64" or definition.float64, definition.name .. " does not support float64 output")
     return inputs, plan, device or "cpu", dtype or "float32"
 end
 
@@ -92,13 +122,19 @@ end
 
 local function execute(definition, arity, inplace, ...)
     local inputs, plan, device, dtype = prepare(definition, arity, false, ...)
-    if definition.autocast_output and device == "cuda" and precision.get("autocast") == "bfloat16"
-        and definition.autocast_output(plan) then
-        plan.dtype = "bfloat16"
+    if (definition.autocast_output or definition.activation_output) and not inplace
+        and dtype == "float32" and device == "cuda" and not registry.higher_order() then
+        local storage = precision.get("activations")
+        if definition.activation_output and datatype.is_narrow_float(storage) then
+            plan.dtype = storage
+        elseif definition.autocast_output and precision.get("autocast") == "bfloat16"
+            and definition.autocast_output(plan) then
+            plan.dtype = "bfloat16"
+        end
     end
     local output_device = plan.device or device
     local output_dtype = plan.dtype or dtype
-    local backend = device == "cuda" and device or output_device
+    local backend = device ~= "cpu" and device or output_device
     local forward = assert(definition.forward[backend], definition.name .. " is unavailable on " .. backend)
     local tracked = definition.forward_tracked
     if tracked and not inplace and tracks_inputs(arity, ...) then
@@ -167,7 +203,12 @@ function registry.define(definition)
             return result
         end
         local function run(...)
-            if not inplace and not capture.current() and precision.get("autocast") == "bfloat16" then
+            if not inplace and not capture.current() and definition.autocast_matmul
+                and select("#", ...) == 2 and not registry.higher_order() and (precision.get("autocast") == "float16"
+                    or precision.get("matmul") == "float16") then
+                return apply(half_matmul_arguments(...))
+            end
+            if not inplace and not capture.current() and precision.get("autocast") ~= "float32" then
                 local arity = definition.variadic and (select("#", ...) - definition.parameters) or definition.arity
                 return apply(autocast_arguments(definition, arity, ...))
             end
@@ -235,7 +276,9 @@ function registry.copy_into(destination, source)
         if target.buffer == input.buffer or not layout.is_contiguous(input) then
             input = tensor.state(registry.call("to", source, device))
         end
-        if layout.is_contiguous(target) then
+        if (device == "metal" or device == "rocm") and input.buffer.device == device then
+            copy[device](target, input)
+        elseif layout.is_contiguous(target) then
             local bytes = target.count * datatype.resolve(dtype).bytes
             memory.copy(target.buffer.data + target.offset, device, input.buffer.data + input.offset,
                 input.buffer.device, bytes, input)
@@ -249,6 +292,24 @@ function registry.copy_into(destination, source)
     tensor.bump(target)
     return destination
 end
+
+function registry.update_buffer(destination, source)
+    local record, transform = capture.current()
+    if not record then
+        if observer then return observer.no_grad(registry.copy_into, destination, source) end
+        return registry.copy_into(destination, source)
+    end
+    assert(transform == "sm.jit", "buffer updates are unavailable inside " .. transform)
+    local target, input = tensor.state(destination), tensor.state(source)
+    assert(target and input and target.buffer.symbolic, "buffer update requires a captured destination and tensor source")
+    assert(layout.same_shape(target.shape, input.shape), "copy_ requires matching shapes")
+    assert(target.buffer.dtype == input.buffer.dtype, "copy_ requires matching dtypes")
+    tensor.assert_writable(target)
+    record("update_buffer", destination, nil, destination, source)
+    return destination
+end
+
+operations.update_buffer = registry.update_buffer
 
 function registry.pointwise(name)
     return pointwise[name]

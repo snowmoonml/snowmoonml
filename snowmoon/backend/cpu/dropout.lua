@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local bit = require("bit")
 local layout = require("snowmoon.core.layout")
 local prng = require("snowmoon.core.prng")

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+# SPDX-License-Identifier: Apache-2.0
+
 LUAJIT_REVISION := $(shell cat third-party/luajit.commit)
 LUAJIT_BUILD := build/luajit/$(LUAJIT_REVISION)
 LUAJIT_SOURCE := $(LUAJIT_BUILD)/source
@@ -10,12 +13,14 @@ ROCK_VERSION := $(patsubst snowmoon-%,%,$(basename $(ROCKSPEC)))
 ROCK_ARCH = $(shell $(LUAROCKS) config arch)
 ROCK = $(abspath build/rocks/$(basename $(ROCKSPEC)).$(ROCK_ARCH).rock)
 DLPACK := build/native/snowmoon/_dlpack.so
+METAL := build/native/snowmoon/_metal.so
 ROCK_DEVICE ?= cpu
 RELEASE_DEVICE ?= $(ROCK_DEVICE)
 RELEASE_CORPUS ?= build/tiny-shakespeare.txt
 RELEASE_BASELINE ?= $(PERF_BASELINE)
 MNIST_EPOCHS ?= 3
 MNIST_OPTIMIZER ?= sgd
+MNIST_DATA ?= build/mnist
 GPT_STEPS ?= 128
 GPT_DEVICE ?= cpu
 GPT_VALIDATION_BATCHES ?= 32
@@ -46,7 +51,8 @@ endif
 .PHONY: asr-features asr-train asr-evaluate asr-overfit asr-diagnose ctc-native dlpack-native
 .PHONY: quickstart rock check-install install test-rock test-release
 .PHONY: performance bench
-.PHONY: test-cuda-allocator test-cuda-lifetime test-cuda-soak test-cuda-trim test-cuda-slow
+.PHONY: test-cuda-allocator test-cuda-lifetime test-cuda-soak test-cuda-trim test-cuda-slow test-cuda-distributed
+.PHONY: metal-native test-metal test-rocm test-rocm-compile test-rocm-mnist
 luajit: $(LUAJIT_BUILD)/install/.ready
 
 $(LUAJIT_BUILD)/install/.ready:
@@ -78,14 +84,33 @@ $(DLPACK): native/dlpack.c
 	mkdir -p "$(@D)"
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c99 -O2 -fPIC -shared $(LDFLAGS) "$<" -o "$@"
 
+metal-native: $(METAL)
+
+$(METAL): native/metal/bridge.m
+	mkdir -p "$(@D)"
+	$(CC) $(CPPFLAGS) $(CFLAGS) -O2 -fPIC -bundle $(LDFLAGS) "$<" -lobjc -o "$@"
+
+test-metal: luajit metal-native
+	LUA_CPATH="$(CURDIR)/build/native/?.so;;" "$(LUAJIT)" tests/backend/metal/training_test.lua
+
+test-rocm: luajit
+	"$(LUAJIT)" tests/backend/fp32_accelerator.lua rocm
+
+test-rocm-compile: luajit
+	"$(LUAJIT)" tests/backend/rocm/compiler_test.lua "$(or $(ROCM_ARCH),gfx942)"
+
+test-rocm-mnist: luajit
+	sh benchmarks/mnist/check_rocm.sh "$(LUAJIT)" "$(MNIST_DATA)"
+
 rock: luajit
 	mkdir -p build/rocks
 	@set -eu; \
 		staging=$$(mktemp -d); \
 		trap 'rm -rf "$$staging"' EXIT; \
-		cp "$(ROCKSPEC)" LICENSE snowmoon.lua "$$staging"; \
+		cp "$(ROCKSPEC)" LICENSE LICENSE-BSD-3-Clause snowmoon.lua "$$staging"; \
 		mkdir "$$staging/native"; \
 		cp native/dlpack.c "$$staging/native/"; \
+		cp -R native/metal "$$staging/native/"; \
 		cp -R bin snowmoon "$$staging"; \
 		cd "$$staging"; \
 		TMPDIR="$$staging" "$(LUAROCKS)" --lua-dir="$(LUAJIT_PREFIX)" --lua-version=5.1 --tree="$$staging/tree" \
@@ -108,6 +133,7 @@ install: check-install
 		rocks install --keep --deps-mode=one "$(ROCK)"
 	command -p install -d "$(PREFIX)/libexec/snowmoon"
 	command -p install -m 755 "$(LUAJIT)" "$(PREFIX)/libexec/snowmoon/luajit"
+	command -p install -m 644 "$(LUAJIT_SOURCE)/COPYRIGHT" "$(PREFIX)/libexec/snowmoon/LuaJIT-COPYRIGHT"
 
 test-rock: rock
 	sh tests/release/check.sh "$(LUAROCKS)" "$(LUAJIT_PREFIX)" "$(ROCK)" "$(CURDIR)" "$(ROCK_DEVICE)"
@@ -125,10 +151,12 @@ test-ml: luajit dlpack-native
 	LUA_CPATH="$(CURDIR)/build/native/?.so;;" "$(LUAJIT)" tests/interop/dlpack_test.lua cpu
 	"$(LUAJIT)" tests/layers.lua
 	"$(LUAJIT)" tests/core/tensor_test.lua
+	"$(LUAJIT)" tests/core/float64_test.lua cpu
 	"$(LUAJIT)" tests/core/to_table_test.lua cpu
 	"$(LUAJIT)" tests/core/creation_test.lua cpu
 	"$(LUAJIT)" tests/core/range_test.lua cpu
 	"$(LUAJIT)" tests/core/prng_test.lua cpu
+	"$(LUAJIT)" tests/jit/random_test.lua cpu
 	"$(LUAJIT)" tests/ops/sampling_test.lua cpu
 	"$(LUAJIT)" tests/ops/token_sampling_test.lua cpu
 	sh tests/training/random_resume.sh "$(LUAJIT)" cpu
@@ -151,6 +179,13 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/autograd/higher_order_test.lua cpu
 	"$(LUAJIT)" tests/autograd/forward_test.lua cpu
 	"$(LUAJIT)" tests/jit/vmap_test.lua cpu
+	"$(LUAJIT)" tests/jit/module_test.lua cpu
+	"$(LUAJIT)" tests/jit/cuda_graph_test.lua cpu
+	"$(LUAJIT)" tests/backend/cuda/stream_test.lua cpu
+	"$(LUAJIT)" tests/distributed/data_parallel_test.lua cpu
+	"$(LUAJIT)" tests/nn/batch_norm_remat_test.lua cpu
+	"$(LUAJIT)" tests/nn/activation_linear_test.lua cpu
+	"$(LUAJIT)" tests/nn/quantized_linear_test.lua cpu
 	"$(LUAJIT)" tests/autograd/custom_gradient_test.lua cpu
 	"$(LUAJIT)" tests/autograd/custom_operator_test.lua cpu
 	"$(LUAJIT)" tests/jit/custom_operator_test.lua cpu
@@ -161,6 +196,8 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/gradient_reference.lua
 	"$(LUAJIT)" tests/dtype_reference.lua cpu
 	"$(LUAJIT)" tests/precision.lua cpu
+	"$(LUAJIT)" tests/core/float16_test.lua cpu
+	"$(LUAJIT)" tests/optim/grad_scaler_test.lua cpu
 	"$(LUAJIT)" tests/module_lifetime.lua
 	"$(LUAJIT)" -e 'require("tests.nn.conv2d_test")("cpu")'
 	"$(LUAJIT)" tests/nn/conv_transpose_test.lua cpu
@@ -194,6 +231,9 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/optim/grad_clip_test.lua cpu
 	"$(LUAJIT)" tests/optim/accumulate_test.lua cpu
 	"$(LUAJIT)" tests/backend/cuda/allocator_test.lua
+	"$(LUAJIT)" tests/backend/metal/allocator_test.lua
+	"$(LUAJIT)" tests/backend/metal/bindings_test.lua
+	"$(LUAJIT)" tests/backend/rocm/compiler_test.lua mock
 	"$(LUAJIT)" tests/backend/cuda/compiler_test.lua
 	"$(LUAJIT)" tests/backend/cuda/runtime_test.lua
 	"$(LUAJIT)" tests/transformer.lua
@@ -222,6 +262,7 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/core/creation_test.lua cuda
 	"$(LUAJIT)" tests/core/range_test.lua cuda
 	"$(LUAJIT)" tests/core/prng_test.lua cuda
+	"$(LUAJIT)" tests/jit/random_test.lua cuda
 	"$(LUAJIT)" tests/ops/sampling_test.lua cuda
 	"$(LUAJIT)" tests/ops/token_sampling_test.lua cuda
 	sh tests/training/random_resume.sh "$(LUAJIT)" cuda
@@ -257,7 +298,10 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/nn/parameter_binding_test.lua cuda
 	"$(LUAJIT)" tests/backend/cuda/allocator_integration_test.lua
 	"$(LUAJIT)" tests/dtype_reference.lua cuda
+	"$(LUAJIT)" tests/core/float64_test.lua cuda
 	"$(LUAJIT)" tests/precision.lua cuda
+	"$(LUAJIT)" tests/core/float16_test.lua cuda
+	"$(LUAJIT)" tests/optim/grad_scaler_test.lua cuda
 	"$(LUAJIT)" tests/fuzz.lua 4 16 9137 cuda
 	"$(LUAJIT)" tests/cuda_gpt.lua
 	"$(LUAJIT)" tests/gpt_reference.lua cuda
@@ -270,10 +314,19 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/autograd/higher_order_test.lua cuda
 	"$(LUAJIT)" tests/autograd/forward_test.lua cuda
 	"$(LUAJIT)" tests/jit/vmap_test.lua cuda
+	"$(LUAJIT)" tests/jit/module_test.lua cuda
+	"$(LUAJIT)" tests/jit/cuda_graph_test.lua cuda
+	"$(LUAJIT)" tests/backend/cuda/stream_test.lua cuda
+	"$(LUAJIT)" tests/nn/batch_norm_remat_test.lua cuda
+	"$(LUAJIT)" tests/nn/activation_linear_test.lua cuda
+	"$(LUAJIT)" tests/nn/quantized_linear_test.lua cuda
 	LUA_CPATH="$(CURDIR)/build/native/?.so;;" "$(LUAJIT)" tests/interop/dlpack_test.lua cuda
 	sh tests/data/mnist_resume.sh "$(LUAJIT)" cuda
 	sh tests/training/shakespeare_char.sh "$(LUAJIT)" cuda
 	"$(LUAJIT)" tests/stability.lua cuda
+
+test-cuda-distributed: luajit
+	sh tests/distributed/data_parallel.sh "$(LUAJIT)"
 
 test-cuda-compile: luajit
 	"$(LUAJIT)" tests/backend/cuda/compiler_integration_test.lua
@@ -301,7 +354,7 @@ cuda-bundle:
 	@set -eu; \
 		scratch=$$(mktemp -d build/.cuda-bundle.XXXXXX); \
 		trap 'rm -rf "$$scratch"' EXIT; \
-		COPYFILE_DISABLE=1 tar --no-xattrs -cf "$$scratch/source.tar" Makefile LICENSE third-party/luajit.commit snowmoon.lua snowmoon tests native/dlpack.c \
+		COPYFILE_DISABLE=1 tar --no-xattrs -cf "$$scratch/source.tar" Makefile LICENSE LICENSE-BSD-3-Clause third-party/luajit.commit snowmoon.lua snowmoon tests native/dlpack.c \
 		benchmarks/clock.lua benchmarks/train_steps.lua benchmarks/train_steps.sh benchmarks/dlrm/workload.lua \
 		examples/mnist examples/tiny_gpt examples/kws examples/asr examples/cli.lua examples/data_fingerprint.lua examples/run_settings.lua examples/training_checkpoint.lua examples/quickstart.lua; \
 		gzip -n -c "$$scratch/source.tar" > "$$scratch/source.tar.gz"; \

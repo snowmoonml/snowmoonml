@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 assert(jit.version:match("^LuaJIT 2%.1%.") and require("ffi").abi("gc64"), "expected LuaJIT 2.1 with GC64")
 local sm = require("snowmoon")
 assert(type(sm) == "table")

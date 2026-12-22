@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cuda = require("snowmoon.backend.cuda.layer_norm")
 local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")

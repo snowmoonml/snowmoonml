@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 local sm = require("snowmoon")
 local prng = require("snowmoon.core.prng")
@@ -118,8 +121,8 @@ for id = 3, 1, -1 do assert(sample_for(id) == samples[id], "keyed draw changed w
 assert(sample_for(1) ~= bits(sm.randn({ 9 }, sm.random.fold_in(sm.random.fold_in(sm.random.key(seed), 6), 1), options)))
 check.fails("requires float32", function() sm.rand({ 2 }, rng, { dtype = "bfloat16" }) end)
 check.fails("expected a random generator or key", function() sm.rand({ 2 }, 42) end)
-check.fails("unavailable inside sm.jit", function()
-    return sm.jit(function(x) return x + sm.rand({ 4 }, key, options) end)(uniform)
+check.fails("requires an immutable random key", function()
+    return sm.jit(function() return sm.rand({ 4 }, rng, options) end)()
 end)
 
 local n = 8195

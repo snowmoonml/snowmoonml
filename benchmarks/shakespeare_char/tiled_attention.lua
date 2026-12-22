@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local backend = require("snowmoon.backend.cuda.tiled_attention")
 local tiled = require("snowmoon.ops.composites.tiled_attention")
 local tape = require("snowmoon.autograd.tape")

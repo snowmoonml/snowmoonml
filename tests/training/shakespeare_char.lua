@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local data_from = require("examples.tiny_gpt.shakespeare_data")
 local training = require("examples.tiny_gpt.shakespeare_char_training")
 local random = require("snowmoon.core.random")

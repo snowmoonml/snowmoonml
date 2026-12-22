@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local sm = require("snowmoon")
 local device = arg[1] or "cpu"
 local inputs = sm.tensor({ 1, 0, 0, 1 }, { 2, 2 }, { device = device })

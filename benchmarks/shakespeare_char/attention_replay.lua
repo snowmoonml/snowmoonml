@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local checkpoint = require("benchmarks.shakespeare_char.checkpoint")
 local causal_softmax = require("snowmoon.ops.composites.causal_softmax")
 

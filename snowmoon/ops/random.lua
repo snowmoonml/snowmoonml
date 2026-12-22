@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.random")
 local cuda = require("snowmoon.backend.cuda.random")
 local capture = require("snowmoon.core.capture")
@@ -6,13 +9,16 @@ local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local prng = require("snowmoon.core.prng")
 local reduction = require("snowmoon.ops.reduction")
+local registry = require("snowmoon.ops.registry")
 local replay = require("snowmoon.core.replay")
 local storage = require("snowmoon.core.storage")
 local tensor = require("snowmoon.core.tensor")
 local ffi = require("ffi")
 
 local function draw(shape, source, target, format, block_size, sampler, ...)
-    capture.require_eager("sampling random tensors")
+    assert(target ~= "metal" or sampler == "uniform" or sampler == "integers",
+        sampler .. " sampling is unavailable on Metal")
+    assert(target ~= "rocm", sampler .. " sampling is unavailable on ROCm")
     local _, count = layout.contiguous(shape)
     local low, high, position, stream, next_position = prng.reserve(source, math.ceil(count / block_size))
     local output = tensor.empty(shape, target, format)
@@ -21,6 +27,16 @@ local function draw(shape, source, target, format, block_size, sampler, ...)
         backend[sampler](tensor.state(output), low, high, position, ...)
     end
     if stream then stream.position = next_position end
+    return output
+end
+
+local function capture_draw(name, shape, target, format, source, ...)
+    local record, transform = capture.current()
+    if not record then return end
+    if transform ~= "sm.jit" then capture.require_eager("sampling random tensors") end
+    assert(prng.is_key(source), name .. " inside sm.jit requires an immutable random key")
+    local output = tensor.symbolic(shape, target, format)
+    record(name, output, nil, ...)
     return output
 end
 
@@ -37,7 +53,9 @@ end
 local function sample(shape, source, options, normal)
     shape, options = shaped_options(shape, options)
     assert(options.dtype == nil or options.dtype == "float32", "random sampling currently requires float32")
-    return draw(shape, source, device.normalize(options.device), "float32", 4, "uniform", normal)
+    local target = device.normalize(options.device)
+    local result = capture_draw("random_sample", shape, target, "float32", source, shape, source, target, normal)
+    return result or draw(shape, source, target, "float32", 4, "uniform", normal)
 end
 
 local function rand(shape, source, options)
@@ -64,8 +82,10 @@ local function randint(first, stop, shape, source, options)
         assert(first >= -2147483648LL and stop <= 2147483648LL, "randint bounds exceed int32")
     end
     local start = ffi.cast("uint64_t", first)
-    return draw(shape, source, device.normalize(options.device), format, 1, "integers", start,
-        ffi.cast("uint64_t", stop) - start)
+    local span = ffi.cast("uint64_t", stop) - start
+    local target = device.normalize(options.device)
+    local result = capture_draw("random_integers", shape, target, format, source, shape, source, target, format, start, span)
+    return result or draw(shape, source, target, format, 1, "integers", start, span)
 end
 
 local function floating_input(value, name)
@@ -79,7 +99,9 @@ end
 
 local function bernoulli(probabilities, source)
     local input = floating_input(probabilities, "bernoulli")
-    return draw(layout.copy(input.shape), source, input.buffer.device, "bool", 1, "bernoulli", input)
+    local target = input.buffer.device
+    local result = capture_draw("random_bernoulli", input.shape, target, "bool", source, probabilities, source)
+    return result or draw(layout.copy(input.shape), source, target, "bool", 1, "bernoulli", input)
 end
 
 local function categorical(weights, source, options)
@@ -101,11 +123,26 @@ local function categorical(weights, source, options)
             "categorical samples must be a non-negative integer")
         shape[#shape + 1] = count
     end
-    local result = draw(shape, source, input.buffer.device, format, 1, "categorical", input, plan, count or 1)
+    local target = input.buffer.device
+    local captured = capture_draw("random_categorical", shape, target, format, source, weights, source, axis, count, format)
+    if captured then return captured end
+    local result = draw(shape, source, target, format, 1, "categorical", input, plan, count or 1)
     local output = tensor.state(result)
     if output.count > 0 then storage.record_index_bounds(output.buffer, 1, plan.reduction_count) end
     return result
 end
+
+registry.register_extension("random_fold_in", prng.fold_in)
+registry.register_extension("random_sample", function(shape, source, target, normal)
+    return draw(shape, source, target, "float32", 4, "uniform", normal)
+end)
+registry.register_extension("random_integers", function(shape, source, target, format, start, span)
+    return draw(shape, source, target, format, 1, "integers", start, span)
+end)
+registry.register_extension("random_bernoulli", bernoulli)
+registry.register_extension("random_categorical", function(weights, key, axis, samples, format)
+    return categorical(weights, key, { axis = axis, samples = samples, dtype = format })
+end)
 
 return { rand = rand, randn = randn, randint = randint, bernoulli = bernoulli, categorical = categorical,
     key = prng.key, generator = prng.generator, fold_in = prng.fold_in }

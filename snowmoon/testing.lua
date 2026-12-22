@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 local backward = require("snowmoon.autograd.backward")
 local capture = require("snowmoon.core.capture")
@@ -76,6 +79,10 @@ local function bytes(value)
     return ffi.string(host.buffer.data, host.count * dtype.resolve(host.buffer.dtype).bytes)
 end
 
+local function supports_gradcheck(state)
+    return state and (state.buffer.dtype == "float32" or state.buffer.dtype == "float64")
+end
+
 local function selected_inputs(inputs, argnums)
     local selected, owners = {}, {}
     for _, value in ipairs(inputs) do
@@ -86,16 +93,16 @@ local function selected_inputs(inputs, argnums)
         argnums = {}
         for index, value in ipairs(inputs) do
             local state = tensor.state(value)
-            if state and state.buffer.dtype == "float32" then argnums[#argnums + 1] = index end
+            if supports_gradcheck(state) then argnums[#argnums + 1] = index end
         end
     end
-    assert(layout.dense_length(argnums, "gradcheck argnums") > 0, "gradcheck needs at least one float32 input")
+    assert(layout.dense_length(argnums, "gradcheck argnums") > 0, "gradcheck needs at least one float32 or float64 input")
     for _, index in ipairs(argnums) do
         layout.index(index, #inputs, "gradcheck argnums position")
         assert(not selected[index], "gradcheck argnums must be unique")
         selected[index] = true
         local state = tensor.state(inputs[index])
-        assert(state and state.buffer.dtype == "float32", "gradcheck selected inputs must be float32 tensors")
+        assert(supports_gradcheck(state), "gradcheck selected inputs must be float32 or float64 tensors")
         assert(owners[state.buffer] == 1, "gradcheck selected inputs must not share storage with other arguments")
         local offsets = {}
         for i = 0, state.count - 1 do
@@ -117,7 +124,7 @@ local function checked_forward(fn, inputs)
         assert(inputs[i]:version() == version, "gradcheck function modified input " .. i)
     end
     local result = tensor.state(outputs[1])
-    assert(outputs.count == 1 and result and result.buffer.dtype == "float32", "gradcheck expects one float32 tensor result")
+    assert(outputs.count == 1 and supports_gradcheck(result), "gradcheck expects one float32 or float64 tensor result")
     return outputs[1]
 end
 
@@ -155,7 +162,7 @@ local function numerical(fn, args, value, index, output, eps)
     local upper = plus:to_table({ flat = true })
     value:set_(original - step, unpack(axes))
     local low = value:get(unpack(axes))
-    assert(finite(high) and finite(low) and high > low, "gradcheck perturbation is not representable in float32")
+    assert(finite(high) and finite(low) and high > low, "gradcheck perturbation is not representable in " .. value:dtype())
     local minus = checked_forward(fn, args)
     assert(same_metadata(output, minus), "gradcheck output metadata changed under perturbation")
     local lower = minus:to_table({ flat = true })
@@ -169,17 +176,20 @@ function testing.gradcheck(fn, inputs, options)
     options = options_for(options, { argnums = true, eps = true, atol = true, rtol = true })
     local eps = options.eps
     local atol, rtol = options.atol, options.rtol
-    if eps == nil then eps = 0.002 end
-    if atol == nil then atol = 0.001 end
-    if rtol == nil then rtol = 0.003 end
-    assert(finite(eps) and eps > 0, "gradcheck eps must be positive and finite")
-    assert(finite(atol) and atol >= 0 and finite(rtol) and rtol >= 0, "gradcheck tolerances must be finite and nonnegative")
+    assert(eps == nil or (finite(eps) and eps > 0), "gradcheck eps must be positive and finite")
+    assert((atol == nil or (finite(atol) and atol >= 0)) and (rtol == nil or (finite(rtol) and rtol >= 0)),
+        "gradcheck tolerances must be finite and nonnegative")
     local argnums = selected_inputs(inputs, options.argnums)
     local graph, active, probes = {}, copy_inputs(inputs), copy_inputs(inputs)
     local output = tape.scope(graph, true, function()
         for _, index in ipairs(argnums) do tape.require_grad(active[index], true) end
         return checked_forward(fn, active)
     end)
+    local use_double = output:dtype() == "float64"
+    for _, index in ipairs(argnums) do use_double = use_double and inputs[index]:dtype() == "float64" end
+    eps = eps or (use_double and 1e-5 or 0.002)
+    atol = atol or (use_double and 1e-8 or 0.001)
+    rtol = rtol or (use_double and 1e-6 or 0.003)
     return tape.scope(graph, false, function()
         local base = checked_forward(fn, probes)
         assert(same_metadata(output, base), "gradcheck output metadata differs with gradient recording")
@@ -188,7 +198,7 @@ function testing.gradcheck(fn, inputs, options)
             assert(close(value, expected_base[i], atol, rtol), "gradcheck forward differs with gradient recording at output " .. i)
         end
         local rows, shape = {}, output:shape()
-        local seed = tensor.full_like(output, 0, "float32")
+        local seed = tensor.full_like(output, 0, dtype.gradient(output:dtype()))
         for row = 0, output:numel() do
             local axes
             if row > 0 then

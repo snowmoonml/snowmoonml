@@ -1,3 +1,7 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local dtype = require("snowmoon.core.dtype")
 local forward = require("snowmoon.autograd.forward")
 local gradients = require("snowmoon.ops.gradients")
 local layout = require("snowmoon.core.layout")
@@ -36,14 +40,15 @@ end
 
 local function seed_gradient(value, seed)
     local result = assert(tensor.state(value), "backward expects a tensor result")
+    local gradient_dtype = dtype.gradient(result.buffer.dtype)
     if seed == nil then
         assert(result.count == 1, "a result with multiple or zero elements needs an explicit gradient")
-        return tensor.full_like(value, 1, "float32")
+        return tensor.full_like(value, 1, gradient_dtype)
     end
     local source = assert(tensor.state(seed), "backward gradient must be a tensor")
     assert(layout.same_shape(source.shape, result.shape), "backward gradient must match the result shape")
-    assert(source.buffer.device == result.buffer.device and source.buffer.dtype == "float32",
-        "backward gradient must be float32 on the result device")
+    assert(source.buffer.device == result.buffer.device and source.buffer.dtype == gradient_dtype,
+        "backward gradient must be " .. gradient_dtype .. " on the result device")
     return seed
 end
 
@@ -98,7 +103,13 @@ local function run(graph, result, seed, collect, fractions, release, higher_orde
                         local partial = partials[slot]
                         if partial ~= nil or not definition.allow_nil_gradient then
                             assert(partial, "missing backward result for " .. definition.name)
-                            partial = gradients.to_shape(partial, tensor.state(parent).shape)
+                            local parent_state = tensor.state(parent)
+                            local target_dtype = dtype.gradient(parent_state.buffer.dtype)
+                            partial = gradients.to_shape(partial, parent_state.shape)
+                            local partial_dtype = partial:dtype()
+                            if partial_dtype ~= target_dtype and (partial_dtype == "float64" or target_dtype == "float64") then
+                                partial = partial:cast(target_dtype)
+                            end
                             local previous = accumulated[parent]
                             accumulated[parent] = previous and previous + partial or partial
                             owned[parent] = nil
@@ -117,7 +128,7 @@ local function run(graph, result, seed, collect, fractions, release, higher_orde
 end
 
 function backward.run(...)
-    if precision.get("autocast") == "bfloat16" then
+    if precision.get("autocast") ~= "float32" then
         return precision.scope("autocast", "float32", run, ...)
     end
     return run(...)

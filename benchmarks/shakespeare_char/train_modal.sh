@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+# SPDX-License-Identifier: Apache-2.0
+
 mode=$1
 run=/checkpoints/$2
 export NVIDIA_TF32_OVERRIDE=0 OMP_NUM_THREADS=1

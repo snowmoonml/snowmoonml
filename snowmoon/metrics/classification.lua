@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.classification")
 local cuda = require("snowmoon.backend.cuda.classification")
 local capture = require("snowmoon.core.capture")
@@ -87,6 +90,7 @@ function methods:update(predictions, targets, options)
     local input, labels = tensor.state(predictions), tensor.state(targets)
     assert(input and labels and dtype.is_integer(labels.buffer.dtype), "metric expects predictions and integer targets")
     local device = labels.buffer.device
+    assert(device == "cpu" or device == "cuda", "classification metrics are unavailable on " .. device)
     assert(input.buffer.device == device, "metric tensors must share a device")
     local mask = options.mask
     if mask ~= nil then

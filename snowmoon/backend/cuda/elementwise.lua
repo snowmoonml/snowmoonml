@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 local cast = require("snowmoon.backend.cuda.cast")
 local compiler = require("snowmoon.backend.cuda.compiler")
@@ -13,6 +16,24 @@ local function input(descriptor, state)
 end
 
 cuda.input = input
+
+local function silu_bfloat16(kernel, output, input, gradient)
+    if output.count == 0 then return end
+    local args = ffi.new("sm_activation[1]", {{
+        output = output.buffer.data, input = input.buffer.data + input.offset, count = output.count,
+        input_bfloat16 = input.buffer.dtype == "bfloat16" and 1 or 0,
+        gradient = gradient and gradient.buffer.data + gradient.offset or nil,
+    }})
+    compiler.enqueue(kernel, output.count, args, output, { input, gradient })
+end
+
+function cuda.silu_bfloat16(output, _, inputs)
+    silu_bfloat16("sm_silu_bfloat16", output, inputs[1])
+end
+
+function cuda.silu_backward_bfloat16(output, input, gradient)
+    silu_bfloat16("sm_silu_backward_bfloat16", output, input, gradient)
+end
 
 function cuda.add_gradient_slice(destination, source)
     if destination.count == 0 then return end
@@ -88,6 +109,36 @@ local function launch_flat(output, inputs, code)
     compiler.enqueue("sm_flat_pointwise_kernel", output.count, args, output, inputs)
 end
 
+local function launch_strided(output, plan, inputs, code, boolean_mask)
+    local float64 = output.buffer.dtype == "float64"
+    local args = ffi.new(float64 and "sm_double_pointwise[1]" or "sm_pointwise[1]")
+    local params = args[0]
+    local rank, strides = #plan.shape, plan.input_strides
+    params.output = output.buffer.data
+    params.count, params.rank, params.operation = output.count, rank, code
+    if boolean_mask and not float64 then
+        params.a.data, params.a.offset = ffi.cast("const float *", inputs[1].buffer.data), inputs[1].offset
+    else
+        input(params.a, inputs[1])
+    end
+    params.boolean_mask = boolean_mask and 1 or 0
+    if output.buffer.dtype == "bfloat16" then params.output_bfloat16 = 1 end
+    if output.buffer.dtype == "float16" then params.output_float16 = 1 end
+    if inputs[2] then input(params.b, inputs[2]) end
+    if inputs[3] then input(params.c, inputs[3]) end
+    local metadata
+    if rank <= 8 then
+        compiler.pack_metadata(params.inline_metadata, plan.shape, unpack(strides))
+    else
+        local zeros = {}
+        for axis = 1, rank do zeros[axis] = 0 end
+        metadata = compiler.metadata(plan.shape, strides[1], strides[2] or zeros, strides[3] or zeros)
+        params.metadata = metadata
+    end
+    local kernel = float64 and "sm_double_pointwise_kernel" or "sm_pointwise_kernel"
+    compiler.enqueue(kernel, output.count, args, output, { inputs, metadata })
+end
+
 function cuda.operation(name)
     local code = assert(kernels.codes[name], "unknown CUDA operation: " .. tostring(name))
     return function(output, plan, inputs)
@@ -96,6 +147,9 @@ function cuda.operation(name)
         end
         local rank = #plan.shape
         local boolean_mask = name == "where" and inputs[1].buffer and inputs[1].buffer.dtype == "bool"
+        if output.buffer.dtype ~= "float32" then
+            return launch_strided(output, plan, inputs, code, boolean_mask)
+        end
         if not boolean_mask and rank >= 2 and flat_inputs(plan, inputs) then
             return launch_flat(output, inputs, code)
         end
@@ -105,29 +159,7 @@ function cuda.operation(name)
         if not boolean_mask and rank <= 4 then
             return launch_tensor(output, plan, inputs, code)
         end
-        local strides = plan.input_strides
-        local args = ffi.new("sm_pointwise[1]")
-        local params = args[0]
-        params.output = output.buffer.data
-        params.count, params.rank, params.operation = output.count, rank, code
-        if boolean_mask then
-            params.boolean_mask = 1
-            params.a.data, params.a.offset = ffi.cast("const float *", inputs[1].buffer.data), inputs[1].offset
-        else
-            input(params.a, inputs[1])
-        end
-        if inputs[2] then input(params.b, inputs[2]) end
-        if inputs[3] then input(params.c, inputs[3]) end
-        local metadata
-        if rank <= 8 then
-            compiler.pack_metadata(params.inline_metadata, plan.shape, unpack(strides))
-        else
-            local zeros = {}
-            for axis = 1, rank do zeros[axis] = 0 end
-            metadata = compiler.metadata(plan.shape, strides[1], strides[2] or zeros, strides[3] or zeros)
-            params.metadata = metadata
-        end
-        compiler.enqueue("sm_pointwise_kernel", output.count, args, output, { inputs, metadata })
+        return launch_strided(output, plan, inputs, code, boolean_mask)
     end
 end
 

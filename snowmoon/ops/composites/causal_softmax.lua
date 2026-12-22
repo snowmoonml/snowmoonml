@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local capture = require("snowmoon.core.capture")
 local causal_mask = require("snowmoon.ops.composites.causal_mask")
 local dropout = require("snowmoon.ops.composites.dropout")

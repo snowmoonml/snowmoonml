@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.dropout")
 local cuda = require("snowmoon.backend.cuda.dropout")
 local capture = require("snowmoon.core.capture")
@@ -35,7 +38,7 @@ registry.define{
     end,
 }
 
-return function(input, probability, source)
+local function dropout(input, probability, source)
     if type(source) == "number" or source == nil then
         return registry.call("dropout", input, probability, source)
     end
@@ -43,8 +46,16 @@ return function(input, probability, source)
     local state = tensor.state(input)
     local format = state and state.buffer.dtype
     assert(format == "float32" or format == "bfloat16", "dropout expects a float32 or bfloat16 tensor")
-    assert(not capture.current() or prng.is_key(source), "dropout inside sm.jit requires an immutable random key")
     local count = probability == 0 and 0 or state.count
+    local record, transform = capture.current()
+    if record then
+        if transform ~= "sm.jit" then capture.require_eager("keyed dropout") end
+        assert(prng.is_key(source), "dropout inside sm.jit requires an immutable random key")
+        if count == 0 then return input end
+        local result = tensor.symbolic(state.shape, state.buffer.device, format)
+        record("keyed_dropout", result, nil, input, probability, source)
+        return result
+    end
     local low, high, position, stream, next_position = prng.reserve(source, math.ceil(count / 4))
     if count == 0 then return input end
     local value = format == "bfloat16" and input:cast("float32") or input
@@ -53,3 +64,5 @@ return function(input, probability, source)
     if stream then stream.position = next_position end
     return output
 end
+
+return registry.register_extension("keyed_dropout", dropout)

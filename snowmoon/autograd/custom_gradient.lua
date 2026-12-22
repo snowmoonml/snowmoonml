@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local capture = require("snowmoon.core.capture")
 local forward_ad = require("snowmoon.autograd.forward")
 local precision = require("snowmoon.core.precision")
@@ -66,8 +69,8 @@ local function run_backward(name, callback, gradient, node, output)
             assert(input and dtype.is_floating(input.buffer.dtype), label .. " must be nil for a nondifferentiable input")
             local state = assert(tensor.state(partial), label .. " must be a tensor or nil")
             assert(layout.same_shape(state.shape, input.shape), label .. " must match the input shape")
-            assert(state.buffer.dtype == "float32" and state.buffer.device == input.buffer.device,
-                label .. " must be float32 on the input device")
+            assert(state.buffer.dtype == dtype.gradient(input.buffer.dtype) and state.buffer.device == input.buffer.device,
+                label .. " must be " .. dtype.gradient(input.buffer.dtype) .. " on the input device")
         end
     end
     return unpack(results, 1, results.count)

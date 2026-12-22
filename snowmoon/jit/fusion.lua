@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local registry = require("snowmoon.ops.registry")
@@ -54,7 +57,7 @@ return function(graph)
     local start = 1
     while start < #nodes do
         local first, last = nodes[start], start
-        if first.pointwise then
+        if first.pointwise and (first.device == "cpu" or first.device == "cuda") then
             while last - start + 1 < max_steps and uses[graph.inputs + last] == last + 1 do
                 local next_node = nodes[last + 1]
                 if not next_node.pointwise or next_node.device ~= first.device or next_node.dtype ~= first.dtype

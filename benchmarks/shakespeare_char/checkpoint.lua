@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local backward = require("snowmoon.autograd.backward")
 local capture = require("snowmoon.core.capture")
 local tape = require("snowmoon.autograd.tape")

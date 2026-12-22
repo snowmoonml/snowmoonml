@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.embedding_bag")
 local cuda = require("snowmoon.backend.cuda.embedding_bag")
 local dtype = require("snowmoon.core.dtype")

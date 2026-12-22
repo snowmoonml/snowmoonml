@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local backward = require("snowmoon.autograd.backward")
 local capture = require("snowmoon.core.capture")
 local forward_ad = require("snowmoon.autograd.forward")
@@ -42,7 +45,7 @@ function remat.differentiate(fn, args, parents, count, seed, modes, expected)
             inputs[i] = state and alias(state) or args[i]
             if parents[i] then tape.require_grad(inputs[i], true) end
         end
-        local replay_modes = { matmul = modes.matmul, autocast = modes.autocast,
+        local replay_modes = { matmul = modes.matmul, autocast = modes.autocast, activations = modes.activations,
             deterministic = modes.deterministic or precision.is_deterministic() }
         local result = precision.restore_modes(replay_modes, invoke, outer, fn, unpack(inputs, 1, count))
         local state = tensor.state(result)

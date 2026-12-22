@@ -1,9 +1,15 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local capture = require("snowmoon.core.capture")
 local tensor = require("snowmoon.core.tensor")
 local memory = require("snowmoon.core.memory")
 local precision = require("snowmoon.core.precision")
 local replay = require("snowmoon.core.replay")
 local cuda = require("snowmoon.backend.cuda.device")
+local metal = require("snowmoon.backend.metal.device")
+local rocm = require("snowmoon.backend.rocm.device")
+local streams = require("snowmoon.backend.cuda.stream")
 local cuda_matmul = require("snowmoon.backend.cuda.matmul")
 local registry = require("snowmoon.ops.registry")
 local tape = require("snowmoon.autograd.tape")
@@ -25,7 +31,7 @@ local conv_transpose = require("snowmoon.nn.conv_transpose")
 local pooling = require("snowmoon.nn.pool2d")
 local volume_pooling = require("snowmoon.nn.pool3d")
 local resize2d = require("snowmoon.nn.resize2d")
-local ReLU = require("snowmoon.nn.activation")
+local ReLU = require("snowmoon.nn.activation").ReLU
 local embedding = require("snowmoon.nn.embedding")
 local LayerNorm = require("snowmoon.nn.layer_norm")
 local BatchNorm = require("snowmoon.nn.batch_norm")
@@ -46,7 +52,7 @@ local dropout = require("snowmoon.ops.composites.dropout")
 local Dropout = require("snowmoon.nn.dropout")
 local gelu = require("snowmoon.ops.composites.gelu")
 local silu = require("snowmoon.ops.primitives.silu")
-local gelu_linear = require("snowmoon.nn.gelu_linear")
+local activation_linear = require("snowmoon.nn.activation_linear")
 local softmax = require("snowmoon.ops.composites.softmax")
 local logsumexp = require("snowmoon.ops.composites.logsumexp").apply
 local SGD = require("snowmoon.optim.sgd")
@@ -79,7 +85,15 @@ require("snowmoon.ops.primitives.unfold2d")
 require("snowmoon.ops.primitives.pool2d")
 require("snowmoon.ops.primitives.volume")
 
-memory.register_cuda(cuda)
+memory.register("cuda", {
+    allocate = function(bytes, format) return cuda.allocate(bytes, format.pointer) end,
+    copy = function(destination, source, bytes, destination_device, source_device)
+        return cuda.copy(destination, destination_device, source, source_device, bytes)
+    end,
+    zero = cuda.zero,
+})
+memory.register("metal", metal)
+memory.register("rocm", rocm)
 registry.observe(tape)
 registry.observe_forward(forward)
 tensor.bind("copy_", registry.copy_into)
@@ -128,6 +142,13 @@ local function memory_snapshot()
 end
 
 local function autocast(dtype, fn, ...)
+    if type(dtype) == "table" then
+        for field in pairs(dtype) do
+            assert(field == "activations", "unknown autocast option: " .. tostring(field))
+        end
+        return precision.activation_scope(dtype.activations, fn, ...)
+    end
+    if dtype == "float16" then return precision.activation_scope(dtype, fn, ...) end
     if dtype == "bfloat16" then
         assert(cuda_matmul.supports_fast_bfloat16(), "BF16 autocast requires CUDA compute capability 8.0 or newer")
     end
@@ -181,8 +202,11 @@ return registry.export({
     matmul_precision = cuda_matmul.with_precision, autocast = autocast,
     remat = remat.wrap, remat_scope = remat_policy.scope,
     checkpoint = require("snowmoon.checkpoint.init"),
+    distributed = require("snowmoon.distributed.init"),
     testing = require("snowmoon.testing"),
     nn = {
+        QuantizedLinear = require("snowmoon.nn.quantized_linear").new,
+        quantize_linear = require("snowmoon.nn.quantized_linear").from_weight,
         init = require("snowmoon.nn.init"),
         lora = { attach = lora.attach, parameters = lora.parameters },
         Module = Module, Linear = Linear, Conv1d = Conv1d, Conv2d = Conv2d, Conv3d = Conv3d, ReLU = ReLU,
@@ -200,7 +224,8 @@ return registry.export({
         LayerNorm = LayerNorm, BatchNorm = BatchNorm,
         GroupNorm = group_norm.GroupNorm, InstanceNorm = group_norm.InstanceNorm,
         group_norm = group_norm.group_norm, instance_norm = group_norm.instance_norm,
-        Attention = Attention, gelu = gelu, gelu_linear = gelu_linear,
+        Attention = Attention, gelu = gelu, gelu_linear = activation_linear.gelu,
+        relu_linear = activation_linear.relu, silu_linear = activation_linear.silu,
         KVCache = require("snowmoon.nn.kv_cache").new,
         RMSNorm = rms_norm.module, rms_norm = rms_norm.apply,
         silu = silu,
@@ -210,6 +235,7 @@ return registry.export({
         ctc_loss = ctc_loss, ctc_decode = ctc_decode,
     },
     optim = { SGD = SGD, AdamW = AdamW, schedules = schedules,
+        GradScaler = require("snowmoon.optim.grad_scaler"),
         Adagrad = require("snowmoon.optim.adagrad"), RMSprop = require("snowmoon.optim.rmsprop"),
         clip_grad_norm_ = grad_clip.clip_grad_norm_, clip_by_global_norm = grad_clip.clip_by_global_norm,
         accumulate_gradients = accumulate_gradients },
@@ -217,8 +243,13 @@ return registry.export({
         prefetch = require("snowmoon.data.prefetch"),
         wav = wav, log_mel = log_mel, word_errors = word_errors },
     metrics = { accuracy = classification_metrics.accuracy, iou = classification_metrics.iou },
-    cuda = { is_available = cuda.is_available, deterministic = precision.deterministic,
+    cuda = { graph = require("snowmoon.jit.cuda_graph"), is_available = cuda.is_available, deterministic = precision.deterministic,
+        Stream = streams.new, Event = streams.event, current_stream = streams.current, default_stream = streams.default,
+        synchronize = streams.synchronize_device,
         is_deterministic = precision.is_deterministic },
+    metal = { is_available = metal.is_available, synchronize = metal.synchronize, stats = metal.stats,
+        set_memory_limit = metal.set_memory_limit },
+    rocm = { is_available = rocm.is_available, synchronize = rocm.synchronize, stats = rocm.stats, info = rocm.info },
     memory = { stats = cuda.stats, scope = memory.scope, empty_cache = empty_cache,
         set_limit = set_memory_limit, snapshot = memory_snapshot },
 })

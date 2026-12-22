@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 -- Radix-2 FFT with precomputed bit reversal and butterfly coefficients.
 return function(size)
     local reordered, stages = { 1 }, {}

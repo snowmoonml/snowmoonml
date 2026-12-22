@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local sm = require("snowmoon")
 
 local function array_equals(actual, expected)
@@ -65,7 +68,7 @@ fails("dense numeric array", function() sm.tensor({ 1, "2" }) end)
 fails("value count does not match shape", function() sm.tensor({ 1 }, { 2 }) end)
 fails("non-negative integers", function() sm.tensor({}, { -1 }) end)
 fails("exact integer range", function() sm.tensor({}, { 2^27, 2^27 }) end)
-fails("dtype 'float32'", function() sm.tensor({ 1 }, nil, { dtype = "float64" }) end)
+fails("dtype 'float32'", function() sm.tensor({ 1 }, nil, { dtype = "unsupported" }) end)
 if require("ffi").os ~= "Linux" then
     fails("CUDA requires a Linux host", function() sm.tensor({ 1 }, nil, { device = "cuda" }) end)
 end

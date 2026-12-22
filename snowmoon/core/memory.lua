@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 
 ffi.cdef[[
@@ -6,18 +9,18 @@ void free(void *ptr);
 ]]
 
 local memory = {}
-local cuda
+local backends = {}
 
-function memory.register_cuda(backend)
-    cuda = backend
+function memory.register(name, backend)
+    backends[name] = backend
 end
 
 function memory.allocate(count, dtype, device)
     local bytes = count * dtype.bytes
     assert(bytes < 2^53, "allocation size exceeds exact integer range")
-    if device == "cuda" then
-        assert(cuda, "CUDA backend is unavailable")
-        return cuda.allocate(bytes, dtype.pointer)
+    if device ~= "cpu" then
+        local backend = assert(backends[device], "allocation backend is unavailable for " .. device)
+        return backend.allocate(bytes, dtype)
     end
     if count == 0 then
         return nil
@@ -34,17 +37,21 @@ function memory.copy(destination, destination_device, source, source_device, byt
     if destination_device == "cpu" and source_device == "cpu" then
         ffi.copy(destination, source, bytes)
     else
-        cuda.copy(destination, destination_device, source, source_device, bytes)
+        assert(destination_device == source_device or destination_device == "cpu" or source_device == "cpu",
+            "transfer between accelerator devices through CPU")
+        local device = source_device == "cpu" and destination_device or source_device
+        local backend = assert(backends[device], "copy backend is unavailable for " .. device)
+        backend.copy(destination, source, bytes, destination_device, source_device)
     end
     -- A pointer with an offset does not keep its allocation alive.
     return source_owner
 end
 
-function memory.zero(destination, device, bytes)
+function memory.zero(destination, device, bytes, storage)
     if device == "cpu" then
         ffi.fill(destination, bytes)
     else
-        cuda.zero(destination, bytes)
+        assert(backends[device], "fill backend is unavailable for " .. device).zero(destination, bytes, storage)
     end
 end
 

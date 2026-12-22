@@ -1,7 +1,11 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 local compiler = require("snowmoon.backend.cuda.compiler")
 local cast = require("snowmoon.backend.cuda.cast")
 local runtime = require("snowmoon.backend.cuda.runtime")
+local stream = require("snowmoon.backend.cuda.stream")
 local layout = require("snowmoon.core.layout")
 local precision = require("snowmoon.core.precision")
 local tensor = require("snowmoon.core.tensor")
@@ -11,6 +15,7 @@ ffi.cdef[[
 int cublasCreate_v2(void **handle);
 int cublasDestroy_v2(void *handle);
 int cublasSetMathMode(void *handle, int mode);
+int cublasSetStream_v2(void *handle, void *stream);
 int cublasSgemm_v2(void *handle, int trans_a, int trans_b, int rows, int columns, int inner,
     const float *alpha, const float *a, int lda, const float *b, int ldb,
     const float *beta, float *output, int ldc);
@@ -28,9 +33,11 @@ int cublasGemmStridedBatchedEx(void *handle, int trans_a, int trans_b, int rows,
 
 local matmul, handles = {}, {}
 local alpha, beta = ffi.new("float[1]", 1), ffi.new("float[1]", 0)
+local alpha_double, beta_double = ffi.new("double[1]", 1), ffi.new("double[1]", 0)
+local side_blas, side_fast_blas = {}, {}
 local limit = 2147483647
-local CUDA_R_32F, CUDA_R_16BF = 0, 14
-local CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT = 68, -1
+local CUDA_R_32F, CUDA_R_64F, CUDA_R_16F, CUDA_R_16BF = 0, 1, 2, 14
+local CUBLAS_COMPUTE_32F, CUBLAS_COMPUTE_64F, CUBLAS_GEMM_DEFAULT = 68, 70, -1
 -- cuBLAS converts the FP32 operands internally and returns FP32 output.
 local CUBLAS_COMPUTE_32F_FAST_16BF = 75
 local CUBLAS_STATUS_NOT_SUPPORTED = 15
@@ -55,15 +62,25 @@ function matmul.with_fast_bfloat16(fn, ...)
 end
 
 local function blas_handle(blas, fast)
-    local handle = handles[fast]
-    if handle then return handle end
+    local resources = stream.resources()
+    local key = fast and side_fast_blas or side_blas
+    if resources and resources[key] then return resources[key].handle end
+    if not resources and handles[fast] then return handles[fast] end
     local result = ffi.new("void *[1]")
     blas_check(blas.cublasCreate_v2(result), "cublasCreate")
-    handle = ffi.gc(result[0], function(pointer) blas.cublasDestroy_v2(pointer) end)
+    local handle = ffi.gc(result[0], function(pointer) blas.cublasDestroy_v2(pointer) end)
+    if resources then blas_check(blas.cublasSetStream_v2(handle, stream.handle()), "cublasSetStream") end
     if not fast then
         blas_check(blas.cublasSetMathMode(handle, 2), "cublasSetMathMode") -- CUBLAS_PEDANTIC_MATH
     end
-    handles[fast] = handle
+    if resources then
+        resources[key] = { handle = handle, close = function()
+            blas_check(blas.cublasDestroy_v2(handle), "cublasDestroy")
+            ffi.gc(handle, nil)
+        end }
+    else
+        handles[fast] = handle
+    end
     return handle
 end
 
@@ -96,7 +113,11 @@ local function gemm(output, plan, left, right, a_op, lda, b_op, ldb, bfloat16, u
         if bfloat16 and group > 1 and (left_stride % 2 ~= 0 or right_stride % 2 ~= 0) then group = 1 end
     end
     local operation = group > 1 and "cublasSgemmStridedBatched" or "cublasSgemm"
-    if bfloat16 or fast then operation = group > 1 and "cublasGemmStridedBatchedEx" or "cublasGemmEx" end
+    local float64 = left.buffer.dtype == "float64"
+    local float16 = left.buffer.dtype == "float16"
+    local scale, bias = alpha, beta
+    if float64 then scale, bias = alpha_double, beta_double end
+    if bfloat16 or float16 or float64 or fast then operation = group > 1 and "cublasGemmStridedBatchedEx" or "cublasGemmEx" end
     a_op, b_op = a_op and 1 or 0, b_op and 1 or 0
     local output_stride = plan.rows * plan.columns
     local right_data, left_data = right.buffer.data, left.buffer.data
@@ -106,21 +127,22 @@ local function gemm(output, plan, left, right, a_op, lda, b_op, ldb, bfloat16, u
         local result = output.buffer.data + batch * output_stride
         -- C^T = B^T A^T, so the operands and the output dimensions are reversed.
         local status
-        if bfloat16 or fast then
+        if bfloat16 or float16 or float64 or fast then
             if bfloat16 and (a % 2 ~= 0 or b % 2 ~= 0) then
-                api.check(api.cudart.cudaDeviceSynchronize(), operation)
+                stream.synchronize()
                 return false
             end
-            local input_type = bfloat16 and CUDA_R_16BF or CUDA_R_32F
-            local compute_type = fast and CUBLAS_COMPUTE_32F_FAST_16BF or CUBLAS_COMPUTE_32F
+            local output_type = float64 and CUDA_R_64F or CUDA_R_32F
+            local input_type = bfloat16 and CUDA_R_16BF or (float16 and CUDA_R_16F or output_type)
+            local compute_type = float64 and CUBLAS_COMPUTE_64F or (fast and CUBLAS_COMPUTE_32F_FAST_16BF or CUBLAS_COMPUTE_32F)
             if group > 1 then
                 status = blas.cublasGemmStridedBatchedEx(handle, b_op, a_op, plan.columns, plan.rows, plan.inner,
-                    alpha, right_data + b, input_type, ldb, right_stride, left_data + a, input_type, lda, left_stride,
-                    beta, result, CUDA_R_32F, plan.columns, output_stride, group, compute_type, CUBLAS_GEMM_DEFAULT)
+                    scale, right_data + b, input_type, ldb, right_stride, left_data + a, input_type, lda, left_stride,
+                    bias, result, output_type, plan.columns, output_stride, group, compute_type, CUBLAS_GEMM_DEFAULT)
             else
                 status = blas.cublasGemmEx(handle, b_op, a_op, plan.columns, plan.rows, plan.inner,
-                    alpha, right_data + b, input_type, ldb, left_data + a, input_type, lda,
-                    beta, result, CUDA_R_32F, plan.columns, compute_type, CUBLAS_GEMM_DEFAULT)
+                    scale, right_data + b, input_type, ldb, left_data + a, input_type, lda,
+                    bias, result, output_type, plan.columns, compute_type, CUBLAS_GEMM_DEFAULT)
             end
         elseif group > 1 then
             status = blas.cublasSgemmStridedBatched(handle, b_op, a_op, plan.columns, plan.rows, plan.inner,
@@ -131,16 +153,16 @@ local function gemm(output, plan, left, right, a_op, lda, b_op, ldb, bfloat16, u
                 alpha, right_data + b, ldb, left_data + a, lda, beta, result, plan.columns)
         end
         if status ~= 0 then
-            api.check(api.cudart.cudaDeviceSynchronize(), "cuBLAS synchronization")
+            stream.synchronize()
             if status == CUBLAS_STATUS_NOT_SUPPORTED then
                 if not fast and group > 1 then return false, true end
                 if fast then return false end
-                if bfloat16 then return false end
+                if bfloat16 or float16 or float64 then return false end
             end
             blas_check(status, operation)
         end
     end
-    -- cuBLAS submits to the same default stream as Snowmoon kernels and copies.
+    -- cuBLAS submits to the same stream as Snowmoon kernels and copies.
     -- Keep the owning tensor states reachable through the final submission.
     return true, output, left, right
 end
@@ -159,8 +181,8 @@ local function eligible_fast_matmul(plan, left, right, lda, ldb)
     return true
 end
 
-local function widen(input)
-    local output = tensor.state(tensor.empty(input.shape, "cuda", "float32"))
+local function convert(input, dtype)
+    local output = tensor.state(tensor.empty(input.shape, "cuda", dtype))
     cast.forward(output, nil, { input })
     return output
 end
@@ -171,7 +193,11 @@ function matmul.forward(output, plan, inputs)
     end
     local left, right = inputs[1], inputs[2]
     if left.buffer.dtype ~= right.buffer.dtype then
-        if left.buffer.dtype == "bfloat16" then left = widen(left) else right = widen(right) end
+        -- The temporary CUDA operands do not have to outlive this multiplication.
+        if plan.round_operand == 1 then left = convert(left, "bfloat16")
+        elseif plan.round_operand == 2 then right = convert(right, "bfloat16")
+        elseif left.buffer.dtype == "bfloat16" then left = convert(left, "float32")
+        else right = convert(right, "float32") end
         -- The packed conversion can change the operand's batch and matrix strides.
         local a_rank, b_rank = #left.shape, #right.shape
         local function batch_strides(input)
@@ -195,7 +221,7 @@ function matmul.forward(output, plan, inputs)
     local b_op, ldb = matrix_layout(plan.inner, plan.columns, plan.right_inner_stride, plan.right_column_stride)
     if blas_supported and plan.inner > 0 and lda and ldb
         and math.max(plan.rows, plan.inner, plan.columns, lda, ldb) <= limit then
-        if not bfloat16 and eligible_fast_matmul(plan, left, right, lda, ldb)
+        if left.buffer.dtype == "float32" and eligible_fast_matmul(plan, left, right, lda, ldb)
             and gemm(output, plan, left, right, a_op, lda, b_op, ldb, false, false, true) then
             return
         end
@@ -214,6 +240,8 @@ function matmul.forward(output, plan, inputs)
     params.right_offset, params.right_inner_stride, params.right_column_stride = right.offset,
         plan.right_inner_stride, plan.right_column_stride
     params.bfloat16 = bfloat16 and 1 or 0
+    params.float64 = left.buffer.dtype == "float64" and 1 or 0
+    params.float16 = left.buffer.dtype == "float16" and 1 or 0
     compiler.launch("sm_matmul_kernel", output.count, args, metadata)
 end
 

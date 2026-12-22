@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 return [=[
 __device__ double negative_infinity() {
     return -__longlong_as_double(0x7ff0000000000000LL);

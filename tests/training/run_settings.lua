@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local check = require("tests.check")
 local settings = require("examples.run_settings")
 local checkpoint = require("examples.training_checkpoint")

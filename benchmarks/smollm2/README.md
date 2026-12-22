@@ -54,6 +54,53 @@ for mode in fp32 fp64 bf16 bf16-train; do
 done
 ```
 
+## Weight-only inference
+
+`verify_quantized.lua` compares 210 packed transformer projections with the
+same FP32 checkpoint. It evaluates 12 fixed token positions and keeps the
+tied embedding and output head in FP32. The byte counts include projection
+scales and row padding.
+
+```sh
+OPENBLAS_NUM_THREADS=1 snowmoon run benchmarks/smollm2/verify_quantized.lua \
+    "$out/model.safetensors" benchmarks/smollm2/tokens.txt cpu
+OPENBLAS_NUM_THREADS=1 snowmoon run benchmarks/smollm2/verify_quantized.lua \
+    "$out/model.safetensors" benchmarks/smollm2/tokens.txt cpu 32
+```
+
+| Projection format | Projection weights | Cross-entropy | Relative logit error | Top-token agreement |
+| --- | ---: | ---: | ---: | ---: |
+| FP32 | 405.00 MiB | 12.184783 | 0% | 12/12 |
+| INT8, per row | 101.84 MiB | 12.233195 | 4.66% | 11/12 |
+| INT4, groups of 64 | 56.95 MiB | 12.190784 | 20.22% | 4/12 |
+| INT4, groups of 32 | 63.28 MiB | 12.522536 | 24.48% | 6/12 |
+
+Top-token agreement and logit error expose differences that aggregate
+cross-entropy hides on this fixture. Use a larger evaluation set when choosing
+which projections to quantize for deployment.
+
+## CUDA Graph replay
+
+`benchmark_cuda_graph.lua` takes the checkpoint used above and measures the
+first block's gate, up, and down INT8 projections with SiLU, gating, and the
+residual add. Each trial alternates two batch-one inputs and writes into the
+same output buffer. The harness compares graph outputs with eager results
+before timing. It measures completed work, including input staging and the
+output copy, over five sets of 256 updates.
+
+```sh
+snowmoon run benchmarks/smollm2/benchmark_cuda_graph.lua "$out/model.safetensors"
+```
+
+| GPU | Eager median | JIT median | Graph median | Warm graph setup |
+| --- | ---: | ---: | ---: | ---: |
+| A10G | 88.27 µs | 104.20 µs | 28.78 µs | 1.07 ms |
+| T4 | 131.81 µs | 164.35 µs | 80.40 µs | 1.35 ms |
+
+Both GPUs captured six native kernel nodes. Capture retained 44 KiB of live
+tensor buffers and reused memory already reserved by the allocator. These
+timings cover one fixed-shape MLP block.
+
 ## Check Snowmoon
 
 Set `SNOWMOON_OPENBLAS` to the path to OpenBLAS for the CPU checks. The FP32 trace supports a forward-only check or a full training-step check. The FP64 trace measures how close the Snowmoon FP32 forward pass is to the higher-precision reference.

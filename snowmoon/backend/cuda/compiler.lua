@@ -1,6 +1,10 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 local kernels = require("snowmoon.backend.cuda.kernels")
 local runtime = require("snowmoon.backend.cuda.runtime")
+local stream = require("snowmoon.backend.cuda.stream")
 local memory = require("snowmoon.core.memory")
 
 ffi.cdef(kernels.declarations)
@@ -21,6 +25,7 @@ local compiler = {}
 local block_threads = 128
 compiler.block_threads = block_threads
 local module, functions = nil, {}
+local capture_launch
 local byte = { bytes = 1, pointer = ffi.typeof("char *") }
 local index = { bytes = ffi.sizeof("sm_index"), pointer = ffi.typeof("sm_index *") }
 
@@ -81,7 +86,10 @@ local function load_module(api, source)
     local ptx = compiler.compile(api.nvrtc, api.architecture, source)
     local compiled = ffi.new("void *[1]")
     api.check_driver(driver.cuModuleLoadData(compiled, ptx), "cuModuleLoadData")
-    return ffi.gc(compiled[0], function(pointer) driver.cuModuleUnload(pointer) end)
+    return ffi.gc(compiled[0], function(pointer)
+        if stream.multistream() then api.cudart.cudaDeviceSynchronize() end
+        driver.cuModuleUnload(pointer)
+    end)
 end
 
 local function find_kernel(api, owner, name)
@@ -116,20 +124,32 @@ function compiler.metadata(...)
     return device
 end
 
-local function enqueue(api, handle, name, count, args)
+local function enqueue(api, handle, name, count, args, owners)
     local threads = block_threads
     local blocks = math.min(65535, math.ceil(count / threads))
     local parameters = ffi.new("void *[1]", args)
+    if capture_launch then
+        capture_launch(handle, name, blocks, threads, parameters, args, owners)
+        return args
+    end
     api.check_driver(api.driver.cuLaunchKernel(handle, blocks, 1, 1, threads, 1, 1,
-        0, nil, parameters, nil), name)
+        0, stream.handle(), parameters, nil), name)
     return args
 end
 
-local function launch(api, handle, name, count, args, keepalive)
-    enqueue(api, handle, name, count, args)
-    api.check(api.cudart.cudaDeviceSynchronize(), name)
+local function launch(api, handle, name, count, args, keepalive, owner)
+    enqueue(api, handle, name, count, args, capture_launch and { keepalive, owner })
+    if not capture_launch then stream.synchronize() end
     -- Keep the owning pointer reachable until the synchronous launch completes.
     return keepalive
+end
+
+function compiler.capture_launches(record, run, ...)
+    assert(not capture_launch, "CUDA kernel collection cannot be nested")
+    capture_launch = record
+    local ok, message = pcall(run, ...)
+    capture_launch = nil
+    if not ok then error(message, 0) end
 end
 
 local function base_function(api, name)
@@ -145,7 +165,7 @@ end
 
 function compiler.enqueue(name, count, args, output, inputs)
     local api = runtime.load()
-    enqueue(api, base_function(api, name), name, count, args)
+    enqueue(api, base_function(api, name), name, count, args, capture_launch and { output, inputs })
     -- Keep the tensor storage owners reachable through submission. The allocator
     -- can reuse the blocks on this stream, where later operations run in order.
     return output, inputs
@@ -156,7 +176,7 @@ function compiler.specialize(name, source)
     local owner = load_module(api, source)
     local handle = find_kernel(api, owner, name)
     return function(count, args, keepalive)
-        launch(api, handle, name, count, args, keepalive)
+        launch(api, handle, name, count, args, keepalive, owner)
         return owner
     end
 end
@@ -166,7 +186,7 @@ function compiler.specialized_enqueue(source)
     local owner, handles = load_module(api, source), {}
     return function(name, count, args, output, inputs)
         handles[name] = handles[name] or find_kernel(api, owner, name)
-        enqueue(api, handles[name], name, count, args)
+        enqueue(api, handles[name], name, count, args, capture_launch and { output, inputs, owner })
         return output, inputs
     end
 end

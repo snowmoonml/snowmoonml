@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu_copy = require("snowmoon.backend.cpu.concat")
 local cuda_copy = require("snowmoon.backend.cuda.concat")
 local dtype = require("snowmoon.core.dtype")
@@ -41,7 +44,7 @@ local function fill_cuda(output, plan)
 end
 
 registry.define{
-    name = "pad", arity = 1, parameters = 2, internal = true, boolean = true, integer = true, bfloat16 = true, higher_order = true,
+    name = "pad", arity = 1, parameters = 2, internal = true, boolean = true, integer = true, bfloat16 = true, float16 = true, float64 = true, higher_order = true,
     shape = shape,
     jvp = function(d, _, _, _, widths) return registry.call("pad", d[1], widths, 0) end,
     forward = {

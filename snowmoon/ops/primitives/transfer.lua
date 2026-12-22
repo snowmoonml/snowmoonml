@@ -1,5 +1,10 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.elementwise")
 local cuda = require("snowmoon.backend.cuda.transfer")
+local metal = require("snowmoon.backend.metal.ops")
+local rocm = require("snowmoon.backend.rocm.ops")
 local capture = require("snowmoon.core.capture")
 local device = require("snowmoon.core.device")
 local dtype = require("snowmoon.core.dtype")
@@ -12,13 +17,18 @@ local tensor = require("snowmoon.core.tensor")
 local transfer = {
     cpu = function(output, _, inputs) cpu.pack(output.buffer.data, inputs[1]) end,
     cuda = cuda,
+    metal = metal.transfer,
+    rocm = rocm.transfer,
 }
 
 registry.define{
-    name = "to", arity = 1, parameters = 1, bfloat16 = true, integer = true, boolean = true, higher_order = true,
+    name = "to", arity = 1, parameters = 1, bfloat16 = true, float16 = true, float64 = true, integer = true, boolean = true, higher_order = true,
     shape = function(inputs, target)
         assert(target ~= nil, "to requires a device")
-        return { shape = inputs[1].shape, device = device.normalize(target) }
+        target = device.normalize(target)
+        local source = inputs[1].buffer.device
+        assert(source == target or source == "cpu" or target == "cpu", "transfer between accelerator devices through CPU")
+        return { shape = inputs[1].shape, device = target }
     end,
     forward = transfer,
     jvp = function(d, _, plan) return d[1]:to(plan.device) end,
@@ -38,7 +48,7 @@ local function copy(output, plan, inputs)
 end
 
 registry.define{
-    name = "clone", arity = 1, parameters = 1, bfloat16 = true, integer = true, boolean = true, internal = true, higher_order = true,
+    name = "clone", arity = 1, parameters = 1, bfloat16 = true, float16 = true, float64 = true, integer = true, boolean = true, internal = true, higher_order = true,
     shape = function(inputs, preserve)
         local input = inputs[1]
         local strides
@@ -46,7 +56,8 @@ registry.define{
         return { shape = input.shape, strides = strides, count = input.count,
             copy_storage = strides ~= nil or layout.is_contiguous(input) }
     end,
-    forward = { cpu = copy, cuda = copy },
+    forward = { cpu = copy, cuda = copy, metal = function(output, _, inputs) metal.copy(output, inputs[1]) end,
+        rocm = function(output, _, inputs) rocm.copy(output, inputs[1]) end },
     jvp = function(d, _, _, _, preserve) return registry.call("clone", d[1], preserve) end,
     backward = function(g) return g end,
 }
@@ -56,9 +67,9 @@ local function detach(input)
 end
 
 registry.define{
-    name = "detach", arity = 1, view = true, bfloat16 = true, integer = true, boolean = true,
+    name = "detach", arity = 1, view = true, bfloat16 = true, float16 = true, float64 = true, integer = true, boolean = true,
     shape = function(inputs) return inputs[1] end,
-    forward = { cpu = detach, cuda = detach },
+    forward = { cpu = detach, cuda = detach, metal = detach, rocm = detach },
     jvp = false,
 }
 
@@ -126,9 +137,9 @@ local function to_table(value, options)
     assert(options.flat == nil or type(options.flat) == "boolean", "to_table flat must be a boolean")
 
     local format = dtype.resolve(input.buffer.dtype)
-    if input.buffer.device == "cuda" and input.count > 0 then
+    if input.buffer.device ~= "cpu" and input.count > 0 then
         local host = tensor.state(tensor.empty(input.shape, "cpu", format.name))
-        transfer.cuda(host, nil, { input })
+        transfer[input.buffer.device](host, nil, { input })
         input = host
     end
     if options.flat then return flat_values(input, format.decode) end

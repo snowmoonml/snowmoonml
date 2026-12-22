@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 local make_allocator = require("snowmoon.backend.cuda.allocator")
 local memory = require("snowmoon.core.memory")
@@ -287,3 +290,53 @@ assert(limited.stats().reserved_bytes == 0)
 
 print("PASS CUDA allocator reuse, pressure recovery, GC timing, accounting, and synchronized cache trim (mock runtime)")
 print("PASS proactive collection, reuse after driver OOM, pool caps, and selective trimming (mock runtime)")
+
+-- A retired legacy block may still be in use on the default stream when
+-- the first side stream opens. Later retirements have their own fence.
+local streams = require("snowmoon.backend.cuda.stream")
+local previous = { streams.multistream, streams.fence, streams.fence_ready, streams.release_fence }
+local active, fence_completed, fenced, released_fences = false, 0, 0, 0
+streams.multistream = function() return active end
+streams.fence = function() fenced = fenced + 1; return fenced end
+streams.fence_ready = function(batch) return batch <= fence_completed end
+streams.release_fence = function() released_fences = released_fences + 1 end
+
+local mixed = make_allocator(api)
+local legacy = mixed.allocate(64, format)
+local legacy_address = tostring(legacy)
+legacy = nil
+memory.collect()
+active = true
+local side = mixed.allocate(64, format)
+assert(tostring(side) ~= legacy_address and mixed.stats().pending_bytes == 256)
+local side_address = tostring(side)
+side = nil
+memory.collect()
+assert(mixed.stats().pending_bytes == 512)
+fence_completed = 1
+local recovered = mixed.allocate(64, format)
+assert(tostring(recovered) == legacy_address and mixed.stats().pending_bytes == 256)
+local spare = mixed.allocate(64, format)
+assert(tostring(spare) ~= side_address and fenced == 2)
+fence_completed = 2
+side = mixed.allocate(64, format)
+assert(tostring(side) == side_address and mixed.stats().pending_bytes == 0 and released_fences == 2)
+side, recovered, spare = nil, nil, nil
+memory.collect()
+mixed.empty_cache()
+assert(mixed.stats().pending_bytes == 0 and mixed.stats().reserved_bytes == 0)
+local final_side = mixed.allocate(64, format)
+local final_address = tostring(final_side)
+final_side = nil
+memory.collect()
+assert(mixed.stats().pending_bytes == 256)
+active = false
+local default_again = mixed.allocate(64, format)
+assert(tostring(default_again) == final_address and mixed.stats().pending_bytes == 0)
+assert(fenced == 2, "default-stream reuse still recorded fences after the side stream closed")
+default_again = nil
+memory.collect()
+mixed.empty_cache()
+
+streams.multistream, streams.fence, streams.fence_ready, streams.release_fence = unpack(previous)
+print("PASS stream allocator fences cover legacy bins, successive retirements, and cache trim (mock runtime)")

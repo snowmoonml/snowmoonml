@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local cpu = require("snowmoon.backend.cpu.pool2d")
 local cuda = require("snowmoon.backend.cuda.pool2d")
 local tensor = require("snowmoon.core.tensor")

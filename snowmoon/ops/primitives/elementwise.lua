@@ -1,7 +1,12 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 local ffi = require("ffi")
 local broadcast = require("snowmoon.ops.broadcast")
 local cpu = require("snowmoon.backend.cpu.elementwise")
 local cuda = require("snowmoon.backend.cuda.elementwise")
+local metal = require("snowmoon.backend.metal.ops")
+local rocm = require("snowmoon.backend.rocm.ops")
 local dtype = require("snowmoon.core.dtype")
 local gradients = require("snowmoon.ops.gradients")
 local layout = require("snowmoon.core.layout")
@@ -28,7 +33,7 @@ local function directional(rule, arity, mask)
                 total = total and total + partial or partial
             end
         end
-        if not total then return tensor.full_like(result, 0, "float32") end
+        if not total then return tensor.full_like(result, 0) end
         local shape = result:shape()
         return layout.same_shape(total:shape(), shape) and total or total:expand(shape)
     end
@@ -42,8 +47,11 @@ local function register(name, arity, forward, options)
         arity = arity,
         internal = options.internal,
         shape = broadcast.shape,
-        forward = { cpu = forward, cuda = cuda.operation(name) },
+        forward = { cpu = forward, cuda = cuda.operation(options.cuda_operation or name),
+            metal = metal.pointwise(options.cuda_operation or name), rocm = rocm.pointwise(options.cuda_operation or name) },
         scalars = true,
+        float64 = true,
+        activation_output = options.activation_output,
         inplace = options.inplace,
         metamethod = options.metamethod,
         backward = options.backward,
@@ -89,8 +97,13 @@ local function mul_partial(gradient, state, node, slot)
     return gradient * source
 end
 
-binary("add", function(a, b) return a + b end, {
-    metamethod = "__add", backward = function(g) return g, g end,
+local function add(a, b) return a + b end
+local function add_backward(g) return g, g end
+
+binary("add", add, { metamethod = "__add", backward = add_backward })
+register("linear_bias", 2, cpu.binary(add), {
+    internal = true, activation_output = true, cuda_operation = "add", backward = add_backward,
+    higher_order = true,
 })
 binary("sub", function(a, b) return a - b end, {
     metamethod = "__sub", backward = function(g) return g, -g end,
@@ -124,8 +137,8 @@ binary("pow", function(a, b) return a ^ b end, {
     save_output = function(parents) return parents[2] ~= nil end,
     backward = function(g, node, output)
         local a, b = unpack(node.arguments)
-        if type(a) == "number" then a = dtype.scalar(a) end
-        if type(b) == "number" then b = dtype.scalar(b) end
+        if type(a) == "number" then a = dtype.scalar(a, g:dtype()) end
+        if type(b) == "number" then b = dtype.scalar(b, g:dtype()) end
         local left, right
         if node.parents[1] then
             local is_number = type(b) == "number"

@@ -1,3 +1,6 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
 return [=[
 // The CUDA backend supplies the argument declarations and shared kernel helpers.
 constexpr int head_width = 64;

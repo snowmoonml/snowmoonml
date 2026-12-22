@@ -1,7 +1,13 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local dtype = require("snowmoon.core.dtype")
 local Module = require("snowmoon.nn.module")
 local parameter = require("snowmoon.nn.parameter")
 local binding = require("snowmoon.nn.parameter_binding")
+local precision = require("snowmoon.core.precision")
 local random = require("snowmoon.core.random")
+local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
 
 local fields = { seed = true, device = true, weight = true, bias = true }
@@ -9,7 +15,18 @@ local linear = {}
 
 function linear.forward(self, input)
     local output = input:matmul(self.weight:transpose(1, 2))
-    return self.bias and output + self.bias or output
+    local storage = precision.get("activations")
+    if self.bias then
+        if output:device() == "cuda" and dtype.is_narrow_float(storage) then
+            return registry.call("linear_bias", output, self.bias)
+        end
+        return output + self.bias
+    end
+    if output:device() == "cuda" and output:dtype() == "float32" and dtype.is_narrow_float(storage)
+        and not registry.higher_order() then
+        return output:cast(storage)
+    end
+    return output
 end
 
 function linear.new(input_features, output_features, seed, device, use_bias)
