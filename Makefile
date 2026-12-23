@@ -164,6 +164,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/generation_constrained_test.lua cpu
 	sh tests/training/random_resume.sh "$(LUAJIT)" cpu
 	"$(LUAJIT)" tests/ops/primitives/concat_test.lua cpu
+	"$(LUAJIT)" tests/ops/cast_conversion_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/pad_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/split_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/stack_test.lua cpu
@@ -188,6 +189,8 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" -e 'require("tests.ops.composites.logsumexp_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.ops.composites.categorical_targets_test")("cpu")'
 	"$(LUAJIT)" tests/ops/clone_test.lua cpu
+	"$(LUAJIT)" tests/ops/where_test.lua cpu
+	"$(LUAJIT)" tests/ops/movement_test.lua cpu
 	"$(LUAJIT)" tests/autograd.lua
 	"$(LUAJIT)" tests/autograd/value_and_grad_test.lua cpu
 	"$(LUAJIT)" tests/autograd/higher_order_test.lua cpu
@@ -236,6 +239,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/optim/shampoo_test.lua cpu
 	"$(LUAJIT)" tests/optim/lbfgs_test.lua cpu
 	"$(LUAJIT)" tests/optim/muon_test.lua cpu
+	"$(LUAJIT)" tests/optim/soap_test.lua cpu
 	"$(LUAJIT)" tests/deterministic.lua cpu
 	sh tests/training/adaptive_resume.sh "$(LUAJIT)" cpu
 	"$(LUAJIT)" -e 'require("tests.nn.resize2d_test")("cpu")'
@@ -288,11 +292,14 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/cuda.lua
 	"$(LUAJIT)" tests/ops/primitives/reduction_axes_test.lua cuda
 	"$(LUAJIT)" tests/ops/primitives/cumsum_test.lua cuda
+	"$(LUAJIT)" tests/ops/cast_conversion_test.lua cuda
 	"$(LUAJIT)" tests/optim/groups_test.lua cuda
 	"$(LUAJIT)" tests/optim/grad_clip_test.lua cuda
 	"$(LUAJIT)" tests/optim/accumulate_test.lua cuda
 	"$(LUAJIT)" tests/core/to_table_test.lua cuda
 	"$(LUAJIT)" tests/ops/clone_test.lua cuda
+	"$(LUAJIT)" tests/ops/where_test.lua cuda
+	"$(LUAJIT)" tests/ops/movement_test.lua cuda
 	"$(LUAJIT)" tests/core/creation_test.lua cuda
 	"$(LUAJIT)" tests/core/range_test.lua cuda
 	"$(LUAJIT)" tests/core/prng_test.lua cuda
@@ -339,6 +346,7 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/optim/shampoo_test.lua cuda
 	"$(LUAJIT)" tests/optim/lbfgs_test.lua cuda
 	"$(LUAJIT)" tests/optim/muon_test.lua cuda
+	"$(LUAJIT)" tests/optim/soap_test.lua cuda
 	"$(LUAJIT)" tests/nn/embedding_bag_test.lua cuda
 	"$(LUAJIT)" tests/nn/init_test.lua cuda
 	"$(LUAJIT)" tests/optim/adaptive_test.lua cuda

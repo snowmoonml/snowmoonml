@@ -425,14 +425,16 @@ local det = linalg.det(a)                      -- 36
   mode. Upper-triangle gradients are zero.
 - `linalg.eigh(x, options)` computes sorted eigenvalues and an orthonormal
   eigenvector basis for symmetric matrices using cyclic Jacobi rotations.
-  Leading batch dimensions, autograd, and JIT are supported; optional
-  `options.sweeps` controls the sweep count. Eigenvector signs are arbitrary
-  and repeated eigenvalues have non-unique bases.
+  Leading batch dimensions (including rank-4 batched inputs), autograd, and JIT
+  are supported; optional `options.sweeps` controls the sweep count.
+  Eigenvector signs are arbitrary and repeated eigenvalues have non-unique
+  bases. Jacobi rotations use slice/concat row/column replacement with
+  precomputed index vectors rather than rebuilding masks each rotation.
 - `linalg.svd(x, options)` returns the economy decomposition `U, S, Vh` with
   descending singular values using one-sided Jacobi rotations. Leading batch
-  dimensions, rank-deficient/zero matrices (orthonormal completion of zero
-  singular columns), autograd, and JIT are supported; `options.sweeps`
-  controls the sweep count.
+  dimensions (including rank-4 inputs), rank-deficient/zero matrices
+  (orthonormal completion of zero singular columns), autograd, and JIT are
+  supported; `options.sweeps` controls the sweep count.
 - `linalg.qr(x, options)` computes a Householder QR factorization. Default
   `mode = "reduced"` returns `Q, R` with `Q` `{..., m, k}` and `R`
   `{..., k, n}`; `mode = "complete"` returns `Q` `{..., m, m}` and `R`
@@ -442,16 +444,14 @@ local det = linalg.det(a)                      -- 36
   matching vector `{..., n}` or matrix `{..., n, k}` right-hand sides.
   `linalg.inv` and `linalg.det` build on the same elimination path and support
   the same leading batch dimensions (`det` returns `{...}` for batched
-  matrices). These three functions support autograd and CPU/CUDA execution but
-  are eager-only because row pivoting reads pivot magnitudes; they raise on
-  singular `solve`/`inv` matrices, and `det` returns zero for a singular
-  matrix.
+  matrices). These three functions support autograd, JIT replay, and CPU/CUDA
+  execution; eager calls raise on singular `solve`/`inv` matrices, while JIT
+  replay leaves singularity checks to the caller and `det` returns zero for a
+  singular matrix.
 
-Complex-valued linalg/einsum are not bundled yet. JIT-compiled `solve`/`inv`/
-`det` also remain unsupported because their pivoting is data-dependent and
-eager-only; `eigh`, `svd`, and `qr` are iterative tensor decompositions and do
-support JIT replay and autograd (with arbitrary eigenvector/singular-vector
-signs and an `options.sweeps` knob for convergence).
+Complex-valued linalg/einsum are not bundled yet. `eigh`, `svd`, and `qr` are
+iterative tensor decompositions supporting JIT replay and autograd (with
+arbitrary eigenvector/singular-vector signs and an `options.sweeps` knob).
 
 ### Activations, containers, and encoder attention
 
@@ -766,13 +766,23 @@ differentiate the sum of those losses with respect to that tensor.
 The traced function must return tensors. Data reads into Lua, in-place
 writes, randomness, and `sm.vmap(sm.grad(fn))` are unsupported. When a
 mapped operator has no batching rule, Snowmoon raises an error naming it.
+Spatial convolution/pooling/unfold/fold primitives (including transposed
+convolutions and 3D pooling) have batching rules that flatten the mapped batch
+axis with their native batch axis, so tracing `Conv1d`/`Conv2d`/`Conv3d`,
+`ConvTranspose*`, and pooling layers over per-example inputs works with
+gradients and `sm.jit`; new movement/indexing composites lower through their
+primitive rules, while value-dependent eager-only operations such as
+`masked_select` and `bincount` report explicit `vmap` errors.
 
 ### Recompute activations during backward
 
 `sm.remat(fn)` wraps an eager function. Snowmoon saves the tensor
 arguments and reruns the function during backward to recover intermediate
 activations. Use it around a region whose intermediate tensors take more
-memory than its inputs.
+memory than its inputs. Nested reverse-mode differentiation through `remat`
+falls back to recording the ordinary differentiable graph (preserving values
+and derivatives; rematerialization remains a memory optimization), while
+forward-mode `jvp` through `remat` remains unsupported.
 
 ```lua
 local projection = sm.remat(function(x, weight, seed)
@@ -1653,14 +1663,16 @@ present. Metadata keys are ignored as documented in the tokenizer API page.
 SentencePiece `.model` protobuf files for UNIGRAM, BPE, WORD, and CHAR model
 types (SentencePiece 0.2.3 fixtures include identity, byte-fallback, `nmt_nfkc`
 precompiled-charsmap, user-defined/control-symbol, custom `unk_surface`,
-whitespace-suffix, BPE with user-defined/byte fallback, WORD, and CHAR models):
+whitespace-suffix, BPE with user-defined/byte fallback, WORD, CHAR, and
+denormalizer-rule models):
 normalization runs the Darts charsmap pipeline and user-defined-prefix
 protection; Unigram uses Viterbi scoring over normal/user-defined/unknown costs;
 BPE uses deterministic prefix symbolization with frozen user-defined symbols,
 piece-score priority merging and UNUSED resegmentation; WORD splits
 `▁`-prefixed words; CHAR prefers longest user-defined symbols; unknown runs
 merge or expand through 256 `<0xXX>` byte pieces; and decoding handles control
-skipping, unknown surfaces, byte queues, and dummy whitespace. SentencePiece
+skipping, unknown surfaces, byte queues, dummy whitespace, and optional
+`DenormalizerSpec` charsmap normalization on the final decoded text. SentencePiece
 tokenizers expose `piece_score`, type predicates, special IDs, `normalize`,
 one-based IDs, and state/checkpoint restore via
 `sm.tokenizer.SentencePiece(state)`; `load_sentencepiece` accepts
@@ -1673,12 +1685,30 @@ content before BOS/EOS wrappers and `max_length` truncation (and reverses
 legacy ID arrays and structured padding/truncation/masks/tensors through the
 shared batch encoder (`snowmoon/data/batch_encoding.lua`, also used by
 BPE/WordPiece), requiring an explicit `pad_token_id` when the model has no
-`<pad>` control piece. `from_pretrained` detects SentencePiece directories
+`<pad>` control piece. `sm.tokenizer.train_sentencepiece(texts, options)` trains Unigram/BPE/WORD/CHAR
+models with SentencePiece v0.2.3 trainer semantics (identity or custom
+`normalization_rule_tsv` compiled to a Darts-clone precompiled charsmap blob)
+(options, meta pieces, required-char coverage, suffix-array Unigram seeds,
+discrete-pruning Digamma EM with worker-order float accumulation, N-best and
+Viterbi-shadow pruning, deterministic merge/word/char learning,
+state/checkpoint output, plus protobuf `.model`/`.vocab` serialization through
+`serialized_model_proto()`, `save_model(path, options)`, `save_vocab(path,
+options)`, training `model_prefix`, TSV weighted corpora (`input_format="tsv"`),
+`seed_sentencepieces_file`, and `pretokenization_delimiter`); built-in
+NFKC/NMT normalization tables, BPE global-search and Unigram sparse
+`auto_character_coverage` pruning (continuous L1 primal-dual quantile pruning
+with post-Lasso debiased refit), and large-corpus chunked suffix-array seed
+extraction (500 MB chunks with per-sentence NUL boundaries) are implemented. `sample_encode(text, options)` performs explicit-RNG
+SentencePiece v0.2.3 sampling: BPE dropout via `alpha` (0 deterministic, >=1
+drops all merges), Unigram lattice sampling for negative `nbest_size`, N-best
+sampling for `nbest_size > 1`, Viterbi for 0/1; it returns `{ ids, tokens }`,
+accepts the encode wrappers/reverse/truncation/unk_piece options, requires a
+Snowmoon random key or generator only for stochastic branches (deterministic
+branches ignore it without consuming draws), and supports generator state
+checkpoint resume. `from_pretrained` detects SentencePiece directories
 (`tokenizer.model`, `spiece.model`, `sentencepiece.bpe.model`, `spm.model`, or
 `vocabulary.spm`), validates optional config wrappers/roles/added-token IDs
 against model pieces, and rejects ambiguous layouts or unsupported metadata.
-SentencePiece model training, BPE dropout/n-best sampling, and denormalizer
-charsmap are not implemented.
 
 All tokenizers expose `encode`, `encode_batch`, `decode`, `decode_batch`,
 `tokenize`, `convert_tokens_to_ids`, `convert_ids_to_tokens`, `token_to_id`,
@@ -1694,7 +1724,6 @@ used, and returns a structured
 provided. It supports longest/max-length and left/right padding, left/right
 truncation preserving wrapper specials, one-based pad IDs, and `int64` Snowmoon
 tensors on CPU/CUDA/Metal/ROCm via `return_tensors = "tensor", device = ...`.
-SentencePiece model training, BPE dropout/n-best SentencePiece decoding,
 `tokenizer.json` pipelines, TF-Text threshold-style WordPiece learner options,
 sentence-pair/overflowing-window batch helpers, and custom WordPiece
 continuation prefixes/end-of-word suffixes are not bundled; token tensors are
@@ -1898,27 +1927,38 @@ warmup/relative step schedules; `maximize` remains available as a Snowmoon
 extension. Default PyTorch behavior is unchanged.
 
 `sm.optim.Shampoo` implements classic single-device root-inverse Shampoo
-following Meta `DistributedShampoo` (`RootInvShampoo` with
-`target_parameter_dimensionality = math.inf` and unpacked factors):
-Kronecker factor matrices are accumulated per parameter dimension with
-`beta2` (default `1`, AdaGrad-style accumulation), filtered gradient EMA with
-`beta1` (default `0.9`) and `beta3` (`-1` follows `beta1`), bias correction,
-and inverse-root preconditioners computed on block factors via symmetric
-eigendecomposition and cached according to `precondition_frequency` and
+following Meta `DistributedShampoo` (`RootInvShampoo` with unpacked factors,
+`target_parameter_dimensionality` disabled by default): Kronecker factor
+matrices are accumulated per parameter dimension with `beta2` (default `1`,
+AdaGrad-style accumulation), filtered gradient EMA with `beta1` (default
+`0.9`) and `beta3` (`-1` follows `beta1`), bias correction, and inverse-root
+preconditioners computed on block factors via symmetric eigendecomposition and
+cached according to `precondition_frequency` and
 `start_preconditioning_step`. Defaults are `lr = 0.01`, `epsilon = 1e-12`,
-`weight_decay = 0`, `weight_decay_type = "decoupled"` (`"l2"` is also
-available), and `max_preconditioner_dim = 1024`; dimensions larger than the
-limit are split into blocks along every dimension without merging small
-dimensions. Set `use_bias_correction = false` for unadjusted EMA updates,
-`inverse_exponent` to a positive scalar to override the classic
-`1 / (2 * order)` exponent, or `grafting = "sgd" | "adagrad" | "rmsprop" |
-"adam"` with `grafting_epsilon`/`grafting_beta2` to enable norm-grafted
-directions (grafting is used before `start_preconditioning_step` and rescales
-Shampoo per block afterward). `epsilon` should be chosen relative to the
-parameter dtype; very small values can be lost in FP32 on rank-deficient
-factors. Distributed Shampoo, small-dim merging, SOAP/eigenvalue correction,
-KL/spectral variants, iterate averaging, packed factors, and alternative
-root solvers are not bundled.
+`weight_decay = 0`, `weight_decay_type = "decoupled"`, and
+`max_preconditioner_dim = 1024`; dimensions larger than the limit are split
+into blocks along every dimension. Set `use_bias_correction = false` for
+unadjusted EMA updates, `inverse_exponent` to a positive scalar, or
+`inverse_exponent_override` (per-order exponent numbers or one-based dimension
+tables, with `0` skipping that dimension) to override the classic
+`1 / (2 * order)` exponent. Set `use_dimension_normalization = true` to divide
+factor updates by the product of contracted dimensions, or
+`use_trace_scaling = true` with `trace_scaling_exponent` (default `0.5`,
+range `(0, 1]`) to normalize each bias-corrected factor by
+`max(trace, epsilon)^(-exponent)` before inverse-root computation.
+`target_parameter_dimensionality` optionally merges small dimensions using
+Meta's reverse-order `merge_small_dims` rule up to `max_preconditioner_dim`.
+Weight decay supports `"l2"`, `"decoupled"`, `"corrected"` (alpha scaled by
+`lr / peak_lr`), and `"independent"` (alpha divided by `peak_lr`), where
+`peak_lr` defaults to the optimizer's initial `lr`. Use
+`grafting = "sgd" | "adagrad" | "rmsprop" | "adam"` with
+`grafting_epsilon`/`grafting_beta2` for norm-grafted directions (grafting is
+used before `start_preconditioning_step` and rescales Shampoo per block
+afterward). `epsilon` should be chosen relative to the parameter dtype; very
+small values can be lost in FP32 on rank-deficient factors. Distributed
+Shampoo, SOAP/eigenvalue correction, KL/spectral/sign variants, iterate
+averaging (classic momentum/GPA/schedule-free), packed symmetric factors, and
+alternative root solvers (Newton/Newton-Schulz/QR) are not bundled.
 
 `sm.optim.Muon` implements PyTorch 2.16.0 `torch.optim.Muon` for 2D hidden
 weight matrices (non-2D parameters are rejected at construction). Defaults are
@@ -2393,8 +2433,15 @@ For a sharded model, pass `"model.safetensors.index.json"` to `load_weights`,
 `read_tensors`, or `with_tensors`. Keep the shards at the paths listed in the
 index, relative to the index file. Snowmoon validates the tensor names against
 the listed shard headers before reading tensor data. `read_tensors` and
-`with_tensors` return the index metadata for sharded weights. Export weights
-with a `.safetensors` file path.
+`with_tensors` return the index metadata for sharded weights. Export sharded
+weights by passing a `.safetensors.index.json` path to `save_weights` or
+`write_tensors`; `max_shard_size` is a positive exact byte limit (default
+`10 GiB`) and tensors are grouped in deterministic sorted-name order without
+splitting individual tensors. Shards are named
+`stem-00001-of-NNNNN.safetensors`, the index records `weight_map` and numeric
+`metadata.total_size`, and overwrite protection checks every shard and index
+before writing. Existing sharded tensors can be read and written to a new index
+with a different `max_shard_size` to reshard them.
 
 To build a model directly from Safetensors, let its constructor accept
 a tensor reader. `with_tensors` reads only the named tensors requested by the
@@ -2566,7 +2613,7 @@ If fewer than `num_return_sequences` complete hypotheses are found by the budget
 limit, remaining slots fall back to the best unsatisfied beams. Constrained beam
 scores record processed log-probabilities using Snowmoon's beam convention.
 
-Set `use_cache = true` (greedy/sampling only) to pass only the newest token
+Set `use_cache = true` to pass only the newest token
 after the first call so a callback-owned `sm.nn.KVCache` can be reused. Inspect
 `context.first` to reset caches:
 
@@ -2591,7 +2638,13 @@ first (`context.prompt = true`, step `0`), then each generated column
 `{rows, 1}` is emitted after it is appended (including pad tokens for finished
 rows), and `end` runs once after normal completion (including zero budget).
 Beam search rejects `streamer`, matching HuggingFace v4.30/v5.27; streaming
-passes device token tensors and an extra context argument. For greedy/sampling,
+passes device token tensors and an extra context argument. `output_beam_indices =
+true` adds `result.beam_indices`, an `int64` tensor shaped like `sequences`
+with `0` at prompt/padding/synthetic positions and one-based source beam row
+IDs at generated token columns across beam search, beam sampling, diverse
+group beam search, and constrained beam search; cached beam modes require
+`{ logits, cache }` with `reorder(sources)` and reorder cache rows after each
+beam-selection step; cached beam reordering is supported. For greedy/sampling,
 `row_stopping_criteria` accepts a function or dense array of
 `(input_ids, context) -> dense boolean array` callbacks (one entry per output
 row); true entries mark rows finished independently, later steps pad those rows
@@ -2599,7 +2652,7 @@ with `pad_token_id`, all-row completion stops even without EOS, and beam modes
 reject it. Generation is eager (unavailable inside `sm.jit`) and does not bundle
 arbitrary grammar/structured-output constraints (JSON-schema/regex/FSM
 backends), custom constraint state machines, contrastive/assisted decoding,
-beam-search streaming, beam-index output, cached beam reordering, or multi-GPU
+beam-search streaming or multi-GPU
 synchronization.
 
 ### Exchange tensors through DLPack
@@ -2636,7 +2689,12 @@ dlpack-native` builds it for `bin/snowmoon run`.
 
 Load the weights and set your model to evaluation mode before export. Give
 `sm.export_onnx` a forward function or callable module and one example tensor
-per input, in argument order. The export stores weights in the `.onnx` file
+per input, in argument order. The opset-18 export covers FP32/FP64/FP16/BF16
+floating and integer/bool storage for elementwise ops, comparisons/where,
+views/indexing, reductions, softmax, Pad/CumSum, and composite C2 movement
+ops such as tril/triu, roll, flip, repeat_interleave, index_select,
+searchsorted, and one_hot; host-dependent masked_select/bincount fail with
+explicit eager-only capture errors. The export stores weights in the `.onnx` file
 and uses ONNX opset 18.
 
 ```lua
@@ -2928,7 +2986,7 @@ Important conventions when porting code:
   beam sampling, diverse group beam search, and constrained beam search with
   bad-word bans, forced tokens/prefix masking, weighted repetition penalties,
   logits processors, stopping criteria, EOS/padding, scores, and KV-cache
-  callbacks; SentencePiece model training, BPE dropout/n-best sampling,
+  callbacks; SentencePiece `.model`/`.vocab` output,
   `tokenizer.json` pipelines, custom WordPiece prefix/suffix and TF-Text
   threshold trainers, arbitrary grammar/structured-output constraints,
   contrastive or assisted generation, and dataset hub integrations are not
@@ -2966,7 +3024,7 @@ classwise reliability curves, and other metric families are not bundled; distrib
 data-parallel/sharded single-host training rather than multi-node
 tensor/pipeline parallelism; and text generation does not include arbitrary
 grammar/structured-output constraints, contrastive/assisted decoding,
-beam-search streaming, beam-index output, cached beam reordering, or multi-GPU
+beam-search streaming or multi-GPU
 synchronized generation (greedy/sampling `streamer` `put`/`end` callbacks and
 `row_stopping_criteria` are supported). These are documented scope
 choices and
@@ -3144,3 +3202,9 @@ and the launcher terminates it if the invocation is interrupted.
 Pass a prepared image ID to `node examples/modal_cuda.cjs --verify-cuda "$IMAGE_ID"`
 to run the current source bundle with that image's existing LuaJIT and CUDA
 libraries.
+
+
+Tensor movement composites `sm.roll`, `sm.flip`, `sm.index_select`,
+`sm.repeat_interleave`, and `sm.meshgrid` (plus Tensor methods) are implemented
+over slice/concat/reshape/expand/gather with NumPy-reference fixtures and
+CPU/CUDA/JIT/gradient coverage.

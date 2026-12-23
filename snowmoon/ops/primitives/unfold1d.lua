@@ -68,6 +68,7 @@ local function backward(g, node)
 end
 
 registry.define{
-    name = "unfold1d", arity = 1, parameters = 4, shape = shape, backward = backward,
+    name = "unfold1d", arity = 1, parameters = 4, shape = shape, backward = backward, higher_order = true,
+    jvp = function(d, _, _, _, ...) return registry.call("unfold1d", d[1], ...) end,
     forward = { cpu = cpu, cuda = forward(cuda.operation("identity"), cuda.copy) },
 }

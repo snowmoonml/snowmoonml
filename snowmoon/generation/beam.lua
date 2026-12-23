@@ -22,6 +22,30 @@ local validate_vocab = runtime.validate_vocab
 local apply_builtin_processors = processors.apply_builtin_processors
 local apply_custom_processors = processors.apply_custom_processors
 
+local function extract_output(raw, rows, device, expected_vocab, require_cache)
+    local logits_value, cache = raw, nil
+    if tensor.state(raw) == nil then
+        assert(type(raw) == "table", "beam forward must return logits or { logits, cache }")
+        for key in pairs(raw) do
+            assert(key == "logits" or key == "cache", "unknown beam output field: " .. tostring(key))
+        end
+        logits_value, cache = raw.logits, raw.cache
+    end
+    if require_cache then
+        assert(cache ~= nil, "cached beam search requires forward to return { logits, cache } with reorder(sources)")
+        assert(type(cache) == "function"
+            or (type(cache) == "table" and type(cache.reorder) == "function"),
+            "beam cache must be a function or support reorder(sources)")
+    end
+    local logits, vocab = extract_logits(logits_value, rows, device, expected_vocab)
+    return logits, vocab, cache
+end
+
+local function reorder_cache(cache, sources)
+    if type(cache) == "function" then return cache(sources) end
+    return cache:reorder(sources)
+end
+
 local function new_hypotheses(num_beams, length_penalty, early_stopping, max_length)
     return {
         num_beams = num_beams,
@@ -33,13 +57,27 @@ local function new_hypotheses(num_beams, length_penalty, early_stopping, max_len
     }
 end
 
-local function add_hypothesis(hyp, tokens, sum_logprobs)
+local function extend_history(parent, source_row)
+    local copy = {}
+    if parent ~= nil then
+        for index = 1, #parent do copy[index] = parent[index] end
+    end
+    copy[#copy + 1] = source_row
+    return copy
+end
+
+local function add_hypothesis(hyp, tokens, sum_logprobs, beam_indices)
     local length = #tokens
     local score = sum_logprobs / (length ^ hyp.length_penalty)
     if #hyp.beams < hyp.num_beams or score > hyp.worst_score then
         local copy = {}
         for index = 1, length do copy[index] = tonumber(tokens[index]) end
-        hyp.beams[#hyp.beams + 1] = { score = score, tokens = copy }
+        local indices_copy = nil
+        if beam_indices ~= nil then
+            indices_copy = {}
+            for index = 1, #beam_indices do indices_copy[index] = beam_indices[index] end
+        end
+        hyp.beams[#hyp.beams + 1] = { score = score, tokens = copy, beam_indices = indices_copy }
         if #hyp.beams > hyp.num_beams then
             local worst = 1
             for index = 2, #hyp.beams do
@@ -69,7 +107,7 @@ local function hypotheses_done(hyp, best_sum_logprobs, current_length)
     return hyp.worst_score >= highest
 end
 
-local function format_beam_output(selected_tokens, selected_scores, config, token_dtype, device)
+local function format_beam_output(selected_tokens, selected_scores, config, token_dtype, device, selected_indices)
     local out_rows = #selected_tokens
     local max_length, min_length = 0, math.huge
     for row = 1, out_rows do
@@ -83,7 +121,10 @@ local function format_beam_output(selected_tokens, selected_scores, config, toke
     if min_length ~= max_length then
         assert(pad_id ~= nil, "beam search requires pad_token_id for hypotheses of different lengths")
     end
-    local flat = {}
+    local flat, index_flat = {}, {}
+    if config.output_beam_indices then
+        for index = 1, out_rows * output_length do index_flat[index] = 0 end
+    end
     for row = 1, out_rows do
         local tokens = selected_tokens[row]
         local length = #tokens
@@ -96,14 +137,24 @@ local function format_beam_output(selected_tokens, selected_scores, config, toke
             assert(#config.eos_ids > 0, "beam search needs eos_token_id for shorter hypotheses")
             flat[offset + length + 1] = config.eos_ids[1]
         end
+        if config.output_beam_indices then
+            local history = selected_indices and selected_indices[row] or {}
+            for position = 1, #history do
+                local column = config.prompt_length + position
+                if column <= output_length then index_flat[offset + column] = history[position] end
+            end
+        end
     end
-    return tensor.new_indices(flat, { out_rows, output_length },
-            { dtype = token_dtype, device = device }),
-        tensor.new(selected_scores, { out_rows }, { dtype = "float32", device = device })
+    local sequences = tensor.new_indices(flat, { out_rows, output_length },
+        { dtype = token_dtype, device = device })
+    local scores = tensor.new(selected_scores, { out_rows }, { dtype = "float32", device = device })
+    if not config.output_beam_indices then return sequences, scores end
+    return sequences, scores, tensor.new_indices(index_flat, { out_rows, output_length },
+        { dtype = "int64", device = device })
 end
 
 local function finalize_beam_groups(groups, returns_per_group, config, token_dtype, device)
-    local selected_tokens, selected_scores = {}, {}
+    local selected_tokens, selected_scores, selected_indices = {}, {}, {}
     for b = 1, #groups do
         local beams = groups[b].beams
         assert(#beams >= returns_per_group,
@@ -119,9 +170,11 @@ local function finalize_beam_groups(groups, returns_per_group, config, token_dty
             local out = (b - 1) * returns_per_group + rank
             selected_tokens[out] = item.beam.tokens
             selected_scores[out] = item.beam.score
+            selected_indices[out] = item.beam.beam_indices
         end
     end
-    return format_beam_output(selected_tokens, selected_scores, config, token_dtype, device)
+    return format_beam_output(selected_tokens, selected_scores, config, token_dtype, device,
+        selected_indices)
 end
 
 local function run_beam(forward, input_ids, prompt_values, config)
@@ -150,15 +203,24 @@ local function run_beam(forward, input_ids, prompt_values, config)
             config.early_stopping, config.max_total_length)
         done[b] = false
     end
+    local histories = {}
+    for row = 1, rows do histories[row] = {} end
     local scores_out = config.output_scores and {} or nil
     local vocab = nil
     local time = config.prompt_length
+    local beam_cache = nil
 
     for step = 1, config.budget do
-        local context = make_context(step, config.prompt_length, step - 1, time, time,
-            rows, batch, mask, num_beams, num_return, device)
-        local raw = forward(sequences, context)
-        local logits, current_vocab = extract_logits(raw, rows, device, vocab)
+        local model_input = sequences
+        if config.use_cache and step > 1 then
+            local last = time
+            model_input = sequences:slice(2, last, last):contiguous()
+        end
+        local context = make_context(step, config.prompt_length, step - 1, time,
+            model_input:shape()[2], rows, batch, mask, num_beams, num_return, device)
+        local raw = forward(model_input, context)
+        local logits, current_vocab, step_cache = extract_output(raw, rows, device, vocab, config.use_cache)
+        if config.use_cache then beam_cache = step_cache end
         if vocab == nil then
             vocab = current_vocab
             validate_vocab(config, vocab, prompt_values)
@@ -184,7 +246,7 @@ local function run_beam(forward, input_ids, prompt_values, config)
         local top_values, top_indices = order.topk(flattened, 2 * num_beams, 2, { dtype = "int64" })
         local value_rows = top_values:to_table()
         local index_rows = token_rows(top_indices)
-        local new_scores, new_tokens, new_sources = {}, {}, {}
+        local new_scores, new_tokens, new_sources, new_histories = {}, {}, {}, {}
         local current_length = time + 1
         for b = 1, batch do
             local base = (b - 1) * num_beams
@@ -194,6 +256,7 @@ local function run_beam(forward, input_ids, prompt_values, config)
                     new_scores[base + beam] = 0
                     new_tokens[base + beam] = config.pad_id
                     new_sources[base + beam] = base + 1
+                    new_histories[base + beam] = histories[base + 1] or {}
                 end
             else
                 local next_beam = 1
@@ -207,12 +270,14 @@ local function run_beam(forward, input_ids, prompt_values, config)
                     local source_row = base + beam_index
                     if config.eos_lookup[token] then
                         if rank <= num_beams then
-                            add_hypothesis(hypotheses[b], sequence_rows[source_row], score)
+                            add_hypothesis(hypotheses[b], sequence_rows[source_row], score,
+                                extend_history(histories[source_row], source_row))
                         end
                     elseif next_beam <= num_beams then
                         new_scores[base + next_beam] = score
                         new_tokens[base + next_beam] = token
                         new_sources[base + next_beam] = source_row
+                        new_histories[base + next_beam] = extend_history(histories[source_row], source_row)
                         next_beam = next_beam + 1
                     end
                     if next_beam > num_beams then break end
@@ -230,6 +295,7 @@ local function run_beam(forward, input_ids, prompt_values, config)
             mask = append_mask_column(gather_rows(mask, new_sources, rows), rows, device)
         end
         beam_scores = new_scores
+        histories = new_histories
         time = time + 1
 
         local all_done = true
@@ -245,6 +311,9 @@ local function run_beam(forward, input_ids, prompt_values, config)
                 rows, batch, mask, num_beams, num_return, device)
             stopped = should_stop(config.stopping_criteria, sequences, after_context)
         end
+        if not stopped and step < config.budget and config.use_cache then
+            reorder_cache(beam_cache, new_sources)
+        end
         if stopped then break end
     end
 
@@ -254,14 +323,15 @@ local function run_beam(forward, input_ids, prompt_values, config)
             local base = (b - 1) * num_beams
             for beam = 1, num_beams do
                 local row = base + beam
-                add_hypothesis(hypotheses[b], final_rows[row], beam_scores[row])
+                add_hypothesis(hypotheses[b], final_rows[row], beam_scores[row], histories[row])
             end
         end
     end
 
-    local sequences_out, sequences_scores_out = finalize_beam_groups(
+    local sequences_out, sequences_scores_out, beam_indices_out = finalize_beam_groups(
         hypotheses, num_return, config, token_dtype, device)
     local result = { sequences = sequences_out, sequences_scores = sequences_scores_out }
+    if config.output_beam_indices then result.beam_indices = beam_indices_out end
     if scores_out ~= nil then result.scores = scores_out end
     return result
 end
@@ -272,5 +342,8 @@ return {
     format_beam_output = format_beam_output,
     hypotheses_done = hypotheses_done,
     new_hypotheses = new_hypotheses,
+    extend_history = extend_history,
+    extract_output = extract_output,
+    reorder_cache = reorder_cache,
     run_beam = run_beam,
 }

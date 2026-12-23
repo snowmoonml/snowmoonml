@@ -42,7 +42,7 @@ __device__ void copy_value(void *output, sm_index to, const void *input, sm_inde
     if (source_integer && target == sm_int32) {
         if (integer >= -2147483648LL && integer < 2147483648LL)
             ((int *)output)[to] = (int)integer;
-        else
+        else if (invalid)
             atomicExch(invalid, 1);
         return;
     }
@@ -57,11 +57,11 @@ __device__ void copy_value(void *output, sm_index to, const void *input, sm_inde
     else if (target == sm_float16) ((unsigned short *)output)[to] = encode_float16(value);
     else if (target == sm_bfloat16) ((unsigned short *)output)[to] = encode_bfloat16(value);
     else if (target == sm_bool) ((unsigned char *)output)[to] = value != 0;
-    else if (target == sm_int32 && value >= -2147483648.0f && value < 2147483648.0f)
+    else if (target == sm_int32 && value >= -2147483648.0 && value < 2147483648.0)
         ((int *)output)[to] = (int)value;
-    else if (target == sm_int64 && value >= -9223372036854775808.0f && value < 9223372036854775808.0f)
+    else if (target == sm_int64 && value >= -9223372036854775808.0 && value < 9223372036854775808.0)
         ((long long *)output)[to] = (long long)value;
-    else atomicExch(invalid, 1);
+    else if (invalid) atomicExch(invalid, 1);
 }
 
 extern "C" __global__ void sm_concat_copy_kernel(const __grid_constant__ sm_concat_copy args)

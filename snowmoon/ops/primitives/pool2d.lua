@@ -27,6 +27,11 @@ end
 
 registry.define{
     name = "pool2d", arity = 1, parameters = 8, internal = true, shape = shape,
+    jvp = function(d, _, _, input, kh, kw, sh, sw, ph, pw, maximum, include_padding)
+        if maximum then error("jvp is unavailable for max pooling", 0) end
+        local tangent = d[1] or tensor.full_like(input, 0, "float32")
+        return registry.call("pool2d", tangent, kh, kw, sh, sw, ph, pw, false, include_padding)
+    end,
     forward = { cpu = cpu.forward, cuda = cuda.forward },
     forward_tracked = { cpu = tracked(cpu), cuda = tracked(cuda) },
     backward = function(gradient, node)

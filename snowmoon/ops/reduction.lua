@@ -43,7 +43,7 @@ local function reduction(input, axis, keepdim)
             end
         end
         return {
-            shape = result, output_strides = output_strides,
+            shape = result, output_strides = output_strides, keepdim = keepdim,
             reduction_shape = input.shape, reduction_strides = input.strides, reduction_count = input.count,
         }
     end

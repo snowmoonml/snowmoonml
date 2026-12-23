@@ -1,0 +1,488 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Composite tensor movement/indexing operations built from existing
+-- slice/concat/reshape/expand/gather primitives so autograd, JIT capture, CPU,
+-- and CUDA support follow the standard operator paths.
+
+local concat = require("snowmoon.ops.primitives.concat").concat
+local indexed = require("snowmoon.ops.primitives.indexed")
+local pad = require("snowmoon.ops.primitives.pad")
+local nonzero = require("snowmoon.ops.primitives.nonzero")
+local cumsum = require("snowmoon.ops.primitives.reductions")
+local dtype = require("snowmoon.core.dtype")
+local layout = require("snowmoon.core.layout")
+local registry = require("snowmoon.ops.registry")
+local tensor = require("snowmoon.core.tensor")
+
+local movement = {}
+
+local function check_tensor(value, name)
+    local state = assert(tensor.state(value), name .. " expects a tensor")
+    return state
+end
+
+local function check_axis(axis, rank, name)
+    layout.index(axis, rank, name .. " axis")
+    return axis
+end
+
+local function dense_integer_array(values, name)
+    assert(type(values) == "table" and getmetatable(values) == nil,
+        name .. " must be a dense integer array")
+    local count = 0
+    for key in pairs(values) do
+        assert(type(key) == "number" and key >= 1 and key <= #values and key % 1 == 0,
+            name .. " must be a dense integer array")
+        count = count + 1
+    end
+    assert(count == #values, name .. " must be a dense integer array")
+    for index = 1, #values do
+        assert(type(values[index]) == "number" and values[index] == values[index]
+            and values[index] % 1 == 0 and math.abs(values[index]) < 2^53,
+            name .. " entries must be exact integers")
+    end
+    return values
+end
+
+local function roll_axis(input, shift, axis)
+    local extent = input:shape()[axis]
+    if extent == 0 then return input:clone() end
+    local amount = shift % extent
+    if amount < 0 then amount = amount + extent end
+    if amount == 0 then return input:clone() end
+    return concat({
+        input:slice(axis, extent - amount + 1, extent),
+        input:slice(axis, 1, extent - amount),
+    }, axis)
+end
+
+function movement.roll(input, shift, axis)
+    local state = check_tensor(input, "roll")
+    local function scalar_shift(value)
+        assert(type(value) == "number" and value == value and value % 1 == 0
+            and math.abs(value) < 2^53, "roll shift must be an exact integer")
+        return value
+    end
+    local rank = #state.shape
+    if axis == nil then
+        local amount = scalar_shift(shift)
+        if rank == 0 then return input:clone() end
+        local flat_shape = { input:numel() }
+        local flat = input:contiguous():reshape(flat_shape)
+        return roll_axis(flat, amount, 1):reshape(state.shape)
+    end
+    if type(axis) == "table" then
+        local axes = dense_integer_array(axis, "roll axes")
+        local shifts
+        if type(shift) == "table" then
+            shifts = dense_integer_array(shift, "roll shifts")
+            assert(#shifts == #axes, "roll shifts and axes lengths differ")
+        else
+            scalar_shift(shift)
+            shifts = {}
+            for index = 1, #axes do shifts[index] = shift end
+        end
+        local result = input
+        for index = 1, #axes do
+            check_axis(axes[index], rank, "roll")
+            result = roll_axis(result, shifts[index], axes[index])
+        end
+        return result
+    end
+    check_axis(axis, rank, "roll")
+    return roll_axis(input, scalar_shift(shift), axis)
+end
+
+function movement.flip(input, axes)
+    local state = check_tensor(input, "flip")
+    local rank = #state.shape
+    local axis_list = {}
+    if axes == nil then
+        for axis = 1, rank do axis_list[axis] = axis end
+    elseif type(axes) == "table" then
+        local values = dense_integer_array(axes, "flip axes")
+        for index = 1, #values do axis_list[index] = values[index] end
+    else
+        assert(type(axes) == "number" and axes % 1 == 0, "flip axes must be integer axes")
+        axis_list[1] = axes
+    end
+    local result = input
+    for _, axis in ipairs(axis_list) do
+        check_axis(axis, rank, "flip")
+        local extent = result:shape()[axis]
+        if extent == 0 then
+            result = result:clone()
+        elseif extent > 1 then
+            local parts = {}
+            for index = extent, 1, -1 do parts[#parts + 1] = result:slice(axis, index, index) end
+            result = concat(parts, axis)
+        else
+            result = result:clone()
+        end
+    end
+    return result
+end
+
+function movement.index_select(input, axis, indices)
+    local state = check_tensor(input, "index_select")
+    local index_state = check_tensor(indices, "index_select")
+    local rank = #state.shape
+    check_axis(axis, rank, "index_select")
+    assert(#index_state.shape == 1, "index_select expects a 1D index tensor")
+    assert(index_state.buffer.dtype == "int32" or index_state.buffer.dtype == "int64",
+        "index_select indices must be int32 or int64")
+    assert(index_state.buffer.device == state.buffer.device,
+        "index_select indices must be on the input device")
+    local count = index_state.shape[1]
+    local result_shape = layout.copy(state.shape)
+    result_shape[axis] = count
+    local index_shape = {}
+    for dimension = 1, rank do index_shape[dimension] = dimension == axis and count or 1 end
+    local source_indices = indices:contiguous():reshape(index_shape)
+    local expanded = source_indices:expand(result_shape)
+    return indexed.gather(input, axis, expanded)
+end
+
+function movement.repeat_interleave(input, repeats, axis)
+    local state = check_tensor(input, "repeat_interleave")
+    assert(type(repeats) == "number" and repeats == repeats and repeats >= 0
+        and repeats < 2^53 and repeats % 1 == 0,
+        "repeat_interleave repeats must be a nonnegative exact integer")
+    local rank = #state.shape
+    local original_shape = layout.copy(state.shape)
+    local source = input
+    if axis == nil then
+        if rank == 0 then return input:clone() end
+        source = input:contiguous():reshape({ input:numel() })
+        axis = 1
+        rank = 1
+    else
+        check_axis(axis, rank, "repeat_interleave")
+        source = input:contiguous()
+    end
+    local extent = source:shape()[axis]
+    if extent == 0 or repeats == 0 then
+        return source:slice(axis, 1, 0)
+    end
+    local inserted = {}
+    for dimension = 1, rank do
+        inserted[#inserted + 1] = source:shape()[dimension]
+        if dimension == axis then inserted[#inserted + 1] = 1 end
+    end
+    local expanded_shape = layout.copy(inserted)
+    expanded_shape[axis + 1] = repeats
+    local value = source:reshape(inserted):expand(expanded_shape):contiguous()
+    local result_shape = layout.copy(source:shape())
+    result_shape[axis] = extent * repeats
+    return value:reshape(result_shape)
+end
+
+
+
+function movement.masked_select(input, mask)
+    local state = check_tensor(input, "masked_select")
+    local mask_state = check_tensor(mask, "masked_select")
+    assert(mask_state.buffer.dtype == "bool", "masked_select expects a boolean mask")
+    assert(mask_state.buffer.device == state.buffer.device,
+        "masked_select mask must be on the input device")
+    local rank = #state.shape
+    local mask_shape = mask_state.shape
+    assert(#mask_shape <= rank, "masked_select mask rank exceeds input rank")
+    if #mask_shape < rank then
+        local padded = {}
+        for dimension = 1, rank - #mask_shape do padded[#padded + 1] = 1 end
+        for dimension = 1, #mask_shape do padded[#padded + 1] = mask_shape[dimension] end
+        mask = mask:reshape(padded)
+    end
+    mask = mask:expand(state.shape)
+    local flat = input:contiguous():reshape({ input:numel() })
+    local coordinates = nonzero(mask)
+    local count = coordinates:shape()[1]
+    if count == 0 then
+        return flat:slice(1, 1, 0)
+    end
+    if rank == 0 then
+        return flat:slice(1, 1, 1):clone()
+    end
+    local rows = coordinates:to("cpu"):to_table()
+    local flat_indices = {}
+    for row_index = 1, count do
+        local coordinate = rows[row_index]
+        local offset = 1
+        local stride = 1
+        for dimension = rank, 1, -1 do
+            local index = tonumber(coordinate[dimension])
+            offset = offset + (index - 1) * stride
+            stride = stride * state.shape[dimension]
+        end
+        flat_indices[row_index] = offset
+    end
+    local index_tensor = tensor.new_indices(flat_indices, { count },
+        { dtype = "int64", device = state.buffer.device })
+    return flat:gather(1, index_tensor)
+end
+
+local function triangular(input, diagonal, upper)
+    local state = check_tensor(input, upper and "triu" or "tril")
+    local rank = #state.shape
+    assert(rank >= 2, (upper and "triu" or "tril") .. " expects a tensor with at least two dimensions")
+    assert(type(diagonal) == "number" and diagonal == diagonal and diagonal % 1 == 0
+        and math.abs(diagonal) < 2^53, (upper and "triu" or "tril") .. " diagonal must be an exact integer")
+    local rows, columns = state.shape[rank - 1], state.shape[rank]
+    if rows == 0 or columns == 0 then return input:clone() end
+    local batch_size = 1
+    for dimension = 1, rank - 2 do batch_size = batch_size * state.shape[dimension] end
+    local source = input:contiguous():reshape({ batch_size, rows, columns })
+    local fill_value = state.buffer.dtype == "bool" and false or 0
+    local row_parts = {}
+    for row = 1, rows do
+        local row_slice = source:slice(2, row, row)
+        local piece
+        if not upper then
+            local keep = math.max(0, math.min(columns, row + diagonal))
+            if keep == 0 then
+                piece = row_slice:slice(3, 1, 0):pad({ { 0, 0 }, { 0, 0 }, { 0, columns } }, { value = fill_value })
+            elseif keep == columns then
+                piece = row_slice
+            else
+                piece = row_slice:slice(3, 1, keep):pad({ { 0, 0 }, { 0, 0 }, { 0, columns - keep } },
+                    { value = fill_value })
+            end
+        else
+            local start = math.max(1, row + diagonal)
+            if start > columns then
+                piece = row_slice:slice(3, 1, 0):pad({ { 0, 0 }, { 0, 0 }, { columns, 0 } }, { value = fill_value })
+            elseif start == 1 then
+                piece = row_slice
+            else
+                piece = row_slice:slice(3, start, columns):pad({ { 0, 0 }, { 0, 0 }, { start - 1, 0 } },
+                    { value = fill_value })
+            end
+        end
+        row_parts[row] = piece
+    end
+    return concat(row_parts, 2):reshape(state.shape)
+end
+
+function movement.tril(input, diagonal)
+    if diagonal == nil then diagonal = 0 end
+    return triangular(input, diagonal, false)
+end
+
+function movement.triu(input, diagonal)
+    if diagonal == nil then diagonal = 0 end
+    return triangular(input, diagonal, true)
+end
+
+local function meshgrid_inputs(...)
+    local count = select("#", ...)
+    if count == 0 then error("meshgrid expects at least one tensor", 2) end
+    local args = { ... }
+    local options = nil
+    local last = args[count]
+    if type(last) == "table" and tensor.state(last) == nil then
+        options = last
+        args[count] = nil
+        count = count - 1
+    end
+    if count < 1 then error("meshgrid expects at least one tensor", 2) end
+    local inputs = {}
+    for index = 1, count do
+        local state = check_tensor(args[index], "meshgrid")
+        assert(#state.shape == 1, "meshgrid inputs must be 1D tensors")
+        inputs[index] = args[index]
+    end
+    options = options or {}
+    assert(type(options) == "table" and getmetatable(options) == nil, "meshgrid options must be a table")
+    for key in pairs(options) do
+        assert(key == "indexing", "unknown meshgrid option: " .. tostring(key))
+    end
+    local indexing = options.indexing == nil and "ij" or options.indexing
+    assert(indexing == "ij" or indexing == "xy", "meshgrid indexing must be 'ij' or 'xy'")
+    if indexing == "xy" and count < 2 then
+        error("meshgrid indexing='xy' requires at least two inputs", 2)
+    end
+    return inputs, indexing
+end
+
+function movement.meshgrid(...)
+    local inputs, indexing = meshgrid_inputs(...)
+    local count = #inputs
+    local grid_shape = {}
+    for index = 1, count do grid_shape[#grid_shape + 1] = inputs[index]:shape()[1] end
+    if indexing == "xy" then grid_shape[1], grid_shape[2] = grid_shape[2], grid_shape[1] end
+    local outputs = {}
+    for index = 1, count do
+        local axis
+        if indexing == "ij" then
+            axis = index
+        else
+            if index == 1 then axis = 2 elseif index == 2 then axis = 1 else axis = index end
+        end
+        local source = inputs[index]:contiguous()
+        local view_shape = {}
+        for dimension = 1, count do view_shape[dimension] = dimension == axis and inputs[index]:shape()[1] or 1 end
+        outputs[index] = source:reshape(view_shape):expand(grid_shape)
+    end
+    return unpack(outputs, 1, count)
+end
+
+
+function movement.searchsorted(sorted_sequence, values, options)
+    local sequence_state = check_tensor(sorted_sequence, "searchsorted")
+    local values_state = check_tensor(values, "searchsorted")
+    assert(#sequence_state.shape == 1, "searchsorted expects a 1D sorted_sequence")
+    assert(sequence_state.buffer.device == values_state.buffer.device,
+        "searchsorted values must be on the sorted_sequence device")
+    assert(sequence_state.buffer.dtype == values_state.buffer.dtype,
+        "searchsorted values must have the same dtype as sorted_sequence")
+    assert(options == nil or type(options) == "table", "searchsorted options must be a table")
+    local side = "left"
+    local sorter = nil
+    for name, value in pairs(options or {}) do
+        if name == "side" then
+            assert(type(value) == "string" and (value == "left" or value == "right"),
+                "searchsorted side must be 'left' or 'right'")
+            side = value
+        elseif name == "right" then
+            assert(type(value) == "boolean", "searchsorted right must be a boolean")
+            assert((options or {}).side == nil, "searchsorted side and right cannot be combined")
+            side = value and "right" or "left"
+        elseif name == "sorter" then
+            sorter = value
+        else
+            error("unknown searchsorted option: " .. tostring(name))
+        end
+    end
+    local sequence = sorted_sequence:contiguous()
+    if sorter ~= nil then
+        local sorter_state = check_tensor(sorter, "searchsorted sorter")
+        assert(#sorter_state.shape == 1, "searchsorted sorter must be a 1D tensor")
+        assert(sorter_state.buffer.dtype == "int32" or sorter_state.buffer.dtype == "int64",
+            "searchsorted sorter must be int32 or int64")
+        assert(sorter_state.buffer.device == sequence_state.buffer.device,
+            "searchsorted sorter must be on the sorted_sequence device")
+        assert(sorter_state.shape[1] == sequence_state.shape[1],
+            "searchsorted sorter length must match sorted_sequence")
+        sequence = movement.index_select(sequence, 1, sorter)
+    end
+    local lookup_dtype = sequence_state.buffer.dtype
+    local compare_dtype = lookup_dtype
+    if lookup_dtype == "bool" or dtype.is_integer(lookup_dtype) then
+        local device = sequence_state.buffer.device
+        compare_dtype = (device == "cpu" or device == "cuda") and "float64" or "float32"
+        sequence = registry.call("cast", sequence, compare_dtype)
+    end
+    local value_shape = values_state.shape
+    local rank = #value_shape
+    local count = sequence:shape()[1]
+    local sequence_shape = {}
+    for dimension = 1, rank do sequence_shape[dimension] = 1 end
+    sequence_shape[rank + 1] = count
+    local compare_value_shape = {}
+    for dimension = 1, rank do compare_value_shape[dimension] = value_shape[dimension] end
+    compare_value_shape[rank + 1] = 1
+    local sequence_view = sequence:reshape(sequence_shape)
+    local values_view = values:contiguous()
+    if compare_dtype ~= lookup_dtype then
+        values_view = registry.call("cast", values_view, compare_dtype)
+    end
+    values_view = values_view:reshape(compare_value_shape)
+    local operation = side == "left" and "lt" or "le"
+    local mask = registry.call(operation, sequence_view, values_view)
+    local counts = registry.call("cast", mask, "float64")
+    counts = registry.call("sum", counts, rank + 1)
+    return registry.call("cast", counts + 1, "int64")
+end
+
+
+function movement.one_hot(indices, num_classes, options)
+    local state = check_tensor(indices, "one_hot")
+    assert(state.buffer.dtype == "int32" or state.buffer.dtype == "int64",
+        "one_hot indices must be int32 or int64")
+    assert(type(num_classes) == "number" and num_classes == num_classes
+        and num_classes >= 1 and num_classes < 2^53 and num_classes % 1 == 0,
+        "one_hot num_classes must be a positive exact integer")
+    assert(options == nil or type(options) == "table", "one_hot options must be a table")
+    local output_dtype = "float32"
+    for name, value in pairs(options or {}) do
+        if name == "dtype" then
+            output_dtype = dtype.resolve(value).name
+        else
+            error("unknown one_hot option: " .. tostring(name))
+        end
+    end
+    local shape = layout.copy(state.shape)
+    local rank = #shape
+    local base_shape, output_shape = layout.copy(shape), layout.copy(shape)
+    base_shape[rank + 1] = 1
+    output_shape[rank + 1] = num_classes
+    local float_indices = registry.call("cast", indices, "float64")
+    local target = float_indices:reshape(base_shape):expand(output_shape)
+    local seed = (float_indices * 0 + 1):reshape(base_shape):expand(output_shape)
+    local classes = cumsum(seed, rank + 1)
+    local mask = registry.call("eq", target, classes)
+    return registry.call("cast", mask, output_dtype)
+end
+
+function movement.bincount(input, options)
+    local state = check_tensor(input, "bincount")
+    assert(#state.shape == 1, "bincount expects a 1D input tensor")
+    assert(state.buffer.dtype == "int32" or state.buffer.dtype == "int64",
+        "bincount input must be int32 or int64")
+    assert(options == nil or type(options) == "table", "bincount options must be a table")
+    local weights, minlength = nil, 0
+    for name, value in pairs(options or {}) do
+        if name == "weights" then
+            weights = value
+        elseif name == "minlength" then
+            minlength = value
+        else
+            error("unknown bincount option: " .. tostring(name))
+        end
+    end
+    assert(type(minlength) == "number" and minlength == minlength
+        and minlength >= 0 and minlength < 2^53 and minlength % 1 == 0,
+        "bincount minlength must be a non-negative exact integer")
+    if weights ~= nil then
+        local weight_state = check_tensor(weights, "bincount weights")
+        assert(#weight_state.shape == 1 and weight_state.shape[1] == state.shape[1],
+            "bincount weights must be a 1D tensor matching input")
+        assert(weight_state.buffer.device == state.buffer.device,
+            "bincount weights must be on the input device")
+        assert(dtype.is_floating(weight_state.buffer.dtype),
+            "bincount weights must be floating-point")
+    end
+    local host_values = input:to("cpu"):to_table()
+    local maximum = 0
+    for _, raw in ipairs(host_values) do
+        local value = tonumber(raw)
+        assert(value ~= nil and value == value and value % 1 == 0 and value >= 1,
+            "bincount input values must be positive integers")
+        assert(value < 2^53, "bincount input values exceed the supported index range")
+        if value > maximum then maximum = value end
+    end
+    local length = math.max(maximum, minlength)
+    if weights == nil then
+        local counts = {}
+        for bin = 1, length do counts[bin] = 0 end
+        for _, raw in ipairs(host_values) do
+            local value = tonumber(raw)
+            counts[value] = counts[value] + 1
+        end
+        return tensor.new(counts, { length }, { device = state.buffer.device, dtype = "int64" })
+    end
+    if length == 0 then
+        return weights * 0
+    end
+    local weight_dtype = tensor.state(weights).buffer.dtype
+    if weight_dtype == "float16" then
+        local base = tensor.full({ length }, 0, { device = state.buffer.device, dtype = "float32" })
+        return indexed.scatter_add(base, 1, input, weights:cast("float32")):cast("float16")
+    end
+    local base = tensor.full({ length }, 0, { device = state.buffer.device, dtype = weight_dtype })
+    return indexed.scatter_add(base, 1, input, weights)
+end
+
+return movement

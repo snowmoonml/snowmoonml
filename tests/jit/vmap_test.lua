@@ -138,4 +138,103 @@ fails("no batching rule for nonzero_fixed", sm.vmap(function(a) return (a:nonzer
 fails("unavailable inside sm.vmap", sm.vmap(sm.grad(function(a) return a:sum() end)), x)
 check.tensor(trace_total(x), { 2 }, { 14, 77 })
 
-print("automatic batching passed on " .. device)
+-- Spatial primitives (convolution/unfold/fold and pooling) flatten the vmap
+-- batch with the native batch axis inside their batching rules.
+do
+    local function spatial_tensor(values, shape)
+        return sm.tensor(values, shape, { device = device })
+    end
+    local function verify_spatial(name, layer, input, tolerance)
+        local mapped = sm.vmap(function(example) return layer(example) end)(input)
+        local pieces = {}
+        for index = 1, input:shape()[1] do pieces[index] = layer(input:select(1, index)) end
+        local expected = sm.stack(pieces, 1)
+        equal(mapped, expected, tolerance or 0)
+        return mapped
+    end
+    local image_values = {}
+    for index = 1, 36 do image_values[index] = index / 10 end
+    local images = spatial_tensor(image_values, { 2, 2, 3, 3, 1 })
+    local max_pool = sm.nn.MaxPool2d(2)
+    local max_pooled = verify_spatial("vmap MaxPool2d", max_pool, images)
+    local avg_pool = sm.nn.AvgPool2d(2)
+    verify_spatial("vmap AvgPool2d", avg_pool, images)
+    local compiled_pool = sm.jit(sm.vmap(function(example) return max_pool(example) end))
+    equal(compiled_pool(images), max_pooled, 0)
+    local mapped_grad = sm.grad(function(value)
+        return sm.vmap(function(example) return max_pool(example):sum() end)(value):sum()
+    end)(images)
+    local loop_grad = sm.grad(function(value)
+        local total = max_pool(value:select(1, 1)):sum()
+        return total + max_pool(value:select(1, 2)):sum()
+    end)(images)
+    equal(mapped_grad, loop_grad, 0)
+    local conv = sm.nn.Conv2d(1, 2, 2, { bias = false, seed = 42, device = device })
+    verify_spatial("vmap Conv2d", conv, images, 2e-5)
+    local depthwise = sm.nn.Conv2d(2, 2, 3, { groups = 2, bias = false, seed = 43, device = device })
+    local channels = spatial_tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36 }, { 2, 1, 3, 3, 2 })
+    verify_spatial("vmap depthwise Conv2d", depthwise, channels, 2e-5)
+    local conv_grad = sm.grad(function(value)
+        return sm.vmap(function(example) return conv(example):sum() end)(value):sum()
+    end)(images)
+    local conv_loop_grad = sm.grad(function(value)
+        return conv(value:select(1, 1)):sum() + conv(value:select(1, 2)):sum()
+    end)(images)
+    equal(conv_grad, conv_loop_grad, 2e-5)
+    local one_d_values = {}
+    for index = 1, 12 do one_d_values[index] = index / 5 end
+    local sequence_batch = spatial_tensor(one_d_values, { 2, 2, 3, 1 })
+    local conv1d = sm.nn.Conv1d(1, 2, 2, { bias = false, seed = 44, device = device })
+    verify_spatial("vmap Conv1d", conv1d, sequence_batch, 2e-5)
+    local transpose2d = sm.nn.ConvTranspose2d(1, 2, 2, { bias = false, seed = 45, device = device })
+    verify_spatial("vmap ConvTranspose2d", transpose2d, images, 2e-5)
+    local grouped_transpose = sm.nn.ConvTranspose2d(2, 2, 2, { groups = 2, bias = false, seed = 46, device = device })
+    verify_spatial("vmap grouped ConvTranspose2d", grouped_transpose, channels, 2e-5)
+    local transpose1d = sm.nn.ConvTranspose1d(1, 2, 2, { bias = false, seed = 47, device = device })
+    verify_spatial("vmap ConvTranspose1d", transpose1d, sequence_batch, 2e-5)
+    local volume_values = {}
+    for index = 1, 16 do volume_values[index] = index / 10 end
+    local volumes = spatial_tensor(volume_values, { 2, 1, 2, 2, 2, 1 })
+    local max_pool3 = sm.nn.MaxPool3d(2)
+    verify_spatial("vmap MaxPool3d", max_pool3, volumes)
+    local avg_pool3 = sm.nn.AvgPool3d(2)
+    verify_spatial("vmap AvgPool3d", avg_pool3, volumes)
+    local adaptive_pool3 = sm.nn.AdaptiveAvgPool3d({ 1, 1, 1 })
+    verify_spatial("vmap AdaptiveAvgPool3d", adaptive_pool3, volumes, 1e-6)
+end
+
+-- New C2 movement/indexing composites lower through their primitive rules;
+-- dynamic/eager-only ops report explicit vmap errors.
+do
+    local values = tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 2, 2, 2 })
+    local moved = sm.vmap(function(example)
+        return sm.tril(sm.flip(sm.roll(example, 1, 1), 1))
+    end)(values)
+    local expected = {}
+    for index = 1, 2 do
+        expected[index] = sm.tril(sm.flip(sm.roll(values:select(1, index), 1, 1), 1))
+    end
+    equal(moved, sm.stack(expected, 1), 0)
+    local lookup = sm.indices({ 2, 1 }, { 2 }, { device = device })
+    local selected = sm.vmap(function(example) return sm.index_select(example, 1, lookup) end)(values)
+    equal(selected, sm.stack({ values:select(1, 1):index_select(1, lookup),
+        values:select(1, 2):index_select(1, lookup) }, 1), 0)
+    local sorted = tensor({ 1, 2, 3, 4 }, { 4 })
+    local queries = tensor({ 0.5, 2.5, 4.5, 1.5, 3.5, 1 }, { 2, 3 })
+    local positions = sm.vmap(function(row) return sm.searchsorted(sorted, row) end)(queries)
+    equal(positions:cast("float32"), sm.stack({ sm.searchsorted(sorted, queries:select(1, 1)),
+        sm.searchsorted(sorted, queries:select(1, 2)) }, 1):cast("float32"), 0)
+    local labels = sm.indices({ 1, 2, 3, 2, 1, 3 }, { 2, 3 }, { device = device, dtype = "int64" })
+    local hot = sm.vmap(function(row) return sm.one_hot(row, 3) end)(labels)
+    equal(hot, sm.stack({ sm.one_hot(labels:select(1, 1), 3),
+        sm.one_hot(labels:select(1, 2), 3) }, 1), 0)
+    fails("nonzero without a capacity is unavailable inside sm.vmap", sm.vmap(function(row)
+        return sm.masked_select(row, row:gt(2):cast("bool"))
+    end), labels:cast("float32"))
+    fails("reading tensor values is unavailable inside sm.vmap", sm.vmap(function(row)
+        return sm.bincount(row)
+    end), labels)
+end
+
+print("automatic batching (including spatial conv/pool/fold and C2 movement ops) passed on " .. device)

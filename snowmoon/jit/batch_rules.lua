@@ -158,6 +158,34 @@ end
 
 rules.gather, rules.scatter, rules.scatter_add = indexed, indexed, indexed
 
+local function flatten_native_batch(node, args, _, size)
+    local value = args[1]
+    local physical = value:shape()
+    assert(#physical >= 2, "sm.vmap spatial rule expects a batch axis")
+    local flat = { physical[1] * physical[2] }
+    for dimension = 3, #physical do flat[#flat + 1] = physical[dimension] end
+    local call_args = { reshape(value, flat) }
+    for slot = 2, node.count do call_args[slot] = args[slot] end
+    local result = op(node.name, unpack(call_args, 1, node.count))
+    return reshape(result, prepend(size, node.shape))
+end
+
+for _, name in ipairs({ "unfold1d", "unfold2d", "fold2d", "unfold3d", "fold3d",
+    "pool2d", "pool3d", "adaptive_pool3d" }) do
+    rules[name] = flatten_native_batch
+end
+
+function rules.depthwise2d(node, args, mapped, size)
+    assert(not mapped[2], "sm.vmap cannot batch depthwise2d weights")
+    local value = args[1]
+    local physical = value:shape()
+    assert(#physical >= 2, "sm.vmap spatial rule expects a batch axis")
+    local flat = { physical[1] * physical[2] }
+    for dimension = 3, #physical do flat[#flat + 1] = physical[dimension] end
+    local result = op("depthwise2d", reshape(value, flat), args[2])
+    return reshape(result, prepend(size, node.shape))
+end
+
 function rules.select_class(_, args, mapped, size)
     local values = mapped[1] and args[1] or lift(args[1], size)
     local indices = mapped[2] and args[2] or lift(args[2], size)

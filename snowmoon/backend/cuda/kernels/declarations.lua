@@ -229,6 +229,7 @@ typedef struct {
     const sm_index *metadata;
     sm_index count, rank;
     int source_type, target_type, scatter;
+    int *invalid;
     sm_index inline_metadata[16];
 } sm_copy;
 typedef struct {

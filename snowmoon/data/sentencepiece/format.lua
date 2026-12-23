@@ -238,10 +238,8 @@ local function parse_model_proto(data)
     normalizer = normalizer or parse_normalizer_spec("")
     local model_names = { [1] = "unigram", [2] = "bpe", [3] = "word", [4] = "char" }
     trainer.model_type = model_names[trainer.model_type]
-    if denormalizer ~= nil and denormalizer.precompiled_charsmap ~= "" then
-        error("SentencePiece denormalizer charsmap is not supported")
-    end
-    return { pieces = pieces, trainer = trainer, normalizer = normalizer }
+    return { pieces = pieces, trainer = trainer, normalizer = normalizer,
+        denormalizer = denormalizer }
 end
 
 local function decode_utf8_at(data, pos)
@@ -409,48 +407,75 @@ local function normalize_prefix(normalizer, input, pos)
     return text, length
 end
 
-local function normalize_text(normalizer, input)
-    if input == "" then return "" end
-    local pos = 1
+local function normalize_with_offsets(normalizer, input)
+    if input == "" then return "", {} end
+    local pos, consumed = 1, 0
     if normalizer.remove_extra_whitespaces then
         while pos <= #input do
-            local prefix, consumed = normalize_prefix(normalizer, input, pos)
+            local prefix, length = normalize_prefix(normalizer, input, pos)
             if prefix ~= " " then break end
-            pos = pos + consumed
+            pos = pos + length
+            consumed = consumed + length
         end
     end
-    if pos > #input then return "" end
+    if pos > #input then return "", {} end
     local space_symbol = normalizer.escape_whitespaces and K_SPACE_SYMBOL or " "
-    local output = {}
-    local function add_space() output[#output + 1] = space_symbol end
+    local output, offsets = {}, {}
+    local function add_space()
+        for index = 1, #space_symbol do
+            output[#output + 1] = space_symbol:sub(index, index)
+            offsets[#offsets + 1] = consumed
+        end
+    end
     if not normalizer.treat_whitespace_as_suffix and normalizer.add_dummy_prefix then add_space() end
     local previous_space = normalizer.remove_extra_whitespaces
     while pos <= #input do
-        local prefix, consumed = normalize_prefix(normalizer, input, pos)
+        local prefix, length = normalize_prefix(normalizer, input, pos)
         if previous_space then
             while prefix:sub(1, 1) == " " do prefix = prefix:sub(2) end
         end
         if prefix ~= "" then
             for index = 1, #prefix do
                 local byte = prefix:byte(index)
-                if byte == 32 then add_space() else output[#output + 1] = string.char(byte) end
+                if byte == 32 then
+                    add_space()
+                else
+                    output[#output + 1] = string.char(byte)
+                    offsets[#offsets + 1] = consumed
+                end
             end
             previous_space = prefix:sub(-1) == " "
         end
-        pos = pos + consumed
+        pos = pos + length
+        consumed = consumed + length
         if not normalizer.remove_extra_whitespaces then previous_space = false end
-        assert(consumed > 0, "SentencePiece normalizer made no progress")
+        assert(length > 0, "SentencePiece normalizer made no progress")
     end
-    local result = table.concat(output)
     if normalizer.remove_extra_whitespaces then
-        while #result >= #space_symbol and result:sub(-#space_symbol) == space_symbol do
-            result = result:sub(1, #result - #space_symbol)
+        while #output >= #space_symbol do
+            local tail = true
+            for index = 1, #space_symbol do
+                if output[#output - #space_symbol + index] ~= space_symbol:sub(index, index) then
+                    tail = false
+                    break
+                end
+            end
+            if not tail then break end
+            local next_consumed = offsets[#offsets - #space_symbol + 1]
+            for _ = 1, #space_symbol do
+                table.remove(output)
+                table.remove(offsets)
+            end
+            consumed = next_consumed
         end
     end
-    if normalizer.treat_whitespace_as_suffix and normalizer.add_dummy_prefix then
-        result = result .. space_symbol
-    end
-    return result
+    if normalizer.treat_whitespace_as_suffix and normalizer.add_dummy_prefix then add_space() end
+    offsets[#offsets + 1] = consumed
+    return table.concat(output), offsets
+end
+
+local function normalize_text(normalizer, input)
+    return (normalize_with_offsets(normalizer, input))
 end
 
 return {
@@ -461,4 +486,5 @@ return {
     read_file = read_file, parse_model_proto = parse_model_proto,
     decode_utf8_at = decode_utf8_at, decode_bytes_replace = decode_bytes_replace,
     build_normalizer = build_normalizer, normalize_text = normalize_text,
+    normalize_with_offsets = normalize_with_offsets,
 }

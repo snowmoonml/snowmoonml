@@ -146,6 +146,24 @@ local function statistic_backward(g, node, standard_deviation)
         plan.correction, standard_deviation):permute(inverse)
 end
 
+local function statistic_higher_order(g, node, standard_deviation)
+    local plan, input = node.plan, node.arguments[1]
+    local axis = plan.axes or plan.axis
+    if plan.reduction_count == 0 or plan.divisor <= 0 then
+        return tensor.full_like(input, 0 / 0)
+    end
+    local centered = input - input:mean(axis, true)
+    local projected = gradients.reduced_shape(g, plan)
+    if standard_deviation then
+        local variance = (centered * centered):sum(axis, true) / plan.divisor
+        local zero = variance:eq(0)
+        local deviation = (variance + zero):sqrt()
+        local partial = centered * projected / plan.divisor
+        return registry.call("where", zero, 0, partial / deviation)
+    end
+    return 2 * centered * projected / plan.divisor
+end
+
 local function define_statistic(name, standard_deviation)
     registry.define{
         name = name, arity = 1, parameters = 3, bfloat16 = true, float64 = true, autocast_float32 = true,
@@ -170,6 +188,9 @@ local function define_statistic(name, standard_deviation)
         end,
         backward = function(g, node)
             return statistic_backward(g, node, standard_deviation)
+        end,
+        higher_order = function(g, node)
+            return statistic_higher_order(g, node, standard_deviation)
         end,
     }
 end

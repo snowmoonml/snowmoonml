@@ -7,9 +7,38 @@ working Markdown artifact allowed in the engine repository; public documentation
 belongs in the separate `snowmoon-docs` repository, and engine guide updates
 belong in `docs/guide.md`.
 
-Read this file at the start of every work session. Pick one scoped item from the
-roadmap, execute the full protocol below, update this file's status/next steps,
-and report evidence rather than assumptions.
+## Start here — decision-driven workflow
+
+This is a long reference document, not a checklist to execute autonomously.
+At the start of a session, read this dashboard, the current baseline in §3, and
+only the task-relevant sections below — do not re-read the full history for a
+small fix.
+
+- **The user chooses the priority and approves each increment.** Do not pick
+  the next roadmap item automatically after finishing one.
+- **Active order:** (1) audit and freeze a reproducible baseline plus minimal
+  GPT-training and KV-cache inference benchmarks (Phase 0), (2) tensor
+  engine/dispatch/autograd/JIT robustness measured against those benchmarks,
+  (3) profiling, memory and mixed precision measured against those benchmarks,
+  (4) scale/refine the end-to-end training and pretrained inference workloads,
+  (5) distributed training and broader ecosystem parity.
+- **Deferred unless the user explicitly asks:** O2/O3 optimizer parity breadth,
+  C1 complex tensors, and other broad feature-parity work. Prefer making a few
+  real transformer workloads excellent over matching every PyTorch API.
+- **Scope approval, not micromanagement:** send a short proposal (problem,
+  files/scope, reference, tests, risks) and wait for approval of the
+  increment. Once approved, work independently through implementation,
+  debugging, testing, and proportionate docs updates within that scope; request
+  another approval only if the scope materially changes, a product/API decision
+  is needed, or the increment is complete. Do not pick or start the next
+  increment without approval.
+- **Research and verification are tiered** by change size (§4); rigorous
+  independent references remain mandatory for semantic changes, but a typo or
+  mechanical fix does not need a three-framework research project.
+- **Philosophy:** workload-driven development, not feature-driven development.
+  Measure real transformer training/resume and KV-cache inference behavior.
+- **Never commit or push** unless the user explicitly asks. Keep the working
+  tree honest and report uncommitted status.
 
 ---
 
@@ -19,11 +48,13 @@ and report evidence rather than assumptions.
    Fetch and read its real source code and official documentation. Write down
    the exact version, file, and behavior you are matching or deliberately
    diverging from.
-2. **Use multiple independent ecosystems.** PyTorch alone is not research.
-   Compare at least three relevant mature sources when they exist (for example
-   PyTorch, JAX/Optax/Flax, HuggingFace Transformers/Tokenizers/Evaluate,
-   scikit-learn, TorchMetrics, Keras/TensorFlow, Meta optimizers, NumPy, MLX).
-   One source can be primary, but differences must be analyzed and documented.
+2. **Use independent ecosystems in proportion to the change.** PyTorch alone is
+   not research. For semantic/API/algorithm work, compare the primary source
+   with relevant mature references (for example JAX/Optax, HuggingFace,
+   scikit-learn, TorchMetrics, Keras/TensorFlow, Meta optimizers, NumPy, MLX);
+   exactly how many sources depends on the tier in §4. Trivial mechanical fixes
+   need only the affected code/tests and one authoritative reference when a
+   behavior question exists.
 3. **Port semantics, not guesses or blobs.** Port algorithms and documented
    contracts into Snowmoon's architecture. Do not paste opaque code that ignores
    Snowmoon conventions. Respect license compatibility (Snowmoon is Apache-2.0;
@@ -51,6 +82,16 @@ and report evidence rather than assumptions.
 10. **Never build a “lite” or fake implementation.** Snowmoon tests and features
     must exercise the real engine (no toy engine substitutes, no fake WASM
     playground pretending to be the framework).
+11. **Outcome over breadth.** A mature framework is measured by real workload
+    correctness, speed, memory, and reliability—not by API count or parity
+    checkboxes. Build a few strengths that matter for transformer training and
+    inference first; broad ecosystem parity is deferred backlog unless the user
+    prioritizes it.
+12. **Approve scopes, not micro-steps.** Propose a meaningful increment and
+    wait for the user's go-ahead. Once approved, own implementation, debugging,
+    and verification independently within that scope; ask again only for
+    material scope/contract changes or when reporting completion. Never
+    auto-advance to the next roadmap item.
 
 ---
 
@@ -145,6 +186,52 @@ cli 8
   blue inset outline; output does not collapse until new output arrives;
   `.canvas` is the desktop scroll container; mobile ≤480px stacks layout.
 
+### Tensor engine invariants (framework-wide, not per-op incidental tests)
+
+These are audit/regression gates across the registry, backends and autograd:
+
+- **Storage ownership and async GPU lifetime:** views share storage according
+  to aliasing rules; references survive while any alias is live and are released
+  exactly once when unowned. Lifetime must include Lua/GC references, autograd
+  and JIT graph references, and **in-flight GPU work/stream dependencies**;
+  pooled/stream-ordered memory may be reused only after all operations using it
+  have completed. Audit the existing allocator (`core/memory.lua`,
+  `core/storage.lua`, CUDA streams/compiler) against these guarantees before
+  changing it, especially for `sm.memory.scope`, asynchronous execution and
+  CUDA graphs.
+- **Shape/stride semantics:** transposed, sliced/narrowed, broadcast and
+  offset tensors produce the same logical values across backends.
+- **Mutation/versioning:** all aliases share version counters; invalid in-place
+  operations cannot silently corrupt saved tensors, gradients or checkpoints.
+- **Dispatch parity:** optimized/fused kernels and generic reference kernels
+  return the same result on identical logical inputs (including contiguous vs
+  transposed representations of the same logical tensor — compare identical
+  math, not two different operations).
+- **JIT/replay integrity:** captured tensor metadata, dtype, layout, shape and
+  mutation assumptions are validated before replay; mismatches fail explicitly.
+- **Device contracts:** unsupported operations raise explicit errors or use
+  documented fallbacks; never silently transfer tensors across devices.
+
+### Operation registry as semantic contract
+
+Each registered operation has one explicit semantic contract shared by its CPU
+kernel, CUDA kernel, autograd rule and JIT capture path:
+
+- output shape, dtype and device (including scalar/broadcast rules);
+- broadcasting and layout/stride requirements;
+- whether outputs own new storage or alias inputs (and alias kind);
+- mutation/version semantics and gradient/differentiability behavior;
+- supported execution paths (eager/JIT/vmap/JVP/replay/backends) and documented
+  fallback or explicit-error rules.
+
+Audit existing definitions for inconsistencies before changing registry
+architecture; do not rebuild it unnecessarily as long as these
+responsibilities are clearly defined and tested across layers.
+
+`tests/layers.lua` keeps the 1,000-line ceiling as a warning/guardrail, but do
+not split a cohesive algorithm merely to satisfy line counts; extract only at a
+real responsibility boundary.
+
 ### Known hard-won pitfalls
 
 - **Lua `and/or` defaults are dangerous** when the fallback is `true` or the
@@ -180,7 +267,90 @@ cli 8
 
 ---
 
-## 3. Current verified baseline (end of this session)
+## 3. Current baseline (working tree, uncommitted — MUST BE AUDITED FIRST)
+
+**Baseline audit status: 0A COMPLETE; 0B COMPLETE; 0C COMPLETE. Baseline PASSING
+on audited configurations and clean-install checks.** 0A preserved both source snapshots,
+rebuilt LuaJIT from a fresh fetch, verified the engine snapshot passes
+`make test-ml` / layers and reconstructed docs checks, and reran the existing
+CPU/docs/Modal L4 gates on the working tree (no test failures). Snapshot
+patches/untracked archives/hashes/logs/audit are stored outside the tracked
+snapshot in `build/baseline/0A/` with a safe archival copy at
+`/path/to/workspace/projects/snowmoon-baseline-0A/`; exact Modal runner and
+node_modules recovery are in that snapshot. 0B added
+`benchmarks/phase0b/{workloads.lua,modal.cjs,corpus.txt}` and measured fixed
+small-GPT training, fresh-process checkpoint resume, KV-cache inference and
+tensor microbenchmarks on macOS arm64 CPU and Modal NVIDIA L4; results and
+blockers are in `build/baseline/0B/manifest.json` with safe copy at
+`/path/to/workspace/projects/snowmoon-baseline-0B/`. 0C added
+`benchmarks/phase0b/{regression.lua,regression_policy.lua,backend_matrix.json,check_backend_matrix.lua}`,
+measured 3-run noise thresholds from separate accepted/candidate records,
+verified clean-install (`install --check-build` and `make test-rock` after
+synchronizing 75 missing rockspec module entries), and established the backend
+support matrix; artifacts are in `build/baseline/0C/manifest.json` with safe
+copy at `/path/to/workspace/projects/snowmoon-baseline-0C/`. The working tree remains
+uncommitted. Phase 0 checkpoints and definitions of done:
+
+| Checkpoint | Definition of done (separate audit result from pass/fail status) |
+| --- | --- |
+| **0A — Preserve and audit existing engine** | Existing source is reconstructed from the recorded snapshot and buildable elsewhere; existing tests are rerun; failures are documented. **Completion does not mean all tests pass or that the baseline passes.** |
+| **0B — Reference workloads** | Available reference workloads are measured using existing capabilities; unavailable capabilities are explicitly identified as blockers. |
+| **0C — Continuous verification** | Clean-install/package checks, backend support matrix, repeatable benchmarks and regression detection are automated and established. |
+
+Keep two statuses separate: **audit complete** vs **baseline passing**. A 0A
+audit may finish with discovered failures; establish exactly what is known to
+work and obtain approval for targeted fixes before proceeding with affected
+work. The counts below are from latest working-tree verification and replace
+older conflicting counts in this file.
+
+Reproduce the baseline with:
+
+```sh
+make test-ml
+LJ="$(ls build/luajit/*/install/bin/luajit | head -1)"
+LUA_PATH="$PWD/?.lua;$PWD/?/init.lua;;" "$LJ" tests/layers.lua
+LUA_PATH="$PWD/?.lua;$PWD/?/init.lua;;" "$LJ" tests/module_lifetime.lua
+MODAL_PROFILE=default node build/modal/check-engine-new.cjs
+cd ../snowmoon-docs && pnpm check:engine ../snowmoon-engine && pnpm build && pnpm check:docs && pnpm check:fern
+```
+
+### Baseline manifest requirement (generated by 0A; `git status` alone is not a baseline)
+
+The baseline manifest is a generated artifact outside the source snapshot (for
+example `build/baseline/0A/`; ignored by Git) so updating the manifest never
+changes the snapshot it fingerprints. It must contain:
+
+1. **Snapshot identity:** engine and `snowmoon-docs` `git rev-parse HEAD`, dirty
+   status (`git status --short`), and a snapshot label/commit if clean. Capture
+   all tracked changes with `git diff --binary HEAD > engine-tracked.patch` and
+   the equivalent docs patch (this includes staged and unstaged tracked changes;
+   `git diff --binary` alone misses staged changes). Retain the actual patch
+   files, not only their SHA-256 hashes.
+2. **Untracked preservation:** list all intentional untracked files
+   (`git ls-files --others --exclude-standard`), record per-file SHA-256 hashes,
+   and preserve their contents (for example an untracked archive/tar or explicit
+   copy outside the snapshot) so the snapshot is reconstructible. Exclude the
+   manifest directory itself and verify no stray temporary files remain.
+3. **Toolchain/dependencies:** LuaJIT commit from `third-party/luajit.commit`,
+   compiler/architecture, CUDA toolkit/driver and GPU/Modal image ID when used,
+   Node/pnpm versions, Python version/packages used only for offline fixture
+   generation, and relevant native format/spec versions used as oracles.
+4. **Hardware configuration:** OS/version, CPU model/cores/RAM, GPU model/memory,
+   device/backend, and benchmark environment settings (`NVIDIA_TF32_OVERRIDE`,
+   thread counts, warmup policy).
+5. **Verification evidence:** exact commands, pass/fail results, API/doc/module
+   counts (526 symbols / 277 pages / 305 Lua modules at this snapshot), layers/
+   lifetime/clean-install/backend-matrix results, Modal sandbox ID/result, and
+   timestamp. Verify the manifest against a fresh checkout/reconstruction of
+   the recorded snapshot before calling 0A complete.
+6. **Minimal workload baseline (0B):** recorded correctness, warm/cold latency,
+   tokens/sec, peak memory, CPU/GPU differences, and any explicit capability
+   blockers. If a workload requires missing functionality, record the blocker;
+   do not implement new framework features inside Phase 0.
+
+Updating the manifest (or adding new comments to it) must not alter the recorded
+source snapshot identity; regenerate the snapshot hashes only when source files
+themselves change. See Git diff documentation for tracked/staged behavior.
 
 All of the following changes are currently in the working tree (mostly
 uncommitted). Confirm with `git status` before starting new work.
@@ -231,8 +401,8 @@ baseline:
   Viterbi, unknown/byte fallback, special tokens, and state/checkpoint support.
   File/config fixtures are anchored by HuggingFace
   tokenizers 1.0.0; WordPiece training and batch-encoding fixtures by
-  HuggingFace tokenizers 0.23.3; SentencePiece model fixtures by SentencePiece
-  0.2.3.
+  HuggingFace tokenizers 0.23.3; SentencePiece model/training fixtures by
+  SentencePiece 0.2.3 (including identity-normalized BPE/WORD/CHAR training).
 - Metrics: streaming accuracy/top-k, IoU, precision/recall/F1, confusion matrix
   (raw/row/col/all normalization), exact binary and multiclass OVR ROC AUC
   (including standardized partial AUC), step average precision, balanced
@@ -248,7 +418,7 @@ baseline:
   macro/none).
 - Docs: dedicated pages for all new APIs in `snowmoon-docs/fern/pages/api/...`,
   comparison guide and engine `docs/guide.md` updated; API coverage currently
-  is **503 symbols** and **275 built pages** at last verification.
+  is **526 symbols** and **277 built pages** at last verification.
 
 Last verified checks on current code before future changes:
 
@@ -280,14 +450,16 @@ Last verified checks on current code before future changes:
   classification report summaries are verified via `tests/metrics/report_test.lua`;
   multilabel indicator metrics are verified on CPU/CUDA via
   `tests/metrics/multilabel_test.lua`; SentencePiece tokenizer loading,
-  encoding, structured batches, and checkpoint tests are verified on CPU/CUDA
-  via `tests/data/sentencepiece_test.lua`; SentencePiece `from_pretrained`
+  encoding, offsets, N-best, sampling, Unigram/BPE/WORD/CHAR training,
+  custom normalization TSV compilation, trainer input formats, protobuf/vocab
+  serialization, structured batches, denormalizer, and checkpoint tests are
+  verified on CPU/CUDA via `tests/data/sentencepiece_test.lua`; SentencePiece `from_pretrained`
   auto/config validation is covered by `tests/data/tokenizer_test.lua`; Muon
   trajectories/momentum buffers are
   verified on CPU/CUDA via `tests/optim/muon_test.lua`; generation streaming
-  callbacks and per-row stopping criteria are verified in
+  callbacks, per-row stopping criteria, and beam-index output are verified in
   `tests/generation_test.lua` on CPU/CUDA/Modal.
-- `tests/layers.lua`: PASS, **291 Lua files** (layer ordering and <=1,000-line module ceiling).
+- `tests/layers.lua`: PASS, **305 Lua files** (layer ordering and <=1,000-line module ceiling).
 - `tests/module_lifetime.lua`: PASS, **38 module constructors and 4 optimizers**.
 - Modal NVIDIA L4 CUDA suite (`MODAL_PROFILE=default node
   build/modal/check-engine-new.cjs`): PASS including the expanded generation
@@ -295,38 +467,63 @@ Last verified checks on current code before future changes:
   forced tokens, prefix callbacks, weighted penalties, constrained beam
   search), tokenizers/metrics symbols, optimizers, linalg, Transformer,
   recurrent layers, and LayerNorm.
-- Docs in `snowmoon-docs`: `pnpm check:engine ../snowmoon-engine` PASS (482
-  symbols), `pnpm build` PASS (271 pages), `pnpm check:docs` and
+- Docs in `snowmoon-docs`: `pnpm check:engine ../snowmoon-engine` PASS (**526**
+  symbols), `pnpm build` PASS (**277** pages), `pnpm check:docs` and
   `pnpm check:fern` PASS.
+- Working-tree baseline summary: **526** API symbols, **277** built docs pages,
+  **305** Lua engine modules, **38** module constructors and **4** optimizers
+  covered by lifetime checks. API/page counts are documentation bookkeeping
+  only and do not measure framework maturity or workload quality.
 
 Because the tree is large and uncommitted, **Phase 0 is to audit and commit
 this batch when the user asks**, not to start a second giant batch blindly.
 
 ---
 
-## 4. Mandatory working protocol for each feature
+## 4. Working protocol (tiered by change size)
 
-### Step 0 — Frame the gap
+### Step 0 — Propose a meaningful increment, then own it after approval
 
 - Identify one concrete roadmap item or documented gap.
-- State the current behavior and the missing contract in one paragraph.
+- State the current behavior, the missing contract, and the user-visible outcome
+  in one short brief: problem, changed files/scope, references, tests/oracle,
+  risks/limits.
+- **Wait for approval of the scope before starting implementation.** Do not
+  treat silence or a broad "continue" as approval to pick arbitrarily; if a
+  batch was already approved, finish it and re-confirm.
+- **Once approved, work independently within the scope:** make routine design
+  choices, debug failures, add/repair tests, and update docs/tests without
+  asking permission for every micro-step. Stop and request a new decision only
+  if the scope expands materially, the public contract/priority changes, or a
+  genuine product/architecture decision is needed.
 - Do not start by inventing an implementation; start by locating the reference
   behavior.
 
-### Step 1 — Research (minimum 3 minutes, primary sources)
+### Step 1 — Tiered research (match depth to change size)
 
-Spend at least the requested research window reading actual source and docs from
-multiple mature projects. Record in your working notes / final summary:
+Read actual source code and docs from the relevant mature projects, not memory.
+Use the smallest tier that honestly covers the risk:
 
-1. Exact repo, tag/commit/version, and files/functions read.
-2. What each framework does, including defaults, edge cases, error/undefined
-   behavior, logits/label conventions, dtype/device behavior, memory/runtime
-   constraints.
-3. A comparison table of the 3+ ecosystems, with deliberate Snowmoon decisions.
-4. Which options/features are being explicitly excluded.
+- **Tier 0 — Mechanical/docs/typo fix:** inspect the affected code/tests and
+  repository conventions; run focused tests/docs checks. No multi-framework
+  research ritual is required.
+- **Tier 1 — Small bug fix or narrow API change:** read the primary reference
+  implementation and one cross-ecosystem reference when behavior is ambiguous;
+  add a regression test. Record exact source/file/version if behavior was
+  matched.
+- **Tier 2 — New semantic/API/numerical/optimizer/state behavior:** read at
+  least 2–3 relevant ecosystem implementations or specs, record exact
+  repo/commit/version/files, document defaults/edge cases/differences, prefer an
+  independently generated fixture, and run CPU/CUDA/docs gates appropriate to
+  the touched subsystem.
+- **Tier 3 — Major architecture/format/training/inference change:** deeper
+  multi-ecosystem investigation, explicit workload/benchmark plan, independent
+  reference fixtures, and full CPU/CUDA/docs/memory/performance evidence before
+  proceeding.
 
-Never rely on remembered API docs alone. Fetch raw GitHub source/docs or inspect
-installed packages. Useful references by area:
+Record in the final report only what the tier requires: exact repo/version/file
+read, what each reference does, Snowmoon's deliberate decisions, and excluded
+options. Useful references by area:
 
 - **Tensor/autograd/linalg**: PyTorch (`torch/_refs`, `torch/linalg`, autograd
   source), JAX/NumPy (`jax.lax`, `jax.numpy`, `jax.example_libraries`), TensorFlow
@@ -380,24 +577,29 @@ generic and backward compatible; add regression tests for existing callers.
 - Update `snowmoon.lua` exports, `tests/layers.lua` ranks/count logic if needed,
   and failure guards (`capture.require_eager`, `replay.reject`).
 
-### Step 4 — Build independent verification first
+### Step 4 — Build independent verification first (scoped to risk)
 
 - Create reference fixtures from actual mature implementations where feasible
   (temporary venv or source import; keep engine runtime Python-free).
 - If only formulas can be used, implement the reference independently from the
   inspected source and validate it against documented examples/known values.
-- Cover:
-  - happy paths and edge cases (empty, scalar/rank-N, empty dims, ties, masks,
-    ignore index, invalid IDs, boundary values);
-  - gradients / numerical gradient checks where differentiable;
-  - CPU eager, float32 and float64;
-  - JIT replay if advertised; eager rejection if not;
-  - CUDA via Modal when ops touch GPU/CUDA kernels or new device behavior;
-  - state_dict/load_state_dict/checkpoint round-trip, option validation, and
-    failed-call rollback (no mutation);
-  - group/parameter sharing behavior for optimizers;
-  - module lifetime/GC for new module constructors;
-  - performance impact when changing hot kernels.
+- For semantic/API/numerical changes cover the relevant subset of:
+  happy paths and edge cases (empty, scalar/rank-N, ties, masks, ignore index,
+  invalid IDs, boundaries); seeded randomized shape/stride/dtype/device tests;
+  gradients; CPU eager/FP32/FP64; JIT or explicit eager rejection; CUDA via
+  Modal when GPU kernels/device behavior change; state/checkpoint round-trip;
+  validation/rollback; module lifetime; and before/after benchmarks when
+  touching hot paths.
+- **Exactness:** compare bool/int32/int64 exactly (including int64 min/max
+  boundaries) instead of converting them to floating-point for assertions.
+- **Tolerances/conditioning:** use operation-specific tolerances and
+  conditioning tests; never silently widen tolerances globally.
+- **Negative controls:** deliberately wrong indexing, incomplete output writes,
+  or incorrect gradients must fail the test (verify the oracle catches bugs).
+- **CUDA memory/sync:** for new/changed GPU kernels run NVIDIA Compute Sanitizer
+  (memcheck/racecheck/synccheck as applicable) alongside numerical tests; a
+  correct-looking result can still hide an out-of-bounds read or race.
+- Mechanical fixes require focused regression tests, not a full matrix.
 - Never widen tolerances or skip assertions without understanding the cause.
   If a reference has numerical sensitivity, use well-conditioned cases and
   document the conditioning reason; still test exact formulas on stable data.
@@ -421,27 +623,30 @@ In `snowmoon-docs` (not new engine Markdown files):
 - Update test listings in `snowmoon-docs/scripts/check-docs.mjs` for new
   runnable examples.
 
-### Step 6 — Verification gate and report
+### Step 6 — Verification gate and report (proportionate, full before milestones)
 
-Run the relevant focused tests first, then the broad gate:
+Run focused tests first. For a small mechanical change, focused tests plus the
+affected docs check are enough. For semantic/API/kernel/optimizer changes, run
+the broad CPU/CUDA/docs gate; before a requested checkpoint/commit/milestone,
+run the complete baseline gate.
 
 ```sh
-# Engine focused test (example; adjust path to the new test)
+# Focused test first (always appropriate; adjust path to the changed subsystem)
 LJ="$(ls build/luajit/*/install/bin/luajit | head -1)"
-LUA_PATH="$PWD/?.lua;;" "$LJ" tests/..._test.lua cpu
+LUA_PATH="$PWD/?.lua;$PWD/?/init.lua;;" "$LJ" tests/..._test.lua cpu
 
-# Full engine gate
+# Broad/milestone gate (semantic/API/kernel/optimizer changes, baseline audit, checkpoints)
 make test-ml
 LJ="$(ls build/luajit/*/install/bin/luajit | head -1)"
 LUA_PATH="$PWD/?.lua;;" "$LJ" tests/layers.lua
 LUA_PATH="$PWD/?.lua;;" "$LJ" tests/module_lifetime.lua
 
-# CUDA gate when needed/when adding CUDA test coverage
+# CUDA gate when device kernels/CUDA behavior changed (or milestone requires full gate)
 # (add the test command to build/modal/check-engine-new.cjs first; check JS syntax)
 node --check build/modal/check-engine-new.cjs
 MODAL_PROFILE=default node build/modal/check-engine-new.cjs
 
-# Docs gate in ../snowmoon-docs
+# Docs gate in ../snowmoon-docs (run when public API/docs/examples changed, and at milestones)
 cd ../snowmoon-docs
 pnpm check:engine ../snowmoon-engine
 pnpm build
@@ -489,16 +694,144 @@ Report back with:
 Status key: `[x]` completed and verified, `[ ]` planned, `[~]` partial with
 documented limits, `[?]` needs design/research.
 
-### Phase 0 — Baseline and hygiene (do first)
+### Active execution stages (priority order — user approves scopes; agents own approved scope)
 
-- [ ] **P0-1 Audit uncommitted feature batch.** Review the current diff for
-  accidental files/debug code, re-run the complete CPU/CUDA/docs gate, update
-  `comparison.md` deliberate gaps, and commit/push only when the user requests.
-- [ ] **P0-2 Establish release checklist.** Ensure every new API has a docs
-  page, example coverage, API symbol coverage, layers/lifetime tests, and a
-  CUDA Modal check entry when relevant.
-- [ ] **P0-3 Keep dependencies/licenses recorded.** Maintain source versions
-  and notices for adapted algorithms/fixtures.
+#### Stage 1 / Phase 0A — Preserve and audit the existing engine (ACTIVE FIRST)
+- Capture a reproducible source snapshot and manifest (§3): `git rev-parse HEAD`,
+  tracked patches via `git diff --binary HEAD` (staged+unstaged), preserved
+  intentional untracked files + hashes, toolchain/dependency/hardware data.
+- Run the existing CPU/CUDA/docs gates, investigate failures, reconcile stale
+  roadmap/status claims (including C2 completeness statements), and establish a
+  reproducible checkpoint. **Do not add features or expand the framework here.**
+- Record the current dirty-tree state and propose logical commit checkpoints;
+  commit only when the user explicitly asks.
+
+#### Stage 1 / Phase 0B — Create reference workloads using existing capabilities
+- Build minimal small-GPT training + checkpoint-resume and KV-cache inference
+  benchmarks only with functionality Snowmoon already supports.
+- If a workload needs missing functionality, record it as an explicit blocker
+  and stop expanding that workload; do not grow the framework inside Phase 0.
+- Record baseline correctness, latency/tokens-per-second, peak memory and CPU/
+  GPU differences in the manifest.
+
+#### Stage 1 / Phase 0C — Establish continuous verification
+- Add clean-install/package smoke checks (clean-tree build/install/test).
+- Start/maintain the backend support matrix with explicit status per
+  hardware/software configuration and operation: **verified on named config**,
+  **implemented but not yet verified**, **unsupported by design**, or
+  **test unavailable due to infrastructure**. Record exact device/driver/toolkit
+  evidence (for example NVIDIA L4 only) rather than implying all CUDA or GPU
+  architectures are verified; expand coverage honestly without making an
+  unsupported GPU a blocker for development.
+- Turn the 0B benchmarks into repeatable benchmark scripts with saved regression
+  thresholds; stages 2–4 keep these checks running.
+
+#### Permanent benchmark contracts (established in 0B, refined in Stage 4)
+
+| Category | Measures | Pinned inputs/configuration |
+| --- | --- | --- |
+| Tensor microbenchmarks | dispatch latency, memory bandwidth, contiguous vs strided access, allocations, reductions, matmul | fixed shapes/dtypes/devices, warmup iterations, cold-start vs warmed-up separated |
+| GPT training | forward, backward, optimizer time, loss convergence, training tokens/sec, peak memory | fixed corpus/model config/seed/dtype/device, uninterrupted vs checkpoint-resume runs |
+| GPT inference | prefill throughput, time-to-first-token, decode latency, tokens/sec, KV-cache memory, logits correctness | fixed prompts/model/weights/dtype/device, growing sequence lengths, cached vs uncached paths |
+
+For every benchmark: pin model/config/input shapes/data/dtype/device/reference
+versions; separate cold-start from warmed-up results; synchronize GPU work
+before stopping timers; run repeated measurements and report median and
+variability; set regression thresholds from measured noise rather than an
+arbitrary percentage; use Nsight Systems (plus Compute Sanitizer for correctness)
+to locate time in Lua dispatch, kernel launches, copies, synchronization or GPU
+execution before choosing optimizations. GPU utilization alone is not success:
+measure useful work/sec and memory.
+
+**Regression policy:** retain two separate records — the accepted baseline and
+the candidate result. Never change the accepted baseline/threshold merely to
+make a regression pass; update it only after reviewing the improvement or
+consciously accepting a documented tradeoff. For mixed precision, distinguish
+native BF16/FP16 computation from emulated/favored-FP32 paths: correct dtype
+behavior alone does not prove native mixed-precision acceleration.
+
+#### Stage 2 — Tensor engine, dispatch, autograd and JIT robustness
+- Prioritize hot-path dispatch/allocation/non-contiguous tensor behavior and
+  transform correctness (`C4`, core `C3` correctness portions, registry
+  dispatch/overhead fixes) before broad new APIs.
+- Enforce the framework-wide tensor invariants in §2 and keep `tests/layers.lua`,
+  module lifetime, saved-version checks, JIT/replay contracts, and independent
+  autograd references green. Measure performance-sensitive changes before/after
+  against the 0B/Tensor microbenchmark contracts.
+
+#### Stage 3 — Profiling, memory and mixed precision
+- Bring performance/memory work forward (`S1`, `S4`, mixed precision `S3`):
+  measured dispatch/kernel overhead, allocations, synchronization, fusion,
+  memory accounting, checkpoint/offload, autocast policies, master weights,
+  gradient scaling, and CPU reference behavior.
+- Every optimization records before/after benchmark numbers, preserves
+  correctness tolerances, and updates regression thresholds/backend matrix.
+
+#### Stage 4 — Scale and refine end-to-end training and pretrained inference workloads
+- Scale/refine the 0B minimal benchmarks into real transformer workloads:
+  small GPT training from scratch CPU/CUDA; save/interrupt/resume; pretrained
+  model with KV-cache inference. Let measured bottlenecks choose subsequent work.
+- **Checkpoint-resume parity:** compare an uninterrupted N-step run against a
+  halfway save/restart in a fresh process and continuation. Compare parameters,
+  optimizer state, loss, RNG state, data position, and scheduler/scaler state
+  where applicable—not weights alone.
+- **Inference parity:** compare cached decode logits against uncached
+  recomputation at every step **and** against an independent reference
+  implementation using the same weights (avoid shared bugs), including padding,
+  masks, position handling, cache reset and growing sequence lengths.
+- Reserve exact reproducibility claims for environments where the deterministic
+  contract supports them; CPU/CUDA numerical differences are legitimate.
+- Support this with the minimum needed data/weight loading (`E1`/`E2` focused
+  subset, `E3` recipes) rather than broad ecosystem parity.
+
+#### Stage 5 — Distributed training and broader ecosystem parity (deferred unless needed)
+- `S2` distributed/FSDP/ZeRO/multi-node, remaining `C5` breadth, `O2`/`O3`
+  optimizer extensions, `C1` complex tensors, and full `E1`–`E4` are scheduled
+  only when the user prioritizes them or workloads require them. Basic release
+  hardening (`R2`–`R4`, baseline revision capture in `R1`) runs continuously
+  from Stages 1–3; full release policy waits for a release milestone.
+- **Explicitly deferred by default:** broad optimizer/complex-tensor/ONNX/DLPack/
+  Safetensors parity. Keep the LuaJIT/no-Python-runtime identity as a tested
+  advantage (startup time, deployment size, embedding simplicity, runtime
+  overhead) alongside training/inference performance.
+
+### Detailed capability backlog (reference inventory — NOT execution priority)
+
+The phase checklist below records completed evidence and remaining capability
+inventory. It is intentionally not the priority order; use the active stages
+above and wait for user selection before implementing an item.
+
+### Phase 0 — Baseline and hygiene (split into independently verified checkpoints)
+
+- [x] **0A — Preserve and audit the existing engine.** Completed: engine/docs
+  source reconstructed and byte-verified, fresh LuaJIT build + `make test-ml` /
+  layers passed in reconstruction, docs reconstruction build/checks passed with
+  dependencies, working-tree CPU/docs/Modal L4 gates passed with no failures;
+  manifest/patches/untracked archive/logs/audit stored in `build/baseline/0A/`.
+  Audit found no existing-suite failures; baseline pass status applies to the
+  audited macOS arm64 CPU and Modal L4 configurations only. No framework
+  expansion was performed in 0A.
+- [x] **0B — Create reference workloads.** Completed with
+  `benchmarks/phase0b/workloads.lua` + Modal runner at fixed configs/seeds:
+  training loss decreased (validation 3.270208 -> 3.006594 on CPU and CUDA)
+  with forward/backward/optimizer medians; 3-process fresh checkpoint resume
+  matched uninterrupted (parameter/optimizer/loss/validation error 0 CPU/CUDA);
+  KV-cache cached vs uncached parity 0 CPU / 1.94e-7 CUDA and independent plain
+  Lua reference error 2.48e-7 CPU / 2.36e-7 CUDA with prefill/decode timings
+  and memory; 64x64 add/matmul/sum microbenchmarks. Blockers recorded: no
+  bundled pretrained checkpoint (SmolLM2 requires external download/LibTorch
+  reference), TinyGPT example lacks cache-aware forward (benchmark uses existing
+  Attention/KVCache), other GPUs/Metal/ROCm unverified. Artifacts in
+  `build/baseline/0B/` and `/path/to/workspace/projects/snowmoon-baseline-0B/`.
+- [x] **0C — Establish continuous verification.** Completed with
+  `benchmarks/phase0b/regression.lua` + measured-noise `regression_policy.lua`
+  (separate accepted/candidate records, explicit accept-new-path guard,
+  CPU/CUDA 3-run noise checks pass, negative timing/correctness controls fail),
+  `backend_matrix.json` + validator (CPU and CUDA L4 verified; other CUDA/Metal
+  unverified; ROCm infrastructure unavailable), `install --check-build`, and
+  `make test-rock` clean-install pass after adding 75 missing modules to
+  `snowmoon-0.1.0-1.rockspec`; artifacts in `build/baseline/0C/` and
+  `/path/to/workspace/projects/snowmoon-baseline-0C/`.
 
 ### Phase 1 — Close documented, moderate-scope gaps
 
@@ -549,7 +882,7 @@ documented limits, `[?]` needs design/research.
   implement HuggingFace's `continuing_subword_prefix`/`end_of_word_suffix`/
   `max_token_length` options or the TensorFlow Text/KerasHub threshold learner
   and pruning options.
-- [~] **T3 SentencePiece/Unigram tokenizer.** Read SentencePiece C++/Python
+- [x] **T3 SentencePiece/Unigram tokenizer.** Read SentencePiece C++/Python
   source and HuggingFace tokenizers Unigram implementation: model piece scores,
   Viterbi segmentation, unk fallback/byte fallback, normalization, special tokens,
   trainer (EM/wordpiece/unigram if feasible), and protobuf/model file loading.
@@ -561,7 +894,7 @@ documented limits, `[?]` needs design/research.
   `sm.tokenizer.SentencePiece(state)`: strict protobuf ModelProto parser for
   pieces/scores/types, trainer_spec subset, and normalizer_spec (rejects
   malformed fields, unsupported model types, duplicate/empty/null/invalid pieces,
-  missing unk, incomplete byte tables, non-empty denormalizer charsmap);
+  missing unk, incomplete byte tables, malformed denormalizer specs);
   SentencePiece normalizer including user-defined-symbol prefix protection,
   Darts double-array precompiled charsmap decoding (verified on real `nmt_nfkc`),
   dummy-prefix/whitespace/escape/suffix behavior; exact optimized Unigram Viterbi
@@ -594,8 +927,9 @@ documented limits, `[?]` needs design/research.
   `tests/fixtures/sentencepiece_models.lua` plus four `.model` files; pieces,
   scores, types, IDs, tokens, decode, normalize, BOS/EOS wrappers, state
   round-trips, and checkpoint restore match. BPE dropout (`alpha > 0`) and
-  unbalanced `SampleEncode` are not exposed; tests keep existing UNIGRAM
-  fixtures plus model-specific validation/state/checkpoint coverage. Added
+  stochastic `SampleEncode` were still pending at that stage; they are
+  completed below. Tests keep existing UNIGRAM fixtures plus model-specific
+  validation/state/checkpoint coverage. Added
   SentencePiece structured batch encoding by extracting the shared batch
   encoder into `snowmoon/data/batch_encoding.lua` (used by BPE, WordPiece, and
   SentencePiece) with identical legacy/structured dispatch, padding/truncation
@@ -652,10 +986,221 @@ documented limits, `[?]` needs design/research.
   strings and composes with `unk_piece`; IDs remain strict and tokenization-only
   options are rejected in structured `encode_batch`. Tests cover reversed
   IDs/tokens, wrapper/truncation ordering, `unk_piece` composition, legacy
-  batch acceptance, and validation on CPU/CUDA/Modal. Remaining for full T3:
-  SentencePiece model training (EM/Unigram/BPE/WordPiece trainers),
-  n-best/sampling, denormalizer charsmap, and normalized-to-original
-  alignment/offsets.
+  batch acceptance, and validation on CPU/CUDA/Modal. Added Unigram N-best
+  decoding via `SentencePiece:nbest(text, options)` in
+  `data/sentencepiece/models.lua`/`sentencepiece.lua`: character-position
+  lattice nodes (normal/user-defined/unknown), exact suffix DP heuristic +
+  A* max-heap enumeration, `nbest_size` 1..512 (default 1), raw path scores,
+  shared `postprocess_items` unknown/byte-fallback handling, encode-style
+  wrappers/`reverse`/`unk_piece`, and C++-matching unavailable error for
+  BPE/WORD/CHAR plus score-0 special cases (`nbest_size=1`, empty input).
+  Research read SentencePiece 0.2.3 `unigram_model.cc` `PopulateNodes`/
+  `Lattice::NBest`, `sentencepiece_processor.cc` `NBestEncode`/
+  `PopulateSentencePieceText`, and executed actual SentencePiece 0.2.3
+  NBestEncode NBestSentencePieceText proto fixtures (`tests/fixtures/
+  sentencepiece_nbest.lua`: identity/byte/nfkc/suffix models, unknown/byte
+  fallback, wrappers/reverse/unk_piece, empty, default size); IDs, pieces, and
+  scores match within 1e-4. Added exact token offset mapping via
+  `SentencePiece:encode_with_offsets(text, options)` returning
+  `{ ids, tokens, offsets, normalized }`: refactored
+  `sentencepiece/format.lua` `Normalize` to build C++-style `norm_to_orig`
+  byte offsets for every normalized byte plus final consumed sentinel
+  (dummy prefix/whitespace trimming/suffix/charsmap/user-defined/malformed UTF8
+  aligned); `models.lua` converts normalized byte ranges to original UTF-8
+  character spans, merges unknown-run offsets, emits byte-fallback zero-width
+  leading spans and final-byte full span, and init applies wrappers/reverse/
+  truncation consistently. Fixture `tests/fixtures/sentencepiece_offsets.lua`
+  generated by executing actual SentencePiece 0.2.3 `encode_as_offset_mapping`
+  across identity/byte/nfkc/word/char/bpe models (28 cases) matches exactly;
+  tests also cover wrappers/reverse/max_length/unk_piece/empty and validation
+  on CPU/CUDA/Modal. Added optional `DenormalizerSpec` characters-map support:
+  parser returns the spec; `sentencepiece.lua` builds a denormalizer Normalizer
+  with no dummy-prefix/whitespace escaping/user-defined protection, applies it
+  to the final detokenized string in `decode`, and preserves/validates it in
+  state dictionaries and checkpoints. Trained and executed actual SentencePiece
+  0.2.3 model with `denormalization_rule_tsv` (`a->A`, `o->O`, space `->_`,
+  `ll->LL`), added fixture `tests/fixtures/sentencepiece_denormalizer.lua`/
+  `tests/fixtures/tokenizer/sentencepiece/denormalizer.model`, and verified
+  decode/state/checkpoint/validation on CPU/CUDA/Modal. Added explicit-RNG
+  SentencePiece stochastic sampling via `SentencePiece:sample_encode(text,
+  options)`: BPE dropout following SentencePiece v0.2.3 `bpe_model.cc`
+  (score-descending/left-ascending merge queue, frozen user-defined symbols,
+  Bernoulli skip on each non-stale popped merge, alpha=0 no draws, alpha>=1
+  skips merge loop while retaining UNUSED resegmentation, Unused merge tree),
+  Unigram lattice forward-filtering/backward-sampling for negative
+  `nbest_size` (one categorical draw per selected node including final BOS),
+  N-best softmax sampling for `nbest_size > 1` (including empty singleton draw),
+  deterministic Viterbi for 0/1, WORD/CHAR unavailable errors, shared
+  wrappers/reverse/truncation/unk_piece postprocessing, and strict validation
+  before any RNG draw. Requires explicit Snowmoon random key or generator for
+  stochastic branches; stateless keys restart per call, generators advance one
+  Philox block per draw with state_dict/load_state_dict checkpoint resume, and
+  deterministic branches ignore sources without consuming them. New focused
+  module `snowmoon/data/sentencepiece/sampling.lua` implements scalar
+  Bernoulli/categorical draws matching core random domains and Unigram sampling;
+  `models.lua` exposes focused BPE dropout hooks and a shared Unigram lattice
+  builder. Research read SentencePiece v0.2.3 `bpe_model.cc`, `unigram_model.cc`
+  (`Lattice::ForwardAlgorithm`/`Sample`, `SampleEncode`, `NBestEncode`),
+  `sentencepiece_processor.cc` `SampleEncode`, `util.cc` random generator and
+  `LogSum`/`SanitizeDiscreteProbs`, HuggingFace tokenizers v0.23.3
+  `models/bpe/word.rs` merge_all dropout and `models/unigram/lattice.rs`
+  sample/sample_nbest, TensorFlow Text `SentencepieceTokenizer` sampling
+  options + KerasHub v0.25.0 `SentencePieceTokenizer` (no sampling options),
+  and Python binding `SampleEncodeAsIds`/`Encode(enable_sampling)` validation.
+  Generated `tests/fixtures/sentencepiece_sampling.lua`: 66 native SentencePiece
+  0.2.3 deterministic BPE alpha 0/1/2 and Unigram Viterbi cases plus 22
+  explicit-RNG stochastic cases from an independent Python reference
+  implementing Snowmoon Philox draws, BPE dropout, Unigram lattice/nbest
+  sampling, and real SentencePiece 0.2.3 N-best protos; tests cover generator
+  continuation/checkpoint resume, stateless keys, byte fallback, wrappers/
+  reverse/truncation, atomic failures, and CPU/CUDA/Modal. Added the first
+  SentencePiece training layer via
+  `sm.tokenizer.train_sentencepiece(texts, options)` returning a ready
+  SentencePiece tokenizer/state, grounded in SentencePiece v0.2.3
+  `TrainerInterface`, `bpe_model_trainer.cc`, `word_model_trainer.cc`,
+  `char_model_trainer.cc`, `unicode_script_map.h`, and compared with
+  HuggingFace tokenizers v0.23.3 BPE/Unigram trainers plus KerasHub v0.25.0
+  `compute_sentence_piece_proto` (which delegates to SentencePiece trainer).
+  Implemented identity-normalizer preprocessing, meta piece ID allocation
+  (custom IDs, control/user-defined symbols, WORD `▁`-prefixed user symbols,
+  byte fallback `<0x00>`..`<0xFF>`), line filtering, required-character
+  coverage sorting/replacement, generated exact SentencePiece v0.2.3 Unicode
+  script range table, whitespace word splitting, strict UTF-8/option
+  validation, hard/soft vocab limit behavior, state finalization, and
+  state/checkpoint tokenizer reconstruction. Added standard BPE merge training
+  (required chars base, piece validity rules, symbol cache/positions,
+  incremental frequency resets, priority frequency/char-length/piece ordering,
+  deterministic insertion-order tie divergence documented), WORD frequency
+  trainer with unk filtering/all-vocab support, and CHAR frequency trainer with
+  float32 log-probability scores. Added focused modules
+  `snowmoon/data/sentencepiece/trainer/{core,bpe,simple}.lua`, facade
+  `trainer.lua`, and generated `unicode_script.lua`. Generated
+  `tests/fixtures/sentencepiece_training.lua` from 21 actual SentencePiece
+  0.2.3 trained models (BPE default/soft-limit/split-whitespace-off/suffix/
+  script-off/number-off/digits/coverage/custom-IDs/specials/byte-fallback/
+  required-chars, WORD default/all-vocab/specials/coverage/suffix, CHAR
+  default/all-vocab/suffix/specials) with exact pieces/types and probe
+  encode/decode tokens/IDs; scores match within `1e-5`; tests cover iterator
+  corpora, hard/soft limits, wrappers/custom specials, skipped lines,
+  validation, state/checkpoint restore, and CPU/CUDA/Modal. Added the
+  SentencePiece v0.2.3 Unigram EM trainer via `model_type="unigram"` (and the
+  default when `model_type` is omitted), grounded in `unigram_model_trainer.cc`
+  and `unigram_model.cc` `Lattice` operations: all-covered-character seed
+  scores plus suffix-array/LCP-interval maximal repeated substring candidates
+  (UTF-8 boundary, script/number/whitespace validity, frequency>=2,
+  `freq*codepoint_length` ordering, effective seed-size `0 -> max(100000,
+  vocab_size*8)`), log-probability seed initialization; split-by-whitespace
+  collapse after seeding; E-step lattice forward/backward marginals with
+  float32 arithmetic and exact C++ worker partition/merge ordering matching
+  `num_threads` (default 16); Bayesian Digamma M-step with 0.5 expected-count
+  filtering; N-best second-path alternative-loss pruning with
+  `shrinking_factor`/`desired_vocab=floor(vocab_size*1.1)`; unreachable
+  Viterbi-shadow pruning; and required-character finalization with
+  `min_score + 0.0001*i` penalties and score-descending/piece-ascending final
+  order. Added `snowmoon/data/sentencepiece/trainer/unigram.lua` and
+  `unigram_lattice.lua` (focused lattice + EM modules) plus options
+  `seed_sentencepiece_size`, `shrinking_factor`, `num_sub_iterations`, and
+  `num_threads`. Research compared SentencePiece v0.2.3 trainer/lattice source,
+  HuggingFace tokenizers v0.23.3 Rust `unigram/trainer.rs` (independent EM
+  implementation with different seed/pruning details), and KerasHub v0.25.0
+  `compute_sentence_piece_proto` (delegating to SentencePiece trainer).
+  Generated `tests/fixtures/sentencepiece_unigram_training.lua` from 17 actual
+  SentencePiece 0.2.3 Unigram models (default/soft/hard exact limits,
+  split-whitespace off, seed-size cap, EM settings, max piece length, byte
+  fallback, specials, required chars, coverage, whitespace suffix,
+  script/number/digit splits, custom IDs, whitespace-only pieces); exact
+  pieces/types/scores (within 1e-5) and probe encode/decode parity on
+  CPU/CUDA/Modal; tests cover default unigram model_type, dynamic seed size,
+  hard/soft limits, unk_id=-1 byte fallback, state restore, and validation.
+  Added SentencePiece protobuf/vocab serialization in focused
+  `snowmoon/data/sentencepiece/writer.lua`: `SentencePiece:serialized_model_proto()`
+  (matching Python protobuf byte encoding for pieces + carried TrainerSpec/
+  NormalizerSpec/optional DenormalizerSpec fields, including binary charsmap
+  models), `save_model(path, options)`/`save_vocab(path, options)` with atomic
+  writes, overwrite protection, optional score columns, `-0`/`%.6g` scoring,
+  and training `model_prefix`/`vocabulary_output_piece_score` options writing
+  `<prefix>.model`/`<prefix>.vocab` while returning the tokenizer. Research
+  compared SentencePiece v0.2.3 `Serialize`/`SaveModel`/`SaveVocab` and Python
+  `serialized_model_proto`/`__getstate__` APIs, HuggingFace tokenizers
+  `Tokenizer.save` JSON serialization, and KerasHub v0.25.0
+  `compute_sentence_piece_proto` model-writer/bytes API. Generated
+  `tests/fixtures/sentencepiece_serialization.lua` (8 expected ModelProto byte
+  blobs from Python protobuf covering handcrafted Unicode/custom states and
+  binary-charsmap/denormalizer fixtures, plus 2 native SentencePiece 0.2.3
+  `.vocab` texts with/without scores); tests cover exact wire bytes/vocab text,
+  every loaded fixture model save/reload equivalence, model_prefix output,
+  overwrite/validation failures, and CPU/CUDA/Modal. Also verified written
+  `.model` files load in native SentencePiece 0.2.3 with identical pieces and
+  decoded text across BPE/Unigram/WORD/CHAR, byte fallback, nfkc charsmap, and
+  denormalizer models. Added custom SentencePiece normalization TSV support
+  in focused `snowmoon/data/sentencepiece/charsmap.lua`: parses
+  `normalization_rule_tsv` hex-codepoint rules (optional `U+`, optional empty
+  deletion target, extra comment fields ignored, duplicate sources last-wins,
+  CRLF, strict codepoint/source/identity validation), deduplicates/sorts target
+  strings into the null-terminated normalized block, and constructs a valid
+  XOR-addressed Darts-clone double-array trie (`<uint32 trie size><Darts
+  units><normalized targets>`) matching Snowmoon's existing parser and native
+  SentencePiece v0.2.3 validation. Trainer core compiles the TSV during option
+  validation, normalizes the corpus with the compiled charsmap, stores name
+  `user_defined` + binary charsmap + TSV path in state, and serialization
+  preserves the blob. Research compared SentencePiece v0.2.3 `builder.cc`
+  (`LoadCharsMap`, `CompileCharsMap`, `RemoveRedundantMap`, Darts cloner),
+  `normalizer.cc` (`EncodePrecompiledCharsMap`/`DecodePrecompiledCharsMap`,
+  prefix matching), and HuggingFace tokenizers v0.23.3
+  `normalizers/precompiled.rs` + `spm_precompiled` crate semantics (same
+  precompiled charsmap format, grapheme rules). Generated
+  `tests/fixtures/sentencepiece_custom_normalizer.lua` from 4 actual
+  SentencePiece 0.2.3 BPE/Unigram/WORD/CHAR models trained with multi-codepoint,
+  deletion, U+ prefix, comment/CRLF, LF, UTF8/ligature normalization rules;
+  exact pieces/types/scores and normalized/encode/decode probes match native.
+  Tests cover exact fixture parity, state/save/load reconstruction, name/TSV
+  validation, missing malformed/empty/identity/duplicate/CRLF TSV errors, and
+  direct compiled charsmap deletion/last-wins checks; saved custom-normalizer
+  models also load in native SentencePiece 0.2.3 with identical normalization.
+  Added trainer input formats: `input_format="tsv"` (`word<TAB>freq` weighted
+  lines with strict parsing/empty-word skip), Unigram
+  `seed_sentencepieces_file` loading (all-char seeds + piece/freq lines,
+  validity/duplicate/size filtering, score-length weighting, sorted log-prob
+  normalization), and Unigram/BPE `pretokenization_delimiter` literal boundary
+  replacement. Generated `tests/fixtures/sentencepiece_trainer_inputs.lua`
+  from 5 native SentencePiece 0.2.3 models (TSV Unigram/BPE, seed-file
+  Unigram, delimiter Unigram/BPE) with exact pieces/types/scores and probe
+  encode/decode parity; tests cover iterator TSV, empty-word filtering, and
+  malformed input/seed/delimiter validation on CPU/CUDA/Modal. Remaining for
+  Added BPE `auto_character_coverage` support: validation requires BPE +
+  `byte_fallback=true` + empty `required_chars` (Unigram auto requires sparse
+  pruning and is rejected), skips fixed required-character replacement/coverage,
+  runs merge discovery up to the full normal-piece budget, and applies
+  SentencePiece v0.2.3 `PrunePiecesWithGlobalSearch` semantics using Fenwick
+  trees over subword prefix scores, subword-covered constituent characters,
+  and standalone multibyte-character gains with ordered final pieces (subwords,
+  subword-covered codepoints sorted, standalone multibyte chars by gain,
+  required chars) and sequential negative scores. Research confirmed
+  SentencePiece v0.2.3 `bpe_model_trainer.cc` global-search/Fenwick logic and
+  HuggingFace tokenizers has no equivalent global-search auto coverage option.
+  Generated `tests/fixtures/sentencepiece_auto_coverage.lua` from 4 actual
+  SentencePiece 0.2.3 BPE auto models (default/smaller vocab/whitespace split
+  off/max piece length 3) with exact pieces/types/scores and probe
+  encode/decode parity; extended `tests/data/sentencepiece_test.lua` for
+  fixture parity, state restoration, and validation on CPU/CUDA/Modal.
+  Added built-in `nmt_nfkc` and `nmt_nfkc_cf` normalization charsmap support:
+  extracted exact SentencePiece v0.2.3 precompiled blobs (matching committed
+  `nfkc.model` blob for `nmt_nfkc`) into a lazily base64-decoded module
+  `snowmoon/data/sentencepiece/normalizer_data.lua`; trainer validates
+  `normalization_rule_name` in `{identity, nmt_nfkc, nmt_nfkc_cf}` (or
+  user_defined + TSV), uses the blob in state/writer serialization, and
+  generated `tests/fixtures/sentencepiece_normalizer_names.lua` from 4 actual
+  SentencePiece 0.2.3 BPE/Unigram models (nmt_nfkc, nmt_nfkc_cf) with exact
+  pieces/scores/types and normalized/encode/decode probes; tests cover
+  fixture parity, state/save/load normalization, and validation. Completed
+  remaining T3 scope: Unigram sparse `auto_character_coverage` primal-dual L1
+  pruning (0.75 quantile shadow-price annealing, 50-epoch cap, post-Lasso
+  debiased refit) wired to SentencePiece v0.2.3 `unigram_model_trainer.cc`
+  semantics; native `spm_train` fixtures in
+  `tests/fixtures/sentencepiece_unigram_auto_coverage.lua` for single- and
+  multi-epoch sparse models with exact pieces/scores/types and probes; and
+  large-corpus 500 MB suffix-array chunking with per-sentence NUL boundaries,
+  bounded frequency-map GC, and chunk-boundary cutoff tests. T3 is complete.
 - [x] **T4 Batch encoding helper.** `encode_batch` with padding/truncation,
   attention masks, token-type IDs, return tensors on device; align semantics with
   Transformers tokenizer fast/slow and test edge cases. Completed in
@@ -696,7 +1241,7 @@ documented limits, `[?]` needs design/research.
 
 #### Generation and decoding
 
-- [~] **G1 Advanced beam decoding.** Beam sampling (`do_sample=true` with
+- [x] **G1 Advanced beam decoding.** Beam sampling (`do_sample=true` with
   `num_beams > 1`), beam groups/diverse beam search, length penalties,
   early-stopping variants, and per-row stopping/cache behavior. Read HF
   `generation/utils.py`, `beam_search.py`, `logits_process.py` and reference
@@ -710,10 +1255,30 @@ documented limits, `[?]` needs design/research.
   reference, manual beam-sampling step/RNG parity, CPU + Modal CUDA verified.
   Research read Transformers v4.30.2/v5.27.1, Fairseq `search.py`
   (`DiverseBeamSearch`, `Sampling`), ONNX Runtime GenAI beam scorer, KerasHub
-  `BeamSampler`, and TensorFlow Addons beam decoder. Remaining: cached beam
-  reordering and beam-index output (`use_cache=false` still required for all
-  beam modes); beam sampling is not combined with beam groups (same restriction
-  as HF v4.30).
+  `BeamSampler`, and TensorFlow Addons beam decoder. Added beam-index output
+  via `output_beam_indices = true`: `result.beam_indices` is an `int64` tensor
+  shaped like `sequences` on the input device with zeros at prompt/padding/
+  synthetic-EOS columns and one-based global source beam row IDs at generated
+  columns. Tracked source histories through standard beam, beam sampling,
+  diverse group beam, and constrained beam gather/reorder paths, including
+  EOS parent transition indices and budget-zero `{returned_rows, 0}` output;
+  BPE/Transformer HF-style zero-based indices and `-1` padding are documented
+  divergences (Snowmoon uses one-based rows and uniform width). Research
+  compared HF Transformers beam scorer/finalize `beam_indices`, Fairseq/ONNX
+  beam indices, vLLM beam output conventions, and Snowmoon's modular beam
+  modules. Added fixture `tests/fixtures/generation_beam_indices.lua` from an
+  independent Python reference for standard beam search and generation test
+  invariants for beam sampling/group/constrained/budget-zero/validation on
+  CPU/CUDA/Modal. Completed cached beam reordering via a reorderable cache
+  output hook: when `use_cache=true`, beam-mode forwards return
+  `{ logits, cache }` where cache is a function or object with
+  `reorder(sources)`; Snowmoon passes single-token inputs after the first
+  prompt call and reorders cache rows to the selected source beam rows after
+  each step. Added `sm.nn.KVCache:reorder(sources)` (dense one-based indices or
+  integer tensor along batch) used by standard beam, beam sampling, diverse
+  group beam, and constrained beam tests; cached outputs/scores match uncached
+  runs on CPU/CUDA/Modal. Beam sampling still is not combined with beam groups
+  (same restriction as HF v4.30).
 - [x] **G2 Constrained decoding.** `bad_words_ids`, forced tokens/BOS/EOS,
   prefix-allowed-token callbacks, repetition/no-repeat over prompt+generated
   with sample weights, and constrained beam search basics. Test against HF
@@ -732,11 +1297,12 @@ documented limits, `[?]` needs design/research.
   cases, processor order, overrides, validation, and conflicts. Documented
   scope gaps: arbitrary grammar/structured-output constraints
   (JSON-schema/regex/FSM backends such as llguidance/Outlines/vLLM), custom
-  constraint state machines, beam-index output, and cached beam reordering;
+  constraint state machines; beam-index output and cached beam reordering are
+  implemented;
   forced BOS applies at generation step 1 regardless of prompt length; forced
   processors override earlier masks and custom processors run last; constrained
   beam scores follow Snowmoon processed-log-probability convention.
-- [~] **G3 Generation ergonomics and performance.** Decoder-only/encoder-decoder
+- [x] **G3 Generation ergonomics and performance.** Decoder-only/encoder-decoder
   convenience wrappers around callbacks if useful, cache-aware multi-token
   speculative/assisted generation hooks, per-row stopping criteria, streaming
   output callbacks, and optionally binned/threshold modes (document defaults).
@@ -771,9 +1337,34 @@ documented limits, `[?]` needs design/research.
   Snowmoon's per-row option is a documented synchronous extension. Tests extend
   `tests/generation_test.lua` for independent row stopping/padding, callback
   lists, all-stop-without-pad, contexts, beam rejection, and validation; CPU/
-  CUDA/Modal verified. Remaining G3 work: decoder-only/encoder-decoder
-  convenience wrappers if useful, and cache-aware multi-token speculative/
-  assisted generation hooks.
+  CUDA/Modal verified. Added greedy assisted/speculative decoding hooks in
+  `snowmoon/generation/speculative.lua` wired through `options.assistant_model`
+  and `options.num_assistant_tokens` (default 5, capped by remaining budget):
+  assistant drafts up to K greedy tokens on the full candidate sequence with
+  early EOS stop, target verifies a multi-token block returning
+  `{1, time, vocab}` logits, longest matching prefix is accepted plus one
+  target replacement/bonus token, and EOS/budget stop with exact greedy
+  sequence/logit parity. Supported scope is batch 1, greedy-only, without
+  streaming/stopping/processors/penalties/constraints/min-length (explicit
+  validation errors). Cache-aware hook: target `use_cache=true` returns
+  `{ logits, cache }` where cache is a function or object with
+  `truncate(length)` (KVCache-compatible); Snowmoon feeds full candidate
+  initially then unprocessed last-token+draft suffix, passes full attention
+  mask, and crops target cache to accepted length − 1; assistant returning
+  `{ logits, cache }` is incrementally drafted and cropped to the accepted
+  processed prefix. Contexts gain `speculative`, `speculative_role`,
+  `speculative_draft_index`, `speculative_draft_tokens`, and `cache_length`.
+  Research read HuggingFace Transformers v4.30.2 `_assisted_decoding` /
+  `CandidateGenerator` / `AssistedCandidateGenerator` and vLLM v0.8.5
+  speculative engine structure; Snowmoon diverges with forward-function hooks,
+  fixed draft size (no adaptive `max_assistant_tokens` heuristic), explicit
+  cache-table rollback, and strict batch-1 greedy scope. Extended
+  `tests/generation_test.lua` for stateless/cached target/assistant parity,
+  partial mismatch, EOS/budget caps, context hooks, fake-cache truncation,
+  real KVCache attention parity, and validation on CPU/CUDA/Modal. Optional
+  convenience wrappers were not added because the existing forward/options API
+  already covers decoder-only and encoder-decoder closures in tests. G3
+  streaming/per-row stopping/speculative scope is complete.
 
 #### Metrics and evaluation
 
@@ -1041,12 +1632,31 @@ documented limits, `[?]` needs design/research.
   no `AdafactorSchedule`/`foreach`, explicit `compat="pytorch"` plus HF option
   rejected. Added CPU/CUDA test `tests/optim/adafactor_hf_test.lua` wired into
   Makefile and Modal.
-- [ ] **O2 Shampoo advanced features.** Read Meta DistributedShampoo more
+- [~] **O2 Shampoo advanced features (DEFERRED — do not resume unless user asks).** Read Meta DistributedShampoo more
   deeply: small-dim merging (`target_parameter_dimensionality`), symmetric packed
   factors, eigenvalue-corrected SOAP, KL-Shampoo, dimension normalization/trace
   scaling, Newton/Newton-Schulz/QR root solvers, iterate averaging
   (GPA/schedule-free/classic momentum), corrected/independent weight decay, and
   per-order inverse exponent override; test each against Meta fixtures.
+  Progress: implemented Meta `RootInvShampooPreconditionerConfig`/
+  `DistributedConfig` options in `snowmoon/optim/shampoo.lua`:
+  `use_dimension_normalization` (contract-dimension normalization),
+  `use_trace_scaling`/`trace_scaling_exponent`,
+  `inverse_exponent_override` (per-order numbers or one-based per-dimension maps,
+  zero skips preconditioning along that dimension and omits its factor),
+  corrected/independent weight-decay types with `peak_lr` (defaults to initial
+  learning rate), and `target_parameter_dimensionality` merging using Meta's
+  reverse-order `merge_small_dims` algorithm; deep-copy/recursive settings
+  validation for nested override tables. Added Meta DistributedShampoo commit
+  `2837ffc` + PyTorch 2.16.0 fixture
+  `tests/fixtures/shampoo_advanced.lua` (8 trajectories across trace scaling,
+  dimension normalization, exponent overrides with skipped dim, corrected/
+  independent decay with varying lr, and target dimensionality 1/2) validated
+  in `tests/optim/shampoo_test.lua` on CPU/CUDA/Modal. Remaining O2:
+  eigenvalue-corrected/SOAP and KL-Shampoo, spectral/sign descent, iterate
+  averaging (classic momentum/GPA/schedule-free), symmetric packed factors,
+  drop-weighting-factor option, alternative root solvers (Newton/Newton-Schulz/
+  QR/eigendecomposition), low-precision factor state, and distributed Shampoo.
 - [~] **O3 Modern optimizers.** Muon (PyTorch `_muon.py` and Optax), SOAP,
   other documented optimizers only when justified by mature implementations;
   include parameter groups, state checkpointing, and numerical checks.
@@ -1074,36 +1684,127 @@ documented limits, `[?]` needs design/research.
   spectral/RMS adjustments, parameter groups) and records parameter and
   `momentum_buffer` values after every step; `tests/optim/muon_test.lua` covers
   CPU/CUDA/Modal, groups/rate overrides, state serialization isolation,
-  restore/checkpoint continuation, and validation. Remaining O3 work: SOAP or
-  other documented modern optimizers, and any further justified Muon
-  extensions.
+  restore/checkpoint continuation, and validation. Completed SOAP in
+  `snowmoon/optim/soap.lua` and exported `sm.optim.SOAP`, following the
+  authors' `nikhilvyas/SOAP` reference implementation (`soap.py`, commit
+  `a1e553530fde97d0e6b307d7c82ac6d38b072340`) executed under PyTorch 2.16.0:
+  defaults `lr=0.003`, `beta1=beta2=0.95` (with `betas` alias), `shampoo_beta=-1`
+  using `beta2`, `eps=1e-8`, `weight_decay=0.01`, `precondition_frequency=10`,
+  `max_precond_dim=10000`, `precondition_1d=false`, `normalize_grads=false`,
+  `correct_bias=true`; initialization call skips parameter update while
+  building `GG`/eigenbasis `Q` from `eigh(GG+1e-30 I)` with descending columns;
+  projected Adam moments, bias correction, decoupled weight decay, moving
+  average preconditioner updates, periodic power-iteration+QR eigenbasis
+  refresh with `exp_avg_sq` reordering, 1D/2D scope, active/skipped dimensions,
+  parameter groups, state serialization/restore/checkpoint, CPU/CUDA, and
+  strict validation. Research compared the reference code with
+  `pytorch_optimizer` v4.1.1 `optimizer/soap.py` (basis-state/step differences);
+  Snowmoon follows the authors' implementation and documents degenerate
+  nullspace eigenbasis divergence for rank-deficient preconditioners. Fixture
+  `tests/fixtures/soap.lua` generated by executing the reference SOAP class on
+  10 cases (square/default/QR cadence, 1D identity, normalize_grads, no bias
+  correction, custom betas/shampoo_beta/eps, max-dimension skipping,
+  mixed axes, parameter groups) with parameters/GG/step checks; tests
+  `tests/optim/soap_test.lua` cover CPU/CUDA/Modal, state isolation,
+  restore/checkpoint continuation, FP64, 1D preconditioner, empty tensors, and
+  validation. Remaining O3 work: other documented modern optimizers and/or
+  further justified Muon/SOAP extensions.
 
 ### Phase 2 — Core engine parity and advanced tensor support
 
-- [ ] **C1 Complex tensors.** `complex64`/`complex128` dtype construction,
+- [ ] **C1 Complex tensors (DEFERRED unless intended users need it).** `complex64`/`complex128` dtype construction,
   views, casts, arithmetic, reductions, autograd (Wirtinger conventions
   documented from PyTorch/JAX), complex einsum/linalg, and NumPy/PyTorch fixture
   parity. Must touch dtype/storage/backend/registry/layers coherently.
-- [ ] **C2 Tensor/indexing completeness.** Compare PyTorch/JAX/NumPy/Array API:
-  boolean/integer `where` masks, boolean tensor construction, roll/flip/
-  tril/triu, meshgrid, repeat_interleave, index_select, scatter reductions,
-  searchsorted/bincount/one_hot, boolean indexing, negative/non-contiguous index
-  cases, integer casts; fix gaps with reference tests.
-- [ ] **C3 Linalg performance and accuracy.** Improve Jacobi/Householder
+- [x] **C2 Tensor/indexing completeness (complete — audit 0A must confirm no stale gaps).**
+  Implemented and CPU/CUDA/Modal verified: numeric boolean `where` masks
+  (`tests/fixtures/where_masks.lua`), movement composites `roll`/`flip`/
+  `index_select`/`repeat_interleave`/`meshgrid`/`tril`/`triu`/`masked_select`
+  (`movement_ops.lua`, `triangular_ops.lua`, `masked_select.lua`,
+  `noncontiguous_movement.lua`), `searchsorted`/`bincount`/`one_hot`
+  (`searchsorted.lua`, `bincount.lua`, `one_hot.lua`), integer casts
+  (`integer_casts.lua`), and negative/zero index rejection plus non-contiguous
+  view fixes. All previously listed C2 gaps (tril/triu, searchsorted/bincount/
+  one_hot, boolean indexing, negative/non-contiguous index edge cases) are
+  closed; older "Remaining C2 gaps" wording is historical and removed.
+- [~] **C3 Linalg performance and accuracy.** Improve Jacobi/Householder
   eigendecomposition/SVD/solve scalability and convergence checks; support
   batched higher-rank, pivoting/eigenvalue stability, float32/float64/CUDA
   parity; avoid using fragile scalar tracing paths. Benchmark before/after.
-- [ ] **C4 Autograd/JIT robustness.** Higher-order gradients through more
+  Progress: optimized cyclic-Jacobi `eigh`/one-sided `svd` rotation loops by
+  hoisting row/column index-vector construction out of the inner loop and
+  replacing mask-based full-matrix column/row updates with slice+concat
+  replacement (CPU M1 float32 8x8 benchmark: `eigh` 0.1432s -> 0.0796s,
+  `svd` 0.1135s -> 0.0723s, 5 runs after one warmup on the deterministic 8x8
+  symmetric `float32` matrix); added higher-rank (rank-4) batched `eigh`/`svd`/`qr`/`solve`/
+  `inv`/`det`/`cholesky` NumPy 2.5.4 fixture
+  `tests/fixtures/linalg_higher_rank.lua` with reconstruction/orthogonality/
+  value parity/JIT checks on CPU/CUDA/Modal. Remaining C3: convergence/tolerance
+  control, pivoted/iterative scalability for large matrices, and broader
+  condition-number/accuracy benchmarks.
+- [~] **C4 Autograd/JIT robustness.** Higher-order gradients through more
   primitives/composites, `vmap` coverage, remat interaction, control-flow and
   masked ops under replay, custom op inference, saved-tensor version handling,
-  and clear eager-only contracts.
-- [ ] **C5 Interop completeness.** Safetensors sharding/loading edge cases,
+  and clear eager-only contracts. Progress: added vmap batching rules for
+  spatial primitives (`unfold1d`/`2d`/`3d`, `fold2d`/`3d`, `pool2d`, `pool3d`,
+  `adaptive_pool3d`, and mapped-input `depthwise2d`) by flattening the mapped
+  example axis with the native batch axis, plus explicit rejection when
+  mapping `depthwise2d` weights; added CPU/CUDA/Modal `vmap_test.lua` coverage
+  comparing Conv1d/Conv2d/Conv3d-transposed/pooling layers and C2 movement
+  composites against per-example loops, input gradients, JIT composition, and
+  eager-only `masked_select`/`bincount` vmap error contracts; added
+  `tests/jit/vmap_test.lua cuda` to the Modal runner. Added higher-order
+  reverse-mode and mixed forward-over-reverse rules for `var`/`std` (safe
+  zero-variance `std` handling, axis/axes and keepdim support, numerical
+  Hessian-vector checks), fixed `reduction.lua` to retain `keepdim` on
+  total-axis reductions so `jvp` rules for `mean`/`sum`/`var`/`std` preserve
+  output shape, and added forward-mode coverage for linear unfold/fold
+  (`unfold1d`/`unfold3d`/`fold3d`), average pooling (`pool2d`/`pool3d`/
+  `adaptive_pool3d`, explicit max-pooling rejection), and Conv1d/Conv3d/avg-pool
+  JVP tests. Added `embedding_lookup_transpose` internal adjoint op (CPU/CUDA
+  backend reuse, zero-padding support, mutable-index version tracking) and
+  wired `embedding_lookup`'s `higher_order` rule through it, enabling
+  second-order and mixed forward-over-reverse gradients through embedding
+  lookups including padded rows; added CPU/CUDA/Modal tests. Added
+  `scatter` higher-order rule expressing input zeroing through the differentiable
+  scatter op and source gradients through gather, with mixed-derivative tests
+  for both input and update partials. Enabled nested reverse-mode derivatives
+  through explicit `sm.remat` by transparently using the ordinary differentiable
+  graph during higher-order differentiation (matching numerical Hessian-vector
+  results; `jvp(remat)` remains explicitly unsupported), with CPU/CUDA/Modal
+  tests. Remaining C4: forward-mode/remat composition, remaining internal ops,
+  and broader saved-tensor version stress cases. Added `higher_order_test.lua cuda` and `forward_test.lua cuda` to
+  the Modal runner. Remaining C4: higher-order coverage for remaining custom
+  ops, remat/replay interactions, custom-op inference, and saved-tensor version
+  edge cases.
+- [~] **C5 Interop completeness.** Safetensors sharding/loading edge cases,
   DLPack revisions/devices, ONNX export coverage and validation, checkpoint
-  resharding, dtype preservation.
+  resharding, dtype preservation. Progress: added sharded Safetensors writing
+  and checkpoint resharding through `.safetensors.index.json` paths in
+  `write_tensors`/`save_weights` backed by `sharded.write` (deterministic
+  sorted-name greedy sharding with `max_shard_size` payload limit default
+  `10 GiB`, whole-tensor placement, `stem-00001-of-NNNNN.safetensors` naming,
+  `weight_map` plus numeric `metadata.total_size` index JSON including UTF-8
+  metadata round-trips, metadata total_size re-use/computation, preflight
+  overwrite protection for all files, dtype preservation including bool/int64,
+  round-trip load sharded and model `load_weights`). Added CPU/CUDA/Modal
+  coverage in `tests/checkpoint/safetensors_test.lua` (writes/reads/reshards
+  multiple shard counts, overwrite protection, model save/load, malformed
+  options). Extended ONNX opset-18 export coverage with float16/float64
+  TensorProto types, dtype-preserving scalar initializers, Pad (constant fill),
+  CumSum, and floating-dtype reductions/comparisons/where; added CPU/CUDA/Modal
+  export tests for tril/triu, roll, flip, repeat_interleave, index_select,
+  searchsorted, one_hot, pad, and float64 models, verified deterministically.
+  Independently validated all exported fixture graphs with ONNX 1.24
+  `onnx.checker.check_model` and exact output parity via
+  `onnx.reference.ReferenceEvaluator` (tril/triu/pad/roll/flip/repeat/index_select/
+  searchsorted/one_hot/float64). Added `tests/jit/onnx_export_test.lua cuda` to
+  the Modal runner. Remaining C5: broader DLPack device/revision edges, ONNX
+  additional ops, and checkpoint compatibility tests.
 
 ### Phase 3 — Scale, performance, and distributed training
 
-- [ ] **S1 Performance kernels and profiling.** Prioritize measured bottlenecks
+- [~] **S1 Performance kernels and profiling (moved earlier in active stages).** Prioritize measured bottlenecks
   from `benchmarks/`: fused attention variants (including causal/GQA/KV-cache
   paths), fused optimizers/normalization, allocation and CUDA graph work.
   Record baseline and regression thresholds; preserve reference correctness.
@@ -1137,56 +1838,165 @@ documented limits, `[?]` needs design/research.
 
 ### Phase 5 — Release hardening
 
-- [ ] **R1 Versioning and deprecation policy.** Stable public API, documented
+- [~] **R1 Versioning and deprecation policy.** Stable public API, documented
   breaking changes, compatibility tests for checkpoints/Safetensors/ONNX.
-- [ ] **R2 Backend support matrix.** Explicitly verify CPU/CUDA/Metal/ROCm
-  support per op and document limits; add skip/error tests rather than silent
-  assumptions.
-- [ ] **R3 Packaging and clean-install tests.** Extend `make test-rock`/
-  `test-release`/install checks for new modules and docs/API symbols.
-- [ ] **R4 Performance baseline CI.** Use Modal benchmarks consistently and
-  guard against regressions with saved baselines.
+  Baseline revision/manifest capture starts in Stage 1; full policy work waits
+  for release milestones.
+- [~] **R2 Backend support matrix (continuous from Stage 1).** Explicitly verify
+  CPU/CUDA/Metal/ROCm support per op and document limits; add skip/error tests
+  rather than silent assumptions.
+- [~] **R3 Packaging and clean-install tests (continuous from Stage 1).**
+  Add clean-tree build/install/package smoke tests immediately; extend
+  `make test-rock`/`test-release`/install checks for new modules and docs/API
+  symbols continuously.
+- [~] **R4 Performance baseline CI (continuous from Stage 1/2).** Establish
+  minimal workload benchmarks and saved thresholds in Stage 1; run Modal
+  benchmarks consistently and guard against regressions as development proceeds.
 
 ---
 
-## 7. Recommended next actions for the next session
+## 7. Competitive maturity audit (multi-framework)
 
-1. **P0 baseline audit/commit (when user asks to commit):** re-run complete
-   gates, inspect diff, ensure no stray analysis files, update this plan status.
-2. **Next feature batch:** T1, T2, T4, G2, and O1 are complete; T3 decoding/loading
-   and M2's scalar metrics plus ROC/PR curves are complete with training/
-   BPE-WORD-CHAR models and top-k/calibration-curve/text metrics remaining; G1 is
-   complete except documented cached beam reordering/beam-index output. Pick one
-   remaining Phase 1 item, preferably **G3 generation ergonomics/streaming**,
-   **T3 training/remaining SentencePiece scope**, **G1 cached beam
-   reordering/beam-index output**, or remaining O2/O3 optimizer follow-ups
-   (O3 SOAP remains after Muon).
-   Before coding, spend the required 3+ minutes reading actual sources from at
-   least 3 ecosystems and write a short design note in the session/final report.
-   Use real-file or runnable reference fixtures, verify CPU/CUDA/docs, and only
-   then move to the next item.
-3. Keep changes small enough that each feature ends with a clear commit-sized
-   diff, updated docs, updated plan checkboxes, and verified test evidence.
+Read actual sources and executable behavior across ecosystems before selecting
+the next work batch:
+
+- **Meta Optimizers** (`facebookresearch/optimizers` commit `2837ffc`):
+  `distributed_shampoo/shampoo_types.py`,
+  `preconditioner/shampoo_preconditioner_list.py`,
+  `preconditioner/matrix_functions.py`, `utils/shampoo_utils.py`, and
+  `gpu_tests/{weight_decay,iterate_averaging}_test.py` under PyTorch 2.16.0.
+  Confirmed exact root-inverse contracts for trace scaling, dimension
+  normalization, inverse-exponent overrides (including zero-disabled dims),
+  corrected/independent decay, target-dimensionality merging, symmetric
+  packing, matrix root solver families, eigenvalue-corrected SOAP/KL variants,
+  and classic/GPA/schedule-free iterate averaging.
+- **PyTorch 2.16.0** source (`torch/optim/optimizer.py`,
+  `torch/autograd/{__init__,function}.py`, `torch/utils/checkpoint.py`,
+  `torch/utils/data/dataloader.py`, `torch/linalg/__init__.py`,
+  `torch/amp/{autocast_mode,grad_scaler}.py`) plus PyTorch 2.9.0
+  `docs/source/notes/autograd.rst`: optimizer hooks/foreach/fused/capturable/
+  differentiable infrastructure, checkpoint RNG/determinism/context hooks,
+  complex/Hermitian linalg drivers and `lstsq`/`pinv`/`matrix_rank` APIs,
+  mixed-precision device policies and GradScaler, and DataLoader multiprocessing/
+  prefetch/persistent-worker/sampler contracts.
+- **JAX main** (`jax/_src/api.py`, `interpreters/batching.py`,
+  `custom_derivatives.py`, `ad_checkpoint.py`, `numpy/linalg.py`,
+  `lax/linalg.py`, `lax_numpy.py`): transform composability (custom_jvp/vjp,
+  symbolic zeros, checkpoint policies/saveable-offload, `vmap` axis specs),
+  batched Hermitian `eigh` with `UPLO`, `matrix_rank`/`pinv` tolerances, and
+  JAX complex-dtype semantics.
+- **NumPy 2.5.4** executable oracle (complex/linalg/movement/indexing probes)
+  and the system framework packages; **ONNX main** schema sources
+  (`onnx/defs/{tensor,math,nn}/defs.cc`, `checker.cc`); **DLPack v1.4**
+  `include/dlpack/dlpack.h`; **HuggingFace Transformers v4.30.2**
+  `modeling_utils.py`, **datasets main** `iterable_dataset.py`,
+  **safetensors** format README, and **Keras master**
+  `dtype_policies/dtype_policy.py`.
+
+Competitive findings and priorities:
+
+1. **Core execution/transforms:** Snowmoon matches mature frameworks on strict
+   validation, deterministic custom operators, reverse/higher-order gradients,
+   linear spatial JVP, and spatial vmap. Remaining high-leverage gaps are
+   complex tensors/autograd/einsum/linalg (C1), advanced linalg surface and
+   convergence/scalability (C3), and transform composability (`vmap(grad)`,
+   control flow, custom-op/custom-gradient JVP, checkpoint hooks) (C4).
+2. **Optimizer maturity:** Snowmoon has broad coverage (Adam family, Adafactor
+   HF, Muon, SOAP, Shampoo) with native/Meta trajectory fixtures. Remaining
+   Shampoo gaps are eigenvalue-corrected SOAP/KL/spectral/sign-descent modes,
+   iterate averaging (classic/GPA/schedule-free), symmetric packing,
+   Newton/Newton-Schulz/QR root solvers, and distributed Shampoo; PyTorch
+   optimizer infrastructure hooks/foreach/fused/capturable/differentiable are
+   also absent.
+3. **Interop and dtypes:** Safetensors read/write/sharded resharding and ONNX
+   opset-18 C2 composites are now validated, but Safetensors lacks unsigned/
+   int8/int16/FP8 dtype codes, DLPack export always snapshots CPU instead of
+   zero-copy CUDA and ignores newer read-only/sub-byte flags/device kinds, and
+   ONNX lacks conv/pool/norm/attention/Resize/GatherND/ScatterND/dynamic shape
+   coverage.
+4. **Scale and ecosystem:** Distributed support is single-host/sharded AdamW
+   rather than FSDP/ZeRO/multi-node; mixed precision lacks Keras-style
+   variable/compute policies, master weights, and GradScaler integration across
+   optimizers; data lacks streaming/sharded/checkpointable iterable datasets;
+   pretrained loading lacks HF config-to-model/tied-weight/device-map mapping;
+   full release versioning/policy remains a milestone concern, while basic
+   backend-matrix, clean-install, and performance-regression checks are moved
+   into the active baseline/development stages.
+
+Revised execution priority from this audit (user-driven, decision at each
+step): **Phase 0 split 0A snapshot/audit → 0B minimal workloads → 0C continuous
+verification**, then tensor engine/dispatch/autograd/JIT robustness, then
+profiling/memory/mixed precision, then scaled training/resume/KV-cache
+workloads, then distributed/ecosystem breadth. Keep the LuaJIT/no-Python-runtime
+identity quantified (startup, deployment size, embedding simplicity, runtime
+overhead). O2/O3 optimizer breadth and C1 complex tensors are **deferred** unless
+the user explicitly prioritizes them. Maturity is measured by real-workload
+correctness, tokens/sec, peak memory, and CPU/GPU reliability—not API counts or
+feature parity breadth. Canvas every change as a small approved increment; do
+not auto-advance.
+
+## 8. Recommended next actions for the next session
+
+1. **Execute Phase 0 in order: 0A → 0B → 0C, each independently verified.**
+   0A: preserve both repositories and reconstruct/build the snapshot elsewhere;
+   run existing CPU/CUDA/docs tests without adding features; document failures
+   and exact known-working status (audit complete ≠ baseline passing); reconcile
+   roadmap status. 0B: measure minimal GPT train/resume, KV-cache inference and
+   a microbenchmark suite using existing capabilities; record missing features
+   as explicit blockers. 0C: automate clean-install/package checks, backend
+   support matrix with honest verification statuses, repeatable benchmarks and
+   noise-based regression thresholds. Audit tensor storage/views/dispatch/
+   memory lifetime next; use benchmark evidence to choose the next engineering
+   task. Commit only when explicitly asked.
+2. **After baseline acceptance:** maintain a short prioritized queue driven by
+   the user and the active stages in §6. Start with measured tensor-engine/
+   dispatch/autograd/JIT improvements, then profiling/memory/mixed precision,
+   then the end-to-end small-GPT train/resume and pretrained-KV-cache workloads.
+   Keep O2/O3 optimizer breadth and C1 complex tensors deferred unless selected.
+3. **Working rhythm:** propose one meaningful verifiable increment -> wait for
+   scope approval -> work independently through implementation, debugging,
+   tests, and docs within that scope -> run proportionate verification -> report
+   what changed, evidence, limits, and uncommitted status -> stop and wait.
+   Request a new decision only if scope/contract changes materially; never
+   auto-advance to another feature after finishing one.
+4. **Research depth follows risk tier (§4):** mechanical fixes need only local
+   code/tests and one authoritative reference when needed; semantic/API changes
+   use a primary source plus cross-ecosystem checks and independent fixtures;
+   major architecture/workload changes use deeper multi-source research and
+   benchmark evidence. Do not burn context rereading this entire file or doing
+   three-framework research for trivial edits.
 
 ---
 
-## 8. Copy-ready instruction for another coding model
+## 9. Copy-ready instruction for another coding model
 
 Use this when starting/handing off a session:
 
-> Read `plan.md` and the current repository state first. Work on one scoped
-> roadmap item. Do not make assumptions: spend at least three minutes reading
-> actual source code and official docs from multiple mature projects relevant to
-> the task (for example PyTorch, JAX/Optax, HuggingFace, scikit-learn,
-> TorchMetrics, Keras/TensorFlow, Meta optimizers, NumPy), and record exact
-> versions/files and semantic differences. Design the API, defaults, edge cases,
-> state/checkpoint behavior, and test oracle before editing. Follow Snowmoon's
-> one-based indices, batch-first/channel-last layout, dependency-layer rules,
-> strict validation, atomic failures, state_dict/checkpoint protocol, and
-> eager/JIT contracts. Build independent reference fixtures and test CPU, dtype,
-> gradients, JIT, CUDA (Modal when needed), checkpoint/groups, rollback, docs
-> coverage, and exact doc examples. Analyze every failure by root cause rather
-> than weakening tests. Update `snowmoon-docs` plus engine `docs/guide.md`, run
-> all verification gates, update `plan.md`, and leave changes uncommitted unless
-> explicitly asked to commit/push. Keep the implementation real—no fake “lite”
-> substitutes—and clearly document unsupported features and limitations.
+> Read the "Start here" dashboard and current baseline section of `plan.md`,
+> plus only the task-relevant sections — do not reread the entire file
+> unnecessarily. Execute Phase 0 checkpoints 0A → 0B → 0C with separate
+> acceptance criteria and keep audit completion separate from baseline pass
+> status: 0A preserves/reconstructs the snapshot and reruns existing tests
+> (documenting failures); 0B measures available workloads and records missing
+> capabilities as blockers; 0C automates clean-install/package/backend-matrix/
+> benchmark regression checks. Do not add features inside Phase 0. The user drives scope: propose one meaningful
+> increment with problem, files/scope, reference/oracle, verification and risks,
+> then wait for approval. Once approved, own implementation, debugging, tests,
+> and proportionate docs independently within that scope; request new approval
+> only for material scope/contract changes or completion. Use research depth
+> proportional to risk: local code/tests plus one reference for mechanical or
+> small fixes; real source/docs from multiple ecosystems and independent
+> fixtures for semantic/API/numerical/optimizer changes. Follow Snowmoon's
+> one-based indices, batch-first/channels-last layout, dependency layers,
+> strict validation, atomic failures, state/checkpoint protocol, eager/JIT
+> contracts, and documentation rules. Prefer measured real transformer
+> workloads (training, checkpoint resume, pretrained KV-cache inference) over
+> API-count parity; measure Stages 2–3 optimizations against the minimal
+> benchmarks established in Stage 1, and scale them in Stage 4. Keep basic
+> release hardening running alongside development; defer advanced optimizer
+> parity and complex tensors unless the user prioritizes them. Run focused
+> tests, then the appropriate CPU/CUDA/docs gates; report evidence and remaining
+> limits, update `plan.md`/docs as appropriate, and leave changes uncommitted
+> unless explicitly asked to commit. Keep implementations real—no fake "lite"
+> substitutes—and never auto-advance to another feature after finishing the
+> approved increment.

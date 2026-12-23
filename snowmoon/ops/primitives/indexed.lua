@@ -18,11 +18,17 @@ local function select_class_higher(g, node)
         registry.call("stack_axis", labels, 2), gradients.reshape(g, { rows, 1 }), 2)
 end
 
+local function embedding_lookup_higher(g, node)
+    local plan = node.plan
+    return registry.call("embedding_lookup_transpose", g, node.arguments[2],
+        plan.classes, plan.width, plan.zero_padding == true)
+end
+
 local function define(name, label, by_row)
     registry.define{
         name = name, arity = 2, parameters = by_row and 0 or 1, internal = true,
         index_argument = 2, mask_argument = 2, save_inputs = { 2 },
-        higher_order = by_row and select_class_higher or nil,
+        higher_order = by_row and select_class_higher or embedding_lookup_higher,
         jvp = function(d, _, _, input, indices, padding)
             local tangent = d[1] or tensor.full_like(input, 0, "float32")
             if by_row then return registry.call(name, tangent, indices) end
@@ -63,6 +69,42 @@ end
 
 define("embedding_lookup", "Embedding index", false)
 define("select_class", "cross_entropy target", true)
+
+local function embedding_transpose_forward(output, plan, inputs)
+    if output.count == 0 then return end
+    local gradient, indices = inputs[1], inputs[2]
+    local backend = output.buffer.device == "cuda" and cuda or cpu
+    backend.backward(output, plan, indices, gradient)
+end
+
+local function embedding_transpose_higher(g, node)
+    return registry.call("embedding_lookup", g, node.arguments[2], node.plan.zero_padding)
+end
+
+registry.define{
+    name = "embedding_lookup_transpose", arity = 2, parameters = 3, internal = true,
+    index_argument = 2, mask_argument = 2, save_inputs = { 2 },
+    jvp = function(d, _, plan, gradient, indices)
+        return registry.call("embedding_lookup_transpose", d[1], indices,
+            plan.classes, plan.width, plan.zero_padding)
+    end,
+    shape = function(inputs, classes, width, zero_padding)
+        local gradient, indices = inputs[1], inputs[2]
+        assert(type(classes) == "number" and classes >= 0 and classes < 2^53 and classes % 1 == 0,
+            "embedding_lookup_transpose classes must be a non-negative integer")
+        assert(type(width) == "number" and width >= 0 and width < 2^53 and width % 1 == 0,
+            "embedding_lookup_transpose width must be a non-negative integer")
+        assert(#gradient.shape == #indices.shape + 1 and gradient.shape[#gradient.shape] == width,
+            "embedding_lookup_transpose gradient shape must match indices and width")
+        return { shape = { classes, width }, by_row = false, label = "Embedding index",
+            zero_padding = zero_padding, classes = classes, width = width }
+    end,
+    forward = { cpu = embedding_transpose_forward, cuda = embedding_transpose_forward },
+    backward = function(g, node)
+        return registry.call("embedding_lookup", g, node.arguments[2], node.plan.zero_padding), nil
+    end,
+    higher_order = embedding_transpose_higher,
+}
 
 local function index_plan(name, values, indices, axis, strides)
     local rank = #values.shape
@@ -134,6 +176,21 @@ local function scatter_backward(gradient, node)
     return input_gradient, nil, source_gradient
 end
 
+local function scatter_higher(g, node)
+    local plan = node.plan
+    local partial_input, partial_source
+    local indices = node.arguments[2]
+    if node.parents[1] then
+        local format = g:dtype()
+        local zeros = tensor.full_like(indices, 0, format)
+        partial_input = registry.call("scatter", g, indices, zeros, plan.axis)
+    end
+    if node.parents[3] then
+        partial_source = registry.call("gather", g, indices, plan.axis)
+    end
+    return partial_input, nil, partial_source
+end
+
 local function define_scatter(name, add)
     registry.define{
         name = name, arity = 3, parameters = 1, internal = true, index_argument = 2, mask_argument = 2,
@@ -153,7 +210,7 @@ local function define_scatter(name, add)
         end,
         forward = { cpu = cpu.scatter, cuda = cuda.scatter },
         backward = scatter_backward,
-        higher_order = add,
+        higher_order = add and true or scatter_higher,
     }
 end
 

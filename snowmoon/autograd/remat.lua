@@ -81,8 +81,10 @@ function remat.wrap(fn)
         capture.require_eager("remat")
         assert(not forward_ad.active(), "jvp is unavailable for remat")
         replay.reject("nested remat")
-        assert(not tape.higher_order(), "higher-order differentiation is unavailable for remat")
-        if not tape.recording() then return fn(...) end
+        -- Keep higher-order differentiation correct by falling back to the
+        -- ordinary differentiable graph; rematerialization is a memory
+        -- optimization and must not change derivative semantics.
+        if tape.higher_order() or not tape.recording() then return fn(...) end
         local outer = tape.graph()
         local arity, inputs, saved, tracked = select("#", ...), {}, {}, {}
         for i = 1, arity do

@@ -22,6 +22,12 @@ local defaults = {
     grafting = "none",
     grafting_epsilon = 1e-10,
     grafting_beta2 = 0.999,
+    use_dimension_normalization = false,
+    use_trace_scaling = false,
+    trace_scaling_exponent = 0.5,
+    inverse_exponent_override = {},
+    peak_lr = false,
+    target_parameter_dimensionality = false,
 }
 
 local function finite(value)
@@ -35,7 +41,50 @@ local function positive_integer(value, name)
 end
 
 local grafting_names = { none = true, sgd = true, adagrad = true, rmsprop = true, adam = true }
-local decay_names = { l2 = true, decoupled = true }
+local decay_names = { l2 = true, decoupled = true, corrected = true, independent = true }
+
+local function copy_value(value)
+    if type(value) ~= "table" then return value end
+    local result = {}
+    for key, item in pairs(value) do result[copy_value(key)] = copy_value(item) end
+    return result
+end
+
+local function same_value(left, right)
+    if type(left) ~= type(right) then return false end
+    if type(left) ~= "table" then return left == right end
+    for key, value in pairs(left) do
+        if right[key] == nil or not same_value(value, right[key]) then return false end
+    end
+    for key in pairs(right) do
+        if left[key] == nil then return false end
+    end
+    return true
+end
+
+local function valid_override_table(value, name)
+    assert(type(value) == "table" and getmetatable(value) == nil,
+        "Shampoo " .. name .. " must be a plain table")
+    for key, item in pairs(value) do
+        if type(item) == "table" then
+            assert(type(key) == "number" and key >= 1 and key < 2^53 and key % 1 == 0,
+                "Shampoo " .. name .. " order keys must be positive exact integers")
+            assert(getmetatable(item) == nil, "Shampoo " .. name .. " dimension map must be a plain table")
+            for dimension, exponent in pairs(item) do
+                assert(type(dimension) == "number" and dimension >= 1 and dimension <= key
+                    and dimension % 1 == 0,
+                    "Shampoo " .. name .. " dimensions must be in 1.." .. tostring(key))
+                assert(finite(exponent) and exponent >= 0,
+                    "Shampoo " .. name .. " exponents must be finite non-negative numbers")
+            end
+        else
+            assert(type(key) == "number" and key >= 1 and key < 2^53 and key % 1 == 0,
+                "Shampoo " .. name .. " order keys must be positive exact integers")
+            assert(finite(item) and item >= 0,
+                "Shampoo " .. name .. " exponents must be finite non-negative numbers")
+        end
+    end
+end
 
 local function validate_settings(settings)
     assert(finite(settings.lr) and settings.lr >= 0,
@@ -56,7 +105,14 @@ local function validate_settings(settings)
         settings.weight_decay_type = settings.weight_decay_type:lower()
     end
     assert(type(settings.weight_decay_type) == "string" and decay_names[settings.weight_decay_type],
-        "Shampoo weight_decay_type must be 'l2' or 'decoupled'")
+        "Shampoo weight_decay_type must be 'l2', 'decoupled', 'corrected', or 'independent'")
+    if settings.peak_lr == false then settings.peak_lr = settings.lr end
+    assert(finite(settings.peak_lr) and settings.peak_lr >= 0,
+        "Shampoo peak_lr must be a finite non-negative number")
+    if settings.weight_decay_type == "corrected" or settings.weight_decay_type == "independent" then
+        assert(settings.peak_lr > 0,
+            "Shampoo peak_lr must be positive when weight_decay_type is 'corrected' or 'independent'")
+    end
     settings.max_preconditioner_dim = positive_integer(settings.max_preconditioner_dim,
         "max_preconditioner_dim")
     settings.precondition_frequency = positive_integer(settings.precondition_frequency,
@@ -72,6 +128,25 @@ local function validate_settings(settings)
     assert(settings.inverse_exponent == false
         or (finite(settings.inverse_exponent) and settings.inverse_exponent > 0),
         "Shampoo inverse_exponent must be false or a positive finite number")
+    valid_override_table(settings.inverse_exponent_override, "inverse_exponent_override")
+    assert(settings.inverse_exponent == false or next(settings.inverse_exponent_override) == nil,
+        "Shampoo inverse_exponent and inverse_exponent_override cannot be combined")
+    assert(type(settings.use_dimension_normalization) == "boolean",
+        "Shampoo use_dimension_normalization must be a boolean")
+    assert(type(settings.use_trace_scaling) == "boolean",
+        "Shampoo use_trace_scaling must be a boolean")
+    assert(finite(settings.trace_scaling_exponent),
+        "Shampoo trace_scaling_exponent must be a finite number")
+    if settings.use_trace_scaling then
+        assert(settings.trace_scaling_exponent > 0 and settings.trace_scaling_exponent <= 1,
+            "Shampoo trace_scaling_exponent must be in (0, 1] when use_trace_scaling is enabled")
+    end
+    assert(settings.target_parameter_dimensionality == false
+        or (type(settings.target_parameter_dimensionality) == "number"
+            and settings.target_parameter_dimensionality >= 1
+            and settings.target_parameter_dimensionality < 2^53
+            and settings.target_parameter_dimensionality % 1 == 0),
+        "Shampoo target_parameter_dimensionality must be false or a positive exact integer")
     if type(settings.grafting) == "string" then settings.grafting = settings.grafting:lower() end
     assert(type(settings.grafting) == "string" and grafting_names[settings.grafting],
         "Shampoo grafting must be 'none', 'sgd', 'adagrad', 'rmsprop', or 'adam'")
@@ -87,13 +162,13 @@ local function parse(base, overrides)
     local settings = {}
     for key, value in pairs(base) do
         assert(defaults[key] ~= nil, "unknown optimizer option: " .. tostring(key))
-        settings[key] = value
+        settings[key] = copy_value(value)
     end
     if overrides ~= nil then
         assert(type(overrides) == "table", "optimizer options must be a table")
         for key, value in pairs(overrides) do
             assert(defaults[key] ~= nil, "unknown optimizer option: " .. tostring(key))
-            settings[key] = value
+            settings[key] = copy_value(value)
         end
     end
     return validate_settings(settings)
@@ -102,7 +177,7 @@ end
 local function check(expected, actual, label)
     assert(type(actual) == "table", "missing " .. label .. " settings")
     for name, value in pairs(expected) do
-        assert(actual[name] == value, label .. " setting mismatch: " .. name)
+        assert(same_value(actual[name], value), label .. " setting mismatch: " .. name)
     end
     for name in pairs(actual) do
         assert(expected[name] ~= nil, "unknown " .. label .. " setting: " .. tostring(name))
@@ -145,14 +220,53 @@ local function block_layouts(shape, limit)
     return results
 end
 
+local function effective_shape(shape, settings)
+    local target = settings.target_parameter_dimensionality
+    if target == false then return layout.copy(shape) end
+    for _, extent in ipairs(shape) do
+        if extent == 0 then return { 0 } end
+    end
+    local reversed = {}
+    for index = #shape, 1, -1 do
+        if shape[index] ~= 1 then reversed[#reversed + 1] = shape[index] end
+    end
+    if #reversed == 0 then reversed = { 1 } end
+    local result = { reversed[1] }
+    local squeezed = #reversed
+    for index = 2, squeezed do
+        local next_extent = reversed[index]
+        local potential = #result + squeezed - (index - 1)
+        if potential > target and result[#result] * next_extent <= settings.max_preconditioner_dim then
+            result[#result] = result[#result] * next_extent
+        else
+            result[#result + 1] = next_extent
+        end
+    end
+    local final = {}
+    for index = #result, 1, -1 do final[#final + 1] = result[index] end
+    return final
+end
+
+local function inverse_exponent_for(settings, order, dimension)
+    if settings.inverse_exponent ~= false then return settings.inverse_exponent end
+    local override = settings.inverse_exponent_override[order]
+    if type(override) == "number" then return override end
+    if type(override) == "table" and override[dimension] ~= nil then return override[dimension] end
+    return 1 / (2 * math.max(order, 1))
+end
+
 local function factor_shapes_for(parameter, settings)
     local state = tensor.state(parameter)
     if state.count == 0 then return {} end
     local shapes = {}
-    for _, block in ipairs(block_layouts(state.shape, settings.max_preconditioner_dim)) do
-        for dimension = 1, #block.shape do
-            local extent = block.shape[dimension]
-            shapes[#shapes + 1] = { extent, extent }
+    local shape = effective_shape(state.shape, settings)
+    for _, block in ipairs(block_layouts(shape, settings.max_preconditioner_dim)) do
+        local order = #block.shape
+        for dimension = 1, order do
+            if inverse_exponent_for(settings, order, dimension) ~= 0 then
+                local extent = block.shape[dimension]
+                shapes[#shapes + 1] = { extent, extent }
+            end
         end
     end
     return shapes
@@ -219,11 +333,20 @@ local function identity_matrix(extent, parameter)
     return linalg.eye(extent, options)
 end
 
-local function matrix_inverse_root(matrix, root, epsilon)
+local function matrix_inverse_root(matrix, root, epsilon, trace_scaling, trace_scaling_exponent)
     local extent = matrix:shape()[1]
     local state = tensor.state(matrix)
     local options = { device = state.buffer.device, dtype = state.buffer.dtype }
-    if extent == 1 then
+    if trace_scaling then
+        local trace_value = linalg.trace(matrix):get()
+        local scale = math.max(trace_value, epsilon) ^ (-trace_scaling_exponent)
+        if extent == 1 then
+            local value = matrix:get(1, 1) * scale
+            local eigenvalue = math.max(value + epsilon, epsilon)
+            return tensor.full({ 1, 1 }, eigenvalue ^ (-1 / root), options)
+        end
+        matrix = matrix * scale
+    elseif extent == 1 then
         local eigenvalue = math.max(matrix:get(1, 1) + epsilon, epsilon)
         return tensor.full({ 1, 1 }, eigenvalue ^ (-1 / root), options)
     end
@@ -242,22 +365,35 @@ local function ema_update(previous, target, beta)
     return previous + (1 - beta) * (target - previous)
 end
 
-local function precondition_block(block, shape, inverse_factors, first_factor)
+local function rotate_leading_axis(current)
+    local current_shape = current:shape()
+    if #current_shape <= 1 then return current:contiguous() end
+    local permutation = {}
+    for index = 2, #current_shape do permutation[#permutation + 1] = index end
+    permutation[#permutation + 1] = 1
+    return current:permute(permutation):contiguous()
+end
+
+local function precondition_block(block, shape, inverse_by_dimension)
     local current = block
     for dimension = 1, #shape do
-        local factor = inverse_factors[first_factor + dimension - 1]
+        local factor = inverse_by_dimension[dimension]
         local current_shape = current:shape()
         local leading = current_shape[1]
-        if #current_shape == 1 then
-            current = current:reshape({ 1, leading }):matmul(factor):reshape({ leading })
+        if factor ~= nil then
+            if #current_shape == 1 then
+                current = current:reshape({ 1, leading }):matmul(factor):reshape({ leading })
+            else
+                local rest = current:numel() / leading
+                local matrix = current:reshape({ leading, rest })
+                local output = matrix:transpose(1, 2):matmul(factor)
+                local next_shape = {}
+                for index = 2, #current_shape do next_shape[#next_shape + 1] = current_shape[index] end
+                next_shape[#next_shape + 1] = leading
+                current = output:contiguous():reshape(next_shape)
+            end
         else
-            local rest = current:numel() / leading
-            local matrix = current:reshape({ leading, rest })
-            local output = matrix:transpose(1, 2):matmul(factor)
-            local next_shape = {}
-            for index = 2, #current_shape do next_shape[#next_shape + 1] = current_shape[index] end
-            next_shape[#next_shape + 1] = leading
-            current = output:contiguous():reshape(next_shape)
+            current = rotate_leading_axis(current)
         end
     end
     return current
@@ -286,8 +422,12 @@ local function update(parameter, gradient, state, settings)
         return gradient * 0, { step = step }
     end
 
-    local layouts = block_layouts(shape, settings.max_preconditioner_dim)
-    local factor_shapes = factor_shapes_for(parameter, settings)
+    local effective = effective_shape(shape, settings)
+    local working_parameter = parameter
+    if not layout.same_shape(effective, shape) then
+        working_parameter = parameter:contiguous():reshape(effective)
+    end
+    local layouts = block_layouts(effective, settings.max_preconditioner_dim)
     local beta1, beta2 = settings.beta1, settings.beta2
     local beta3 = resolve_beta3(settings)
     local bias2 = 1
@@ -299,8 +439,11 @@ local function update(parameter, gradient, state, settings)
         or step == start_step
 
     local working_gradient = gradient
+    if not layout.same_shape(effective, shape) then
+        working_gradient = gradient:contiguous():reshape(effective)
+    end
     if settings.weight_decay_type == "l2" and settings.weight_decay ~= 0 then
-        working_gradient = working_gradient + settings.weight_decay * parameter
+        working_gradient = working_gradient + settings.weight_decay * working_parameter
     end
 
     local old_factors = state and state.factor_matrices or {}
@@ -313,34 +456,40 @@ local function update(parameter, gradient, state, settings)
     for block_index, layout in ipairs(layouts) do
         local block_gradient = slice_view(working_gradient, layout.ranges):contiguous()
         blocks[block_index] = { layout = layout, gradient = block_gradient }
-        first_factors[block_index] = factor_index + 1
         local order = #layout.shape
-        local exponent = settings.inverse_exponent == false and (1 / (2 * math.max(order, 1)))
-            or settings.inverse_exponent
-        local root = 1 / exponent
+        local block_inverse = {}
         for dimension = 1, order do
-            factor_index = factor_index + 1
-            local extent = layout.shape[dimension]
-            local outer = outer_factor(block_gradient, dimension)
-            local previous = old_factors[factor_index]
-            local factor
-            if previous == nil then
-                factor = weighting == 1 and outer or (weighting * outer)
-            elseif beta2 == 1 then
-                factor = previous + outer * weighting
-            else
-                factor = previous * beta2 + outer * weighting
-            end
-            new_factors[factor_index] = factor
-            if perform_amortized then
-                local corrected = bias2 == 1 and factor or factor / bias2
-                new_inverse[factor_index] = matrix_inverse_root(corrected, root, settings.epsilon)
-            elseif old_inverse[factor_index] ~= nil then
-                new_inverse[factor_index] = old_inverse[factor_index]
-            else
-                new_inverse[factor_index] = identity_matrix(extent, parameter)
+            local exponent = inverse_exponent_for(settings, order, dimension)
+            if exponent ~= 0 then
+                factor_index = factor_index + 1
+                local extent = layout.shape[dimension]
+                local outer = outer_factor(block_gradient, dimension)
+                if settings.use_dimension_normalization then
+                    outer = outer / (block_gradient:numel() / extent)
+                end
+                local previous = old_factors[factor_index]
+                local factor
+                if previous == nil then
+                    factor = weighting == 1 and outer or (weighting * outer)
+                elseif beta2 == 1 then
+                    factor = previous + outer * weighting
+                else
+                    factor = previous * beta2 + outer * weighting
+                end
+                new_factors[factor_index] = factor
+                if perform_amortized then
+                    local corrected = bias2 == 1 and factor or factor / bias2
+                    new_inverse[factor_index] = matrix_inverse_root(corrected, 1 / exponent, settings.epsilon,
+                        settings.use_trace_scaling, settings.trace_scaling_exponent)
+                elseif old_inverse[factor_index] ~= nil then
+                    new_inverse[factor_index] = old_inverse[factor_index]
+                else
+                    new_inverse[factor_index] = identity_matrix(extent, parameter)
+                end
+                block_inverse[dimension] = new_inverse[factor_index]
             end
         end
+        first_factors[block_index] = block_inverse
     end
 
     local next_state = { step = step, factor_matrices = new_factors, inv_factor_matrices = new_inverse }
@@ -385,7 +534,7 @@ local function update(parameter, gradient, state, settings)
     end
 
     local use_grafting_only = graft_kind ~= "none" and step < start_step
-    local search = tensor.full(shape, 0, { device = device, dtype = format })
+    local search = tensor.full(effective, 0, { device = device, dtype = format })
     for block_index, block in ipairs(blocks) do
         local layout = block.layout
         local filtered_block = slice_view(filtered_gradient, layout.ranges):contiguous()
@@ -400,7 +549,7 @@ local function update(parameter, gradient, state, settings)
             end
         else
             local shampoo_direction = precondition_block(filtered_block, layout.shape,
-                new_inverse, first_factors[block_index])
+                first_factors[block_index])
             if graft_kind ~= "none" then
                 local graft_direction
                 if graft_kind == "sgd" then
@@ -419,10 +568,20 @@ local function update(parameter, gradient, state, settings)
         slice_view(search, layout.ranges):copy_(direction)
     end
 
-    if settings.weight_decay_type == "decoupled" and settings.weight_decay ~= 0 then
-        search = search + settings.weight_decay * parameter
+    if settings.weight_decay ~= 0 and settings.weight_decay_type ~= "l2" then
+        local alpha = settings.weight_decay
+        if settings.weight_decay_type == "corrected" then
+            alpha = alpha * settings.lr / settings.peak_lr
+        elseif settings.weight_decay_type == "independent" then
+            alpha = alpha / settings.peak_lr
+        end
+        search = search + alpha * working_parameter
     end
-    return settings.lr * search, next_state
+    local delta = settings.lr * search
+    if not layout.same_shape(effective, shape) then
+        delta = delta:reshape(shape)
+    end
+    return delta, next_state
 end
 
 return function(parameters, options)

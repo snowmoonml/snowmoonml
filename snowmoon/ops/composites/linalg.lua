@@ -304,41 +304,54 @@ local function matrix_entry(matrix, row, column, batch_rank)
     return matrix:select(rank - 1, row):select(rank - 1, column)
 end
 
-local function rotate_columns(matrix, first, second, c, s, batch_rank)
-    local rank = batch_rank + 2
-    local row_axis, column_axis = rank - 1, rank
+local function replace_columns(matrix, first, second, new_first, new_second, batch_rank)
+    local column_axis = batch_rank + 2
     local columns = tensor.state(matrix).shape[column_axis]
-    local iota = axis_iota(matrix, row_axis, tensor.state(matrix).buffer.dtype)
+    local parts = {}
+    if first > 1 then parts[#parts + 1] = matrix:slice(column_axis, 1, first - 1) end
+    parts[#parts + 1] = new_first:unsqueeze(column_axis)
+    if first + 1 <= second - 1 then
+        parts[#parts + 1] = matrix:slice(column_axis, first + 1, second - 1)
+    end
+    parts[#parts + 1] = new_second:unsqueeze(column_axis)
+    if second < columns then parts[#parts + 1] = matrix:slice(column_axis, second + 1, columns) end
+    return joining.concat(parts, column_axis)
+end
+
+local function replace_rows(matrix, first, second, new_first, new_second, batch_rank)
+    local row_axis = batch_rank + 1
+    local rows = tensor.state(matrix).shape[row_axis]
+    local parts = {}
+    if first > 1 then parts[#parts + 1] = matrix:slice(row_axis, 1, first - 1) end
+    parts[#parts + 1] = new_first:unsqueeze(row_axis)
+    if first + 1 <= second - 1 then
+        parts[#parts + 1] = matrix:slice(row_axis, first + 1, second - 1)
+    end
+    parts[#parts + 1] = new_second:unsqueeze(row_axis)
+    if second < rows then parts[#parts + 1] = matrix:slice(row_axis, second + 1, rows) end
+    return joining.concat(parts, row_axis)
+end
+
+local function rotate_columns(matrix, first, second, c, s, batch_rank)
+    local column_axis = batch_rank + 2
     local first_column = matrix:select(column_axis, first)
     local second_column = matrix:select(column_axis, second)
     local c_vector = c:unsqueeze(batch_rank + 1)
     local s_vector = s:unsqueeze(batch_rank + 1)
     local new_first = c_vector * first_column - s_vector * second_column
     local new_second = s_vector * first_column + c_vector * second_column
-    local mask_first = iota:unsqueeze(batch_rank + 1):eq(first)
-    local mask_second = iota:unsqueeze(batch_rank + 1):eq(second)
-    local function as_columns(value) return value:unsqueeze(batch_rank + 2) end
-    return matrix
-        + (as_columns(new_first) - as_columns(first_column)) * mask_first
-        + (as_columns(new_second) - as_columns(second_column)) * mask_second
+    return replace_columns(matrix, first, second, new_first, new_second, batch_rank)
 end
 
 local function rotate_rows(matrix, first, second, c, s, batch_rank)
-    local rank = batch_rank + 2
-    local row_axis = rank - 1
-    local iota = axis_iota(matrix, rank, tensor.state(matrix).buffer.dtype)
+    local row_axis = batch_rank + 1
     local first_row = matrix:select(row_axis, first)
     local second_row = matrix:select(row_axis, second)
     local c_vector = c:unsqueeze(batch_rank + 1)
     local s_vector = s:unsqueeze(batch_rank + 1)
     local new_first = c_vector * first_row - s_vector * second_row
     local new_second = s_vector * first_row + c_vector * second_row
-    local mask_first = iota:unsqueeze(batch_rank + 2):eq(first)
-    local mask_second = iota:unsqueeze(batch_rank + 2):eq(second)
-    local function as_rows(value) return value:unsqueeze(batch_rank + 1) end
-    return matrix
-        + (as_rows(new_first) - as_rows(first_row)) * mask_first
-        + (as_rows(new_second) - as_rows(second_row)) * mask_second
+    return replace_rows(matrix, first, second, new_first, new_second, batch_rank)
 end
 
 local function permutation_vector(ids, iota, batch_rank, format)
@@ -394,7 +407,9 @@ function linalg.eigh(input, options)
     local batch_rank = #batch_shape
     local rank = batch_rank + 2
     local matrix = input
-    local iota = axis_iota(matrix, rank, format)
+    local row_iota = axis_iota(matrix, rank, format)
+    local column_iota = axis_iota(matrix, rank - 1, format)
+    local iota = row_iota
     local identity = identity_from_iota(iota, batch_rank)
     local vectors = identity
     for _ = 1, sweeps do

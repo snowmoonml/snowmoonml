@@ -19,7 +19,8 @@ local option_fields = {
     length_penalty = true, early_stopping = true,
     use_cache = true, attention_mask = true,
     logits_processor = true, stopping_criteria = true, output_scores = true,
-    streamer = true, row_stopping_criteria = true,
+    output_beam_indices = true, streamer = true, row_stopping_criteria = true,
+    assistant_model = true, num_assistant_tokens = true,
 }
 
 local function default(value, fallback)
@@ -181,6 +182,8 @@ local function parse_config(options, prompt_length, prompt_rows, device)
     end
     config.use_cache = check_bool(options.use_cache, false, "generation use_cache")
     config.output_scores = check_bool(options.output_scores, false, "generation output_scores")
+    config.output_beam_indices = check_bool(options.output_beam_indices, false,
+        "generation output_beam_indices")
 
     config.temperature = check_finite(default(options.temperature, 1), "generation temperature")
     assert(config.temperature >= 0 and dtype.scalar(config.temperature) < math.huge
@@ -200,8 +203,9 @@ local function parse_config(options, prompt_length, prompt_rows, device)
     config.greedy_sampling = greedy_sampling
     config.beam_sampling = beam_sampling
     config.group_beam = group_beam
-    assert(not (beam_mode and config.use_cache),
-        "beam search requires use_cache=false; cached beam reordering is not supported")
+    if config.output_beam_indices then
+        assert(beam_mode, "output_beam_indices requires num_beams > 1")
+    end
     assert(not (group_beam and config.do_sample),
         "diverse beam search cannot be used in sampling mode; set do_sample=false")
     config.streamer = nil
@@ -352,6 +356,45 @@ local function parse_config(options, prompt_length, prompt_rows, device)
     config.attention_mask = mask
     config.prompt_rows = prompt_rows
     config.device = device
+    config.assistant_model = options.assistant_model
+    if options.assistant_model ~= nil then
+        assert(type(options.assistant_model) == "function",
+            "generation assistant_model must be a function")
+    end
+    if options.num_assistant_tokens ~= nil then
+        assert(options.assistant_model ~= nil,
+            "generation num_assistant_tokens requires assistant_model")
+        config.num_assistant_tokens = check_integer(options.num_assistant_tokens, 1,
+            "generation num_assistant_tokens")
+    else
+        config.num_assistant_tokens = 5
+    end
+    if config.assistant_model ~= nil then
+        assert(prompt_rows == 1, "speculative generation requires batch size 1")
+        assert(config.num_beams == 1 and config.num_beam_groups == 1 and config.num_return_sequences == 1,
+            "speculative generation requires num_beams=1 and num_return_sequences=1")
+        assert(not config.do_sample or config.greedy_sampling,
+            "speculative generation supports greedy decoding only; set do_sample=false or temperature=0/top_k=1")
+        assert(config.streamer == nil, "speculative generation does not support streamer")
+        assert(#config.row_stopping_criteria == 0,
+            "speculative generation does not support row_stopping_criteria")
+        assert(#config.stopping_criteria == 0,
+            "speculative generation does not support stopping_criteria")
+        assert(#config.logits_processors == 0,
+            "speculative generation does not support logits_processor")
+        assert(config.repetition_penalty == 1 and config.frequency_penalty == 0
+            and config.presence_penalty == 0 and config.no_repeat_ngram_size == 0,
+            "speculative generation does not support repetition/frequency/presence/no-repeat penalties")
+        assert(#config.bad_words_always == 0 and #config.bad_words_conditional == 0,
+            "speculative generation does not support bad_words_ids")
+        assert(config.forced_bos_id == nil and not config.has_forced_eos
+            and #config.forced_tokens == 0,
+            "speculative generation does not support forced token options")
+        assert(config.prefix_allowed_tokens_fn == nil and not config.constrained_beam,
+            "speculative generation does not support prefix/force_words constraints")
+        assert(config.min_length == 0 and config.min_new_tokens == 0,
+            "speculative generation does not support min_length or min_new_tokens")
+    end
     return config
 end
 

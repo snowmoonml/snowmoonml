@@ -4,6 +4,7 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
 local fixture = require("tests.fixtures.decompositions")
+local higher_rank_fixture = require("tests.fixtures.linalg_higher_rank")
 
 local device = arg[1] or "cpu"
 local linalg = sm.linalg
@@ -217,5 +218,65 @@ check.fails("unknown linalg.qr option", function() linalg.qr(qr_input, { sweeps 
 check.fails("batch dimensions must be positive", function()
     linalg.qr(sm.zeros({ 0, 2, 3 }, { device = device }))
 end)
+
+-- Rank-4 batched decompositions (two leading batch dimensions).
+do
+    local function higher(name, dtype)
+        local entry = higher_rank_fixture[name]
+        return sm.tensor(entry.values, entry.shape, { device = device, dtype = dtype or "float64" })
+    end
+    local function higher_identity(batch_shape, n, dtype)
+        local full = {}
+        for index = 1, #batch_shape do full[index] = batch_shape[index] end
+        full[#full + 1], full[#full + 2] = n, n
+        return linalg.eye(n, { device = device, dtype = dtype or "float64" }):expand(full)
+    end
+    local function higher_diagonal(values)
+        local shape = values:shape()
+        local n = shape[#shape]
+        local full = {}
+        for index = 1, #shape - 1 do full[index] = shape[index] end
+        full[#full + 1], full[#full + 2] = n, n
+        return values:unsqueeze(#shape + 1) * linalg.eye(n,
+            { device = device, dtype = values:dtype() }):expand(full)
+    end
+    local spd = higher("spd_rank4")
+    local eigenvalues, eigenvectors = linalg.eigh(spd)
+    check.tensor(eigenvalues, { 2, 2, 3 }, higher_rank_fixture.spd_rank4_eigh_values.values, 1e-9)
+    local reconstructed = eigenvectors:matmul(higher_diagonal(eigenvalues))
+        :matmul(eigenvectors:transpose(3, 4))
+    assert_close(reconstructed, spd, "rank-4 eigh reconstruction")
+    local orthogonal = eigenvectors:transpose(3, 4):matmul(eigenvectors)
+    assert_close(orthogonal, higher_identity({ 2, 2 }, 3), "rank-4 eigh orthogonality")
+    local wide = higher("rect_rank4_wide")
+    local left, singular, right = linalg.svd(wide)
+    check.tensor(singular, { 2, 2, 3 }, higher_rank_fixture.rect_rank4_wide_singular.values, 1e-8)
+    assert_close(left:matmul(higher_diagonal(singular)):matmul(right), wide, "rank-4 SVD wide reconstruction")
+    assert_close(left:transpose(3, 4):matmul(left), higher_identity({ 2, 2 }, 3), "rank-4 SVD wide left")
+    assert_close(right:matmul(right:transpose(3, 4)), higher_identity({ 2, 2 }, 3), "rank-4 SVD wide right")
+    local tall = higher("rect_rank4_tall")
+    local tall_left, tall_singular, tall_right = linalg.svd(tall)
+    check.tensor(tall_singular, { 2, 2, 3 }, higher_rank_fixture.rect_rank4_tall_singular.values, 1e-8)
+    assert_close(tall_left:matmul(higher_diagonal(tall_singular)):matmul(tall_right), tall,
+        "rank-4 SVD tall reconstruction")
+    local q, r = linalg.qr(tall)
+    assert_close(q:matmul(r), tall, "rank-4 QR reconstruction")
+    assert_close(q:transpose(3, 4):matmul(q), higher_identity({ 2, 2 }, 3), "rank-4 QR orthogonality")
+    for batch1 = 1, 2 do
+        for batch2 = 1, 2 do
+            for row = 1, 3 do
+                for column = 1, 3 do
+                    if row > column then
+                        assert(math.abs(r:get(batch1, batch2, row, column)) == 0,
+                            "rank-4 QR R must be upper triangular")
+                    end
+                end
+            end
+        end
+    end
+    local compiled_eigh = sm.jit(linalg.eigh)
+    local compiled_values = compiled_eigh(spd)
+    check.tensor(compiled_values, { 2, 2, 3 }, higher_rank_fixture.spd_rank4_eigh_values.values, 1e-8)
+end
 
 print("PASS " .. device .. " eigendecomposition, SVD, and QR reconstructions, orthogonality, gradients, and JIT")

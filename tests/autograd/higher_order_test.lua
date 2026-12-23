@@ -88,4 +88,102 @@ end
 check.fails("saved input 1 was modified in place", function() grad(grad(mutate))(scalar(2)) end)
 assert(second(x):get() == 12 and x.grad == nil)
 
+-- Second-order derivatives through var/std backward rules (axis, multiple axes,
+-- keepdim, correction) compared with numerical directional derivatives.
+do
+    local function double(values, shape)
+        return sm.tensor(values, shape, { device = device, dtype = "float64" })
+    end
+    local point = double({ 1.2, -0.7, 2.5, 0.3 }, { 2, 2 })
+    local direction2 = double({ 0.2, -0.5, 0.7, 1.1 }, { 2, 2 })
+    local function check_hvp(label, objective)
+        local first = sm.grad(objective)
+        local analytic = sm.grad(function(value)
+            return (first(value) * direction2):sum()
+        end)(point)
+        local step = 1e-5
+        local numeric = (first(point + step * direction2) - first(point - step * direction2)) / (2 * step)
+        assert((analytic - numeric):abs():max():get() < 1e-7,
+            label .. " second-order var/std mismatch")
+        local _, mixed = sm.jvp(first, { point }, { direction2 })
+        assert((mixed - analytic):abs():max():get() < 1e-7,
+            label .. " mixed forward-over-reverse var/std mismatch")
+    end
+    check_hvp("var", function(value) return value:var() end)
+    check_hvp("std", function(value) return value:std() end)
+    check_hvp("var_axis", function(value) return value:var(2, true):sum() end)
+    check_hvp("std_axis", function(value) return value:std(2):sum() end)
+    check_hvp("var_axes", function(value) return value:var({ 1, 2 }):sum() end)
+    check_hvp("std_axes", function(value) return value:std({ 1, 2 }):sum() end)
+    local constant = double({ 2, 2, 2, 2 }, { 2, 2 })
+    local first_std = sm.grad(function(value) return value:std() end)
+    local zero_second = sm.grad(function(value)
+        return (first_std(value) * direction2):sum()
+    end)(constant)
+    assert((zero_second):abs():max():get() == 0, "std second derivative at zero variance must be zero")
+end
+
+-- Higher-order gradients through embedding lookup (its transpose operator is
+-- the differentiable adjoint, including zero-padding index 0).
+do
+    local op = require("snowmoon.ops.registry").call
+    local ids = sm.indices({ 2, 1, 2 }, { 3 }, { device = device, dtype = "int64" })
+    local weights = tensor({ 1, 2, 3, 4, 5, 6 }, { 3, 2 }):requires_grad_()
+    local coefficients = tensor({ 0.5, -1, 2, 1.5, -0.5, 0.25 }, { 3, 2 }):requires_grad_()
+    local probe = tensor({ 0.5, -1, 2, 1.5, -0.5, 0.25 }, { 3, 2 })
+    local function lookup(w, index)
+        return op("embedding_lookup", w, index)
+    end
+    local mixed = grad(function(c)
+        local dw = grad(function(w)
+            return (lookup(w, ids) * c):sum()
+        end)(weights)
+        return (dw * probe):sum()
+    end)(coefficients)
+    check.tensor(mixed, { 3, 2 }, { 2, 1.5, 0.5, -1, 2, 1.5 })
+    local second = grad(function(w)
+        local first = grad(function(z) return lookup(z, ids):sum() end)(w)
+        return first:sum()
+    end)(weights)
+    check.tensor(second, { 3, 2 }, { 0, 0, 0, 0, 0, 0 })
+    local padded_ids = sm.indices({ 0, 2, 0, 1, 2 }, { 5 }, { device = device, dtype = "int64" })
+    local padded_coefficients = tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, { 5, 2 }):requires_grad_()
+    local padded_mixed = grad(function(c)
+        local dw = grad(function(w)
+            return (op("embedding_lookup", w, padded_ids, true) * c):sum()
+        end)(weights)
+        return (dw * probe):sum()
+    end)(padded_coefficients)
+    check.tensor(padded_mixed, { 5, 2 }, { 0, 0, 2, 1.5, 0, 0, 0.5, -1, 2, 1.5 })
+    local _, lookup_direction = sm.jvp(function(w)
+        return lookup(w, ids)
+    end, { weights }, { tensor({ 1, 1, 1, 1, 1, 1 }, { 3, 2 }) })
+    check.tensor(lookup_direction, { 3, 2 }, { 1, 1, 1, 1, 1, 1 })
+end
+
+-- Higher-order gradients through scatter (overwrite) and gather adjoints.
+do
+    local base = tensor({ 1, 2, 3 }, { 3 })
+    local indices = sm.indices({ 3, 1 }, { 2 }, { device = device, dtype = "int64" })
+    local updates = tensor({ 4, 5 }, { 2 }):requires_grad_()
+    local upstream = tensor({ 10, 20, 30 }, { 3 }):requires_grad_()
+    local probe = tensor({ 1, 2 }, { 2 })
+    local mixed = grad(function(c)
+        local du = grad(function(u)
+            return (sm.scatter(base, 1, indices, u) * c):sum()
+        end)(updates)
+        return (du * probe):sum()
+    end)(upstream)
+    check.tensor(mixed, { 3 }, { 2, 0, 1 })
+    local scattered_base = tensor({ 10, 20, 30 }, { 3 }):requires_grad_()
+    local probe_full = tensor({ 1, 2, 3 }, { 3 })
+    local mixed_input = grad(function(c)
+        local dx = grad(function(x)
+            return (sm.scatter(x, 1, indices, updates) * c):sum()
+        end)(scattered_base)
+        return (dx * probe_full):sum()
+    end)(upstream)
+    check.tensor(mixed_input, { 3 }, { 0, 2, 0 })
+end
+
 print("PASS " .. device .. " nested reverse mode, mixed partials, Hessian-vector products, and unsupported rule errors")

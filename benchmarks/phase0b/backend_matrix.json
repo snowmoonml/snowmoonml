@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "status_definitions": {
+    "verified_on_named_configuration": "Executed and passed on the explicitly named hardware/software/runtime configuration; not a claim about other configurations.",
+    "implemented_not_verified": "Code exists but has not been verified in this baseline on that backend/configuration.",
+    "test_unavailable_infrastructure": "Backend tests cannot run in the current environment because required hardware/toolchain is unavailable.",
+    "unsupported_by_design": "Explicitly outside the supported contract and should reject or remain absent."
+  },
+  "backends": {
+    "cpu": {
+      "status": "verified_on_named_configuration",
+      "configurations": [
+        {
+          "os": "macOS 27.2.1 (26B131)",
+          "arch": "arm64",
+          "cpu": "Apple M1 8 cores",
+          "memory_bytes": 8589934592,
+          "compiler": "Apple clang 17.0.0",
+          "luajit_commit": "b82d612fe6d4d9901e63cb9fb9d7ddd201b03180",
+          "evidence": [
+            "build/baseline/0A/logs/test-ml.log",
+            "build/baseline/0A/logs/docs.log",
+            "build/baseline/0B/logs/cpu.log",
+            "build/baseline/0C/logs/install-check.log"
+          ]
+        }
+      ],
+      "contract": "Default backend; unsupported dtype/device/operator combinations raise explicit errors; no silent device transfer."
+    },
+    "cuda": {
+      "status": "verified_on_named_configuration",
+      "configurations": [
+        {
+          "device": "NVIDIA L4",
+          "driver": "620.70.10",
+          "cloud": "Modal sandbox gVisor",
+          "image_id": "im-gulT1e0xhyyZG2UvnCUqVf",
+          "evidence": [
+            "build/baseline/0A/logs/modal.log",
+            "build/baseline/0B/logs/cuda.log",
+            "build/baseline/0C/noise/cuda-1.log",
+            "build/baseline/0C/noise/cuda-2.log",
+            "build/baseline/0C/noise/cuda-3.log"
+          ]
+        }
+      ],
+      "other_architectures": {
+        "status": "implemented_not_verified",
+        "note": "CUDA code is implemented broadly but only L4/driver 620.70.10 was verified in this baseline; other architectures remain unverified."
+      },
+      "contract": "Unsupported CUDA operations raise explicit errors; kernels synchronize or retain owners according to stream allocator contracts; no silent host/device fallback."
+    },
+    "metal": {
+      "status": "implemented_not_verified",
+      "note": "Metal backend sources/tests exist (native bridge); not executed in the 0A/0B/0C baseline runs.",
+      "contract": "Metal-supported operations run on Metal; unsupported paths must error explicitly or use documented fallbacks."
+    },
+    "rocm": {
+      "status": "test_unavailable_infrastructure",
+      "note": "ROCm sources/tests exist; no AMD GPU/ROCm toolchain in the audited environment.",
+      "contract": "ROCm-supported operations must not silently transfer tensors; unsupported operations error explicitly."
+    }
+  },
+  "unsupported_by_design": [
+    {
+      "feature": "complex64/complex128 tensors, complex einsum and complex linalg",
+      "contract": "Not supported; create/cast rejects unsupported dtype names and comparison/docs record the gap."
+    },
+    {
+      "feature": "DLPack device kinds other than CPU/CUDA",
+      "contract": "from_dlpack rejects with 'DLPack requires a CPU or CUDA tensor'."
+    },
+    {
+      "feature": "unknown device names",
+      "contract": "core.device.normalize rejects invalid devices (error mentions expected device cpu/cuda/metal/rocm); operators never silently fall back across devices."
+    }
+  ],
+  "known_failures": [
+    {
+      "id": "rockspec-module-drift",
+      "severity": "failure",
+      "check": "make test-rock",
+      "log": "build/baseline/0C/logs/test-rock.log",
+      "summary": "Clean-install rock exists but differs from working tree: rockspec module list omits newly added modules (generation, metrics, nn, ops/composites, optim files). Recorded as an open baseline failure; not fixed during 0C."
+    }
+  ]
+}

@@ -7,7 +7,7 @@ local payload = require("snowmoon.core.tensor_bytes")
 local tensor = require("snowmoon.core.tensor")
 
 local proto = {}
-proto.types = { float32 = 1, int32 = 6, int64 = 7, bool = 9, bfloat16 = 16 }
+proto.types = { float32 = 1, int32 = 6, int64 = 7, bool = 9, float16 = 10, float64 = 11, bfloat16 = 16 }
 
 local function varint(value)
     local bytes = {}

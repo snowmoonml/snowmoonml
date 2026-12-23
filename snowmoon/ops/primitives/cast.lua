@@ -13,9 +13,9 @@ registry.define{
         local source = inputs[1].buffer.dtype
         local destination = dtype.resolve(target).name
         assert(source == destination or source == "bool" or destination == "bool"
-            or (dtype.is_integer(source) and dtype.is_floating(destination))
-            or (dtype.is_floating(source) and dtype.is_floating(destination)),
-            "cast supports floating conversions, integer-to-floating, and bool conversions")
+            or (dtype.is_integer(source) and (dtype.is_integer(destination) or dtype.is_floating(destination)))
+            or (dtype.is_floating(source) and (dtype.is_floating(destination) or dtype.is_integer(destination))),
+            "cast supports numeric, integer, and bool conversions")
         return { shape = inputs[1].shape, dtype = destination,
             stop_gradient = destination == "bool" or dtype.is_integer(destination) }
     end,

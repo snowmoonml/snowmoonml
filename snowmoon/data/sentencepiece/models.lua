@@ -326,7 +326,7 @@ local function bpe_lookup(self, piece)
     return nil
 end
 
-local function run_bpe(self, normalized)
+local function run_bpe(self, normalized, dropout)
     if normalized == "" then return {} end
     local symbols = {}
     local pos, index = 1, 0
@@ -354,17 +354,23 @@ local function run_bpe(self, normalized)
         end
     end
     for i = 1, #symbols - 1 do add_pair(i, i + 1) end
-    while #heap > 0 do
-        local top = bpe_heap_pop(heap)
-        local left_symbol, right_symbol = symbols[top.left], symbols[top.right]
-        if left_symbol.piece ~= "" and right_symbol.piece ~= ""
-            and #left_symbol.piece + #right_symbol.piece == top.size then
-            left_symbol.piece = left_symbol.piece .. right_symbol.piece
-            left_symbol.next = right_symbol.next
-            if right_symbol.next ~= -1 then symbols[right_symbol.next].prev = top.left end
-            right_symbol.piece = ""
-            add_pair(left_symbol.prev, top.left)
-            add_pair(top.left, left_symbol.next)
+    -- SentencePiece BPE SampleEncode skips the entire merge loop when
+    -- alpha >= 1, but still retains the initial UNUSED resegmentation map.
+    if dropout == nil or dropout.alpha < 1.0 then
+        while #heap > 0 do
+            local top = bpe_heap_pop(heap)
+            local left_symbol, right_symbol = symbols[top.left], symbols[top.right]
+            if left_symbol.piece ~= "" and right_symbol.piece ~= ""
+                and #left_symbol.piece + #right_symbol.piece == top.size then
+                if dropout == nil or dropout.skip == nil or not dropout.skip() then
+                    left_symbol.piece = left_symbol.piece .. right_symbol.piece
+                    left_symbol.next = right_symbol.next
+                    if right_symbol.next ~= -1 then symbols[right_symbol.next].prev = top.left end
+                    right_symbol.piece = ""
+                    add_pair(left_symbol.prev, top.left)
+                    add_pair(top.left, left_symbol.next)
+                end
+            end
         end
     end
     local result = {}
@@ -401,19 +407,7 @@ local function run_bpe(self, normalized)
     return result
 end
 
-local function encode_content(self, text, unk_piece)
-    local normalized = normalize_text(self._normalizer, text)
-    local model_type = self._trainer.model_type
-    local result
-    if model_type == "unigram" then
-        result = run_unigram(self, normalized)
-    elseif model_type == "bpe" then
-        result = run_bpe(self, normalized)
-    elseif model_type == "word" then
-        result = run_word(self, normalized)
-    else
-        result = run_char(self, normalized)
-    end
+local function postprocess_items(self, result, unk_piece)
     local ids, tokens = {}, {}
     local previous_unknown = false
     for _, item in ipairs(result) do
@@ -444,11 +438,224 @@ local function encode_content(self, text, unk_piece)
         end
         previous_unknown = is_unknown
     end
+    return ids, tokens
+end
+
+local function encode_result(self, normalized)
+    local model_type = self._trainer.model_type
+    if model_type == "unigram" then
+        return run_unigram(self, normalized)
+    elseif model_type == "bpe" then
+        return run_bpe(self, normalized)
+    elseif model_type == "word" then
+        return run_word(self, normalized)
+    end
+    return run_char(self, normalized)
+end
+
+local function encode_content(self, text, unk_piece)
+    local normalized = normalize_text(self._normalizer, text)
+    local result = encode_result(self, normalized)
+    local ids, tokens = postprocess_items(self, result, unk_piece)
     return ids, tokens, normalized
+end
+
+local function encode_with_offsets(self, normalized, norm_map, byte_to_char, unk_piece)
+    local result = encode_result(self, normalized)
+    local ids, tokens, offsets = {}, {}, {}
+    local previous_unknown = false
+    local normalized_pos = 0
+    for _, item in ipairs(result) do
+        local norm_end = normalized_pos + #item.piece
+        local orig_start = norm_map[normalized_pos + 1] or 0
+        local orig_end = norm_map[norm_end + 1] or orig_start
+        local begin_char = byte_to_char[orig_start] or 0
+        local end_char = byte_to_char[orig_end] or begin_char
+        normalized_pos = norm_end
+        local id = item.id
+        local kind = id ~= nil and self._types[id] or nil
+        local is_unknown = id == nil or kind == "unknown" or id == self._unknown_id
+        if is_unknown and self._byte_fallback then
+            for pos = 1, #item.piece do
+                local byte = item.piece:byte(pos)
+                local byte_id = assert(self._byte_ids[byte + 1], "SentencePiece byte piece is missing")
+                ids[#ids + 1] = byte_id
+                tokens[#tokens + 1] = self._pieces[byte_id]
+                if pos == #item.piece then
+                    offsets[#offsets + 1] = { begin_offset = begin_char, end_offset = end_char }
+                else
+                    offsets[#offsets + 1] = { begin_offset = begin_char, end_offset = begin_char }
+                end
+            end
+        elseif is_unknown then
+            if not previous_unknown then
+                if self._unknown_id ~= nil then ids[#ids + 1] = self._unknown_id end
+                tokens[#tokens + 1] = unk_piece and self._trainer.unk_piece or item.piece
+                offsets[#offsets + 1] = { begin_offset = begin_char, end_offset = end_char }
+            else
+                offsets[#offsets].end_offset = end_char
+                if not unk_piece then tokens[#tokens] = tokens[#tokens] .. item.piece end
+            end
+        else
+            ids[#ids + 1] = id
+            tokens[#tokens + 1] = self._pieces[id]
+            offsets[#offsets + 1] = { begin_offset = begin_char, end_offset = end_char }
+        end
+        previous_unknown = is_unknown
+    end
+    return ids, tokens, offsets
+end
+
+local function nbest_heap_push(heap, value)
+    heap[#heap + 1] = value
+    local index = #heap
+    while index > 1 do
+        local parent = math.floor(index / 2)
+        local a, b = heap[index], heap[parent]
+        local better = a.fx > b.fx or (a.fx == b.fx and a.seq < b.seq)
+        if not better then break end
+        heap[index], heap[parent] = heap[parent], heap[index]
+        index = parent
+    end
+end
+
+local function nbest_heap_pop(heap)
+    local top = heap[1]
+    local last = table.remove(heap)
+    if #heap > 0 then
+        heap[1] = last
+        local index = 1
+        while true do
+            local left, right, best = index * 2, index * 2 + 1, index
+            local function better(i, j)
+                local a, b = heap[i], heap[j]
+                return a.fx > b.fx or (a.fx == b.fx and a.seq < b.seq)
+            end
+            if left <= #heap and better(left, best) then best = left end
+            if right <= #heap and better(right, best) then best = right end
+            if best == index then break end
+            heap[index], heap[best] = heap[best], heap[index]
+            index = best
+        end
+    end
+    return top
+end
+
+local function unigram_lattice(self, normalized)
+    if normalized == "" then
+        return { length = 0, start_nodes = {}, end_nodes = {} }
+    end
+    local chars, char_starts, char_at_byte = {}, {}, {}
+    local byte_pos, char_count = 1, 0
+    while byte_pos <= #normalized do
+        local text, length, valid = decode_utf8_at(normalized, byte_pos)
+        if not valid or length == 0 then length = 1 end
+        char_count = char_count + 1
+        chars[char_count] = normalized:sub(byte_pos, byte_pos + length - 1)
+        char_starts[char_count] = byte_pos
+        for offset = byte_pos, byte_pos + length - 1 do char_at_byte[offset] = char_count end
+        byte_pos = byte_pos + length
+    end
+    local length = char_count
+    local start_nodes, end_nodes = {}, {}
+    local bos = { is_bos = true, start_pos = 0, score = 0.0 }
+    local eos = { is_eos = true, start_pos = length, score = 0.0 }
+    end_nodes[0] = { bos }
+    local unk_score = self._min_score - K_UNK_PENALTY
+    for begin_pos = 0, length - 1 do
+        local nodes, has_single = {}, false
+        local start_byte = char_starts[begin_pos + 1]
+        local node = self._trie
+        local cursor = start_byte
+        local function insert(edge)
+            nodes[#nodes + 1] = edge
+            local ending = end_nodes[edge.finish]
+            if ending == nil then
+                ending = {}
+                end_nodes[edge.finish] = ending
+            end
+            ending[#ending + 1] = edge
+        end
+        while cursor <= #normalized do
+            local child = node.children[normalized:byte(cursor)]
+            if child == nil then break end
+            node = child
+            if node.id ~= nil then
+                local id = node.id
+                local kind = self._types[id]
+                local end_pos = char_at_byte[cursor]
+                local piece_chars = end_pos - begin_pos
+                if piece_chars > 0 and (kind == "normal" or kind == "user_defined") then
+                    local score = kind == "user_defined" and (0.1 * (piece_chars - 1)) or self._scores[id]
+                    insert({ piece = normalized:sub(start_byte, cursor), id = id, score = score,
+                        start_pos = begin_pos, finish = end_pos })
+                    if piece_chars == 1 then has_single = true end
+                end
+            end
+            cursor = cursor + 1
+        end
+        if not has_single then
+            insert({ piece = chars[begin_pos + 1], id = self._unknown_id,
+                score = unk_score, start_pos = begin_pos, finish = begin_pos + 1 })
+        end
+        start_nodes[begin_pos] = nodes
+    end
+    return { length = length, start_nodes = start_nodes, end_nodes = end_nodes, bos = bos, eos = eos }
+end
+
+local function unigram_nbest(self, normalized, nbest_size)
+    if normalized == "" then
+        return { { items = {}, score = 0.0 } }
+    end
+    if nbest_size <= 1 then
+        return { { items = run_unigram(self, normalized), score = 0.0 } }
+    end
+    local lattice = unigram_lattice(self, normalized)
+    local length = lattice.length
+    local start_nodes = lattice.start_nodes
+    local best = { [length] = 0.0 }
+    for position = length - 1, 0, -1 do
+        local maximum = -math.huge
+        for _, edge in ipairs(start_nodes[position]) do
+            local candidate = edge.score + best[edge.finish]
+            if candidate > maximum then maximum = candidate end
+        end
+        best[position] = maximum
+    end
+    local heap, results, sequence = {}, {}, 1
+    nbest_heap_push(heap, { pos = 0, gx = 0.0, fx = best[0], seq = sequence, path = {} })
+    while #heap > 0 and #results < nbest_size do
+        local top = nbest_heap_pop(heap)
+        if top.pos == length then
+            local items = {}
+            for index = 1, #top.path do
+                local edge = top.path[index]
+                items[index] = { piece = edge.piece, id = edge.id }
+            end
+            results[#results + 1] = { items = items, score = top.gx }
+        else
+            for _, edge in ipairs(start_nodes[top.pos]) do
+                local path = {}
+                for index = 1, #top.path do path[index] = top.path[index] end
+                path[#path + 1] = edge
+                local gx = top.gx + edge.score
+                sequence = sequence + 1
+                nbest_heap_push(heap, { pos = edge.finish, gx = gx, fx = gx + best[edge.finish],
+                    seq = sequence, path = path })
+            end
+        end
+    end
+    return results
 end
 
 return {
     make_trie = make_trie,
     trie_insert = trie_insert,
     encode_content = encode_content,
+    encode_result = encode_result,
+    postprocess_items = postprocess_items,
+    encode_with_offsets = encode_with_offsets,
+    run_bpe = run_bpe,
+    unigram_lattice = unigram_lattice,
+    unigram_nbest = unigram_nbest,
 }

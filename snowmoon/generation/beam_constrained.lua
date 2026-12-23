@@ -21,7 +21,10 @@ local token_rows = runtime.token_rows
 local validate_vocab = runtime.validate_vocab
 local apply_builtin_processors = processors.apply_builtin_processors
 local apply_custom_processors = processors.apply_custom_processors
+local extract_beam_output = beam.extract_output
+local reorder_beam_cache = beam.reorder_cache
 local add_hypothesis = beam.add_hypothesis
+local extend_history = beam.extend_history
 local format_beam_output = beam.format_beam_output
 local hypotheses_done = beam.hypotheses_done
 local new_hypotheses = beam.new_hypotheses
@@ -53,15 +56,24 @@ local function run_constrained_beam(forward, input_ids, prompt_values, config)
             config.early_stopping, config.max_total_length)
         done[b] = false
     end
+    local histories = {}
+    for row = 1, rows do histories[row] = {} end
     local scores_out = config.output_scores and {} or nil
     local vocab = nil
     local time = config.prompt_length
+    local beam_cache = nil
 
     for step = 1, config.budget do
-        local context = make_context(step, config.prompt_length, step - 1, time, time,
-            rows, batch, mask, num_beams, num_return, device)
-        local raw = forward(sequences, context)
-        local logits, current_vocab = extract_logits(raw, rows, device, vocab)
+        local model_input = sequences
+        if config.use_cache and step > 1 then
+            local last = time
+            model_input = sequences:slice(2, last, last):contiguous()
+        end
+        local context = make_context(step, config.prompt_length, step - 1, time,
+            model_input:shape()[2], rows, batch, mask, num_beams, num_return, device)
+        local raw = forward(model_input, context)
+        local logits, current_vocab, step_cache = extract_beam_output(raw, rows, device, vocab, config.use_cache)
+        if config.use_cache then beam_cache = step_cache end
         if vocab == nil then
             vocab = current_vocab
             validate_vocab(config, vocab, prompt_values)
@@ -86,7 +98,7 @@ local function run_constrained_beam(forward, input_ids, prompt_values, config)
         local top_values, top_indices = order.topk(flattened, 2 * num_beams, 2, { dtype = "int64" })
         local value_rows = top_values:to_table()
         local index_rows = token_rows(top_indices)
-        local new_scores, new_tokens, new_sources = {}, {}, {}
+        local new_scores, new_tokens, new_sources, new_histories = {}, {}, {}, {}
         local current_length = time + 1
 
         for b = 1, batch do
@@ -97,6 +109,7 @@ local function run_constrained_beam(forward, input_ids, prompt_values, config)
                     new_scores[base + beam] = 0
                     new_tokens[base + beam] = config.pad_id
                     new_sources[base + beam] = base + 1
+                    new_histories[base + beam] = histories[base + 1] or {}
                 end
             else
                 local next_beam = 1
@@ -111,7 +124,8 @@ local function run_constrained_beam(forward, input_ids, prompt_values, config)
                     if config.eos_lookup[token] then
                         if rank <= num_beams
                             and constraints.check_complete(constraint_list, sequence_rows[source_row]) then
-                            add_hypothesis(hypotheses[b], sequence_rows[source_row], score)
+                            add_hypothesis(hypotheses[b], sequence_rows[source_row], score,
+                                extend_history(histories[source_row], source_row))
                         end
                     elseif next_beam <= num_beams then
                         new_scores[base + next_beam] = score
@@ -220,6 +234,8 @@ local function run_constrained_beam(forward, input_ids, prompt_values, config)
                     new_scores[dest] = all_scores[candidate]
                     new_tokens[dest] = all_tokens[candidate]
                     new_sources[dest] = all_sources[candidate]
+                    new_histories[dest] = extend_history(histories[all_sources[candidate]],
+                        all_sources[candidate])
                 end
                 if hypotheses_done(hypotheses[b], values[1], current_length) then done[b] = true end
             end
@@ -233,6 +249,7 @@ local function run_constrained_beam(forward, input_ids, prompt_values, config)
             mask = append_mask_column(gather_rows(mask, new_sources, rows), rows, device)
         end
         beam_scores = new_scores
+        histories = new_histories
         time = time + 1
 
         local all_done = true
@@ -248,17 +265,21 @@ local function run_constrained_beam(forward, input_ids, prompt_values, config)
                 rows, batch, mask, num_beams, num_return, device)
             stopped = should_stop(config.stopping_criteria, sequences, after_context)
         end
+        if not stopped and step < config.budget and config.use_cache then
+            reorder_beam_cache(beam_cache, new_sources)
+        end
         if stopped then break end
     end
 
     local final_rows = token_rows(sequences)
-    local selected_tokens, selected_scores = {}, {}
+    local selected_tokens, selected_scores, selected_indices = {}, {}, {}
     for b = 1, batch do
         local satisfied, unsatisfied = {}, {}
         local order_counter = 0
         for _, beam in ipairs(hypotheses[b].beams) do
             order_counter = order_counter + 1
-            satisfied[#satisfied + 1] = { score = beam.score, tokens = beam.tokens, order = order_counter }
+            satisfied[#satisfied + 1] = { score = beam.score, tokens = beam.tokens,
+                beam_indices = beam.beam_indices, order = order_counter }
         end
         if not done[b] then
             local base = (b - 1) * num_beams
@@ -269,7 +290,8 @@ local function run_constrained_beam(forward, input_ids, prompt_values, config)
                 for index = 1, #tokens do copy[index] = tokens[index] end
                 local score = beam_scores[row] / ((#tokens) ^ config.length_penalty)
                 order_counter = order_counter + 1
-                local item = { score = score, tokens = copy, order = order_counter }
+                local item = { score = score, tokens = copy, beam_indices = histories[row],
+                    order = order_counter }
                 if constraints.check_complete(constraint_list, tokens) then
                     satisfied[#satisfied + 1] = item
                 else
@@ -302,11 +324,13 @@ local function run_constrained_beam(forward, input_ids, prompt_values, config)
             local out = (b - 1) * num_return + rank
             selected_tokens[out] = chosen[rank].tokens
             selected_scores[out] = chosen[rank].score
+            selected_indices[out] = chosen[rank].beam_indices
         end
     end
-    local sequences_out, sequences_scores_out = format_beam_output(selected_tokens, selected_scores,
-        config, token_dtype, device)
+    local sequences_out, sequences_scores_out, beam_indices_out = format_beam_output(selected_tokens,
+        selected_scores, config, token_dtype, device, selected_indices)
     local result = { sequences = sequences_out, sequences_scores = sequences_scores_out }
+    if config.output_beam_indices then result.beam_indices = beam_indices_out end
     if scores_out ~= nil then result.scores = scores_out end
     return result
 end

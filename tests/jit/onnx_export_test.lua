@@ -47,6 +47,37 @@ local ok, err = pcall(function()
     sm.export_onnx(path, model, inputs, names)
     assert(read() == saved, "identical export changed the serialized graph")
 
+    -- C2 movement/indexing composites and Pad/CumSum/Float64 export coverage.
+    local vector = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device })
+    local matrix = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device })
+    local labels = sm.indices({ 1, 2, 3, 2 }, { 4 }, { device = device, dtype = "int64" })
+    local sorted = sm.tensor({ 1, 2, 3, 4 }, { 4 }, { device = device })
+    local indices = sm.indices({ 2, 1 }, { 2 }, { device = device, dtype = "int64" })
+    local function assert_export(label, fn, examples, required)
+        sm.export_onnx(path, fn, examples, { overwrite = true })
+        local serialized = read()
+        for _, text in ipairs(required or {}) do
+            assert(serialized:find(text, 1, true), label .. " ONNX missing " .. text)
+        end
+        sm.export_onnx(path, fn, examples, { overwrite = true })
+        assert(read() == serialized, label .. " ONNX export was not deterministic")
+    end
+    assert_export("tril", function(value) return sm.tril(value) end, { matrix }, { "Pad", "Concat" })
+    assert_export("triu", function(value) return sm.triu(value) end, { matrix }, { "Pad", "Concat" })
+    assert_export("roll", function(value) return sm.roll(value, 1, 1) end, { vector }, { "Concat" })
+    assert_export("flip", function(value) return sm.flip(value, 1) end, { vector }, { "Concat" })
+    assert_export("repeat_interleave", function(value) return sm.repeat_interleave(value, 2, 1) end,
+        { vector }, { "Reshape", "Expand" })
+    assert_export("index_select", function(value, ids) return sm.index_select(value, 1, ids) end,
+        { matrix, indices }, { "GatherElements" })
+    assert_export("pad", function(value) return value:pad({ { 0, 1 }, { 1, 0 } }, { value = 0 }) end,
+        { matrix }, { "Pad" })
+    assert_export("searchsorted", function(sequence, queries) return sm.searchsorted(sequence, queries) end,
+        { sorted, sm.tensor({ 0.5, 2.5, 4.5 }, { 3 }, { device = device }) }, { "Less", "Cast" })
+    assert_export("one_hot", function(value) return sm.one_hot(value, 4) end, { labels }, { "CumSum", "Equal" })
+    assert_export("float64", function(value) return value * 2 + 1 end,
+        { sm.tensor({ 1, 2 }, { 2 }, { device = device, dtype = "float64" }) }, { "Mul", "Add" })
+
     if directory then
         local outputs = { sm.no_grad(model.forward, model, x, bias) }
         for _, group in ipairs({ { "input", inputs }, { "output", outputs } }) do
@@ -58,4 +89,4 @@ local ok, err = pcall(function()
 end)
 if base then os.remove(path); os.remove(base) end
 assert(ok, err)
-print("PASS " .. device .. " ONNX metadata, deterministic export, embedded parameters, and atomic write rejection")
+print("PASS " .. device .. " ONNX metadata, deterministic export, embedded parameters, C2/composite ops, float64, and atomic write rejection")

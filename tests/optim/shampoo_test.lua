@@ -4,6 +4,7 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
 local fixture = require("tests.fixtures.shampoo")
+local advanced_fixture = require("tests.fixtures.shampoo_advanced")
 
 local device = arg[1] or "cpu"
 
@@ -48,7 +49,15 @@ local function expect_factors(actual, expected, label, tolerance, relative)
     end
 end
 
-for _, case in ipairs(fixture.cases) do
+local function all_cases()
+    local cases = {}
+    for _, source in ipairs({ fixture, advanced_fixture }) do
+        for _, case in ipairs(source.cases) do cases[#cases + 1] = case end
+    end
+    return cases
+end
+
+for _, case in ipairs(all_cases()) do
     local format = case.dtype
     local parameters = {}
     for index, definition in ipairs(case.parameters) do
@@ -252,7 +261,7 @@ check.fails("Shampoo epsilon must be a positive finite number", function() sm.op
 check.fails("Shampoo weight_decay must be a finite non-negative number", function()
     sm.optim.Shampoo({ probe }, { weight_decay = -0.1 })
 end)
-check.fails("Shampoo weight_decay_type must be 'l2' or 'decoupled'", function()
+check.fails("Shampoo weight_decay_type must be 'l2', 'decoupled', 'corrected', or 'independent'", function()
     sm.optim.Shampoo({ probe }, { weight_decay_type = "other" })
 end)
 check.fails("Shampoo max_preconditioner_dim must be a positive integer", function()
@@ -285,4 +294,59 @@ check.fails("Shampoo lr must be a finite non-negative number", function()
 end)
 assert(validation_optimizer:state_dict().states[1].step == 1)
 
-print("PASS " .. device .. " Shampoo vs Meta trajectories, factors, blocking, grafting, groups, checkpoint, and validation")
+do
+    local advanced_probe = tensor({ 1, 2, 3, 4 }, { 2, 2 })
+    check.fails("Shampoo use_dimension_normalization must be a boolean", function()
+        sm.optim.Shampoo({ advanced_probe }, { use_dimension_normalization = 1 })
+    end)
+    check.fails("Shampoo use_trace_scaling must be a boolean", function()
+        sm.optim.Shampoo({ advanced_probe }, { use_trace_scaling = 1 })
+    end)
+    check.fails("Shampoo trace_scaling_exponent must be in (0, 1] when use_trace_scaling is enabled", function()
+        sm.optim.Shampoo({ advanced_probe }, { use_trace_scaling = true, trace_scaling_exponent = 0 })
+    end)
+    check.fails("Shampoo trace_scaling_exponent must be in (0, 1] when use_trace_scaling is enabled", function()
+        sm.optim.Shampoo({ advanced_probe }, { use_trace_scaling = true, trace_scaling_exponent = 1.5 })
+    end)
+    check.fails("Shampoo inverse_exponent_override must be a plain table", function()
+        sm.optim.Shampoo({ advanced_probe }, { inverse_exponent_override = "bad" })
+    end)
+    check.fails("Shampoo inverse_exponent_override order keys must be positive exact integers", function()
+        sm.optim.Shampoo({ advanced_probe }, { inverse_exponent_override = { [0] = 1.0 } })
+    end)
+    check.fails("Shampoo inverse_exponent_override dimensions must be in 1..2", function()
+        sm.optim.Shampoo({ advanced_probe }, { inverse_exponent_override = { [2] = { [3] = 0.2 } } })
+    end)
+    check.fails("Shampoo inverse_exponent_override exponents must be finite non-negative numbers", function()
+        sm.optim.Shampoo({ advanced_probe }, { inverse_exponent_override = { [2] = { [1] = -0.2 } } })
+    end)
+    check.fails("Shampoo inverse_exponent and inverse_exponent_override cannot be combined", function()
+        sm.optim.Shampoo({ advanced_probe }, { inverse_exponent = 0.5, inverse_exponent_override = { [2] = 0.5 } })
+    end)
+    check.fails("Shampoo peak_lr must be a finite non-negative number", function()
+        sm.optim.Shampoo({ advanced_probe }, { peak_lr = -1 })
+    end)
+    check.fails("Shampoo peak_lr must be positive when weight_decay_type is 'corrected' or 'independent'", function()
+        sm.optim.Shampoo({ advanced_probe }, { lr = 0, weight_decay = 0.1, weight_decay_type = "corrected" })
+    end)
+    check.fails("Shampoo peak_lr must be positive when weight_decay_type is 'corrected' or 'independent'", function()
+        sm.optim.Shampoo({ advanced_probe }, { lr = 0.1, peak_lr = 0, weight_decay = 0.1, weight_decay_type = "independent" })
+    end)
+    check.fails("Shampoo target_parameter_dimensionality must be false or a positive exact integer", function()
+        sm.optim.Shampoo({ advanced_probe }, { target_parameter_dimensionality = 0 })
+    end)
+    check.fails("Shampoo target_parameter_dimensionality must be false or a positive exact integer", function()
+        sm.optim.Shampoo({ advanced_probe }, { target_parameter_dimensionality = 1.5 })
+    end)
+    local configured = sm.optim.Shampoo({ advanced_probe }, {
+        lr = 0.1, use_trace_scaling = true, trace_scaling_exponent = 0.7,
+        inverse_exponent_override = { [2] = { [1] = 0.0, [2] = 0.25 } },
+        target_parameter_dimensionality = 2,
+    })
+    local saved = configured:state_dict()
+    saved.settings.inverse_exponent_override[2][1] = 9
+    assert(configured:state_dict().settings.inverse_exponent_override[2][1] == 0,
+        "Shampoo nested settings must be deep-copied")
+end
+
+print("PASS " .. device .. " Shampoo vs Meta trajectories, trace scaling, dimension normalization, exponent overrides, corrected/independent decay, dimensionality merging, factors, blocking, grafting, groups, checkpoint, and validation")

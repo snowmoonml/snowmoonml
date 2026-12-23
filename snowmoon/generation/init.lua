@@ -14,6 +14,7 @@ local beam = require("snowmoon.generation.beam")
 local beam_constrained = require("snowmoon.generation.beam_constrained")
 local beam_sampling = require("snowmoon.generation.beam_sampling")
 local beam_group = require("snowmoon.generation.beam_group")
+local speculative = require("snowmoon.generation.speculative")
 
 local parse_config = config.parse_config
 local expand_mask = runtime.expand_mask
@@ -54,6 +55,7 @@ function generation.generate(forward, input_ids, options)
     end
     local config = parse_config(options, prompt_length, batch, device)
     config.token_dtype = state.buffer.dtype
+    config.input_ids = input_ids
     return tape.no_grad(function()
         if config.streamer ~= nil then
             local prompt_context = make_context(0, prompt_length, 0, prompt_length, prompt_length,
@@ -84,6 +86,10 @@ function generation.generate(forward, input_ids, options)
                 for index = 1, rows do scores[index] = 0 end
                 result.sequences_scores = tensor.new(scores, { rows },
                     { dtype = "float32", device = device })
+                if config.output_beam_indices then
+                    result.beam_indices = tensor.new({}, { rows, 0 },
+                        { dtype = "int64", device = device })
+                end
             end
             return result
         end
@@ -96,6 +102,9 @@ function generation.generate(forward, input_ids, options)
                 return run_beam_sample(forward, input_ids, prompt_values, config)
             end
             return run_beam(forward, input_ids, prompt_values, config)
+        end
+        if config.assistant_model ~= nil then
+            return speculative.run_speculative(forward, config)
         end
         return run_search(forward, input_ids, prompt_values, config)
     end)

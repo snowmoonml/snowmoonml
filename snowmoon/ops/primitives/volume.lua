@@ -25,6 +25,7 @@ end
 
 registry.define{
     name = "unfold3d", arity = 1, parameters = 4, internal = true, bfloat16 = true,
+    jvp = function(d, _, _, _, ...) return registry.call("unfold3d", d[1], ...) end,
     shape = function(inputs, kernel, stride, padding, dilation)
         local input = inputs[1].shape
         local plan = window_plan(input, kernel, stride, padding, dilation)
@@ -41,6 +42,7 @@ registry.define{
 
 registry.define{
     name = "fold3d", arity = 1, parameters = 4, internal = true,
+    jvp = function(d, _, _, _, ...) return registry.call("fold3d", d[1], ...) end,
     shape = function(inputs, shape, stride, padding, dilation)
         local _, d, h, w, kd, kh, kw = unpack(inputs[1].shape)
         local plan = window_plan(shape, { kd, kh, kw }, stride, padding, dilation)
@@ -64,8 +66,23 @@ local function tracked_pool(forward)
 end
 
 local function define_pool(name, parameters, plan_for)
+    local jvp
+    if name == "pool3d" then
+        jvp = function(d, _, _, input, kernel, stride, padding, dilation, maximum, ceil_mode, include_padding, divisor)
+            if maximum then error("jvp is unavailable for max pooling", 0) end
+            local tangent = d[1] or tensor.full_like(input, 0, "float32")
+            return registry.call("pool3d", tangent, kernel, stride, padding, dilation, false, ceil_mode,
+                include_padding, divisor)
+        end
+    elseif name == "adaptive_pool3d" then
+        jvp = function(d, _, _, input, grid, maximum)
+            if maximum then error("jvp is unavailable for max pooling", 0) end
+            local tangent = d[1] or tensor.full_like(input, 0, "float32")
+            return registry.call("adaptive_pool3d", tangent, grid, false)
+        end
+    end
     registry.define{
-        name = name, arity = 1, parameters = parameters, internal = true,
+        name = name, arity = 1, parameters = parameters, internal = true, jvp = jvp,
         shape = function(inputs, ...)
             local input = inputs[1].shape
             assert(#input == 5 and input[2] > 0 and input[3] > 0 and input[4] > 0,

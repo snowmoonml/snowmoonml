@@ -130,4 +130,18 @@ if device == "cuda" then
         close(expected, differentiate(replay_gelu), 0)
     end
 end
-print("PASS " .. device .. " explicit remat, backward replay guards, selective GELU, and automatic region selection")
+-- Higher-order reverse mode through explicit remat matches the ordinary graph.
+local higher_point = sm.tensor({ 1.2, -0.7, 2.5, 0.3 }, { 2, 2 }, { device = device, dtype = "float64" })
+local higher_weight = sm.tensor({ 0.2, -0.5, 0.7, 1.1 }, { 2, 2 }, { device = device, dtype = "float64" })
+local higher_region = sm.remat(function(a) return (a * a + a):tanh() end)
+local higher_normal = function(a) return (a * a + a):tanh() end
+local function second_hvp(fn)
+    return sm.grad(function(a)
+        return (sm.grad(function(b)
+            return (fn(b) * higher_weight):sum()
+        end)(a) * higher_weight):sum()
+    end)(higher_point)
+end
+close(second_hvp(higher_region), second_hvp(higher_normal), 0)
+
+print("PASS " .. device .. " explicit remat, backward replay guards, higher-order fallback, selective GELU, and automatic region selection")

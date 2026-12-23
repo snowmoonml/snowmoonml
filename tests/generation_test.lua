@@ -4,6 +4,7 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
 local fixtures = dofile("tests/fixtures/generation.lua")
+local beam_index_fixtures = require("tests.fixtures.generation_beam_indices")
 
 local device = arg[1] or "cpu"
 
@@ -886,6 +887,287 @@ for _, parameter in ipairs(embed:parameters()) do assert(parameter.grad == nil) 
 for _, parameter in ipairs(attention:parameters()) do assert(parameter.grad == nil) end
 for _, parameter in ipairs(head:parameters()) do assert(parameter.grad == nil) end
 
+do
+-- Assisted/speculative greedy decoding hooks ---------------------------------
+local function next_token_logits(ids, vocabulary, assistant_mismatch)
+    local shape = ids:shape()
+    local raw = ids:to_table()
+    local values = {}
+    for position = 1, shape[2] do
+        local token = num(raw[1][position])
+        local predicted = token % vocabulary + 1
+        if assistant_mismatch and position % 4 == 0 then predicted = predicted % vocabulary + 1 end
+        for class = 1, vocabulary do
+            values[(position - 1) * vocabulary + class] = class == predicted and 5 or 0
+        end
+    end
+    return sm.tensor(values, { 1, shape[2], vocabulary }, { dtype = "float32", device = device })
+end
+local spec_vocab = 7
+local spec_prompt = prompt_tensor({ { 2, 1, 3 } })
+local spec_forward = function(ids) return next_token_logits(ids, spec_vocab, false) end
+local spec_assistant = function(ids)
+    local logits = next_token_logits(ids, spec_vocab, true)
+    local shape = logits:shape()
+    return logits:select(2, shape[2]):contiguous()
+end
+local spec_greedy = sm.generation.generate(spec_forward, spec_prompt,
+    { max_new_tokens = 6, output_scores = true })
+local spec_greedy5 = sm.generation.generate(spec_forward, spec_prompt,
+    { max_new_tokens = 5, output_scores = true })
+local spec_result = sm.generation.generate(spec_forward, spec_prompt, {
+    max_new_tokens = 6, output_scores = true, assistant_model = spec_assistant,
+    num_assistant_tokens = 3,
+})
+equal_rows(rows(spec_result.sequences), rows(spec_greedy.sequences), "speculative sequences match greedy")
+assert(#spec_result.scores == #spec_greedy.scores, "speculative score count")
+for step = 1, #spec_greedy.scores do
+    local difference = (spec_result.scores[step] - spec_greedy.scores[step]):abs():max():get()
+    assert(difference == 0, "speculative score logits must equal greedy logits")
+end
+-- Context fields and assistant/stateless calls plus EOS and budget capping.
+local spec_assistant_calls, spec_target_calls = {}, {}
+local context_assistant = function(ids, context)
+    spec_assistant_calls[#spec_assistant_calls + 1] = {
+        length = ids:shape()[2], first = context.first,
+        role = context.speculative_role, draft = context.speculative_draft_index,
+        input_length = context.input_length, cache_length = context.cache_length,
+        mask_shape = context.attention_mask and context.attention_mask:shape(),
+    }
+    return spec_assistant(ids)
+end
+local context_target = function(ids, context)
+    spec_target_calls[#spec_target_calls + 1] = {
+        length = ids:shape()[2], first = context.first, role = context.speculative_role,
+        drafts = context.speculative_draft_tokens, input_length = context.input_length,
+        cache_length = context.cache_length, full_length = context.length,
+        generated = context.generated, step = context.step,
+        mask_shape = context.attention_mask and context.attention_mask:shape(),
+    }
+    return spec_forward(ids)
+end
+local context_mask = sm.tensor({ 1, 1, 1 }, { 1, 3 }, { dtype = "float32", device = device })
+local context_result = sm.generation.generate(context_target, spec_prompt, {
+    max_new_tokens = 4, assistant_model = context_assistant, num_assistant_tokens = 2,
+    attention_mask = context_mask,
+})
+assert(#context_result.sequences:to_table()[1] == 7, "speculative context sequence length")
+assert(#spec_target_calls >= 1 and spec_target_calls[1].role == "target"
+    and spec_target_calls[1].speculative_role == nil and spec_target_calls[1].drafts == 2
+    and spec_target_calls[1].first == true and spec_target_calls[1].cache_length == 0
+    and spec_target_calls[1].mask_shape[2] == 5, "speculative target context fields")
+assert(#spec_assistant_calls >= 2 and spec_assistant_calls[1].role == "assistant"
+    and spec_assistant_calls[1].draft == 1 and spec_assistant_calls[1].first == true
+    and spec_assistant_calls[2].draft == 2 and spec_assistant_calls[2].length == 4
+    and spec_assistant_calls[1].mask_shape[2] == 3 and spec_assistant_calls[2].mask_shape[2] == 4,
+    "speculative assistant context fields")
+local spec_eos_greedy = sm.generation.generate(spec_forward, prompt_tensor({ { 1, 2 } }), { max_new_tokens = 8, eos_token_id = 5 })
+local spec_eos_result = sm.generation.generate(spec_forward, prompt_tensor({ { 1, 2 } }), {
+    max_new_tokens = 8, eos_token_id = 5, assistant_model = spec_assistant, num_assistant_tokens = 4,
+})
+equal_rows(rows(spec_eos_result.sequences), rows(spec_eos_greedy.sequences), "speculative EOS stop")
+assert(rows(spec_eos_result.sequences)[1][#rows(spec_eos_result.sequences)[1]] == 5,
+    "speculative EOS final token")
+local spec_capped = sm.generation.generate(spec_forward, spec_prompt,
+    { max_new_tokens = 2, assistant_model = spec_assistant, num_assistant_tokens = 8 })
+assert(spec_capped.sequences:shape()[2] == 5, "speculative budget cap")
+-- Cache-aware target and assistant output-table hooks with truncation tracking.
+local target_cache_log, target_inputs = {}, {}
+local target_fake_cache = { length = 0 }
+function target_fake_cache:truncate(length)
+    assert(type(length) == "number" and length >= 0 and length <= self.length)
+    self.length = length
+    target_cache_log[#target_cache_log + 1] = length
+end
+local cache_target = function(ids, context)
+    target_cache_log[#target_cache_log + 1] = { input = ids:shape()[2], cache_length = context.cache_length }
+    local logits = next_token_logits(ids, spec_vocab, false)
+    target_fake_cache.length = target_fake_cache.length + ids:shape()[2]
+    target_inputs[#target_inputs + 1] = ids:shape()[2]
+    return { logits = logits, cache = target_fake_cache }
+end
+local cache_target_result = sm.generation.generate(cache_target, spec_prompt, {
+    max_new_tokens = 5, use_cache = true, assistant_model = spec_assistant, num_assistant_tokens = 2,
+})
+equal_rows(rows(cache_target_result.sequences), rows(spec_greedy5.sequences), "speculative cache target")
+assert(target_inputs[1] == 5 and target_inputs[2] == 3, "speculative cache incremental input lengths")
+local cache_events = 0
+for _, event in ipairs(target_cache_log) do
+    if type(event) == "table" then
+        assert(event.cache_length == 0 and target_inputs[1] == 5 or event.cache_length > 0,
+            "speculative target cache_length context")
+        cache_events = cache_events + 1
+    end
+end
+assert(cache_events >= 2 and #target_cache_log > cache_events, "speculative target cache truncation calls")
+
+local assistant_cache_log, assistant_inputs = {}, {}
+local assistant_fake_cache = { length = 0 }
+function assistant_fake_cache:truncate(length)
+    assert(length >= 0 and length <= self.length)
+    self.length = length
+    assistant_cache_log[#assistant_cache_log + 1] = length
+end
+local cache_assistant = function(ids, context)
+    assistant_inputs[#assistant_inputs + 1] = ids:shape()[2]
+    local logits = next_token_logits(ids, spec_vocab, true)
+    assistant_fake_cache.length = assistant_fake_cache.length + ids:shape()[2]
+    return { logits = logits, cache = assistant_fake_cache }
+end
+local assistant_cache_result = sm.generation.generate(spec_forward, spec_prompt, {
+    max_new_tokens = 5, assistant_model = cache_assistant, num_assistant_tokens = 2,
+})
+equal_rows(rows(assistant_cache_result.sequences), rows(spec_greedy5.sequences), "speculative cache assistant")
+assert(assistant_inputs[1] == 3 and assistant_inputs[2] == 1, "speculative assistant incremental drafts")
+assert(#assistant_cache_log >= 1, "speculative assistant cache truncations")
+-- Real KVCache attention target returning { logits, cache } matches full greedy.
+local speculative_cache
+local function speculative_cached_forward(ids, context)
+    if context.first then
+        speculative_cache = sm.nn.KVCache({ batch = 1, heads = 2, capacity = 16,
+            key_depth = 4, device = device })
+    end
+    return { logits = head(attention(embed(ids), { cache = speculative_cache })),
+        cache = speculative_cache }
+end
+local kv_prompt = prompt_tensor({ { 1, 2, 3 } })
+local kv_greedy = sm.generation.generate(full_forward, kv_prompt,
+    { max_new_tokens = 5, output_scores = true })
+local kv_speculative = sm.generation.generate(speculative_cached_forward, kv_prompt, {
+    max_new_tokens = 5, use_cache = true, output_scores = true,
+    assistant_model = full_forward, num_assistant_tokens = 3,
+})
+equal_rows(rows(kv_speculative.sequences), rows(kv_greedy.sequences),
+    "speculative KVCache sequence parity")
+for step = 1, #kv_greedy.scores do
+    local difference = (kv_greedy.scores[step] - kv_speculative.scores[step]):abs():max():get()
+    assert(difference < 2e-4, "speculative KVCache logits differ from full greedy")
+end
+-- Speculative validation and hook errors.
+check.fails("generation assistant_model must be a function", function()
+    sm.generation.generate(spec_forward, spec_prompt, { max_new_tokens = 1, assistant_model = true })
+end)
+check.fails("generation num_assistant_tokens requires assistant_model", function()
+    sm.generation.generate(spec_forward, spec_prompt, { max_new_tokens = 1, num_assistant_tokens = 2 })
+end)
+check.fails("generation num_assistant_tokens must be an integer", function()
+    sm.generation.generate(spec_forward, spec_prompt,
+        { max_new_tokens = 1, assistant_model = spec_assistant, num_assistant_tokens = 0 })
+end)
+check.fails("speculative generation requires batch size 1", function()
+    sm.generation.generate(spec_forward, prompt_tensor({ { 1, 2 }, { 3, 4 } }),
+        { max_new_tokens = 1, assistant_model = spec_assistant })
+end)
+check.fails("speculative generation requires num_beams=1", function()
+    sm.generation.generate(spec_forward, spec_prompt,
+        { max_new_tokens = 1, assistant_model = spec_assistant, num_beams = 2 })
+end)
+check.fails("speculative generation supports greedy decoding only", function()
+    sm.generation.generate(spec_forward, spec_prompt,
+        { max_new_tokens = 1, assistant_model = spec_assistant, do_sample = true,
+          source = sm.random.generator(1) })
+end)
+check.fails("speculative generation does not support streamer", function()
+    sm.generation.generate(spec_forward, spec_prompt, { max_new_tokens = 1,
+        assistant_model = spec_assistant, streamer = { put = function() end } })
+end)
+check.fails("speculative generation does not support logits_processor", function()
+    sm.generation.generate(spec_forward, spec_prompt, { max_new_tokens = 1,
+        assistant_model = spec_assistant, logits_processor = function(_, logits) return logits end })
+end)
+check.fails("speculative generation does not support stopping_criteria", function()
+    sm.generation.generate(spec_forward, spec_prompt, { max_new_tokens = 1,
+        assistant_model = spec_assistant, stopping_criteria = function() return false end })
+end)
+check.fails("speculative generation does not support min_length", function()
+    sm.generation.generate(spec_forward, spec_prompt, { max_new_tokens = 1, min_length = 2,
+        assistant_model = spec_assistant })
+end)
+check.fails("speculative generation does not support repetition/frequency/presence/no-repeat penalties", function()
+    sm.generation.generate(spec_forward, spec_prompt, { max_new_tokens = 1,
+        assistant_model = spec_assistant, repetition_penalty = 1.2 })
+end)
+check.fails("speculative generation does not support bad_words_ids", function()
+    sm.generation.generate(spec_forward, spec_prompt, { max_new_tokens = 1,
+        assistant_model = spec_assistant, bad_words_ids = { { 2 } } })
+end)
+check.fails("speculative generation does not support forced token options", function()
+    sm.generation.generate(spec_forward, spec_prompt, { max_new_tokens = 1,
+        assistant_model = spec_assistant, forced_tokens = { 2 } })
+end)
+check.fails("speculative target forward must return logits with shape {1, time, vocab} for multi-token inputs", function()
+    sm.generation.generate(spec_assistant, spec_prompt,
+        { max_new_tokens = 2, assistant_model = spec_assistant })
+end)
+check.fails("speculative target logits time dimension must match input length", function()
+    sm.generation.generate(function(ids)
+        return sm.tensor({ 0, 0, 0, 0, 0, 0 }, { 1, 2, 3 }, { dtype = "float32", device = device })
+    end, spec_prompt, { max_new_tokens = 1, assistant_model = spec_assistant })
+end)
+check.fails("speculative target use_cache=true requires forward to return", function()
+    sm.generation.generate(spec_forward, spec_prompt,
+        { max_new_tokens = 1, assistant_model = spec_assistant, use_cache = true })
+end)
+check.fails("speculative target cache must be a function or support truncate(length)", function()
+    sm.generation.generate(function(ids)
+        return { logits = spec_forward(ids), cache = {} }
+    end, spec_prompt, { max_new_tokens = 1, assistant_model = spec_assistant, use_cache = true })
+end)
+check.fails("unknown speculative target output field: extra", function()
+    sm.generation.generate(function(ids)
+        return { logits = spec_forward(ids), extra = true }
+    end, spec_prompt, { max_new_tokens = 1, assistant_model = spec_assistant })
+end)
+check.fails("speculative assistant vocabulary size must match target vocabulary size", function()
+    sm.generation.generate(spec_forward, spec_prompt, { max_new_tokens = 1,
+        assistant_model = function(ids) return sm.zeros({ 1, 1, 3 }, { dtype = "float32", device = device }) end })
+end)
+
+end
+do
+-- Cached beam search reordering hooks ---------------------------------------
+local beam_cache_state
+local function beam_cached_forward(ids, context)
+    if context.first then
+        beam_cache_state = sm.nn.KVCache({ batch = context.rows, heads = 2, capacity = 16,
+            key_depth = 4, device = device })
+    end
+    local logits = head(attention(embed(ids), { cache = beam_cache_state }))
+    return { logits = logits, cache = beam_cache_state }
+end
+local beam_cache_prompt = prompt_tensor({ { 1, 2, 3 } })
+local beam_full_out = sm.generation.generate(full_forward, beam_cache_prompt,
+    { max_new_tokens = 3, num_beams = 2, num_return_sequences = 2, output_scores = true })
+local beam_cached_out = sm.generation.generate(beam_cached_forward, beam_cache_prompt,
+    { max_new_tokens = 3, num_beams = 2, num_return_sequences = 2, output_scores = true,
+      use_cache = true })
+equal_rows(rows(beam_cached_out.sequences), rows(beam_full_out.sequences), "cached beam sequences")
+for step = 1, #beam_full_out.scores do
+    local difference = (beam_full_out.scores[step] - beam_cached_out.scores[step]):abs():max():get()
+    assert(difference < 3e-4, "cached beam logits differ from full beam")
+end
+local group_full_out = sm.generation.generate(full_forward, beam_cache_prompt,
+    { max_new_tokens = 2, num_beams = 4, num_beam_groups = 2, num_return_sequences = 2 })
+local group_cached_out = sm.generation.generate(beam_cached_forward, beam_cache_prompt,
+    { max_new_tokens = 2, num_beams = 4, num_beam_groups = 2, num_return_sequences = 2,
+      use_cache = true })
+equal_rows(rows(group_cached_out.sequences), rows(group_full_out.sequences), "cached group beam sequences")
+local sampling_beam_a = sm.generation.generate(full_forward, beam_cache_prompt,
+    { max_new_tokens = 2, num_beams = 2, do_sample = true, source = sm.random.generator(303),
+      top_k = 4, temperature = 0.8 })
+local sampling_beam_b = sm.generation.generate(beam_cached_forward, beam_cache_prompt,
+    { max_new_tokens = 2, num_beams = 2, do_sample = true, source = sm.random.generator(303),
+      top_k = 4, temperature = 0.8, use_cache = true })
+equal_rows(rows(sampling_beam_b.sequences), rows(sampling_beam_a.sequences), "cached beam sampling sequences")
+local constrained_full_out = sm.generation.generate(full_forward, beam_cache_prompt,
+    { max_new_tokens = 3, num_beams = 2, num_return_sequences = 1, force_words_ids = { { 4 } } })
+local constrained_cached_out = sm.generation.generate(beam_cached_forward, beam_cache_prompt,
+    { max_new_tokens = 3, num_beams = 2, num_return_sequences = 1, force_words_ids = { { 4 } },
+      use_cache = true })
+equal_rows(rows(constrained_cached_out.sequences), rows(constrained_full_out.sequences),
+    "cached constrained beam sequences")
+
+end
 -- Validation and error contracts ---------------------------------------------
 local base_prompt = prompt_tensor({ { 1, 2 } }, "int32")
 local base_forward = constant_forward({ 0, 4, 2, 1 }, 4)
@@ -959,9 +1241,14 @@ fails("diverse beam search cannot be used in sampling mode", function()
         source = sm.random.generator(1),
     })
 end)
-fails("beam search requires use_cache=false", function()
+fails("cached beam search requires forward to return { logits, cache }", function()
     sm.generation.generate(base_forward, base_prompt,
         { max_new_tokens = 1, num_beams = 2, use_cache = true })
+end)
+fails("beam cache must be a function or support reorder(sources)", function()
+    sm.generation.generate(function(ids)
+        return { logits = base_forward(ids), cache = {} }
+    end, base_prompt, { max_new_tokens = 1, num_beams = 2, use_cache = true })
 end)
 fails("num_return_sequences must be less than or equal to num_beams", function()
     sm.generation.generate(base_forward, base_prompt,
@@ -1156,6 +1443,92 @@ fails("generating tokens is unavailable inside sm.jit", function()
         return sm.generation.generate(function(input) return input end, ids, { max_new_tokens = 1 })
     end)
     program(base_prompt)
+end)
+
+-- Beam-index output: exact standard-beam fixture and beam-mode invariants ------
+for _, case in ipairs(beam_index_fixtures.cases) do
+    local flat = {}
+    for _, row in ipairs(case.prompt) do
+        for _, token in ipairs(row) do flat[#flat + 1] = token end
+    end
+    local out = sm.generation.generate(function(ids)
+        return deterministic_logits(ids, case.vocab)
+    end, sm.indices(flat, { #case.prompt, #case.prompt[1] }, { dtype = "int64", device = device }), case.options)
+    equal_rows(rows(out.sequences), case.sequences, case.name .. " beam-index sequences")
+    equal_rows(rows(out.beam_indices), case.beam_indices, case.name .. " beam-index indices")
+    local scores = out.sequences_scores:to_table()
+    for index = 1, #case.sequences_scores do
+        assert(math.abs(num(scores[index]) - case.sequences_scores[index]) < 5e-4,
+            case.name .. " beam-index sequence score")
+    end
+end
+local function check_beam_index_shape(result, prompt_length, max_beam_row, label)
+    assert(result.beam_indices ~= nil, label .. " missing beam_indices")
+    local sequence_shape = result.sequences:shape()
+    local index_shape = result.beam_indices:shape()
+    assert(index_shape[1] == sequence_shape[1] and index_shape[2] == sequence_shape[2],
+        label .. " beam_indices shape")
+    assert(result.beam_indices:dtype() == "int64" and result.beam_indices:device() == device,
+        label .. " beam_indices dtype/device")
+    local values = rows(result.beam_indices)
+    for row = 1, #values do
+        for column = 1, #values[row] do
+            local value = num(values[row][column])
+            if column <= prompt_length then
+                assert(value == 0, label .. " prompt beam index must be zero")
+            else
+                assert(value >= 0 and value <= max_beam_row,
+                    label .. " generated beam index out of range")
+            end
+        end
+    end
+end
+local beam_index_prompt = sm.indices({ 1, 2, 3 }, { 1, 3 }, { dtype = "int64", device = device })
+local sampling_with_indices = sm.generation.generate(function(ids) return deterministic_logits(ids, 5) end,
+    beam_index_prompt, {
+        num_beams = 2, num_return_sequences = 2, max_new_tokens = 3, output_scores = true,
+        output_beam_indices = true, do_sample = true, temperature = 1, top_k = 4,
+        source = sm.random.generator(123), eos_token_id = 5, pad_token_id = 1,
+    })
+check_beam_index_shape(sampling_with_indices, 3, 2, "beam sampling indices")
+local group_with_indices = sm.generation.generate(function(ids) return deterministic_logits(ids, 5) end,
+    beam_index_prompt, {
+        num_beams = 4, num_beam_groups = 2, num_return_sequences = 2, max_new_tokens = 3,
+        output_beam_indices = true, eos_token_id = 5, pad_token_id = 1,
+    })
+check_beam_index_shape(group_with_indices, 3, 4, "group beam indices")
+local group_without_indices = sm.generation.generate(function(ids) return deterministic_logits(ids, 5) end,
+    beam_index_prompt, {
+        num_beams = 4, num_beam_groups = 2, num_return_sequences = 2, max_new_tokens = 3,
+        eos_token_id = 5, pad_token_id = 1,
+    })
+assert(group_without_indices.beam_indices == nil, "beam_indices omitted unless requested")
+equal_rows(rows(group_with_indices.sequences), rows(group_without_indices.sequences), "group beam sequences unchanged")
+local constrained_with_indices = sm.generation.generate(function(ids) return deterministic_logits(ids, 5) end,
+    beam_index_prompt, {
+        num_beams = 2, num_return_sequences = 1, max_new_tokens = 3, output_beam_indices = true,
+        force_words_ids = { { 3 } }, eos_token_id = 5, pad_token_id = 1,
+    })
+check_beam_index_shape(constrained_with_indices, 3, 2, "constrained beam indices")
+local constrained_without_indices = sm.generation.generate(function(ids) return deterministic_logits(ids, 5) end,
+    beam_index_prompt, {
+        num_beams = 2, num_return_sequences = 1, max_new_tokens = 3,
+        force_words_ids = { { 3 } }, eos_token_id = 5, pad_token_id = 1,
+    })
+equal_rows(rows(constrained_with_indices.sequences), rows(constrained_without_indices.sequences),
+    "constrained beam sequences unchanged")
+local budget_zero_indices = sm.generation.generate(function(ids) return deterministic_logits(ids, 5) end,
+    beam_index_prompt, { num_beams = 2, num_return_sequences = 2, max_new_tokens = 0,
+        output_beam_indices = true })
+assert(budget_zero_indices.beam_indices:shape()[1] == 2 and budget_zero_indices.beam_indices:shape()[2] == 0
+    and budget_zero_indices.beam_indices:dtype() == "int64", "budget-zero beam indices")
+fails("output_beam_indices requires num_beams > 1", function()
+    sm.generation.generate(function(ids) return deterministic_logits(ids, 5) end, beam_index_prompt,
+        { max_new_tokens = 1, output_beam_indices = true })
+end)
+fails("generation output_beam_indices must be a boolean", function()
+    sm.generation.generate(function(ids) return deterministic_logits(ids, 5) end, beam_index_prompt,
+        { max_new_tokens = 1, num_beams = 2, output_beam_indices = 1 })
 end)
 
 -- Streaming output callbacks: prompt, per-step generated columns, end, and validation.
@@ -1411,4 +1784,4 @@ fails("row_stopping_criteria[1] result entry 1 must be a boolean", function()
     })
 end)
 
-print("PASS " .. device .. " generation: greedy, sampling, beam search, beam sampling, diverse beam groups, processors, stopping, streaming, row stopping, cache, and validation")
+print("PASS " .. device .. " generation: greedy, sampling, beam search, beam indices, beam sampling, diverse beam groups, processors, stopping, streaming, row stopping, cache, speculative decoding, and validation")

@@ -185,7 +185,7 @@ extern "C" __global__ void sm_copy_kernel(const __grid_constant__ sm_copy args)
         const sm_index at = position(i, shape, shape + rank, rank);
         const sm_index source = args.scatter ? i : at;
         const sm_index destination = args.scatter ? at : i;
-        copy_value(args.output, destination, args.input, source, args.source_type, args.target_type, nullptr);
+        copy_value(args.output, destination, args.input, source, args.source_type, args.target_type, args.invalid);
     }
 }
 

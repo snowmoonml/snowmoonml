@@ -229,8 +229,6 @@ local function sharded_weights()
 
     assert(sm.checkpoint.load_weights(index_path, model) == model and model.weight == identity)
     check.tensor(model(sm.tensor({ 2, 3 }, { 1, 2 }, { device = device })), { 1, 2 }, { 13, 24 }, 0)
-    check.fails("index is read-only", function() sm.checkpoint.save_weights(index_path, model) end)
-    check.fails("index is read-only", function() sm.checkpoint.write_tensors(index_path, tensors) end)
 
     local bad_maps = {
         { '[]', "expected a nonempty" },
@@ -262,6 +260,118 @@ local function sharded_weights()
     check.fails("unlisted Safetensors tensor more", function() sm.checkpoint.read_tensors(index_path) end)
 end
 
+local function sharded_writer()
+    local base = os.tmpname()
+    local index = base .. ".safetensors.index.json"
+    local function exists(path)
+        local file = io.open(path, "rb")
+        if file then file:close() return true end
+        return false
+    end
+    local alpha = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device })
+    local beta = sm.tensor({ 5, 6 }, { 2 }, { device = device })
+    local gamma = sm.indices({ 7 }, { 1 }, { device = device })
+    local flag = sm.tensor({ true, false }, { 2 }, { device = device, dtype = "bool" })
+    local tensors = { alpha = alpha, beta = beta, gamma = gamma, flag = flag }
+    local metadata = { framework = "snowmoon", note = "line\n\240\159\140\153" }
+    do
+        local first_shard = base .. "-00001-of-00003.safetensors"
+        local second_shard = base .. "-00002-of-00003.safetensors"
+        local third_shard = base .. "-00003-of-00003.safetensors"
+        sm.checkpoint.write_tensors(index, tensors, { max_shard_size = 16, metadata = metadata })
+        assert(exists(first_shard) and exists(second_shard) and exists(third_shard),
+            "sharded write did not create expected shard files")
+        assert(not exists(base .. "-00004-of-00003.safetensors"))
+        local loaded, details = sm.checkpoint.read_tensors(index)
+        check.tensor(loaded.alpha, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+        check.tensor(loaded.beta, { 2 }, { 5, 6 }, 0)
+        assert(loaded.gamma:dtype() == "int64" and loaded.gamma:get(1) == 7LL)
+        assert(loaded.flag:dtype() == "bool" and loaded.flag:get(1) == true and loaded.flag:get(2) == false)
+        assert(details.framework == "snowmoon" and details.note == metadata.note and details.total_size == 34)
+        local read_names
+        sm.checkpoint.with_tensors(index, function(read, names, index_metadata)
+            read_names = table.concat(names, ",")
+            assert(index_metadata.total_size == 34 and index_metadata.framework == "snowmoon")
+            check.tensor(read("flag"), { 2 }, { true, false })
+        end)
+        assert(read_names == "alpha,beta,flag,gamma")
+        local before = bytes(index)
+        check.fails("already exists", function()
+            sm.checkpoint.write_tensors(index, tensors, { max_shard_size = 8 })
+        end)
+        assert(bytes(index) == before, "failed sharded write replaced existing index")
+        assert(not exists(base .. "-00001-of-00004.safetensors"))
+
+        local resharded = base .. ".round.safetensors.index.json"
+        local reshard_first = base .. ".round-00001-of-00002.safetensors"
+        local reshard_second = base .. ".round-00002-of-00002.safetensors"
+        sm.checkpoint.write_tensors(resharded, loaded, { max_shard_size = 24, metadata = details })
+        assert(exists(reshard_first) and exists(reshard_second))
+        assert(not exists(base .. ".round-00001-of-00003.safetensors"))
+        local again = sm.checkpoint.read_tensors(resharded)
+        check.tensor(again.alpha, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+        check.tensor(again.beta, { 2 }, { 5, 6 }, 0)
+        assert(again.gamma:get(1) == 7LL and again.flag:get(2) == false)
+        os.remove(reshard_first)
+        os.remove(reshard_second)
+        os.remove(resharded)
+
+        sm.checkpoint.write_tensors(index, tensors, { max_shard_size = 100, overwrite = true })
+        local single_shard = base .. "-00001-of-00001.safetensors"
+        assert(exists(single_shard))
+        local overwritten = sm.checkpoint.read_tensors(index)
+        check.tensor(overwritten.alpha, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+        assert(overwritten.gamma:get(1) == 7LL)
+        os.remove(first_shard)
+        os.remove(second_shard)
+        os.remove(third_shard)
+        os.remove(single_shard)
+
+        local model_prefix = base .. ".model.safetensors.index.json"
+        local model = sm.nn.Linear(2, 2, 1, device)
+        local model_first = base .. ".model-00001-of-00002.safetensors"
+        local model_second = base .. ".model-00002-of-00002.safetensors"
+        sm.checkpoint.save_weights(model_prefix, model, { max_shard_size = 16 })
+        assert(exists(model_first) and exists(model_second))
+        local fresh = sm.nn.Linear(2, 2, 2, device)
+        assert(sm.checkpoint.load_weights(model_prefix, fresh) == fresh)
+        check.tensor(fresh(sm.tensor({ 2, 3 }, { 1, 2 }, { device = device })),
+            { 1, 2 }, { model(sm.tensor({ 2, 3 }, { 1, 2 }, { device = device })):get(1, 1),
+                model(sm.tensor({ 2, 3 }, { 1, 2 }, { device = device })):get(1, 2) }, 0)
+        os.remove(model_first)
+        os.remove(model_second)
+        os.remove(model_prefix)
+
+        local bad = base .. ".bad.safetensors.index.json"
+        check.fails("max_shard_size requires a .safetensors.index.json path", function()
+            sm.checkpoint.write_tensors(base .. ".safetensors", tensors, { max_shard_size = 16 })
+        end)
+        check.fails("Safetensors max_shard_size must be a positive exact integer", function()
+            sm.checkpoint.write_tensors(bad, tensors, { max_shard_size = 0 })
+        end)
+        check.fails("Safetensors sharded write requires at least one tensor", function()
+            sm.checkpoint.write_tensors(bad, {}, { max_shard_size = 16 })
+        end)
+        check.fails("reserved Safetensors tensor name", function()
+            sm.checkpoint.write_tensors(bad, { __metadata__ = alpha }, { max_shard_size = 16 })
+        end)
+        check.fails("expected tensor for", function()
+            sm.checkpoint.write_tensors(bad, { bad = {} }, { max_shard_size = 16 })
+        end)
+        check.fails("Safetensors index metadata total_size must be a non-negative exact integer", function()
+            sm.checkpoint.write_tensors(bad, tensors, { max_shard_size = 16, metadata = { total_size = "x" } })
+        end)
+        check.fails("expected Safetensors string metadata", function()
+            sm.checkpoint.write_tensors(bad, tensors, { max_shard_size = 16, metadata = { count = 1 } })
+        end)
+        check.fails("invalid Safetensors write option: typo", function()
+            sm.checkpoint.write_tensors(bad, tensors, { typo = true })
+        end)
+        assert(not exists(bad))
+    end
+    os.remove(index)
+end
+
 local ok, problem = pcall(function()
     formats()
     models()
@@ -269,9 +379,10 @@ local ok, problem = pcall(function()
     invalid_files()
     fp16_import()
     sharded_weights()
+    sharded_writer()
 end)
 os.remove(path)
 os.remove(copy)
 os.remove(index_path)
 assert(ok, problem)
-print("PASS " .. device .. " Safetensors bits, strict model loading, explicit conversion, sharded indexes, and malformed headers")
+print("PASS " .. device .. " Safetensors bits, strict model loading, explicit conversion, sharded read/write and resharding, and malformed headers")

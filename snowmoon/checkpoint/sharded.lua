@@ -2,11 +2,19 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local files = require("snowmoon.core.checkpoint_file")
+local dtype = require("snowmoon.core.dtype")
 local json = require("snowmoon.checkpoint.header_json")
 local safetensors = require("snowmoon.checkpoint.safetensors")
+local tape = require("snowmoon.autograd.tape")
+local tensor = require("snowmoon.core.tensor")
 
 local sharded = {}
 local max_index = 100000000
+local default_max_shard_size = 10 * 1024 * 1024 * 1024
+local supported_dtypes = {
+    float32 = true, float64 = true, float16 = true, bfloat16 = true,
+    int32 = true, int64 = true, bool = true,
+}
 
 local function read_index(path)
     local index = files.with_file(path, "rb", function(file)
@@ -110,6 +118,118 @@ function sharded.with_reader(path, widen_half, operation)
     return with_shards(path, widen_half, function(read, names, metadata)
         return operation(read, names, metadata)
     end)
+end
+
+
+
+local function sorted_names(tensors)
+    local names = {}
+    for name in pairs(tensors) do
+        assert(type(name) == "string", "expected string Safetensors names")
+        names[#names + 1] = name
+    end
+    table.sort(names)
+    return names
+end
+
+function sharded.write(path, tensors, options)
+    assert(type(path) == "string" and not path:find("\0", 1, true), "expected a Safetensors index path")
+    assert(type(tensors) == "table" and getmetatable(tensors) == nil, "expected a plain named tensor table")
+    assert(next(tensors) ~= nil, "Safetensors sharded write requires at least one tensor")
+    assert(options == nil or type(options) == "table", "expected Safetensors write options")
+    options = options or {}
+    for key, value in pairs(options) do
+        assert(key == "overwrite" or key == "metadata" or key == "max_shard_size",
+            "invalid Safetensors write option: " .. tostring(key))
+        if key == "overwrite" then assert(type(value) == "boolean", "Safetensors overwrite must be a boolean") end
+        if key == "metadata" then assert(type(value) == "table", "expected Safetensors string metadata") end
+        if key == "max_shard_size" then
+            assert(type(value) == "number" and value == value and value >= 1
+                and value < 2^53 and value % 1 == 0,
+                "Safetensors max_shard_size must be a positive exact integer")
+        end
+    end
+    local metadata, shard_metadata = options.metadata, nil
+    if metadata ~= nil then
+        for key, value in pairs(metadata) do
+            assert(type(key) == "string", "expected Safetensors string metadata")
+            if key == "total_size" then
+                assert(type(value) == "number" and value == value and value >= 0
+                    and value < 2^53 and value % 1 == 0,
+                    "Safetensors index metadata total_size must be a non-negative exact integer")
+            else
+                assert(type(value) == "string", "expected Safetensors string metadata")
+                shard_metadata = shard_metadata or {}
+                shard_metadata[key] = value
+            end
+        end
+        if shard_metadata ~= nil and next(shard_metadata) == nil then shard_metadata = nil end
+    end
+    local names = sorted_names(tensors)
+    local sizes, total_bytes = {}, 0
+    for _, name in ipairs(names) do
+        assert(name ~= "__metadata__", "reserved Safetensors tensor name: __metadata__")
+        local state = assert(tensor.state(tensors[name]), "expected tensor for " .. name)
+        assert(supported_dtypes[state.buffer.dtype], "unsupported Safetensors dtype for " .. name)
+        local bytes = state.count * dtype.resolve(state.buffer.dtype).bytes
+        assert(bytes < 2^53 and total_bytes + bytes < 2^53,
+            "Safetensors payload exceeds exact integer range")
+        sizes[name] = bytes
+        total_bytes = total_bytes + bytes
+    end
+    local max_shard_size = options.max_shard_size or default_max_shard_size
+    local shards = {}
+    for _, name in ipairs(names) do
+        local current = shards[#shards]
+        local bytes = sizes[name]
+        if current == nil or (#current.names > 0 and current.bytes + bytes > max_shard_size) then
+            current = { names = {}, tensors = {}, bytes = 0 }
+            shards[#shards + 1] = current
+        end
+        current.names[#current.names + 1] = name
+        current.tensors[name] = tensors[name]
+        current.bytes = current.bytes + bytes
+    end
+    local destination = files.destination(path)
+    local directory, filename = destination:match("^(.*)/([^/]+)$")
+    local suffix = ".safetensors.index.json"
+    assert(filename:lower():sub(-#suffix) == suffix, "expected a .safetensors.index.json output path")
+    local stem = filename:sub(1, #filename - #suffix)
+    assert(stem ~= "", "Safetensors index filename must include a prefix")
+    local count = #shards
+    local weight_map, shard_files = {}, {}
+    for index, shard in ipairs(shards) do
+        local shard_name = ("%s-%05d-of-%05d.safetensors"):format(stem, index, count)
+        shard.path = directory .. "/" .. shard_name
+        shard_files[#shard_files + 1] = shard.path
+        for _, name in ipairs(shard.names) do weight_map[name] = shard_name end
+    end
+    local overwrite = options.overwrite == true
+    if not overwrite then
+        files.require_new(destination)
+        for _, shard_path in ipairs(shard_files) do files.require_new(shard_path) end
+    end
+    for _, shard in ipairs(shards) do
+        files.atomic_write(shard.path, function(file)
+            tape.no_grad(safetensors.write, file, shard.tensors, shard_metadata)
+        end, overwrite, true)
+    end
+    local metadata_entries = {}
+    if shard_metadata ~= nil then
+        for _, key in ipairs(sorted_names(shard_metadata)) do
+            metadata_entries[#metadata_entries + 1] = json.quote(key) .. ":" .. json.quote(shard_metadata[key])
+        end
+    end
+    metadata_entries[#metadata_entries + 1] = '"total_size":' .. ("%.0f"):format(total_bytes)
+    local weight_entries = {}
+    for _, name in ipairs(names) do
+        weight_entries[#weight_entries + 1] = json.quote(name) .. ":" .. json.quote(weight_map[name])
+    end
+    local contents = '{"metadata":{' .. table.concat(metadata_entries, ",")
+        .. '},"weight_map":{' .. table.concat(weight_entries, ",") .. '}}\n'
+    files.atomic_write(destination, function(file)
+        assert(file:write(contents))
+    end, overwrite, true)
 end
 
 return sharded

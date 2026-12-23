@@ -72,7 +72,6 @@ function checkpoint.save_weights(path, model, options)
     capture.require_eager("saving model weights")
     local portable = weight_path(path)
     require_model(model)
-    assert(portable ~= "sharded", "Safetensors index is read-only; export to a .safetensors file")
     if portable then
         return checkpoint.write_tensors(path, model:state_view(), options)
     end
@@ -112,10 +111,15 @@ end
 
 function checkpoint.write_tensors(path, tensors, options)
     capture.require_eager("writing Safetensors")
-    assert(weight_path(path) ~= "sharded", "Safetensors index is read-only; export to a .safetensors file")
     assert(options == nil or type(options) == "table", "expected Safetensors write options")
     options = options or {}
+    if weight_path(path) == "sharded" then
+        return sharded.write(path, tensors, options)
+    end
     for key, value in pairs(options) do
+        if key == "max_shard_size" then
+            error("Safetensors max_shard_size requires a .safetensors.index.json path", 0)
+        end
         assert((key == "overwrite" and type(value) == "boolean") or (key == "metadata" and type(value) == "table"),
             "invalid Safetensors write option: " .. tostring(key))
     end

@@ -96,6 +96,7 @@ require("snowmoon.ops.primitives.views")
 local transfer = require("snowmoon.ops.primitives.transfer")
 require("snowmoon.ops.primitives.cast")
 local indexed = require("snowmoon.ops.primitives.indexed")
+local movement = require("snowmoon.ops.composites.movement")
 local nonzero = require("snowmoon.ops.primitives.nonzero")
 local order = require("snowmoon.ops.primitives.order")
 local joining = require("snowmoon.ops.primitives.concat")
@@ -160,6 +161,16 @@ tensor.bind("gt", comparisons.gt)
 tensor.bind("ge", comparisons.ge)
 tensor.bind("ne", comparisons.ne)
 tensor.bind("flatten", shape_ops.flatten)
+tensor.bind("roll", movement.roll)
+tensor.bind("flip", movement.flip)
+tensor.bind("index_select", movement.index_select)
+tensor.bind("repeat_interleave", movement.repeat_interleave)
+tensor.bind("tril", movement.tril)
+tensor.bind("triu", movement.triu)
+tensor.bind("masked_select", movement.masked_select)
+tensor.bind("searchsorted", movement.searchsorted)
+tensor.bind("one_hot", movement.one_hot)
+tensor.bind("bincount", movement.bincount)
 tensor.bind("relu", activations.relu)
 tensor.bind("leaky_relu", activations.leaky_relu)
 tensor.bind("elu", activations.elu)
@@ -315,6 +326,10 @@ local api = registry.export({
     clamp = transforms.clamp, clip = transforms.clip, square = transforms.square, rsqrt = transforms.rsqrt,
     gt = comparisons.gt, ge = comparisons.ge, ne = comparisons.ne,
     flatten = shape_ops.flatten,
+    roll = movement.roll, flip = movement.flip, index_select = movement.index_select,
+    repeat_interleave = movement.repeat_interleave, meshgrid = movement.meshgrid,
+    tril = movement.tril, triu = movement.triu, masked_select = movement.masked_select,
+    searchsorted = movement.searchsorted, one_hot = movement.one_hot, bincount = movement.bincount,
     arange = tensor.arange,
     logsumexp = logsumexp,
     cumsum = cumsum,
@@ -394,6 +409,7 @@ local api = registry.export({
         Adafactor = require("snowmoon.optim.adafactor"),
         Shampoo = require("snowmoon.optim.shampoo"),
         Muon = require("snowmoon.optim.muon"),
+        SOAP = require("snowmoon.optim.soap"),
         LBFGS = require("snowmoon.optim.lbfgs"),
         schedules = schedules,
         GradScaler = require("snowmoon.optim.grad_scaler"),
@@ -436,5 +452,40 @@ for _, name in ipairs({ "eq", "lt", "le", "gt", "ge", "ne" }) do
     api[name] = comparisons[name]
     tensor.bind(name, comparisons[name])
 end
+
+local function where(mask, yes, no)
+    local condition = tensor.state(mask)
+    if condition ~= nil then
+        local format = condition.buffer.dtype
+        if format == "int32" or format == "int64" or format == "bfloat16" then
+            mask = mask:cast("float32"):ne(0)
+            local target = tensor.state(yes) or tensor.state(no)
+            if target ~= nil then
+                local target_dtype = target.buffer.dtype
+                if mask:dtype() ~= target_dtype then
+                    assert(target_dtype == "float32" or target_dtype == "float64" or target_dtype == "bfloat16",
+                        "where alternatives must be float32, float64, or bfloat16 tensors")
+                    mask = mask:cast(target_dtype)
+                end
+            end
+        elseif format ~= "bool" and format ~= "float32" and format ~= "float64" then
+            error("where mask must be a boolean or numeric tensor", 2)
+        elseif format == "float32" or format == "float64" then
+            local target = tensor.state(yes) or tensor.state(no)
+            if target ~= nil then
+                local target_dtype = target.buffer.dtype
+                assert(target_dtype == "float32" or target_dtype == "float64" or target_dtype == "bfloat16",
+                    "where alternatives must be float32, float64, or bfloat16 tensors")
+                if target_dtype ~= format then
+                    if format == "float64" then mask = mask:ne(0) end
+                    mask = mask:cast(target_dtype)
+                end
+            end
+        end
+    end
+    return registry.call("where", mask, yes, no)
+end
+api.where = where
+tensor.bind("where", where)
 
 return api

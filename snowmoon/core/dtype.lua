@@ -199,7 +199,7 @@ function dtype.copy_converter(source, target)
     local ctype = target == "int32" and "int32_t" or "int64_t"
     return function(raw)
         local value = decode(raw)
-        assert(value >= -limit and value < limit, "concat cast value out of range for " .. target)
+        assert(value >= -limit and value < limit, "cast value out of range for " .. target)
         return ffi.cast(ctype, value)
     end
 end

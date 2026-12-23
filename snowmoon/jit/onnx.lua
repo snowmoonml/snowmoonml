@@ -74,7 +74,9 @@ local function lower(graph, examples, options)
         model.nodes[#model.nodes + 1] = { op = op, inputs = names, output = output.name, attributes = attributes }
     end
 
-    local function scalar(value) return initializer(tensor.full({}, value)) end
+    local function scalar(value, format)
+        return initializer(tensor.full({}, value, { dtype = format or "float32" }))
+    end
     local function indices(values, shape, format)
         return initializer(tensor.new_indices(values, shape, { dtype = format }))
     end
@@ -84,29 +86,32 @@ local function lower(graph, examples, options)
 
     local function translate(node, output)
         local kind, args, refs = node.name, node.args, node.refs
-        local function arg(i)
+        local function arg(i, format)
             if refs[i] then return values[refs[i]] end
-            assert(type(args[i]) == "number", "missing ONNX operand for " .. kind)
-            return scalar(args[i])
+            assert(type(args[i]) == "number" or type(args[i]) == "boolean",
+                "missing ONNX operand for " .. kind)
+            return scalar(args[i], format)
         end
-        local function math_arg(i)
-            local value = arg(i)
-            assert(value.dtype == "float32", "ONNX " .. kind .. " currently requires FP32 operands")
+        local function math_arg(i, format)
+            local value = arg(i, format or output.dtype)
+            assert(value.dtype == "float32" or value.dtype == "float64"
+                or value.dtype == "float16" or value.dtype == "bfloat16",
+                "ONNX " .. kind .. " requires floating-point operands")
             return value
         end
         if unary[kind] then
-            emit(unary[kind], { math_arg(1) }, output)
+            emit(unary[kind], { math_arg(1, output.dtype) }, output)
         elseif binary[kind] then
-            emit(binary[kind], { math_arg(1), math_arg(2) }, output)
+            emit(binary[kind], { math_arg(1, output.dtype), math_arg(2, output.dtype) }, output)
         elseif kind == "silu" then
-            local source = math_arg(1)
+            local source = math_arg(1, output.dtype)
             local sigmoid = { name = output.name .. "_sigmoid" }
             emit("Sigmoid", { source }, sigmoid)
             emit("Mul", { source, sigmoid }, output)
         elseif comparison[kind] then
             local mask = { name = output.name .. "_mask" }
-            emit(comparison[kind], { math_arg(1), math_arg(2) }, mask)
-            cast(mask, output, "float32")
+            emit(comparison[kind], { math_arg(1, output.dtype), math_arg(2, output.dtype) }, mask)
+            cast(mask, output, output.dtype)
         elseif kind == "where" then
             local mask = arg(1)
             if mask.dtype ~= "bool" then
@@ -114,7 +119,7 @@ local function lower(graph, examples, options)
                 cast(mask, boolean, "bool")
                 mask = boolean
             end
-            emit("Where", { mask, math_arg(2), math_arg(3) }, output)
+            emit("Where", { mask, math_arg(2, output.dtype), math_arg(3, output.dtype) }, output)
         elseif kind == "cast" then
             cast(arg(1), output, output.dtype)
         elseif aliases[kind] then
@@ -149,6 +154,23 @@ local function lower(graph, examples, options)
             local source, axis = arg(1), args[2]
             emit("Slice", { source, indices({ (args[3] or 1) - 1 }), indices({ args[4] or source.shape[axis] }),
                 indices({ axis - 1 }), indices({ args[5] or 1 }) }, output)
+        elseif kind == "pad" then
+            local source, widths = arg(1), args[2]
+            local rank = #source.shape
+            local pads = {}
+            for axis = 1, rank do pads[#pads + 1] = widths[2 * axis - 1] end
+            for axis = 1, rank do pads[#pads + 1] = widths[2 * axis] end
+            local fill = tensor.full({}, args[3] == nil and 0 or args[3], { dtype = source.dtype })
+            emit("Pad", { source, indices(pads, { 2 * rank }, "int64"), initializer(fill) }, output)
+        elseif kind == "cumsum" then
+            local source = arg(1, output.dtype)
+            assert(source.dtype == "float32" or source.dtype == "float64"
+                or source.dtype == "int32" or source.dtype == "int64",
+                "ONNX cumsum requires float32, float64, int32, or int64 tensors")
+            local axis = args[2]
+            local reverse = args[3] and 1 or 0
+            emit("CumSum", { source, indices({ axis - 1 }, {}, "int64") }, output,
+                { { "exclusive", 0 }, { "reverse", reverse } })
         elseif kind == "concat" then
             local inputs, arity = {}, node.count - 3
             for i = 1, arity do
@@ -157,14 +179,16 @@ local function lower(graph, examples, options)
             end
             emit("Concat", inputs, output, { { "axis", args[arity + 1] - 1 } })
         elseif reduction[kind] then
-            local source, axis, keep = math_arg(1), args[2], args[3]
+            local source, axis, keep = math_arg(1, output.dtype), args[2], args[3]
             local inputs = { source }
             if axis ~= nil then inputs[2] = indices(zero_based(type(axis) == "table" and axis or { axis })) end
-            assert(output.dtype == "float32", "ONNX reductions currently require FP32 output")
+            assert(output.dtype == "float32" or output.dtype == "float64"
+                or output.dtype == "float16" or output.dtype == "bfloat16",
+                "ONNX reductions require floating-point output")
             emit(reduction[kind], inputs, output, { { "keepdims", keep and 1 or 0 },
                 { "noop_with_empty_axes", type(axis) == "table" and #axis == 0 and 1 or 0 } })
         elseif kind == "softmax" then
-            local source = math_arg(1)
+            local source = math_arg(1, output.dtype)
             if #source.shape == 0 then
                 local centered = { name = output.name .. "_centered" }
                 emit("Sub", { source, source }, centered)

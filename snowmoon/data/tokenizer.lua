@@ -17,6 +17,7 @@ local tokenizer = {
     from_pretrained = loaders.from_pretrained,
     load_sentencepiece = function(path, options) return sentencepiece.load(path, options) end,
     SentencePiece = function(state) return sentencepiece.from_state(state) end,
+    train_sentencepiece = function(texts, options) return sentencepiece.train(texts, options) end,
 }
 
 return tokenizer

@@ -4,10 +4,11 @@
 local ffi = require("ffi")
 local compiler = require("snowmoon.backend.cuda.compiler")
 local dtype = require("snowmoon.core.dtype")
+local index_check = require("snowmoon.backend.cuda.index_check")
 
 local cast = {}
 
-local function copy(output, source, view, scatter)
+local function copy(output, source, view, scatter, invalid)
     if source.count == 0 then return end
     local rank = #view.shape
     local args = ffi.new("sm_copy[1]", {{
@@ -16,7 +17,7 @@ local function copy(output, source, view, scatter)
         count = source.count, rank = rank,
         source_type = dtype.resolve(source.buffer.dtype).copy_code,
         target_type = dtype.resolve(output.buffer.dtype).copy_code,
-        scatter = scatter,
+        scatter = scatter, invalid = invalid,
     }})
     local metadata
     if rank <= 8 then
@@ -25,16 +26,24 @@ local function copy(output, source, view, scatter)
         metadata = compiler.metadata(view.shape, view.strides)
         args[0].metadata = metadata
     end
-    compiler.enqueue("sm_copy_kernel", source.count, args, output, { source, metadata })
+    compiler.enqueue("sm_copy_kernel", source.count, args, output, { source, metadata, invalid })
 end
 
 function cast.forward(output, _, inputs)
     local source = inputs[1]
-    copy(output, source, source, 0)
+    local source_type = dtype.resolve(source.buffer.dtype)
+    local target_type = dtype.resolve(output.buffer.dtype)
+    local checked = (target_type.name == "int32" or target_type.name == "int64")
+        and source_type.name ~= target_type.name and source_type.name ~= "bool"
+        and not dtype.can_cast_safely(source_type.name, target_type.name)
+    local invalid
+    if checked and output.count > 0 then invalid = index_check.allocate_status() end
+    copy(output, source, source, 0, invalid)
+    if checked then index_check.verify(invalid, "cast", "cast value out of range for " .. target_type.name) end
 end
 
 function cast.scatter(destination, source)
-    copy(destination, source, destination, 1)
+    copy(destination, source, destination, 1, nil)
 end
 
 return cast

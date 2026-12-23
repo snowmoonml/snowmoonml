@@ -4,6 +4,7 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
 local fixture = require("tests.fixtures.linalg")
+local higher_rank_fixture = require("tests.fixtures.linalg_higher_rank")
 
 local device = arg[1] or "cpu"
 local linalg = sm.linalg
@@ -220,5 +221,30 @@ close_chol(inv_jit(batch_A), from_fixture("inv_batch"), "inv JIT batch")
 local det_jit = sm.jit(linalg.det)
 expect("det2", det_jit(spd2))
 expect("det_batch", det_jit(batch_A))
+
+-- Rank-4 batched Cholesky, solve, inverse, determinant.
+do
+    local function higher(name)
+        local entry = higher_rank_fixture[name]
+        return sm.tensor(entry.values, entry.shape, { device = device, dtype = "float64" })
+    end
+    local spd = higher("spd_rank4")
+    local chol = linalg.cholesky(spd)
+    check.tensor(chol, higher_rank_fixture.spd_rank4_cholesky.shape,
+        higher_rank_fixture.spd_rank4_cholesky.values, 1e-9)
+    local rhs = higher("rhs_rank4")
+    local solution = linalg.solve(spd, rhs)
+    check.tensor(solution, higher_rank_fixture.solve_rank4.shape,
+        higher_rank_fixture.solve_rank4.values, 1e-8)
+    local inverse = linalg.inv(spd)
+    check.tensor(inverse, higher_rank_fixture.inv_rank4.shape,
+        higher_rank_fixture.inv_rank4.values, 1e-8)
+    local determinant = linalg.det(spd)
+    check.tensor(determinant, higher_rank_fixture.det_rank4.shape,
+        higher_rank_fixture.det_rank4.values, 1e-8)
+    local compiled_solve = sm.jit(linalg.solve)
+    check.tensor(compiled_solve(spd, rhs), higher_rank_fixture.solve_rank4.shape,
+        higher_rank_fixture.solve_rank4.values, 1e-8)
+end
 
 print("PASS " .. device .. " einsum-powered linalg: eye, trace, diag, outer, dot, cholesky, solve, inv, det, gradients, JIT, and validation")

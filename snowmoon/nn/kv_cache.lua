@@ -3,6 +3,7 @@
 
 local capture = require("snowmoon.core.capture")
 local device = require("snowmoon.core.device")
+local indexed = require("snowmoon.ops.primitives.indexed")
 local replay = require("snowmoon.core.replay")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
@@ -65,6 +66,46 @@ end
 
 function methods:reset()
     return methods.truncate(self, 0)
+end
+
+function methods:reorder(sources)
+    capture.require_eager("reordering a KV cache")
+    replay.reject("reordering a KV cache")
+    local current = state(self)
+    local key_state = tensor.state(current.key)
+    local batch, heads, capacity, depth = key_state.shape[1], key_state.shape[2],
+        key_state.shape[3], key_state.shape[4]
+    local ids
+    local source_state = tensor.state(sources)
+    if source_state ~= nil then
+        assert(#source_state.shape == 1 and source_state.shape[1] == batch,
+            "KV cache reorder expects one source index per batch row")
+        assert(source_state.buffer.dtype == "int32" or source_state.buffer.dtype == "int64",
+            "KV cache reorder sources must be integer indices")
+        ids = sources
+        if ids:device() ~= current.key:device() then ids = ids:to(current.key:device()) end
+        if ids:dtype() ~= "int64" then ids = ids:cast("int64") end
+    else
+        assert(type(sources) == "table" and #sources == batch,
+            "KV cache reorder expects one source index per batch row")
+        local count = 0
+        for key, value in pairs(sources) do
+            assert(type(key) == "number" and key >= 1 and key <= batch and key % 1 == 0,
+                "KV cache reorder sources must be a dense array")
+            assert(type(value) == "number" and value >= 1 and value <= batch and value % 1 == 0,
+                "KV cache reorder source index is out of range")
+            count = count + 1
+        end
+        assert(count == batch, "KV cache reorder sources must be a dense array")
+        ids = tensor.new_indices(sources, { batch }, { dtype = "int64", device = current.key:device() })
+    end
+    local indices = ids:reshape({ batch, 1, 1, 1 }):expand({ batch, heads, capacity, depth })
+    current.key = indexed.gather(current.key, 1, indices)
+    local value_state = tensor.state(current.value)
+    local value_depth = value_state.shape[4]
+    local value_indices = ids:reshape({ batch, 1, 1, 1 }):expand({ batch, heads, capacity, value_depth })
+    current.value = indexed.gather(current.value, 1, value_indices)
+    return self
 end
 
 local function chunk(current, field, value)
