@@ -95,6 +95,12 @@ return function(device)
     local empty = sm.tensor({}, { 0, 2, 2 }, { device = device })
     check.tensor(norm(empty), { 0, 2, 2 }, {})
 
+    local compiled = sm.jit(norm)
+    local compiled_input = sm.tensor({ -1, 2, 0.5, 0.8 }, { 2, 2 }, { device = device })
+    local eager_output = sm.no_grad(function() return norm(compiled_input) end)
+    local compiled_output = sm.no_grad(function() return compiled(compiled_input) end)
+    assert((compiled_output - eager_output):abs():max():get() <= 1e-6, "LayerNorm JIT output differs from eager")
+
     if device == "cuda" then
         for _, width in ipairs({ 1, 33, 128, 129, 383, 384, 512, 513 }) do compare_with_cpu(width) end
         compare_with_cpu(384, 2^18)

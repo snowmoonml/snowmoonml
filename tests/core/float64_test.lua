@@ -84,7 +84,11 @@ assert(variance:get() == tail * tail)
 assert(variance_input:std(nil, false, 0):get() == tail)
 variance:backward()
 check.tensor(variance_input.grad, { 2 }, { -tail, tail }, 0)
-check.fails("does not support float64", function() return sm.gather(x, 1, sm.indices({ 1 }, nil, { device = device })) end)
+local gathered = sm.gather(x, 1, sm.indices({ 2, 1 }, nil, { device = device }))
+check.tensor(gathered, { 2 }, { 1 - tail, 1 + tail }, 0)
+local ordered, order_ids = double({ 3, 1, 2 }):sort()
+check.tensor(ordered, { 3 }, { 1, 2, 3 }, 0)
+check.tensor(order_ids, { 3 }, { 2, 3, 1 })
 
 -- A regression whose target rounds to one in FP32.
 local parameter = double({ 1 }):requires_grad_()

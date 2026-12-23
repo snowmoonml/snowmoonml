@@ -27,7 +27,16 @@ and fuzzing live directly under `tests/`.
 families without downloading datasets: linear regression, an MLP classifier,
 a CNN with BatchNorm, an MLP autoencoder, a VAE, LSTM and GRU sequence
 classifiers, a non-causal Transformer encoder, and a GAN with alternating
-updates. It is part of `make test-ml` and completes in a few seconds on CPU.
+updates. `tests/hf_models.lua` ports HuggingFace-style BERT masked-language and
+Llama decoder blocks (tied embeddings, padding masks, ignore_index, GQA, RoPE,
+SwiGLU, KV-cache decoding, and ModuleList). `tests/nn/transformer_test.lua`
+covers Transformer encoder/decoder layers and containers with masks, dropout,
+JIT replay, and training; `tests/nn/recurrent_stacked_test.lua` verifies
+stacked and bidirectional LSTM/GRU layers against manually composed layers.
+`tests/ops/einsum_test.lua` checks 68 NumPy einsum fixtures plus gradients and
+JIT replay, and `tests/ops/linalg_test.lua` checks linear algebra against
+PyTorch fixtures, including gradients. All are part of `make test-ml` and
+complete in a few seconds on CPU.
 
 `make test-cuda-allocator` runs 1,000 Tiny GPT training steps with two
 alternating shapes. It checks post-collection live bytes, steady reserved
@@ -177,7 +186,10 @@ print(x:get(2, 3), x:version()) -- 42  1
 The CPU ops work as functions such as `sm.add(x, y)` and tensor methods
 such as `x:add(y)`. Arithmetic also supports Lua operators. Elementwise
 ops broadcast shapes from the right and accept Lua numbers as float32
-scalars. Comparisons return float32 masks with values `0` and `1`.
+scalars. Comparisons return floating masks with values `0` and `1`;
+floating operands keep their floating dtype, while integer and boolean
+operands are promoted to float64 on CPU/CUDA (float32 on Metal/ROCm) before
+comparison. Integer tensors can be cast to floating dtypes with `cast`.
 
 ```lua
 local sm = require("snowmoon")
@@ -303,8 +315,9 @@ local cleaned = sm.where(activations:isfinite(), activations, 0)
 
 `sm.tensor` accepts boolean values with `dtype = "bool"`. Use a boolean
 tensor as a condition in `where` or as a mask in `sm.nn.cross_entropy`.
-Comparisons `eq`, `ne`, `gt`, `ge`, `lt`, and `le` return FP32 masks.
-`ne` returns 1 for unordered pairs such as `NaN` compared with `NaN`.
+Comparisons `eq`, `ne`, `gt`, `ge`, `lt`, and `le` accept floating, integer,
+and boolean operands and return floating masks. `ne` returns 1 for unordered
+pairs such as `NaN` compared with `NaN`.
 
 ### Apply sigmoid or softplus
 
@@ -333,8 +346,8 @@ and they can be traced by `sm.jit`.
 ### Common tensor conveniences
 
 Comparison functions `sm.gt`, `sm.ge`, and `sm.ne` complement `lt`, `le`,
-and `eq`; they accept tensors or Lua scalars with broadcasting and return
-FP32 masks. Methods such as `x:gt(0)` and `x:ne(y)` are available.
+and `eq`; they accept floating, integer, or boolean tensors and Lua scalars
+with broadcasting. Methods such as `x:gt(0)` and `x:ne(y)` are available.
 
 `sm.zeros_like(x)`, `sm.ones_like(x)`, and `sm.full_like(x, value)` preserve
 the input shape, dtype, and device unless `options` overrides them. `options`
@@ -358,6 +371,88 @@ negative axes count from the right. All of these are useful when porting
 PyTorch or JAX code that reshapes attention outputs or flattens convolution
 features.
 
+### Contract tensors with einsum
+
+`sm.einsum(equation, ...)` evaluates named-index contractions using letters,
+repeated-index diagonals, and ellipsis broadcasting. Explicit output labels
+follow `->`; without `->`, labels appearing exactly once are emitted in
+alphabetical order after any ellipsis dimensions.
+
+```lua
+local sm = require("snowmoon")
+local a = sm.randn({ 2, 3, 4 }, sm.random.generator(1))
+local b = sm.randn({ 2, 4, 5 }, sm.random.generator(2))
+local c = sm.einsum("bij,bjk->bik", a, b)       -- batched matmul
+local t = sm.einsum("...ii->...", sm.linalg.eye(3)) -- trace
+local d = sm.einsum("ij->ji", sm.tensor({1, 2, 3, 4, 5, 6}, {2, 3}))
+```
+
+Floating `float32` and `float64` tensors are supported. Repeated operands and
+indices are handled by diagonal extraction and pairwise tensor contractions;
+ordinary matrix-product patterns use batched `matmul`, while outer/elementwise
+patterns use broadcasting. Autograd and `sm.jit` replay work through the
+underlying tensor operations. Contracted dimensions of size one broadcast,
+matching NumPy/PyTorch behavior. Invalid subscripts, duplicate output labels,
+missing output labels, mismatched repeated dimensions, and incompatible
+dimensions raise errors.
+
+### Linear algebra helpers
+
+`sm.linalg` offers products, diagonals, Cholesky factorization, and 2D linear
+solves built from tensor operations:
+
+```lua
+local sm = require("snowmoon")
+local linalg = sm.linalg
+local a = sm.tensor({4, 0, 0, 9}, {2, 2})
+local b = sm.tensor({4, 9})
+local x = linalg.solve(a, b)                   -- {1, 1}
+local l = linalg.cholesky(a)                   -- lower triangular factor
+local inv = linalg.inv(a)                      -- inverse
+local det = linalg.det(a)                      -- 36
+```
+
+- `linalg.eye(rows, columns, options)` or `linalg.eye(size, options)` creates
+  a `float32`/`float64` identity matrix (eager construction).
+- `linalg.trace(x)` sums the trailing diagonal and supports leading batch
+  dimensions. `linalg.diag(x, offset)` embeds a 1D vector (eager,
+  differentiable) or extracts a diagonal from a 2D matrix (offset defaults to
+  zero and supports rectangular matrices); extraction supports JIT/grad.
+- `linalg.outer(a, b)` and `linalg.dot(a, b)` operate on 1D tensors and inherit
+  autograd/JIT support from `einsum`.
+- `linalg.cholesky(x)` reads the lower triangle, supports leading batch
+  dimensions, autograd, and JIT, and checks positive definiteness in eager
+  mode. Upper-triangle gradients are zero.
+- `linalg.eigh(x, options)` computes sorted eigenvalues and an orthonormal
+  eigenvector basis for symmetric matrices using cyclic Jacobi rotations.
+  Leading batch dimensions, autograd, and JIT are supported; optional
+  `options.sweeps` controls the sweep count. Eigenvector signs are arbitrary
+  and repeated eigenvalues have non-unique bases.
+- `linalg.svd(x, options)` returns the economy decomposition `U, S, Vh` with
+  descending singular values using one-sided Jacobi rotations. Leading batch
+  dimensions, rank-deficient/zero matrices (orthonormal completion of zero
+  singular columns), autograd, and JIT are supported; `options.sweeps`
+  controls the sweep count.
+- `linalg.qr(x, options)` computes a Householder QR factorization. Default
+  `mode = "reduced"` returns `Q, R` with `Q` `{..., m, k}` and `R`
+  `{..., k, n}`; `mode = "complete"` returns `Q` `{..., m, m}` and `R`
+  `{..., m, n}`. Lower-triangular entries of `R` are exactly zero.
+- `linalg.solve(matrix, rhs)` performs Gaussian elimination with partial
+  pivoting for square matrices `{n, n}` or batched matrices `{..., n, n}` and
+  matching vector `{..., n}` or matrix `{..., n, k}` right-hand sides.
+  `linalg.inv` and `linalg.det` build on the same elimination path and support
+  the same leading batch dimensions (`det` returns `{...}` for batched
+  matrices). These three functions support autograd and CPU/CUDA execution but
+  are eager-only because row pivoting reads pivot magnitudes; they raise on
+  singular `solve`/`inv` matrices, and `det` returns zero for a singular
+  matrix.
+
+Complex-valued linalg/einsum are not bundled yet. JIT-compiled `solve`/`inv`/
+`det` also remain unsupported because their pivoting is data-dependent and
+eager-only; `eigh`, `svd`, and `qr` are iterative tensor decompositions and do
+support JIT replay and autograd (with arbitrary eigenvector/singular-vector
+signs and an `options.sweeps` knob for convergence).
+
 ### Activations, containers, and encoder attention
 
 `sm.nn.relu`, `leaky_relu`, `elu`, `selu`, `sigmoid`, and `tanh` are
@@ -372,10 +467,14 @@ and JIT where the primitives do.
 `sm.nn.Sequential(...)` accepts layers positionally or as a dense array. It
 registers children as `"1"`, `"2"`, and so on, preserves parameter order in
 `state_dict` and `named_parameters`, propagates `train()`/`eval()`, works with
-`sm.jit` inference, and returns its input when empty. `sm.nn.Identity()`
-returns its input. `sm.nn.Flatten(start_axis, end_axis)` flattens after the
-batch axis by default using `flatten`; all axes are one-based, and negative
-end axes count from the right.
+`sm.jit` inference, and returns its input when empty. `sm.nn.ModuleList(...)`
+provides an array-like registered container (numeric indexing, `#`, `ipairs`)
+for stacks of blocks with extra arguments such as masks or caches. Modules
+support `apply(fn)`, `zero_grad()`, `add_module(name, child)`, numeric child
+indexing, and eager `to(device)` migration of registered parameters/buffers.
+`sm.nn.Identity()` returns its input. `sm.nn.Flatten(start_axis, end_axis)`
+flattens after the batch axis by default using `flatten`; all axes are
+one-based, and negative end axes count from the right.
 
 `sm.nn.Attention` accepts `causal = false` for bidirectional encoder
 attention. Non-causal layers use the same projections and mask options with
@@ -995,10 +1094,16 @@ Use the suffix `_` to fill an existing tensor under `no_grad`. This preserves
 its identity and gradient setting and increments the storage version.
 Layer constructors use their own initializers when no weight is supplied.
 
-Use `seed` or an immutable random key as `source` to reproduce a draw.
-Pass a mutable generator as `source` to advance a reusable stream across
+Use `seed` or an immutable random key as `source` (or `generator`) to
+reproduce a draw. Pass a mutable generator to advance a reusable stream across
 layers. Save the generator state alongside a checkpoint to resume that
 stream.
+
+`uniform_`, `normal_`, `constant_`, `zeros_`, `ones_`, and `trunc_normal_`
+provide PyTorch/HuggingFace-style in-place initialization on floating tensors.
+`uniform_` accepts `low`/`high`, `normal_` accepts `mean`/`std`, and
+`trunc_normal_` accepts `mean`, `std`, `a`, and `b`; all accept `seed`,
+`source`, or the `generator` alias for deterministic draws.
 
 Xavier and Kaiming infer fans from the weight layout `{out, in, ...}`.
 Use `out_axis` and `in_axis` for other layouts. For example, a Snowmoon
@@ -1175,28 +1280,125 @@ local second, next_hidden, next_cell = lstm(second_chunk, hidden, cell)
 
 local gru = sm.nn.GRU(8, 16, { seed = 17, bias = false })
 local sequence, final_hidden = gru(input)
+
+local deep = sm.nn.LSTM(8, 16, {
+    seed = 17, num_layers = 2, bidirectional = true, dropout = 0.1,
+})
+local deep_output, deep_hidden, deep_cell = deep(input)
 ```
 
-Both sequence layers run a single forward direction. Inputs are FP32 tensors
-shaped `{batch, time, input_features}`. Outputs are shaped
-`{batch, time, hidden_features}`, and every state is shaped
-`{batch, hidden_features}` on the input device. The default state is zero.
-Pass both states to an LSTM to continue from an earlier chunk. A GRU takes
-only its hidden state. An empty time axis returns an empty sequence and the
-initial state. Call `:detach()` on state at a chunk boundary to stop gradients
-from crossing it.
+Both sequence layers default to a single forward direction. Inputs are FP32
+tensors shaped `{batch, time, input_features}`. Outputs are shaped
+`{batch, time, hidden_features * directions}`, where `directions` is 2 for a
+bidirectional layer. With the default single-layer unidirectional configuration
+each state is shaped `{batch, hidden_features}` on the input device. Stacked or
+bidirectional layers use state shape
+`{num_layers * directions, batch, hidden_features}`, ordered forward then
+reverse for each layer. The default state is zero. Pass both states to an LSTM
+to continue from an earlier chunk. A GRU takes only its hidden state. An empty
+time axis returns an empty sequence and preserves the initial state values.
+Call `:detach()` on state at a chunk boundary to stop gradients from crossing
+it. Unidirectional stacks can be split across time chunks exactly; carrying
+states across chunks of a bidirectional layer is not equivalent to processing
+the entire sequence at once.
+
+`num_layers` defaults to `1`, `bidirectional` to `false`, and `dropout` to
+`0`. Dropout applies between stacked layers (never after the last layer) in
+training mode and has no effect for a single layer. Stacked and bidirectional
+layers register children named `layer1`, `layer1_reverse`, `layer2`, and so on,
+so their state dictionaries use paths such as `layer1.weight_ih`.
 
 `LSTMCell(input_features, hidden_features, options)` and
 `GRUCell(input_features, hidden_features, options)` take one
 `{batch, input_features}` step and return only the updated state. All four
-constructors accept `seed`, `device`, and `bias`. The bias defaults to enabled.
-State is owned by the caller.
+constructors accept `seed`, `device`, and `bias`; the sequence layers also
+accept the stacking options above. The bias defaults to enabled. State is owned
+by the caller.
 
 Weights are stored as `weight_ih` and `weight_hh`, in rows of hidden units per
 gate. Bias vectors use `bias_ih` and `bias_hh`. The gate order is input, forget,
 candidate, output for LSTM and reset, update, candidate for GRU. The GRU applies
 reset after the recurrent affine transform. The parameter layout matches
 PyTorch's cells and the first forward layer of its sequence modules.
+
+### Compose Transformer encoder and decoder stacks
+
+`sm.nn.TransformerEncoderLayer(d_model, nhead, options)` and
+`sm.nn.TransformerDecoderLayer(d_model, nhead, options)` implement
+batch-first pre-norm or post-norm Transformer blocks. They accept
+`dim_feedforward` (default `4 * d_model`), `dropout` (default `0.1`),
+`activation` (`"relu"`, `"gelu"`, or `"silu"`), `norm_first`,
+`layer_norm_eps`, `bias`, `seed`, `device`, and `causal`. Encoder layers are
+bidirectional by default; decoder layers default to causal self-attention and
+always use bidirectional cross-attention.
+
+```lua
+local sm = require("snowmoon")
+local nn = sm.nn
+local encoder = nn.TransformerEncoder(
+    nn.TransformerEncoderLayer(32, 4, { seed = 17, dropout = 0.1, activation = "gelu" }),
+    3, { norm = nn.LayerNorm(32) })
+local decoder = nn.TransformerDecoder(
+    nn.TransformerDecoderLayer(32, 4, { seed = 18, dropout = 0.1 }), 3)
+
+local source = sm.randn({ 2, 8, 32 }, sm.random.generator(1))
+local target = sm.randn({ 2, 5, 32 }, sm.random.generator(2))
+local memory = encoder(source)
+local output = decoder(target, memory)
+```
+
+Masks use Snowmoon's 0 = allow, nonzero = block convention and may be float32
+or bool. Attention masks accept `{queries, keys}`, `{batch, queries, keys}`, or
+broadcastable `{batch, heads, queries, keys}` tensors. Padding masks are
+`{batch, time}` tensors with zero for valid tokens and nonzero for padded
+tokens; padded tokens are blocked as keys. Masks can be passed positionally or
+through an options table (`mask`/`src_mask`,
+`padding_mask`/`src_key_padding_mask` for encoders; `self_mask`/`mask`/
+`tgt_mask`, `memory_mask`/`cross_mask`, `self_padding_mask`/`padding_mask`/
+`tgt_key_padding_mask`, and `memory_padding_mask`/`memory_key_padding_mask`/
+`cross_padding_mask` for decoders).
+
+`TransformerEncoder(layer, num_layers, options)` and
+`TransformerDecoder(layer, num_layers, options)` clone their template layer
+into an independently parameterized `layers` ModuleList (state paths such as
+`layers.1.self_attn.q_proj.weight`) and accept an optional output norm via
+`options.norm` or a positional module. A factory function
+`function(index) ... end` can be passed instead of a template to initialize
+each layer independently. Arbitrary sequence lengths are supported without a
+fixed context limit. For `sm.jit` replay with nonzero dropout, run the layer in
+eval mode or set `dropout = 0`; masked and padded forward calls replay exactly
+when dropout is disabled or inactive.
+
+`sm.nn.Transformer(d_model, nhead, options)` provides the fused encoder-decoder
+wrapper. It builds an encoder and decoder stack with final LayerNorms and runs
+both in one call. Defaults match the layer constructors: `num_encoder_layers = 6`,
+`num_decoder_layers = 6`, `dim_feedforward = 4 * d_model`, `dropout = 0.1`,
+`activation = "relu"`, `encoder_causal = false`, `decoder_causal = true`, and
+`norm_first = false`; pass `decoder_causal = false` for unmasked PyTorch-style
+decoder behavior. `custom_encoder` and `custom_decoder` replace the default
+stacks without adding final norms. Like PyTorch `nn.Transformer`, construction
+Xavier-initializes all rank > 1 parameters (including custom modules) and
+leaves rank-1 parameters unchanged; load state after construction to restore
+custom weights. The wrapper always uses batch-first `{batch, time, d_model}`
+tensors and accepts either an options table
+(`src_mask`/`tgt_mask`/`memory_mask`,
+`src_key_padding_mask`/`src_padding_mask`,
+`tgt_key_padding_mask`/`tgt_padding_mask`,
+`memory_key_padding_mask`/`memory_padding_mask`/`cross_padding_mask`) or
+positional masks in PyTorch order (`src_mask`, `tgt_mask`, `memory_mask`,
+`src_key_padding_mask`, `tgt_key_padding_mask`, `memory_key_padding_mask`).
+Masks keep Snowmoon's zero-allow/nonzero-block convention; additive float masks
+and per-call `is_causal` hints are not accepted. State keys include
+`encoder.layers.1...`, `encoder.norm.weight`, `decoder.layers.1...`, and
+`decoder.norm.weight`.
+
+```lua
+local model = nn.Transformer(32, 4, {
+    num_encoder_layers = 3, num_decoder_layers = 3, dropout = 0, seed = 19,
+})
+local output = model(source, target, { tgt_key_padding_mask = nil })
+assert(output:shape()[3] == 32)
+```
 
 ### Register module buffers
 
@@ -1386,6 +1588,94 @@ separate storage so their values can be restored independently.
 
 ## Training examples
 
+### Tokenize text with BPE or WordPiece
+
+`sm.tokenizer` provides eager host-side text tokenizers that return one-based
+token IDs compatible with `sm.nn.Embedding` and `cross_entropy`.
+
+```lua
+local sm = require("snowmoon")
+local tokenizer = sm.tokenizer.train_bpe(
+    { "low lower lowest", "newer wider", "low lower" },
+    { vocab_size = 266, min_frequency = 2, lowercase = true,
+      special_tokens = { "<|endoftext|>" } })
+local ids = tokenizer:encode("Low lower widest")
+local text = tokenizer:decode(ids)
+assert(text == "low lower widest")
+```
+
+`sm.tokenizer.BPE(options)` supports byte-level GPT-2 style pre-tokenization
+(default) or UTF-8 codepoint BPE, explicit `vocab` arrays/maps and ordered
+`merges` (each merged token must exist in the vocabulary), `special_tokens`,
+`added_tokens`, optional BOS/EOS wrapping, lowercase/add-prefix-space options,
+and `max_length` truncation. `sm.tokenizer.train_bpe(texts, options)` trains
+deterministically from an array or iterator; special tokens come first, then the
+byte alphabet (or sorted observed symbols), then merges in order.
+`sm.tokenizer.WordPiece(options)` implements BERT-style basic tokenization
+(control/whitespace cleanup, optional lowercase and Latin/Greek/Cyrillic accent
+stripping, CJK splitting, punctuation splitting) and greedy longest-match
+WordPiece with `##` continuations, `[CLS]`/`[SEP]` wrapping by default,
+`never_split`, `added_tokens`, and `max_input_chars_per_word`.
+`sm.tokenizer.train_wordpiece(texts, options)` deterministically trains a
+WordPiece tokenizer from an array or iterator using HuggingFace
+`tokenizers`-style weighted `##` pair merges, with `min_frequency`,
+`initial_alphabet`, `limit_alphabet`, reserved special/`never_split` exclusion,
+named-token defaults, and sorted deterministic alphabet/continuation/tie
+ordering. It rejects a target smaller than the initial vocabulary and documents
+its differences from HuggingFace hash-order ties and the TensorFlow
+Text/KerasHub threshold learner.
+
+Added tokens can be strings or tables with `content`, `special`, `normalized`,
+`lstrip`, `rstrip`, and `single_word` flags. They match atomically before
+normalization/merging, consume strip whitespace, respect word boundaries, and
+preserve their flags in `state_dict` checkpoints. Constructor IDs are assigned
+from base `vocab`, missing `special_tokens`, then missing `added_tokens`; file
+loaders preserve declared zero-based file IDs as dense one-based Snowmoon IDs.
+
+`sm.tokenizer.load_bpe(vocab_path, merges_path, options)` loads GPT-2 style
+`vocab.json` plus `merges.txt` (LF/CRLF, optional BOM, `#version` headers, strict
+two-token lines), and `sm.tokenizer.load_wordpiece(vocab_path, options)` loads
+BERT `vocab.txt`. `sm.tokenizer.from_pretrained(directory, options)` loads local
+classic directories (`vocab.json` + `merges.txt`, or `vocab.txt`) together with
+`tokenizer_config.json`, `special_tokens_map.json`, `added_tokens.json`, and
+`added_tokens_decoder` metadata; configuration conflicts, non-consecutive added
+IDs, unknown active config keys, `tokenizer.json`-only directories, and
+SentencePiece model directories are rejected explicitly. Metadata keys are
+ignored as documented in the tokenizer API page.
+`sm.tokenizer.load_sentencepiece(model_path, options)` directly loads existing
+SentencePiece Unigram `.model` protobuf files (SentencePiece 0.2.3 fixtures
+include identity, byte-fallback, `nmt_nfkc` precompiled-charsmap, user-defined/
+control-symbol, custom `unk_surface`, and whitespace-suffix models): normalization
+runs the Darts charsmap pipeline and user-defined-prefix protection, Viterbi
+scoring uses normal/user-defined/unknown costs, unknown runs merge or expand
+through 256 `<0xXX>` byte pieces, and decoding handles control skipping,
+unknown surfaces, byte queues, and dummy whitespace. SentencePiece tokenizers
+expose `piece_score`, type predicates, special IDs, `normalize`, one-based IDs,
+and state/checkpoint restore via `sm.tokenizer.SentencePiece(state)`;
+`load_sentencepiece` accepts `add_bos_token`/`add_eos_token` wrappers. SentencePiece
+model training and SentencePiece BPE/WORD/CHAR models, n-best/sampling, and
+denormalizer charsmap are not implemented; structured padded `encode_batch`
+remains BPE/WordPiece-only.
+
+Both tokenizers expose `encode`, `encode_batch`, `decode`, `decode_batch`,
+`tokenize`, `convert_tokens_to_ids`, `convert_ids_to_tokens`, `token_to_id`,
+`id_to_token`, `vocab_size`, `get_vocab`, and state dictionaries compatible with
+`sm.checkpoint.save`/`load`; `sm.tokenizer.BPE(state)` and
+`sm.tokenizer.WordPiece(state)` rebuild from saved state. Pass
+`{ skip_special_tokens = true }` to `decode` to omit special tokens.
+`encode_batch(texts, options)` preserves the legacy array-of-ID-arrays return
+when only legacy single-sequence options are used, and returns a structured
+`{ input_ids, attention_mask, token_type_ids }` batch when batch options such as
+`padding`, `truncation`, `return_attention_mask`, or `return_tensors` are
+provided. It supports longest/max-length and left/right padding, left/right
+truncation preserving wrapper specials, one-based pad IDs, and `int64` Snowmoon
+tensors on CPU/CUDA/Metal/ROCm via `return_tensors = "tensor", device = ...`.
+SentencePiece model training and SentencePiece BPE/WORD/CHAR models,
+`tokenizer.json` pipelines, TF-Text threshold-style WordPiece learner options,
+sentence-pair/overflowing-window batch helpers, and custom WordPiece
+continuation prefixes/end-of-word suffixes are not bundled; token tensors are
+created only when requested.
+
 ### Load an indexed dataset
 
 `sm.data.batches(source, options)` makes one pass over a finite source.
@@ -1506,9 +1796,10 @@ entry contains `step`, `first`, and `second`. Restore the snapshot with
 parameter order and settings. Save the model weights and training progress
 alongside the optimizer state when writing your own checkpoint.
 
-SGD, AdamW, RMSprop, and Adagrad accept an array of parameter groups. Every group has a
-`params` array and can override the constructor settings. The script decides
-which tensors belong to each group.
+SGD, Adam, AdamW, Adamax, NAdam, Adadelta, Adafactor, Shampoo, Muon, RMSprop,
+and Adagrad accept an array of parameter groups. Every group has a `params` array and can override
+the constructor settings. LBFGS instead takes a single flat array of unique
+leaf tensors. The script decides which tensors belong to each group.
 
 ```lua
 local optimizer = sm.optim.AdamW({
@@ -1524,7 +1815,7 @@ parameter path and checks group membership, settings, and learning rate
 inheritance. When saving an optimizer by itself, recreate its parameter order
 before loading.
 
-### Train with RMSprop or Adagrad
+### Train with adaptive optimizers or LBFGS
 
 ```lua
 local optimizer = sm.optim.RMSprop(model:parameters(), {
@@ -1535,12 +1826,128 @@ loss:backward()
 optimizer:step()
 ```
 
-Both take dense FP32 parameters and gradients and run on CPU and CUDA.
-They support parameter groups, `step(rate)`, and `step_with_grads`.
-A parameter without a gradient keeps its state and step count.
-For both optimizers, `weight_decay` adds a scaled parameter to the
-gradient before updating the accumulator. `maximize = true` reverses the
-objective gradient before adding that penalty.
+`sm.optim.Adam` provides PyTorch-style Adam with coupled L2 weight decay
+(default `weight_decay = 0`) alongside `AdamW` (default `0.01`). Both share
+parameter groups, state dictionaries, rate overrides, and named checkpoint
+integration. They support dense FP32/FP64 parameters and gradients and run on
+CPU and CUDA. A parameter without a gradient keeps its state and step count.
+For both optimizers, `weight_decay` adds a scaled parameter to the gradient
+before updating the accumulator. `maximize = true` reverses the objective
+gradient before adding that penalty (where supported by the selected
+optimizer).
+
+PyTorch-compatible `sm.optim.Adamax`, `sm.optim.NAdam`, and
+`sm.optim.Adadelta` provide the remaining classic adaptive update rules:
+
+- `Adamax` defaults to `lr = 0.002, beta1 = 0.9, beta2 = 0.999, eps = 1e-8`;
+  it maintains a first moment and an exponentially weighted infinity norm
+  `max(beta2 * inf, |g| + eps)` with `1 - beta1^step` bias correction.
+- `NAdam` defaults to `lr = 0.002, beta1 = 0.9, beta2 = 0.999, eps = 1e-8,
+  momentum_decay = 0.004`; set `decoupled_weight_decay = true` for AdamW-style
+  decay. Its scalar `mu_product` state is serialized in state dictionaries and
+  checkpoints.
+- `Adadelta` defaults to `lr = 1.0, rho = 0.9, eps = 1e-6`; it tracks
+  `square_avg` and `acc_delta` buffers and uses the previous accumulated update
+  in the step numerator.
+
+All three accept `maximize`, parameter groups, `step(rate)`, and
+`step_with_grads`, and their updates match PyTorch's reference formulas.
+
+`sm.optim.Adafactor` implements PyTorch 2.16 `torch.optim.Adafactor` by default
+with options `lr = 0.01`, `beta2_decay = -0.8`, `eps = { false, 1e-3 }`, `d = 1`,
+`weight_decay = 0`, and `maximize = false`. `eps` is a two-element array
+`{ epsilon1, epsilon2 }`; `epsilon1 = false` selects the parameter dtype
+epsilon (`2^-23` for FP32, `2^-52` for FP64), matching PyTorch's `None`.
+Rank > 1 parameters store factored `row_var` and `col_var` moments (parameter
+shape with the last or penultimate axis set to 1), while vectors and scalars
+store a full-shape `variance` moment, matching PyTorch's memory-saving
+factorization. The update uses `rho_t = min(lr, 1 / sqrt(step))`, parameter
+RMS scaling floored by `epsilon2`, update RMS clipping by `d`, and decoupled
+weight decay `1 - lr * weight_decay`; `maximize` negates the gradient.
+Explicitly passing HuggingFace Adafactor options (`relative_step`,
+`scale_parameter`, `warmup_init`, `beta1`, `clip_threshold`, or the `decay_rate`
+alias) or setting `compat = "huggingface"` selects HuggingFace
+`transformers.optimization.Adafactor` semantics and defaults, including
+`lr = false` for relative-step mode, HuggingFace epsilon defaults, optional
+`exp_avg` first-moment state, effective-learning-rate weight decay, and
+warmup/relative step schedules; `maximize` remains available as a Snowmoon
+extension. Default PyTorch behavior is unchanged.
+
+`sm.optim.Shampoo` implements classic single-device root-inverse Shampoo
+following Meta `DistributedShampoo` (`RootInvShampoo` with
+`target_parameter_dimensionality = math.inf` and unpacked factors):
+Kronecker factor matrices are accumulated per parameter dimension with
+`beta2` (default `1`, AdaGrad-style accumulation), filtered gradient EMA with
+`beta1` (default `0.9`) and `beta3` (`-1` follows `beta1`), bias correction,
+and inverse-root preconditioners computed on block factors via symmetric
+eigendecomposition and cached according to `precondition_frequency` and
+`start_preconditioning_step`. Defaults are `lr = 0.01`, `epsilon = 1e-12`,
+`weight_decay = 0`, `weight_decay_type = "decoupled"` (`"l2"` is also
+available), and `max_preconditioner_dim = 1024`; dimensions larger than the
+limit are split into blocks along every dimension without merging small
+dimensions. Set `use_bias_correction = false` for unadjusted EMA updates,
+`inverse_exponent` to a positive scalar to override the classic
+`1 / (2 * order)` exponent, or `grafting = "sgd" | "adagrad" | "rmsprop" |
+"adam"` with `grafting_epsilon`/`grafting_beta2` to enable norm-grafted
+directions (grafting is used before `start_preconditioning_step` and rescales
+Shampoo per block afterward). `epsilon` should be chosen relative to the
+parameter dtype; very small values can be lost in FP32 on rank-deficient
+factors. Distributed Shampoo, small-dim merging, SOAP/eigenvalue correction,
+KL/spectral variants, iterate averaging, packed factors, and alternative
+root solvers are not bundled.
+
+`sm.optim.Muon` implements PyTorch 2.16.0 `torch.optim.Muon` for 2D hidden
+weight matrices (non-2D parameters are rejected at construction). Defaults are
+`lr = 0.001`, `weight_decay = 0.1`, `momentum = 0.95`, `nesterov = true`,
+`ns_coefficients = { 3.4445, -4.7750, 2.0315 }`, `eps = 1e-7`, `ns_steps = 5`,
+and `adjust_lr_fn = "original"` (PyTorch `None`). The momentum buffer uses
+PyTorch's normalized `lerp` EMA `B = momentum * B + (1 - momentum) * grad`,
+Nesterov direction `(1 - momentum) * grad + momentum * B` when enabled, BF16
+quintic Newton–Schulz orthogonalization (transposing tall matrices, clamping
+the Frobenius norm from below by `eps`, and emulating BF16 output rounding via
+cast windows around FP32 arithmetic), decoupled weight decay
+`p * (1 - lr * weight_decay)`, and original/match_rms_adamw/spectral_unclamped
+shape-based learning-rate adjustment. State stores `step` and
+`momentum_buffer`; parameter groups, `step(rate)`, `step_with_grads`, state
+dictionaries, and checkpoints follow the shared optimizer protocol. Tests compare
+actual PyTorch Muon trajectories and momentum buffers against the fixture for
+square/tall/wide matrices, custom coefficients/steps, groups, and alternatives;
+Optax's unnormalized momentum/bias correction, >2D dimension reshapes,
+preconditioning choices, adaptive scaling, and coefficient schedules are not
+included, nor are `foreach`, `maximize`, sparse/complex parameters, or
+FP16/BF16 parameter states.
+
+For small deterministic optimization problems, `sm.optim.LBFGS` implements
+limited-memory BFGS with a closure-based `step`:
+
+```lua
+local optimizer = sm.optim.LBFGS(model:parameters(), {
+    lr = 0.5, max_iter = 20, history_size = 50, line_search_fn = "strong_wolfe",
+})
+optimizer:step(function()
+    local loss = objective(model)
+    loss:backward()
+    return loss
+end)
+```
+
+The closure computes the scalar loss and gradients; `LBFGS` clears parameter
+gradients before each evaluation. Pass `line_search_fn = "strong_wolfe"` for
+cubic-interpolated strong Wolfe line search, or omit it for fixed steps.
+Options include `max_eval`, `tolerance_grad`, `tolerance_change`, `history_size`,
+and `maximize`. The closure may return a scalar tensor or number; `step`
+returns the initial closure result. LBFGS accepts only a flat list of unique
+same-device/same-dtype leaf parameters (no parameter groups) and is eager-only
+because it reads scalar loss and pivot values during line search. Its global
+history state (`d`, `t`, `old_dirs`, `old_stps`, `ro`, `H_diag`,
+`prev_flat_grad`, `prev_loss`, `func_evals`, `n_iter`) is preserved by
+`state_dict`, `load_state_dict`, and named model checkpoints. Tests compare
+Adamax, NAdam, Adadelta, Adafactor (PyTorch and HuggingFace modes), and LBFGS
+trajectories against PyTorch/HuggingFace fixtures, including Adafactor's
+factored moments, first moment, float64 state, and parameter
+groups, Shampoo parameters/factors against Meta DistributedShampoo
+trajectories including blocking, grafting, and float64 state, and Muon
+parameters/momentum buffers against PyTorch 2.16.0 `torch.optim.Muon`.
 
 RMSprop keeps a moving squared-gradient average with smoothing factor
 `alpha` (default 0.99). Centering adds a mean-gradient buffer and uses
@@ -1642,10 +2049,16 @@ elements and KL averages over distributions after summing along the class axis.
 Use `"none"` for each element or distribution, `"sum"` for a scalar total,
 or `"parts"` for the scalar sum and count used by `accumulate_gradients`.
 
-### Measure accuracy and IoU across batches
+### Measure accuracy, IoU, precision, recall, and F1 across batches
 
-Use `sm.metrics.accuracy{ top_k = 3 }` for top-k accuracy or
-`sm.metrics.iou{ num_classes = 4 }` for macro intersection over union. Call
+Use `sm.metrics.accuracy{ top_k = 3 }` for top-k accuracy,
+`sm.metrics.iou{ num_classes = 4 }` for macro intersection over union, or
+`sm.metrics.precision`, `sm.metrics.recall`, and `sm.metrics.f1` with
+`num_classes` for per-class classification scores. Precision and recall also
+accept `top_k` with logits, counting each sample's stable top-k class IDs as
+predicted positives and its one target as truth (TorchMetrics multiclass one-hot
+top-k precision/recall; micro precision is hits/(samples*k), micro recall is
+top-k accuracy); IoU and F1 retain top-1 behavior and reject `top_k`. Call
 `metric:update(logits, targets)` for each batch and `metric:compute()` to
 read the result. `metric:reset()` clears the accumulated counts. Logits
 use the last class axis unless `axis` is supplied. For precomputed integer
@@ -1653,16 +2066,158 @@ predictions, supply `num_classes` and use top-1. `ignore_index` is a constructor
 option. An update can also take `{ mask = mask }` with a target-shaped bool
 or FP32 tensor.
 
-IoU supports `average = "macro"`, `"micro"`, and `"none"`. Macro averages
-classes with a nonempty union. `"none"` returns a list in class order with
-zero for absent classes. An empty metric returns zero, or a list of zeros
-for per-class IoU. A CUDA update reads back counts, which synchronizes once
-per batch.
+IoU, precision, recall, and F1 support `average = "macro"`, `"micro"`, and
+`"none"`. Macro averages classes with truth or predicted samples (a nonempty
+union). Micro precision, recall, and F1 equal single-label accuracy. `"none"`
+returns a list in class order with zero for absent classes. An empty metric
+returns zero, or a list of zeros for per-class metrics. Precision uses
+`matched / predicted` per class, recall uses `matched / truth`, and F1 uses
+`2 * matched / (truth + predicted)`. A CUDA update reads back counts, which
+synchronizes once per batch.
+
+### Confusion matrices, ROC AUC, and average precision
+
+`sm.metrics.confusion_matrix{ num_classes = 3 }` accumulates exact counts from
+integer IDs or floating logits with a class axis. Rows are true classes and
+columns are predicted classes; `normalize` accepts `"none"`, `"true"` (row
+sums), `"pred"` (column sums), or `"all"` (total), with zero denominators
+producing zero. `compute()` returns nested Lua rows `matrix[true][pred]`.
+Optional `axis` and `ignore_index` match the other classifiers, and
+`{ mask = mask }` excludes samples before class-range validation. This matches
+scikit-learn and TorchMetrics confusion-matrix orientation/normalization and
+Keras's raw row/column convention, using one-based labels and Lua tables.
+
+`sm.metrics.roc_auc(options)` and `sm.metrics.average_precision(options)`
+accumulate exact threshold-sweep rankings. Binary scores have the target shape
+and targets must be class IDs 1 or 2 (`positive_label` defaults to 2).
+Multiclass scores have one extra class axis; each class is evaluated one-vs-rest
+and reduced with `average = "macro"` (default), `"weighted"` by support, or
+`"none"` (one-based list). `from_logits = true` applies softmax over classes,
+`false` uses raw scores, and the default auto-applies softmax when any active
+multiclass score falls outside `[0, 1]` (following TorchMetrics; Snowmoon's
+`from_logits` flag is explicit like Keras). `roc_auc` also accepts `max_fpr` in
+`(0, 1]` for binary standardized partial AUC using McClish correction; other
+multiclass values are rejected. Average precision is the non-interpolated step
+AP of scikit-learn and TorchMetrics, not Keras's fixed-threshold Riemann
+approx or interpolated PR-AUC. `average = "none"` returns zero for undefined
+classes, and macro/weighted averages skip classes lacking positives (and, for
+ROC AUC, negatives). Metrics return `0` when empty; binary/multiclass updates
+store scores for exact sorting, using `O(samples)` or `O(samples × classes)`
+memory until `reset()`. Masks use the same nonzero-includes convention as the
+other metrics. CPU and CUDA updates copy values to the host accumulators.
+
+```lua
+local matrix_metric = sm.metrics.confusion_matrix{ num_classes = 3, normalize = "true" }
+matrix_metric:update(sm.indices({ 1, 3, 2, 2 }), sm.indices({ 1, 1, 2, 3 }))
+
+local auc = sm.metrics.roc_auc()
+local ap = sm.metrics.average_precision()
+local scores = sm.tensor({ 0.1, 0.4, 0.35, 0.8 }, { 4 })
+local targets = sm.indices({ 1, 1, 2, 2 }, { 4 })
+auc:update(scores, targets)
+ap:update(scores, targets)
+assert(math.abs(auc:compute() - 0.75) < 1e-12)
+assert(math.abs(ap:compute() - 5 / 6) < 1e-12)
+```
+
+`sm.metrics.roc_curve(options)` and `sm.metrics.precision_recall_curve(options)`
+compute exact non-binned threshold curves from the same binary/multiclass OVR
+scores as `roc_auc`/`average_precision`. Binary `compute()` returns
+`{ false_positive_rate, true_positive_rate, thresholds }` (ROC) or
+`{ precision, recall, thresholds }` (PR); multiclass returns a per-class array
+of these tables. ROC thresholds start at `math.huge` and use scikit-learn's
+`drop_intermediate = true` default; PR uses `drop_intermediate = false` by
+default and ends with `(precision=1, recall=0)`. `drop_intermediate` can be
+toggled; empty accumulators return empty arrays and undefined denominators are
+finite `0` (PR recall is `1` with no positive targets). `average`, binned
+threshold curves, trapezoidal PR-AUC, and curve averaging remain out of scope.
+
+`sm.metrics.balanced_accuracy(options)` streams mean per-class recall over
+classes with truth samples; `adjusted = true` applies scikit-learn chance
+correction over the observed truth classes (single observed class returns `0`
+instead of NaN). `sm.metrics.mcc(options)`/`sm.metrics.matthews_corrcoef(options)`
+computes binary/multiclass Matthews correlation from streaming truth,
+prediction, and diagonal counts, returning `0` on a zero denominator following
+scikit-learn (TorchMetrics binary degenerate special cases are not copied).
+`sm.metrics.calibration_error(options)` computes top-label ECE/MCE/RMSE
+calibration error with `n_bins = 15`, `norm = "l1" | "l2" | "max"`, automatic
+or explicit `from_logits`, class-axis multiclass scores (confidence=max
+probability, argmax correctness) or scalar binary scores with
+`positive_label = 1 | 2`; `ignore_index`, masks, and CPU/CUDA updates match the
+other metrics. `sm.metrics.calibration_curve(options)` computes binary
+reliability curves (`prob_true`, `prob_pred`) with `n_bins = 5`,
+`strategy = "uniform" | "quantile"`, the same auto/explicit logits and
+`positive_label` rules, scikit-learn left-boundary binning and linear quantile
+edges, omitting empty bins; it stores active samples for exact quantiles until
+`reset()`. Empty accumulators return `0` for calibration error and empty arrays
+for curves, and probability inputs in `[0, 1]` are used directly without
+requiring row normalization, matching TorchMetrics binned calibration (without
+TorchMetrics's l2 debiasing or classwise variants).
+`sm.metrics.perplexity(options)` streams `exp(mean NLL)` from floating logits
+and one-based integer targets with optional `axis`, `ignore_index`, and masks
+(empty returns `0`). `sm.metrics.bleu(options)` streams corpus BLEU (0–100
+scale) using whitespace tokenization (`tokenizer = "none"`), SacreBLEU 2.6.0
+smoothing (`exp` default, `none`, `floor`, `add-k`), `smooth_value`,
+`max_ngram_order`, `effective_order`, multi-reference closest-length/clipped
+n-gram handling, and lowercase; `compute()` returns `score`, `precisions`, `bp`,
+lengths, `counts`, and `totals`. `sm.metrics.rouge(options)` streams segment-mean
+ROUGE-1/2/L/Lsum following `rouge-score` 0.1.2 tokenization/scoring
+(`use_stemmer=false`, newline-split ROUGE-Lsum, multi-reference best-F1 target
+selection) and returns per-type `{precision, recall, fmeasure}`; Porter
+stemming, NLTK sentence splitting, and bootstrap CIs are not implemented.
+`sm.metrics.classwise_calibration_error(options)` computes per-class
+probability calibration over the same uniform right-boundary bins and returns
+either the macro mean or a one-based per-class list for `norm = "l1" | "l2" |
+"max"`, with `num_classes`, `axis`, `ignore_index`, auto/explicit `from_logits`,
+masks, and atomic rollback; each class component matches binary
+`calibration_error` on indicator targets. Non-whitespace BLEU tokenizers remain
+pending. Classification metrics and `confusion_matrix` accept
+`update(..., { sample_weight = weights })` with a target-shaped finite
+non-negative numeric tensor: weights scale accuracy, IoU, per-class/macro/micro/
+none precision/recall/F1, top-k precision/recall, and confusion entries
+(zero-weight samples are skipped before label validation; masks/ignore_index
+combine; `weight` is rejected). Weighted ranking metrics/curves (`roc_auc`, `average_precision`,
+`roc_curve`, `precision_recall_curve`) and weighted standard/calibration metrics
+(`balanced_accuracy`, `mcc`, `calibration_error`, `calibration_curve`,
+`classwise_calibration_error`) accept the same `sample_weight` option; weighted
+counts feed class supports, partial AUC, curve sweeps, calibration bins, and
+threshold sweeps, with zero-weight samples skipped before validation. Ranking
+metrics also support `multi_class = "ovr" | "ovo"` and `average = "micro"`:
+OVO implements Hand & Till pairwise ROC AUC (macro or pair-prevalence
+weighted, target-present classes only, scalar `roc_auc` only, no sample
+weights/none/micro), and OVR micro flattens sample-class decisions with
+repeated sample weights for `roc_auc`/`average_precision`. `roc_curve` and
+`precision_recall_curve` accept `thresholds = nil | integer>=2 | strictly
+increasing list in [0,1]` for bounded-memory threshold-binned curves using
+`score >= threshold` confusion counts per threshold (`O(thresholds)` binary,
+`O(classes*thresholds)` multiclass), with sample weights/masks/ignore/logits;
+binned ROC returns thresholds descending without a sentinel/drop_intermediate and
+binned PR returns supplied order plus the `(1,0)` sentinel, recall `0` when
+there are no positives. Exact default curves remain `O(samples)` and preserve
+drop_intermediate/sentinel behavior. Weighted text metrics, other fixed
+threshold bins, and separate curve outputs are not bundled. `sm.metrics.classification_report(options)` streams a
+per-class report table (accuracy, classes with precision/recall/F1/support, and
+macro/weighted/micro summaries) using the same confusion counts, masks,
+`sample_weight`, logits/axis, `ignore_index`, and optional `labels` selection as
+other classification metrics; zero denominators return finite zero.
+`sm.metrics.multilabel_accuracy/precision/recall/f1/iou(options)` stream
+multilabel indicator metrics over a trailing label axis (`[..., num_labels]`):
+integer/bool 0/1 indicators or floating scores with strict `> threshold`
+(logits auto-sigmoid when any active score is outside `[0, 1]`, or via
+`from_logits`), micro/macro/weighted/samples/none reductions (accuracy excludes
+samples), target-shaped bool/FP32 masks, elementwise `ignore_index`, and
+prefix-shaped finite non-negative per-sample `sample_weight` (shape without
+the label axis; zero-weight samples skipped before validation). Accuracy is
+elementwise `(tp+tn)/(tp+tn+fp+fn)` like TorchMetrics/Keras (not scikit-learn
+subset accuracy); macro includes all labels and `samples` averages per-sample
+scores weighted by sample weights. Weighted text metrics remain an explicit
+limitation.
 
 ### Schedule learning rates
 
-Use `sm.optim.schedules.warmup_cosine`, `cosine_decay`, or `step_decay`
-to create a function that takes the number of completed optimizer updates.
+Use `sm.optim.schedules.warmup_cosine`, `warmup_linear`, `cosine_decay`,
+`linear_decay`, or `step_decay` to create a function that takes the number of
+completed optimizer updates.
 Call it once per update, after any gradient accumulation. Save the schedule
 settings and completed update count with the run to reproduce its rates.
 
@@ -1893,6 +2448,123 @@ you supply a source or request filtering. `temperature = 0` or `top_k = 1`
 selects greedily and leaves the generator's position unchanged. Stochastic
 sampling consumes one draw per vocabulary row. Use `-math.huge` to mask a
 token and keep at least one finite logit in each row.
+
+### Generate token sequences
+
+`sm.generation.generate(forward, input_ids, options)` runs eager autoregressive
+generation over a logits callback. `input_ids` is an `{batch, time}` `int32` or
+`int64` tensor with one-based token IDs; `forward(ids, context)` returns
+`{rows, vocab}` or `{rows, time, vocab}` `float32`/`bfloat16` logits on the
+input device and runs under `sm.no_grad`. The result contains a `sequences`
+tensor with the same dtype and device, per-step `scores` when
+`output_scores = true`, and `sequences_scores` for beam search.
+
+```lua
+local sm = require("snowmoon")
+local next_tokens = { 2, 3, 1, 2 }
+local function forward(ids, context)
+    local shape = ids:shape()
+    local target = next_tokens[context.step]
+    local values = {}
+    for row = 1, shape[1] do
+        for token = 1, 3 do values[(row - 1) * 3 + token] = token == target and 5 or 0 end
+    end
+    return sm.tensor(values, { shape[1], 3 }, { dtype = "float32" })
+end
+local prompt = sm.indices({ 1 }, { 1, 1 }, { dtype = "int64" })
+local output = sm.generation.generate(forward, prompt, { max_new_tokens = 4 })
+assert(output.sequences:get(1, 5) == 2)
+```
+
+Greedy decoding is the default. Set `do_sample = true` with a random generator
+or key in `source` for multinomial sampling; `temperature`, `top_k`, and `top_p`
+follow `sm.sample_token` semantics, and `temperature = 0` or `top_k = 1` is
+greedy without consuming randomness. `num_return_sequences` repeats batch rows
+for sampling. Set `num_beams > 1` for deterministic beam search with
+`length_penalty`, `early_stopping` (`true`, `false`, or `"never"`), and up to
+`num_beams` returned hypotheses; beam modes require full-sequence callbacks
+(`use_cache = false`).
+
+Combine `num_beams > 1` with `do_sample = true` (and `num_beam_groups = 1`) for
+stochastic beam sampling. Sampling warpers (`temperature`, `top_k`, `top_p`)
+apply to per-row log-probabilities, then `2 * num_beams` distinct
+beam-vocabulary candidates are sampled without replacement per prompt row and
+scored with cumulative beam scores; top hypotheses follow the same EOS,
+`early_stopping`, `length_penalty`, and padding rules as beam search.
+`temperature = 0` or `top_k = 1` selects deterministic beam search without
+consuming randomness. Set `num_beam_groups > 1` (dividing `num_beams`,
+`do_sample = false`) for HF-v4.30-style diverse group beam search: groups are
+processed in order with an automatic one-step Hamming `diversity_penalty`
+against tokens chosen by earlier groups. Group logits processors receive
+group-local rows and `context.beam_group`; group search supports `diversity_penalty >= 0`.
+Snowmoon keeps its single-search top-hypothesis beam scorer, full-sequence
+`length_penalty`, and EOS layout rather than the differing beam-sampling
+layouts of HuggingFace Transformers v4.30/v5 or Fairseq's cumulative group
+penalty.
+
+`max_new_tokens` defaults to 20 when neither length option is supplied and takes
+precedence over `max_length` (total prompt plus generated tokens).
+`min_new_tokens` and `min_length` suppress EOS until both constraints are met.
+`eos_token_id` accepts one ID or an array; finished rows append `pad_token_id`
+(default first EOS ID) until all rows finish or generation stops.
+`repetition_penalty` follows HuggingFace sign semantics over the full
+prompt+generated sequence, and `no_repeat_ngram_size` bans repeated n-grams over
+the full sequence. `frequency_penalty` and `presence_penalty` (both in `[-2, 2]`)
+add vLLM/OpenAI-style additive penalties counted over **generated tokens only**:
+frequency penalizes proportionally to occurrence count and presence once per
+present token; negative values reward repetition. `bad_words_ids` bans dynamic
+token sequences (single-token EOS entries are ignored): length-one entries are
+always banned and longer entries ban their final token when their prefix matches
+a sequence suffix.
+
+Forced decoding options are applied after bad-word/min-length/prefix masks:
+`forced_bos_token_id` forces the first generated token (Snowmoon applies it at
+step 1 regardless of prompt length, unlike HF's input-length-1 convention),
+`forced_eos_token_id` forces configured token(s) on the final budget step, and
+`forced_tokens` maps one-based generated steps to positive token IDs or `false`.
+Conflicting forced options for the same step raise an error. `prefix_allowed_tokens_fn(batch_id, input_ids, context)`
+receives the original one-based prompt batch ID (even for repeated/beam/group
+rows), a 1-D token tensor for the full current sequence, and the context table;
+it must return a non-empty array of positive one-based token IDs. In group beam
+search callbacks see group-local rows and `context.beam_group`. Custom
+`logits_processor` / `stopping_criteria` callbacks still run last (after forced
+processors) for custom masks and stopping rules. A processor chain that leaves
+no finite token raises a finite-maximum error unless a later forced processor
+restores a token.
+
+`force_words_ids` enables deterministic constrained beam search (requiring
+`num_beams > 1`, `do_sample = false`, `num_beam_groups = 1`): each entry is a
+phrasal token sequence or a disjunctive array of alternative phrases that must
+occur contiguously in the full prompt+generated sequence. A HuggingFace-v4.30
+style constraint state machine tracks bank progress and injects constraint-
+advancing tokens, and EOS hypotheses only complete when all constraints hold.
+If fewer than `num_return_sequences` complete hypotheses are found by the budget
+limit, remaining slots fall back to the best unsatisfied beams. Constrained beam
+scores record processed log-probabilities using Snowmoon's beam convention.
+
+Set `use_cache = true` (greedy/sampling only) to pass only the newest token
+after the first call so a callback-owned `sm.nn.KVCache` can be reused. Inspect
+`context.first` to reset caches:
+
+```lua
+local caches
+local function cached_forward(ids, context)
+    if context.first then
+        caches = { sm.nn.KVCache({ batch = context.rows, heads = 2, key_depth = 4, capacity = 64,
+            device = context.device }) }
+    end
+    return model(ids, caches[1]) -- model returns {rows, vocab} logits
+end
+```
+
+Optional `attention_mask` uses Snowmoon's zero-valid convention and is extended
+with zero columns and moved with expanded/reordered rows in
+`context.attention_mask`; encoder-decoder models capture encoder memory in a
+closure and receive decoder prefix tokens. Generation is eager (unavailable
+inside `sm.jit`) and does not bundle arbitrary grammar/structured-output
+constraints (JSON-schema/regex/FSM backends), custom constraint state machines,
+contrastive/assisted decoding, beam-index output, cached beam reordering, or
+multi-GPU synchronization.
 
 ### Exchange tensors through DLPack
 
@@ -2183,11 +2855,16 @@ Snowmoon matches the common eager training surface used by PyTorch and JAX
 programs: dense tensors and views, broadcasting, reverse-mode autograd and
 selected higher-order/forward-mode transforms, `vmap`, custom gradients and
 operators, `Module` state management, convolution/pooling/normalization,
-recurrent cells, causal and bidirectional attention, losses, optimizers with
-parameter groups and schedules, gradient clipping/accumulation, mixed
-precision, checkpointing, DLPack, ONNX export, and JIT replay.
-`tests/models.lua` exercises simple through composite training loops on CPU,
-and the existing reference tests compare numerical gradients and full model
+stacked and bidirectional recurrent layers, causal and bidirectional
+attention, Transformer encoder/decoder layers, containers, and the fused
+`nn.Transformer` wrapper, criterion
+modules, losses, `einsum` contractions, linear solves and Cholesky
+factorization, optimizers with parameter groups and schedules, factored Adafactor,
+Shampoo, Muon, closure-based LBFGS, gradient clipping/accumulation, mixed precision, checkpointing, DLPack, ONNX
+export, JIT replay, confusion matrices, ROC AUC, average precision,
+BPE/WordPiece tokenization, and greedy/sampling/beam/beam-sampling/diverse-group/constrained token generation. `tests/models.lua`, `tests/hf_models.lua`, and the dedicated
+layer tests exercise simple through composite training loops on CPU, and the
+existing reference tests compare numerical gradients and full model
 forward/backward results with LibTorch where available.
 
 Important conventions when porting code:
@@ -2196,31 +2873,74 @@ Important conventions when porting code:
   are channels/last-axis oriented (`{batch, height, width, channels}` and
   `{batch, time, features}`), while convolution weights keep output-first
   shapes and recurrent cell weights match PyTorch's gate layout.
-- Devices are selected at construction time (`{ device = "cuda" }`) rather
-  than by mutating a module afterward. Random draws require an explicit
-  `sm.random.generator` or immutable key; use `fold_in` for reproducible
-  logical subkeys.
+- Devices can be selected at construction time or migrated eagerly with
+  `model:to("cuda")` before creating optimizers; random draws require an
+  explicit `sm.random.generator` or immutable key; use `fold_in` for
+  reproducible logical subkeys.
+- Attention masks use 0 = allow and nonzero = block. Convert HuggingFace
+  additive `-inf` or `1 = keep` masks with `mask:eq(0)` and equivalents.
 - Optimizers use Snowmoon's documented defaults; save named state with
   `sm.checkpoint` and validate tensor names, shapes, and dtypes on load.
 - `sm.jit` is a replay compiler over eager operations, not a Python-level
   source translator. Keep Lua control flow driven by shapes or static values
   and use `sm.where` for tensor-driven choices.
+- Snowmoon bundles BPE/WordPiece tokenizers (`sm.tokenizer`), GPT-2/BERT
+  file/directory loading with added-token metadata, deterministic
+  BPE/WordPiece training, batch padding/truncation/mask/type-ID/tensor encoding,
+  SentencePiece Unigram `.model` loading/decoding/normalization/byte fallback,
+  and `sm.generation.generate` for greedy, sampling, beam search, stochastic
+  beam sampling, diverse group beam search, and constrained beam search with
+  bad-word bans, forced tokens/prefix masking, weighted repetition penalties,
+  logits processors, stopping criteria, EOS/padding, scores, and KV-cache
+  callbacks; SentencePiece model training and SentencePiece BPE/WORD/CHAR
+  models, `tokenizer.json` pipelines, custom WordPiece prefix/suffix and TF-Text
+  threshold trainers, arbitrary grammar/structured-output constraints,
+  contrastive or assisted generation, and dataset hub integrations are not
+  bundled.
 
 Deliberate gaps still worth knowing when choosing Snowmoon for a new project:
-there are no general linear-algebra decompositions (`svd`, `qr`, `eigh`,
-`inv`, `solve`) or complex/named `einsum` notation; high-level Transformer
-encoder/decoder containers are not built in (compose `Attention` or
-`scaled_dot_product_attention` with `Sequential`/`Module`, as the encoder test
-does); recurrent layers are single-layer and unidirectional (stack modules
-for depth or bidirectionality); modules do not expose an in-place `to(device)`
-migration; optimizers cover SGD, AdamW, RMSprop, and Adagrad but not coupled
-Adam, LBFGS, or Adamax; classification metrics cover accuracy/top-k and IoU
-plus audio word error rate/CTC metrics rather than a broad metric library;
-and distributed execution targets data-parallel/sharded single-host training
-rather than multi-node tensor/pipeline parallelism. These are documented
-scope choices and candidates for follow-up work, not silent failures: extra
-convenience helpers such as `clamp`, activations, containers, non-causal
-attention, and like constructors are covered by tests in `make test-ml`.
+`sm.einsum` covers floating named-index contractions but complex tensors and
+complex einsum are not supported; `sm.linalg` provides `eye`, `trace`, `diag`,
+`outer`, `dot`, batched `cholesky`, `eigh`, `svd`, `qr`, and batched/2D
+`solve`/`inv`/`det` with autograd and JIT replay, while complex linear algebra
+is not bundled; a fused single-call encoder-decoder
+`Transformer` wrapper is bundled for batch-first tensors and boolean/block
+masks but does not accept unbatched 2D inputs, additive float masks, or
+PyTorch's per-call `is_causal` hints; standard optimizers cover SGD, Adam,
+AdamW, Adamax, NAdam, Adadelta, Adafactor, RMSprop, Adagrad, 2D Muon, plus
+closure-based LBFGS, and classic single-device Shampoo; distributed/advanced
+Shampoo variants (small-dim merging, SOAP/KL/spectral, iterate averaging,
+packed factors, alternative root solvers), HuggingFace `AdafactorSchedule`/
+half-precision casting, and `foreach` kernels are not bundled;
+classification metrics cover accuracy/top-k, IoU, precision, recall, F1,
+confusion matrices (raw or normalized), exact binary/multiclass one-vs-rest ROC
+AUC with optional binary partial AUC, exact step average precision, exact
+non-binned ROC and precision-recall curves, balanced accuracy (with adjusted
+chance), binary/multiclass MCC, top-k precision/recall, and top-label
+calibration error/ECE/MCE/RMSE calibration, binary reliability curves
+(uniform/quantile), classwise calibration error, perplexity, corpus BLEU, ROUGE,
+weighted confusion matrices/classification metrics, weighted
+ranking/standard/calibration metrics, multiclass OVO ROC AUC and OVR micro
+averaging, per-class `classification_report`, multilabel indicator
+accuracy/precision/recall/F1/IoU metrics, and threshold-binned ROC/PR curves;
+weighted text metrics, averaged or classwise calibration curves, other
+threshold-binned approximations, interpolated PR AUC, ROUGE Porter stemming/NLTK sentence splitting/bootstrap CIs,
+non-whitespace BLEU tokenizers, sparse multilabel indicators, subset accuracy,
+classwise reliability curves, and other metric families are not bundled; distributed execution targets
+data-parallel/sharded single-host training rather than multi-node
+tensor/pipeline parallelism; and text generation does not include arbitrary
+grammar/structured-output constraints, contrastive/assisted decoding,
+beam-index output, cached beam reordering, or multi-GPU synchronized generation. These are documented scope
+choices and
+candidates for follow-up work, not silent failures. New layers and helpers
+such as `TransformerEncoderLayer`/`TransformerEncoder`,
+`TransformerDecoderLayer`/`TransformerDecoder`/`Transformer`, stacked/bidirectional LSTM and
+GRU, coupled `Adam`/`AdamW`, `Adamax`, `NAdam`, `Adadelta`, closure-based
+`LBFGS`, criterion modules, `ModuleList`, `Module:to`, activation
+modules, `sm.optim.Adafactor`, `sm.einsum`, `sm.linalg`, `clamp`, shape views,
+`sm.tokenizer`, `sm.generation.generate`, `sm.nn.Transformer`, and the new
+confusion/ranking/standard classification and calibration metrics are covered
+by tests in `make test-ml`.
 
 ## Apple Metal
 

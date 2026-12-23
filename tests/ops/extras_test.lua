@@ -18,6 +18,23 @@ local nan = 0 / 0
 assert(sm.ne(sm.tensor({ nan, 1 }, nil, options), nan):get(1) == 1)
 assert(not sm.gt(values:requires_grad_(), 0):requires_grad())
 
+local integer_ids = sm.tensor({ 1, 2, 3 }, nil, { device = device, dtype = "int32" })
+check.tensor(integer_ids:eq(2), { 3 }, { 0, 1, 0 })
+check.tensor(integer_ids:gt(1), { 3 }, { 0, 1, 1 })
+check.tensor(integer_ids:le(2), { 3 }, { 1, 1, 0 })
+check.tensor(sm.ne(integer_ids, 2), { 3 }, { 1, 0, 1 })
+check.tensor(sm.lt(2, integer_ids), { 3 }, { 0, 0, 1 })
+local bool_mask = sm.tensor({ true, false, true }, nil, { device = device, dtype = "bool" })
+check.tensor(bool_mask:eq(true), { 3 }, { 1, 0, 1 })
+check.tensor(bool_mask:ne(false), { 3 }, { 1, 0, 1 })
+check.tensor(bool_mask:gt(false), { 3 }, { 1, 0, 1 })
+local wide_ids = sm.tensor({ 9007199254740991, 9007199254740990 }, nil,
+    { device = device, dtype = "int64" })
+check.tensor(sm.eq(wide_ids, 9007199254740991), { 2 }, { 1, 0 })
+check.tensor(sm.ne(wide_ids, 9007199254740990), { 2 }, { 1, 0 })
+local int_compiled = sm.jit(function(t) return t:gt(1) end)
+check.tensor(int_compiled(integer_ids), { 3 }, { 0, 1, 1 })
+
 local x = sm.tensor({ -2, -0.5, 0, 0.5, 2 }, nil, options)
 check.tensor(sm.clamp(x, -1, 1), { 5 }, { -1, -0.5, 0, 0.5, 1 })
 check.tensor(sm.clip(x, 0, nil), { 5 }, { 0, 0, 0, 0.5, 2 })

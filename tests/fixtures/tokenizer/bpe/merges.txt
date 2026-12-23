@@ -1,0 +1,5 @@
+#version: 0.2
+Ġ t
+Ġt h
+Ġth e
+h e

@@ -47,12 +47,16 @@ local function array_size(values, label)
     return length
 end
 
-function optimizer.new(parameters, kind, settings, update, try_fused, validate, state_fields)
+function optimizer.new(parameters, kind, settings, update, try_fused, validate, state_fields, codec)
     array_size(parameters, "optimizer expects a dense parameter array")
     local grouped = type(parameters[1]) == "table" and not tensor.state(parameters[1])
     local specifications = grouped and parameters or { { params = parameters } }
     local unique, groups, seen, storage = {}, {}, {}, {}
     local graph = tape.graph()
+    local function parse(base, overrides)
+        if codec then return codec.parse(base, overrides) end
+        return optimizer.options(base, overrides)
+    end
     if validate then validate(settings) end
     for index, spec in ipairs(specifications) do
         assert(type(spec) == "table" and type(rawget(spec, "params")) == "table",
@@ -62,10 +66,9 @@ function optimizer.new(parameters, kind, settings, update, try_fused, validate, 
         for key, value in next, spec do
             if key ~= "params" then overrides[key] = value end
         end
-        local options = grouped and optimizer.options(settings, overrides) or settings
+        local options = grouped and parse(settings, overrides) or settings
         if grouped and validate then validate(options) end
         local group = { parameters = {}, settings = options, uses_default_lr = overrides.lr == nil }
-        if state_fields then group.state_fields = state_fields(options) end
         groups[index] = group
         for _, value in ipairs(spec.params) do
             local state = tensor.state(value)
@@ -86,7 +89,8 @@ function optimizer.new(parameters, kind, settings, update, try_fused, validate, 
         end
     end
     return setmetatable({ _parameters = unique, _kind = kind, _settings = settings, _state = {},
-        _groups = groups, _grouped = grouped, _update = update, _try_fused = try_fused }, { __index = methods })
+        _groups = groups, _grouped = grouped, _update = update, _try_fused = try_fused,
+        _state_fields = state_fields, _codec = codec }, { __index = methods })
 end
 
 local function copy_moment(value, parameter)
@@ -103,7 +107,46 @@ local function copy_state(state, parameter, fields)
     for name in pairs(state) do
         assert(name == "step" or fields[name], "unexpected optimizer state field: " .. tostring(name))
     end
-    for name in pairs(fields) do result[name] = copy_moment(state[name], parameter) end
+    for name, kind in pairs(fields) do
+        if kind == "scalar" then
+            local value = state[name]
+            assert(type(value) == "number" and value == value and math.abs(value) < math.huge,
+                "optimizer scalar state must be finite")
+            result[name] = value
+        elseif type(kind) == "function" then
+            local expected = kind(parameter)
+            local source, target = tensor.state(state[name]), tensor.state(parameter)
+            assert(source and source.buffer.dtype == target.buffer.dtype
+                and layout.same_shape(source.shape, expected),
+                "optimizer moment must match its parameter shape and dtype")
+            result[name] = state[name]:to(target.buffer.device)
+        elseif type(kind) == "table" and kind.tensors then
+            local values = state[name]
+            local shapes = kind.shapes
+            assert(type(values) == "table" and getmetatable(values) == nil,
+                "optimizer moment list must be a plain array")
+            local count, length = 0, #shapes
+            for key in pairs(values) do
+                assert(type(key) == "number" and key >= 1 and key <= length and key % 1 == 0,
+                    "optimizer moment list must be a dense array")
+                count = count + 1
+            end
+            assert(count == length and #values == length, "optimizer moment list length mismatch")
+            local target = tensor.state(parameter)
+            local copies = {}
+            for index = 1, length do
+                local source = tensor.state(values[index])
+                assert(source and source.buffer.dtype == target.buffer.dtype
+                    and layout.same_shape(source.shape, shapes[index]),
+                    "optimizer moment must match its parameter shape and dtype")
+                copies[index] = values[index]:to(target.buffer.device)
+            end
+            result[name] = copies
+        else
+            assert(kind == true, "invalid optimizer state field descriptor")
+            result[name] = copy_moment(state[name], parameter)
+        end
+    end
     return result
 end
 
@@ -112,14 +155,16 @@ local function each_parameter(self, names, visit)
     for _, group in ipairs(self._groups) do
         for _, parameter in ipairs(group.parameters) do
             index = index + 1
-            visit(parameter, names and names[parameter] or index, group.state_fields)
+            local fields = self._state_fields and self._state_fields(group.settings, parameter) or nil
+            visit(parameter, names and names[parameter] or index, fields)
         end
     end
 end
 
 local function state_dict(self, names, membership)
     return tape.no_grad(function()
-        local result = { kind = self._kind, settings = optimizer.options(self._settings), states = {} }
+        local settings = self._codec and self._codec.copy(self._settings) or optimizer.options(self._settings)
+        local result = { kind = self._kind, settings = settings, states = {} }
         each_parameter(self, names, function(parameter, key, fields)
             local state = self._state[parameter]
             result.states[key] = state and copy_state(state, parameter, fields) or false
@@ -128,7 +173,9 @@ local function state_dict(self, names, membership)
         if self._grouped then
             result.groups = {}
             for index, group in ipairs(self._groups) do
-                result.groups[index] = { count = #group.parameters, settings = optimizer.options(group.settings),
+                local group_settings = self._codec and self._codec.copy(group.settings)
+                    or optimizer.options(group.settings)
+                result.groups[index] = { count = #group.parameters, settings = group_settings,
                     uses_default_lr = group.uses_default_lr }
             end
         end
@@ -176,7 +223,11 @@ end
 
 local function prepare_load_state_dict(self, data, names, membership)
     assert(type(data) == "table" and data.kind == self._kind, "optimizer kind mismatch")
-    check_settings(self._settings, data.settings, "optimizer")
+    if self._codec then
+        self._codec.check(self._settings, data.settings, "optimizer")
+    else
+        check_settings(self._settings, data.settings, "optimizer")
+    end
     if names then
         check_membership(data, membership)
     else
@@ -192,7 +243,11 @@ local function prepare_load_state_dict(self, data, names, membership)
             local saved, label = data.groups[index], "optimizer group " .. index
             assert(type(saved) == "table" and saved.count == #group.parameters, label .. " parameter count mismatch")
             assert(saved.uses_default_lr == group.uses_default_lr, label .. " learning rate inheritance mismatch")
-            check_settings(group.settings, saved.settings, label)
+            if self._codec then
+                self._codec.check(group.settings, saved.settings, label)
+            else
+                check_settings(group.settings, saved.settings, label)
+            end
         end
     end
     local states = tape.no_grad(function()
@@ -255,10 +310,20 @@ end
 
 local function step(self, learning_rate, gradients)
     local override = learning_rate ~= nil and { lr = learning_rate } or nil
-    if override then validate_option(self._settings, "lr", learning_rate) end
+    if override then
+        if self._codec then
+            self._codec.parse(self._settings, override)
+        else
+            validate_option(self._settings, "lr", learning_rate)
+        end
+    end
     local active, index = {}, 0
     for _, group in ipairs(self._groups) do
-        local settings = override and group.uses_default_lr and optimizer.options(group.settings, override) or group.settings
+        local settings = group.settings
+        if override and group.uses_default_lr then
+            settings = self._codec and self._codec.parse(group.settings, override)
+                or optimizer.options(group.settings, override)
+        end
         for _, parameter in ipairs(group.parameters) do
             index = index + 1
             local grad

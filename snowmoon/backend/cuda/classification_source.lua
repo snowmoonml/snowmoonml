@@ -40,9 +40,11 @@ extern "C" __global__ void sm_classification_counts(const __grid_constant__ sm_c
         ++included;
         if (args.iou) {
             const sm_index truth = label - 1;
-            const sm_index predicted = metric_index(args.predictions, args.predictions64, first) - 1;
             atomicAdd(args.output + 2 + truth, 1ULL);
-            atomicAdd(args.output + 2 + args.classes + predicted, 1ULL);
+            for (sm_index i = first; i < first + args.k; ++i) {
+                const sm_index predicted = metric_index(args.predictions, args.predictions64, i) - 1;
+                atomicAdd(args.output + 2 + args.classes + predicted, 1ULL);
+            }
             if (match) atomicAdd(args.output + 2 + 2 * args.classes + truth, 1ULL);
         } else if (match) {
             ++hits;

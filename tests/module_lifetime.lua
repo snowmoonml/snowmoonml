@@ -25,6 +25,12 @@ local modules = {
     { "Dropout", function() return nn.Dropout(0.25, { seed = 17 }) end, matrix },
     { "LSTM", function() return nn.LSTM(2, 2, { seed = 17 }) end, sequence },
     { "GRU", function() return nn.GRU(2, 2, { seed = 17 }) end, sequence },
+    { "stacked bidirectional LSTM", function()
+        return nn.LSTM(2, 2, { seed = 17, num_layers = 2, bidirectional = true, dropout = 0.25 })
+    end, sequence },
+    { "stacked bidirectional GRU", function()
+        return nn.GRU(2, 2, { seed = 17, num_layers = 2, bidirectional = true, dropout = 0.25 })
+    end, sequence },
     { "LSTMCell", function() return nn.LSTMCell(2, 2, { seed = 17 }) end, matrix },
     { "GRUCell", function() return nn.GRUCell(2, 2, { seed = 17 }) end, matrix },
     { "Conv1d", function() return nn.Conv1d(2, 2, 2, { seed = 17 }) end, sequence },
@@ -42,9 +48,30 @@ local modules = {
     { "LayerNorm", function() return nn.LayerNorm(2) end, matrix },
     { "Attention", function() return nn.Attention(2, { context = 2, heads = 1, seed = 17 }) end, sequence },
     { "ReLU", nn.ReLU, matrix },
+    { "LeakyReLU", function() return nn.LeakyReLU(0.1) end, matrix },
+    { "ELU", function() return nn.ELU() end, matrix },
+    { "SELU", nn.SELU, matrix },
+    { "GELU", nn.GELU, matrix },
+    { "SiLU", nn.SiLU, matrix },
+    { "Sigmoid", nn.Sigmoid, matrix },
+    { "Tanh", nn.Tanh, matrix },
+    { "Identity", nn.Identity, matrix },
+    { "Flatten", nn.Flatten, image },
+    { "Sequential", function() return nn.Sequential(nn.Linear(2, 2, 17), nn.ReLU()) end, matrix },
+    { "TransformerEncoderLayer", function()
+        return nn.TransformerEncoderLayer(2, 1, { seed = 17, dim_feedforward = 2, dropout = 0.1 })
+    end, sequence },
+    { "TransformerEncoder", function()
+        local layer = nn.TransformerEncoderLayer(2, 1, { seed = 17, dim_feedforward = 2, dropout = 0.1 })
+        return nn.TransformerEncoder(layer, 2)
+    end, sequence },
+    { "Transformer", function()
+        return nn.Transformer(2, 1, { seed = 17, dim_feedforward = 2, dropout = 0.1,
+            num_encoder_layers = 1, num_decoder_layers = 1 })
+    end, sequence, sequence },
 }
 
-local function run(factory, input, make_optimizer, tracked)
+local function run(factory, input, second_input, make_optimizer, tracked)
     local layer = factory()
     local parameters = layer:parameters()
     local optimizer = make_optimizer and make_optimizer(parameters)
@@ -52,7 +79,7 @@ local function run(factory, input, make_optimizer, tracked)
     if optimizer then tracked[optimizer] = "optimizer" end
     for _, value in ipairs(parameters) do tracked[value] = "parameter" end
     for _ = 1, 48 do
-        local loss = layer(input):sum()
+        local loss = (second_input ~= nil and layer(input, second_input) or layer(input)):sum()
         local value = loss:get()
         assert(value == value and math.abs(value) < math.huge)
         if optimizer then
@@ -63,21 +90,21 @@ local function run(factory, input, make_optimizer, tracked)
     end
 end
 
-local function verify(name, factory, input, make_optimizer)
+local function verify(name, factory, input, second_input, make_optimizer)
     local tracked = setmetatable({}, { __mode = "k" })
     for iteration = 1, 8 do
-        sm.memory.scope(run, factory, input, make_optimizer, tracked)
+        sm.memory.scope(run, factory, input, second_input, make_optimizer, tracked)
         local _, survivor = next(tracked)
         assert(not survivor, ("%s retained a %s after iteration %d"):format(name, tostring(survivor), iteration))
     end
 end
 
 for _, row in ipairs(modules) do
-    local name, factory, input = unpack(row)
+    local name, factory, input, second_input = unpack(row)
     assert(factory().forward == factory().forward, name .. " needs a shared forward function")
-    verify(name, factory, input)
+    verify(name, factory, input, second_input)
 end
-for _, name in ipairs({ "SGD", "AdamW" }) do
-    verify(name, module, matrix, sm.optim[name])
+for _, name in ipairs({ "SGD", "AdamW", "Adafactor", "Shampoo" }) do
+    verify(name, module, matrix, nil, sm.optim[name])
 end
-print(("PASS LuaJIT lifetime and shared forwards for %d module constructors and both optimizers"):format(#modules))
+print(("PASS LuaJIT lifetime and shared forwards for %d module constructors and four optimizers"):format(#modules))

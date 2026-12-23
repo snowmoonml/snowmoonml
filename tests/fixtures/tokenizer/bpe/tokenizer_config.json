@@ -1,0 +1,61 @@
+{
+  "tokenizer_class": "GPT2Tokenizer",
+  "model_max_length": 1024,
+  "bos_token": "<|endoftext|>",
+  "eos_token": "<|endoftext|>",
+  "unk_token": "<|endoftext|>",
+  "pad_token": null,
+  "add_prefix_space": false,
+  "add_bos_token": false,
+  "add_eos_token": false,
+  "added_tokens_decoder": {
+    "260": {
+      "content": "<|endoftext|>",
+      "special": true,
+      "normalized": false,
+      "lstrip": false,
+      "rstrip": false,
+      "single_word": false
+    },
+    "261": {
+      "content": "foobar",
+      "special": false,
+      "normalized": true,
+      "lstrip": false,
+      "rstrip": false,
+      "single_word": false
+    },
+    "262": {
+      "content": "XTOK",
+      "special": false,
+      "normalized": true,
+      "lstrip": true,
+      "rstrip": false,
+      "single_word": false
+    },
+    "263": {
+      "content": "YTOK",
+      "special": false,
+      "normalized": true,
+      "lstrip": false,
+      "rstrip": true,
+      "single_word": false
+    },
+    "264": {
+      "content": "qzw",
+      "special": false,
+      "normalized": true,
+      "lstrip": false,
+      "rstrip": false,
+      "single_word": true
+    },
+    "265": {
+      "content": "<extra>",
+      "special": true,
+      "normalized": false,
+      "lstrip": false,
+      "rstrip": false,
+      "single_word": false
+    }
+  }
+}

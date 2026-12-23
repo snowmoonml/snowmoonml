@@ -23,4 +23,17 @@ local parameter = sm.tensor({ 1 })
 parameter.grad = sm.tensor({ 1 })
 sm.optim.SGD({ parameter }):step(step(2))
 check.tensor(parameter, { 1 }, { 0.9375 })
+local linear = schedules.linear_decay{ initial_lr = 1, min_lr = 0, decay_steps = 4 }
+assert(linear(0) == 1 and linear(1) == 0.75 and linear(2) == 0.5 and linear(4) == 0 and linear(99) == 0)
+local warmup_linear = schedules.warmup_linear{ initial_lr = 0, peak_lr = 1, min_lr = 0,
+    warmup_steps = 4, total_steps = 8 }
+assert(warmup_linear(0) == 0 and warmup_linear(2) == 0.5 and warmup_linear(4) == 1)
+assert(warmup_linear(6) == 0.5 and warmup_linear(8) == 0 and warmup_linear(99) == 0)
+assert(schedules.warmup_linear{ peak_lr = 1, warmup_steps = 0, total_steps = 2 }(0) == 1)
+check.fails("min_lr must be <= initial_lr", function()
+    schedules.linear_decay{ initial_lr = 1, min_lr = 2, decay_steps = 1 }
+end)
+check.fails("total_steps", function()
+    schedules.warmup_linear{ peak_lr = 1, warmup_steps = 3, total_steps = 3 }
+end)
 print("PASS learning-rate schedule boundaries and unchanged Shakespeare cosine rates")

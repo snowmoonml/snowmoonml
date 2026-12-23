@@ -18,7 +18,7 @@ end
 registry.define{
     name = "order_indices", arity = 1, parameters = 4, internal = true,
     jvp = false,
-    bfloat16 = true, integer = true, boolean = true,
+    bfloat16 = true, float64 = true, integer = true, boolean = true,
     shape = function(inputs, axis, count, descending, dtype)
         local input = inputs[1]
         layout.index(axis, #input.shape, "selection axis")

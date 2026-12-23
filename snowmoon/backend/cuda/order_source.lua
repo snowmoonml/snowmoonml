@@ -36,6 +36,13 @@ __device__ bool order_before(const sm_order &args, sm_index base, sm_index a, sm
         if (x == y) return a < b;
         return args.descending ? x > y : x < y;
     }
+    if (args.input_type == sm_float64) {
+        const double x = ((const double *)args.input)[left], y = ((const double *)args.input)[right];
+        if (isnan(x)) return isnan(y) && a < b;
+        if (isnan(y)) return true;
+        if (x == y) return a < b;
+        return args.descending ? x > y : x < y;
+    }
     const float x = read_as_float(args.input, left, args.input_type);
     const float y = read_as_float(args.input, right, args.input_type);
     if (isnan(x)) return isnan(y) && a < b;

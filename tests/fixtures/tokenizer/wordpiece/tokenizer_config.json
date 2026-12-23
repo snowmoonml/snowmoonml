@@ -1,0 +1,23 @@
+{
+  "tokenizer_class": "BertTokenizer",
+  "do_lower_case": true,
+  "strip_accents": null,
+  "tokenize_chinese_chars": true,
+  "never_split": [],
+  "max_input_chars_per_word": 100,
+  "unk_token": "[UNK]",
+  "sep_token": "[SEP]",
+  "pad_token": "[PAD]",
+  "cls_token": "[CLS]",
+  "mask_token": "[MASK]",
+  "added_tokens_decoder": {
+    "16": {
+      "content": "<extra>",
+      "special": true,
+      "normalized": false,
+      "lstrip": false,
+      "rstrip": false,
+      "single_word": false
+    }
+  }
+}

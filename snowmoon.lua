@@ -46,6 +46,7 @@ local cross_entropy = require("snowmoon.ops.composites.cross_entropy")
 local binary_cross_entropy_with_logits = require("snowmoon.nn.binary_cross_entropy")
 local regression_loss = require("snowmoon.nn.regression_loss")
 local kl_div = require("snowmoon.nn.kl_div")
+local criteria = require("snowmoon.nn.criterion")
 local pad = require("snowmoon.ops.primitives.pad")
 local splitting = require("snowmoon.ops.primitives.split")
 local ctc_loss = require("snowmoon.ops.composites.ctc")
@@ -62,11 +63,23 @@ local activation_linear = require("snowmoon.nn.activation_linear")
 local softmax = require("snowmoon.ops.composites.softmax")
 local logsumexp = require("snowmoon.ops.composites.logsumexp").apply
 local SGD = require("snowmoon.optim.sgd")
+local Adam = require("snowmoon.optim.adam")
 local AdamW = require("snowmoon.optim.adamw")
 local grad_clip = require("snowmoon.optim.grad_clip")
 local accumulate_gradients = require("snowmoon.optim.accumulate")
 local schedules = require("snowmoon.optim.schedules")
 local classification_metrics = require("snowmoon.metrics.classification")
+local confusion_metrics = require("snowmoon.metrics.confusion")
+local ranking_metrics = require("snowmoon.metrics.ranking")
+local report_metrics = require("snowmoon.metrics.report")
+local multilabel_metrics = require("snowmoon.metrics.multilabel")
+local standard_metrics = require("snowmoon.metrics.standard")
+local text_metrics = require("snowmoon.metrics.text")
+local tokenizer = require("snowmoon.data.tokenizer")
+local generation = require("snowmoon.generation.init")
+local einsum = require("snowmoon.ops.composites.einsum")
+local linalg_ops = require("snowmoon.ops.composites.linalg")
+local transformer = require("snowmoon.nn.transformer")
 local batches = require("snowmoon.data.batches")
 local wav = require("snowmoon.data.wav")
 local log_mel = require("snowmoon.data.log_mel")
@@ -292,7 +305,7 @@ local function linspace(start, stop, steps, options)
     return result
 end
 
-return registry.export({
+local api = registry.export({
     tensor = function(values, shape, options) return construct(tensor.new, values, shape, options) end,
     zeros = function(shape, options) return full(shape, 0, options) end,
     ones = function(shape, options) return full(shape, 1, options) end,
@@ -314,7 +327,10 @@ return registry.export({
     split = splitting.split, chunk = splitting.chunk,
     rand = random.rand, randn = random.randn,
     randint = random.randint, bernoulli = random.bernoulli, categorical = random.categorical,
+    einsum = einsum,
+    linalg = linalg_ops,
     sample_token = require("snowmoon.ops.token_sampling"),
+    generation = generation,
     random = { generator = random.generator, key = random.key, fold_in = random.fold_in },
     grad = functional.grad, value_and_grad = functional.value_and_grad,
     jvp = function(fn, primals, tangents) return forward.jvp(tape.forward_input, fn, primals, tangents) end,
@@ -332,7 +348,8 @@ return registry.export({
         quantize_linear = require("snowmoon.nn.quantized_linear").from_weight,
         init = require("snowmoon.nn.init"),
         lora = { attach = lora.attach, parameters = lora.parameters },
-        Module = Module, Sequential = container.Sequential, Identity = container.Identity, Flatten = container.Flatten,
+        Module = Module, Sequential = container.Sequential, ModuleList = container.ModuleList,
+        Identity = container.Identity, Flatten = container.Flatten,
         Linear = Linear, Conv1d = Conv1d, Conv2d = Conv2d, Conv3d = Conv3d,
         ReLU = activation.ReLU, LeakyReLU = activation.LeakyReLU, ELU = activation.ELU, SELU = activation.SELU,
         GELU = activation.GELU, SiLU = activation.SiLU, Sigmoid = activation.Sigmoid, Tanh = activation.Tanh,
@@ -348,12 +365,19 @@ return registry.export({
         cross_entropy = cross_entropy, binary_cross_entropy_with_logits = binary_cross_entropy_with_logits,
         mse_loss = regression_loss.mse_loss, l1_loss = regression_loss.l1_loss, huber_loss = regression_loss.huber_loss,
         kl_div = kl_div,
+        CrossEntropyLoss = criteria.CrossEntropyLoss, MSELoss = criteria.MSELoss, L1Loss = criteria.L1Loss,
+        HuberLoss = criteria.HuberLoss, BCEWithLogitsLoss = criteria.BCEWithLogitsLoss, KLDivLoss = criteria.KLDivLoss,
         Dropout = Dropout, dropout = dropout,
         Embedding = embedding.Embedding, EmbeddingBag = embedding.EmbeddingBag, embedding_bag = embedding.apply_bag,
         LayerNorm = LayerNorm, BatchNorm = BatchNorm,
         GroupNorm = group_norm.GroupNorm, InstanceNorm = group_norm.InstanceNorm,
         group_norm = group_norm.group_norm, instance_norm = group_norm.instance_norm,
         Attention = Attention, gelu = gelu, gelu_linear = activation_linear.gelu,
+        TransformerEncoderLayer = transformer.TransformerEncoderLayer,
+        TransformerEncoder = transformer.TransformerEncoder,
+        TransformerDecoderLayer = transformer.TransformerDecoderLayer,
+        TransformerDecoder = transformer.TransformerDecoder,
+        Transformer = transformer.Transformer,
         relu_linear = activation_linear.relu, silu_linear = activation_linear.silu,
         KVCache = require("snowmoon.nn.kv_cache").new,
         RMSNorm = rms_norm.module, rms_norm = rms_norm.apply,
@@ -363,7 +387,15 @@ return registry.export({
         softmax = softmax.softmax, log_softmax = softmax.log_softmax,
         ctc_loss = ctc_loss, ctc_decode = ctc_decode,
     },
-    optim = { SGD = SGD, AdamW = AdamW, schedules = schedules,
+    optim = { SGD = SGD, Adam = Adam, AdamW = AdamW,
+        Adamax = require("snowmoon.optim.adamax"),
+        NAdam = require("snowmoon.optim.nadam"),
+        Adadelta = require("snowmoon.optim.adadelta"),
+        Adafactor = require("snowmoon.optim.adafactor"),
+        Shampoo = require("snowmoon.optim.shampoo"),
+        Muon = require("snowmoon.optim.muon"),
+        LBFGS = require("snowmoon.optim.lbfgs"),
+        schedules = schedules,
         GradScaler = require("snowmoon.optim.grad_scaler"),
         Adagrad = require("snowmoon.optim.adagrad"), RMSprop = require("snowmoon.optim.rmsprop"),
         clip_grad_norm_ = grad_clip.clip_grad_norm_, clip_by_global_norm = grad_clip.clip_by_global_norm,
@@ -371,7 +403,24 @@ return registry.export({
     data = { batches = batches, stream = require("snowmoon.data.stream"), lines = require("snowmoon.data.lines"),
         prefetch = require("snowmoon.data.prefetch"),
         wav = wav, log_mel = log_mel, word_errors = word_errors },
-    metrics = { accuracy = classification_metrics.accuracy, iou = classification_metrics.iou },
+    tokenizer = tokenizer,
+    metrics = { accuracy = classification_metrics.accuracy, iou = classification_metrics.iou,
+        precision = classification_metrics.precision, recall = classification_metrics.recall,
+        f1 = classification_metrics.f1, confusion_matrix = confusion_metrics.confusion_matrix,
+        roc_auc = ranking_metrics.roc_auc, average_precision = ranking_metrics.average_precision,
+        roc_curve = ranking_metrics.roc_curve, precision_recall_curve = ranking_metrics.precision_recall_curve,
+        balanced_accuracy = standard_metrics.balanced_accuracy,
+        mcc = standard_metrics.mcc, matthews_corrcoef = standard_metrics.matthews_corrcoef,
+        calibration_error = standard_metrics.calibration_error,
+        calibration_curve = standard_metrics.calibration_curve,
+        classification_report = report_metrics.classification_report,
+        multilabel_accuracy = multilabel_metrics.multilabel_accuracy,
+        multilabel_precision = multilabel_metrics.multilabel_precision,
+        multilabel_recall = multilabel_metrics.multilabel_recall,
+        multilabel_f1 = multilabel_metrics.multilabel_f1,
+        multilabel_iou = multilabel_metrics.multilabel_iou,
+        classwise_calibration_error = standard_metrics.classwise_calibration_error,
+        perplexity = text_metrics.perplexity, bleu = text_metrics.bleu, rouge = text_metrics.rouge },
     cuda = { graph = require("snowmoon.jit.cuda_graph"), is_available = cuda.is_available, deterministic = precision.deterministic,
         Stream = streams.new, Event = streams.event, current_stream = streams.current, default_stream = streams.default,
         synchronize = streams.synchronize_device,
@@ -382,3 +431,10 @@ return registry.export({
     memory = { stats = cuda.stats, scope = memory.scope, empty_cache = empty_cache,
         set_limit = set_memory_limit, snapshot = memory_snapshot },
 })
+
+for _, name in ipairs({ "eq", "lt", "le", "gt", "ge", "ne" }) do
+    api[name] = comparisons[name]
+    tensor.bind(name, comparisons[name])
+end
+
+return api

@@ -41,6 +41,10 @@ local function flatten_forward(self, input)
     return shape.flatten(input, self.start_axis or 2, self.end_axis)
 end
 
+local function module_list_forward()
+    error("ModuleList is not callable; index its layers instead", 2)
+end
+
 function container.Sequential(...)
     local layers = { ... }
     if #layers == 1 and type(layers[1]) == "table" and not is_module(layers[1]) then
@@ -57,6 +61,21 @@ end
 
 function container.Identity()
     return Module(identity_forward)
+end
+
+function container.ModuleList(...)
+    local layers = { ... }
+    if #layers == 1 and type(layers[1]) == "table" and not is_module(layers[1]) then
+        layers = layers[1]
+    end
+    layers = dense_modules(layers, "ModuleList")
+    local list = Module(module_list_forward)
+    for index = 1, #layers do
+        local layer = layers[index]
+        list:register_module(tostring(index), layer)
+        rawset(list, index, layer)
+    end
+    return list
 end
 
 function container.Flatten(start_axis, end_axis)

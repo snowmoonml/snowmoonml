@@ -8,6 +8,7 @@ local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local replay = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
+local common = require("snowmoon.metrics.common")
 local order = require("snowmoon.ops.primitives.order")
 
 local classification = {}
@@ -20,26 +21,34 @@ local function positive(value, name)
     return value
 end
 
-local function new(options, iou)
+local kinds = { accuracy = true, iou = true, precision = true, recall = true, f1 = true }
+
+local function new(options, mode)
+    assert(kinds[mode], "unknown classification metric mode")
+    local per_class = mode ~= "accuracy"
     assert(options == nil or type(options) == "table", "expected metric options table")
     options = options or {}
+    local top_k_supported = mode == "accuracy" or mode == "precision" or mode == "recall"
     for name in pairs(options) do
         assert(name == "num_classes" or name == "axis" or name == "ignore_index"
-            or (iou and name == "average") or (not iou and name == "top_k"),
+            or (per_class and name == "average") or (top_k_supported and name == "top_k"),
             "unknown metric option: " .. tostring(name))
     end
     local classes = options.num_classes
-    if iou or classes ~= nil then classes = positive(classes, "num_classes") end
+    if per_class or classes ~= nil then classes = positive(classes, "num_classes") end
     local axis = options.axis
     if axis ~= nil then axis = positive(axis, "axis") end
     local k = options.top_k == nil and 1 or positive(options.top_k, "top_k")
     assert(not classes or k <= classes, "top_k exceeds num_classes")
     local average = options.average == nil and "macro" or options.average
-    assert(average == "macro" or average == "micro" or average == "none", "IoU average must be macro, micro, or none")
+    assert(average == "macro" or average == "micro" or average == "none",
+        "metric average must be macro, micro, or none")
     local ignore = options.ignore_index
+    local ignore_raw = ignore
     if ignore ~= nil then ignore = int64.encode(ignore) end
-    return setmetatable({ _iou = iou, _configured_classes = classes, _axis = axis, _k = k,
-        _average = average, _ignore = ignore, _counts = {} }, { __index = methods })
+    return setmetatable({ _mode = mode, _per_class = per_class, _configured_classes = classes, _axis = axis,
+        _k = k, _average = average, _ignore = ignore, _ignore_raw = ignore_raw, _counts = {} },
+        { __index = methods })
 end
 
 local function packed(value, shape)
@@ -86,7 +95,9 @@ function methods:update(predictions, targets, options)
     replay.reject("updating a metric")
     assert(options == nil or type(options) == "table", "expected metric update options table")
     options = options or {}
-    for name in pairs(options) do assert(name == "mask", "unknown metric update option: " .. tostring(name)) end
+    for name in pairs(options) do
+        assert(name == "mask" or name == "sample_weight", "unknown metric update option: " .. tostring(name))
+    end
     local input, labels = tensor.state(predictions), tensor.state(targets)
     assert(input and labels and dtype.is_integer(labels.buffer.dtype), "metric expects predictions and integer targets")
     local device = labels.buffer.device
@@ -103,11 +114,55 @@ function methods:update(predictions, targets, options)
 
     local ids, classes = prediction_indices(self, predictions, labels)
     local samples, k = labels.count, self._k
-    local size = self._iou and 2 + 3 * classes or 3
+    local size = self._per_class and 2 + 3 * classes or 3
+    if options.sample_weight ~= nil then
+        local weights = common.sample_weights(options.sample_weight, labels, device)
+        local mask_flags = common.mask_flags(options.mask, labels, device)
+        local label_table = common.target_labels(targets, device)
+        local id_table = ids:contiguous():to_table({ flat = true })
+        local active = common.active_indices(label_table, mask_flags, self._ignore_raw)
+        local increments = {}
+        for index = 1, size do increments[index] = 0 end
+        for _, sample in ipairs(active) do
+            local weight = weights[sample]
+            if weight > 0 then
+                local label = label_table[sample]
+                assert(label >= 1 and label <= classes and label % 1 == 0,
+                    "metric target or predicted ID is outside the class range")
+                local first = (sample - 1) * k + 1
+                local match = false
+                for offset = 0, k - 1 do
+                    local id = tonumber(id_table[first + offset])
+                    assert(id >= 1 and id <= classes and id % 1 == 0,
+                        "metric target or predicted ID is outside the class range")
+                    if id == label then match = true end
+                end
+                increments[2] = increments[2] + weight
+                if self._per_class then
+                    increments[2 + label] = increments[2 + label] + weight
+                    for offset = 0, k - 1 do
+                        local id = tonumber(id_table[first + offset])
+                        increments[2 + classes + id] = increments[2 + classes + id] + weight
+                    end
+                    if match then increments[2 + 2 * classes + label] = increments[2 + 2 * classes + label] + weight end
+                elseif match then
+                    increments[3] = increments[3] + weight
+                end
+            end
+        end
+        local updated = {}
+        for index = 1, size do
+            local count = (self._counts[index] or 0) + increments[index]
+            assert(count == count and math.abs(count) < math.huge, "metric count must remain finite")
+            updated[index] = count
+        end
+        self._classes, self._counts = classes, updated
+        return self
+    end
     local counts = tensor.full({ size }, 0, { device = device, dtype = "int64" })
     local backend = device == "cuda" and cuda or cpu
     backend(tensor.state(counts), packed(ids, { samples, k }), packed(targets, { samples }), mask,
-        { k = k, classes = classes, ignore = self._ignore, iou = self._iou })
+        { k = k, classes = classes, ignore = self._ignore, iou = self._per_class })
     local batch = counts:to_table()
     assert(batch[1] == 0, "metric target or predicted ID is outside the class range")
     local updated = {}
@@ -122,20 +177,46 @@ end
 
 function methods:compute()
     local counts, total = self._counts, self._counts[2] or 0
-    if not self._iou then return total == 0 and 0 or counts[3] / total end
+    if self._mode == "accuracy" then return total == 0 and 0 or counts[3] / total end
 
     local classes = self._configured_classes
-    local intersection, sum, present, values = 0, 0, 0, {}
+    local total_truth, total_predicted, total_matched = 0, 0, 0
+    local present, sum, values = 0, 0, {}
     for index = 1, classes do
+        local truth = counts[2 + index] or 0
+        local predicted = counts[2 + classes + index] or 0
         local matched = counts[2 + 2 * classes + index] or 0
-        local union = (counts[2 + index] or 0) + (counts[2 + classes + index] or 0) - matched
-        local score = union > 0 and matched / union or 0
+        total_truth, total_predicted, total_matched =
+            total_truth + truth, total_predicted + predicted, total_matched + matched
+        local union = truth + predicted - matched
+        local score
+        if self._mode == "iou" then
+            score = union > 0 and matched / union or 0
+        elseif self._mode == "precision" then
+            score = predicted > 0 and matched / predicted or 0
+        elseif self._mode == "recall" then
+            score = truth > 0 and matched / truth or 0
+        else
+            local denominator = truth + predicted
+            score = denominator > 0 and 2 * matched / denominator or 0
+        end
         values[index] = score
         if union > 0 then present, sum = present + 1, sum + score end
-        intersection = intersection + matched
     end
     if self._average == "none" then return values end
-    if self._average == "micro" then return total > 0 and intersection / (2 * total - intersection) or 0 end
+    if self._average == "micro" then
+        if total == 0 then return 0 end
+        if self._mode == "iou" then
+            local union = total_truth + total_predicted - total_matched
+            return union > 0 and total_matched / union or 0
+        elseif self._mode == "precision" then
+            return total_predicted > 0 and total_matched / total_predicted or 0
+        elseif self._mode == "recall" then
+            return total_truth > 0 and total_matched / total_truth or 0
+        end
+        local denominator = total_truth + total_predicted
+        return denominator > 0 and 2 * total_matched / denominator or 0
+    end
     return present > 0 and sum / present or 0
 end
 
@@ -146,7 +227,10 @@ function methods:reset()
     return self
 end
 
-function classification.accuracy(options) return new(options, false) end
-function classification.iou(options) return new(options, true) end
+function classification.accuracy(options) return new(options, "accuracy") end
+function classification.iou(options) return new(options, "iou") end
+function classification.precision(options) return new(options, "precision") end
+function classification.recall(options) return new(options, "recall") end
+function classification.f1(options) return new(options, "f1") end
 
 return classification

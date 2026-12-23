@@ -956,7 +956,10 @@ extern "C" __global__ void sm_scatter_add_kernel(const __grid_constant__ sm_axis
         sm_index at;
         if (indexed_offset(args, shape, item, at)) {
             const sm_index from = position(item, shape, shape + 3 * args.rank, args.rank);
-            atomicAdd((float *)args.output + at, ((const float *)args.values)[from]);
+            if (args.value_bytes == 8)
+                atomicAdd((double *)args.output + at, ((const double *)args.values)[from]);
+            else
+                atomicAdd((float *)args.output + at, ((const float *)args.values)[from]);
         }
     }
 }
@@ -975,6 +978,19 @@ extern "C" __global__ void sm_scatter_ordered_add_kernel(const __grid_constant__
 {
     const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
     const sm_index *value_strides = shape + 3 * args.rank;
+    if (args.value_bytes == 8) {
+        double *output = (double *)args.output;
+        const double *values = (const double *)args.values;
+        SM_GRID_LOOP(at, args.output_count) {
+            sm_index item = order_token_list(args.heads[at], args.links);
+            if (item == 0) continue;
+            double total = output[at];
+            for (; item != 0; item = args.links[item - 1])
+                total += values[position(item - 1, shape, value_strides, args.rank)];
+            output[at] = total;
+        }
+        return;
+    }
     float *output = (float *)args.output;
     const float *values = (const float *)args.values;
     SM_GRID_LOOP(at, args.output_count) {

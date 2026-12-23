@@ -67,4 +67,33 @@ function schedules.step_decay(settings)
     end
 end
 
+function schedules.linear_decay(settings)
+    options(settings, { initial_lr = true, min_lr = true, decay_steps = true })
+    local initial = number(settings.initial_lr, "initial_lr")
+    local minimum = number(settings.min_lr == nil and 0 or settings.min_lr, "min_lr")
+    local steps = count(settings.decay_steps, "decay_steps", 1)
+    assert(minimum <= initial, "min_lr must be <= initial_lr")
+    return function(completed_updates)
+        local step = count(completed_updates, "completed_updates", 0)
+        if step >= steps then return minimum end
+        return initial + (minimum - initial) * (step / steps)
+    end
+end
+
+function schedules.warmup_linear(settings)
+    options(settings, { initial_lr = true, peak_lr = true, min_lr = true, warmup_steps = true, total_steps = true })
+    local initial = number(settings.initial_lr == nil and 0 or settings.initial_lr, "initial_lr")
+    local peak = number(settings.peak_lr, "peak_lr")
+    local minimum = number(settings.min_lr == nil and 0 or settings.min_lr, "min_lr")
+    local warmup = count(settings.warmup_steps, "warmup_steps", 0)
+    local total = count(settings.total_steps, "total_steps", warmup + 1)
+    assert(initial <= peak and minimum <= peak, "initial_lr and min_lr must be <= peak_lr")
+    return function(completed_updates)
+        local step = count(completed_updates, "completed_updates", 0)
+        if step < warmup then return initial + (peak - initial) * (step / warmup) end
+        if step >= total then return minimum end
+        return peak + (minimum - peak) * ((step - warmup) / (total - warmup))
+    end
+end
+
 return schedules

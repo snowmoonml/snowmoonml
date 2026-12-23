@@ -43,6 +43,13 @@ return function(device)
     assert(half:dtype() == "bfloat16")
     check.tensor(half, { 2, 2 }, { 3, 3, 8, 0 })
     check.tensor(tensor({ true, false, false }, nil, "bool"):argsort(), { 3 }, { 2, 3, 1 })
+    local double = tensor({ 3.5, 1.25, 3.5, -2 }, nil, "float64")
+    local double_values, double_ids = double:sort()
+    check.tensor(double_values, { 4 }, { -2, 1.25, 3.5, 3.5 })
+    check.tensor(double_ids, { 4 }, { 4, 2, 1, 3 })
+    check.tensor(double:argsort({ descending = true }), { 4 }, { 1, 3, 2, 4 })
+    local compiled_double = sm.jit(function(x) return x:argsort() end)
+    check.tensor(compiled_double(double), { 4 }, { 4, 2, 1, 3 })
 
     -- Irregular wide rows exercise multiple CUDA merge passes with ties across tiles.
     local flat, expected, expected_ids = {}, {}, {}

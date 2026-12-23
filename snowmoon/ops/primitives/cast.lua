@@ -11,9 +11,13 @@ registry.define{
     shape = function(inputs, target)
         assert(target ~= nil, "cast requires a dtype")
         local source = inputs[1].buffer.dtype
-        assert(source == "bool" or target == "bool" or (not dtype.is_integer(source) and not dtype.is_integer(target)),
-            "cast does not support integer tensors unless converting to or from bool")
-        return { shape = inputs[1].shape, dtype = dtype.resolve(target).name, stop_gradient = target == "bool" }
+        local destination = dtype.resolve(target).name
+        assert(source == destination or source == "bool" or destination == "bool"
+            or (dtype.is_integer(source) and dtype.is_floating(destination))
+            or (dtype.is_floating(source) and dtype.is_floating(destination)),
+            "cast supports floating conversions, integer-to-floating, and bool conversions")
+        return { shape = inputs[1].shape, dtype = destination,
+            stop_gradient = destination == "bool" or dtype.is_integer(destination) }
     end,
     forward = { cpu = cpu, cuda = cuda.forward },
     jvp = function(d, output)

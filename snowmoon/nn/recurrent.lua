@@ -1,6 +1,7 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local Dropout = require("snowmoon.nn.dropout")
 local Module = require("snowmoon.nn.module")
 local binding = require("snowmoon.nn.parameter_binding")
 local dtype = require("snowmoon.core.dtype")
@@ -13,6 +14,8 @@ local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
 
 local fields = { seed = true, device = true, bias = true }
+local stacked_fields = { seed = true, device = true, bias = true,
+    num_layers = true, bidirectional = true, dropout = true }
 
 local function zero(output)
     if output.count > 0 then
@@ -24,6 +27,14 @@ end
 registry.define{
     name = "recurrent_zero_state", arity = 1, parameters = 1, internal = true,
     shape = function(inputs, hidden) return { shape = { inputs[1].shape[1], hidden } } end,
+    forward = { cpu = zero, cuda = zero },
+}
+
+registry.define{
+    name = "recurrent_zero_states", arity = 1, parameters = 2, internal = true,
+    shape = function(inputs, count, hidden)
+        return { shape = { count, inputs[1].shape[1], hidden } }
+    end,
     forward = { cpu = zero, cuda = zero },
 }
 
@@ -126,23 +137,17 @@ local function weights(rows, columns, draw, bound, device)
     return parameter(values, { rows, columns }, device)
 end
 
-local function make(name, run, step, gates, input, hidden, options)
-    assert(type(input) == "number" and input >= 1 and input % 1 == 0, name .. " input_features must be a positive integer")
-    assert(type(hidden) == "number" and hidden >= 1 and hidden % 1 == 0, name .. " hidden_features must be a positive integer")
+local function new_layer(name, run, step, gates, input, hidden, draw, device, use_bias)
     local rows = gates * hidden
-    assert(rows * math.max(input, hidden) < 2^51, name .. " weights exceed the tensor allocation range")
-    if options == nil then options = {} end
-    binding.options(options, fields, name)
-    assert(options.bias == nil or type(options.bias) == "boolean", name .. " bias must be a boolean")
-    local device = binding.device(options.device)
-    local draw = options.seed == nil and math.random or random(options.seed)
-    local bound = 1 / math.sqrt(hidden)
     local layer = Module(step == lstm_step and forward_lstm or run)
     layer._input_features, layer._hidden_features, layer._name = input, hidden, name
     layer._step, layer._run = step, run
+    layer._is_lstm = step == lstm_step
+    layer.num_layers, layer.bidirectional, layer.dropout = 1, false, 0
+    local bound = 1 / math.sqrt(hidden)
     layer:register_parameter("weight_ih", weights(rows, input, draw, bound, device))
     layer:register_parameter("weight_hh", weights(rows, hidden, draw, bound, device))
-    if options.bias ~= false then
+    if use_bias then
         local settings = { device = device }
         layer:register_parameter("bias_ih", tensor.full({ rows }, 0, settings):requires_grad_())
         layer:register_parameter("bias_hh", tensor.full({ rows }, 0, settings):requires_grad_())
@@ -150,22 +155,178 @@ local function make(name, run, step, gates, input, hidden, options)
     return layer
 end
 
+local function reversed_time(value, time)
+    if time <= 1 then return value end
+    local chunks, outputs = {}, {}
+    for index = time, 1, -1 do
+        outputs[#outputs + 1] = value:select(2, index)
+        if #outputs == 128 or index == 1 then
+            chunks[#chunks + 1] = joining.stack(outputs, 2)
+            outputs = {}
+        end
+    end
+    return #chunks == 1 and chunks[1] or joining.concat(chunks, 2)
+end
+
+local function stacked_state(self, input, supplied, batch, label)
+    local count, width = self._state_count, self._hidden_features
+    local device = input:device()
+    if supplied == nil then
+        return registry.call("recurrent_zero_states", input, count, width)
+    end
+    local state = tensor.state(supplied)
+    assert(state and state.buffer.device == device and state.buffer.dtype == "float32"
+        and layout.same_shape(state.shape, { count, batch, width }),
+        label .. " must be float32 with shape {" .. count .. ", batch, hidden_features} on the input device")
+    return supplied
+end
+
+local function stacked_sequence(self, input, hidden, cell)
+    local shape, device = input_shape(self, input, 3)
+    local batch, time = shape[1], shape[2]
+    local lstm = self._is_lstm
+    hidden = stacked_state(self, input, hidden, batch, self._name .. " hidden state")
+    if lstm then cell = stacked_state(self, input, cell, batch, self._name .. " cell state") end
+
+    local layer_input = input
+    local final_hidden, final_cell = {}, {}
+    local slot = 0
+    for layer_index = 1, self._layers_count do
+        local forward_state = hidden:select(1, slot + 1)
+        local forward_cell = lstm and cell:select(1, slot + 1) or nil
+        local forward_output, forward_hidden, forward_cell_out
+        if lstm then
+            forward_output, forward_hidden, forward_cell_out =
+                self._forward_layers[layer_index](layer_input, forward_state, forward_cell)
+        else
+            forward_output, forward_hidden = self._forward_layers[layer_index](layer_input, forward_state)
+        end
+        slot = slot + 1
+        final_hidden[#final_hidden + 1] = forward_hidden
+        if lstm then final_cell[#final_cell + 1] = forward_cell_out end
+        local output = forward_output
+
+        if self._bidirectional then
+            local reverse_state = hidden:select(1, slot + 1)
+            local reverse_cell = lstm and cell:select(1, slot + 1) or nil
+            local reverse_input = reversed_time(layer_input, time)
+            local reverse_output, reverse_hidden, reverse_cell_out
+            if lstm then
+                reverse_output, reverse_hidden, reverse_cell_out =
+                    self._reverse_layers[layer_index](reverse_input, reverse_state, reverse_cell)
+            else
+                reverse_output, reverse_hidden = self._reverse_layers[layer_index](reverse_input, reverse_state)
+            end
+            slot = slot + 1
+            final_hidden[#final_hidden + 1] = reverse_hidden
+            if lstm then final_cell[#final_cell + 1] = reverse_cell_out end
+            output = joining.concat({ output, reversed_time(reverse_output, time) }, 3)
+        end
+
+        if self._dropouts and layer_index < self._layers_count then
+            output = self._dropouts[layer_index](output)
+        end
+        layer_input = output
+    end
+
+    local result_hidden = joining.stack(final_hidden, 1)
+    if lstm then return layer_input, result_hidden, joining.stack(final_cell, 1) end
+    return layer_input, result_hidden
+end
+
+local function stacked_lstm_forward(self, input, hidden, cell)
+    assert((hidden == nil) == (cell == nil), self._name .. " expects both hidden and cell state or neither")
+    return stacked_sequence(self, input, hidden, cell)
+end
+
+local function stacked_gru_forward(self, input, hidden)
+    return stacked_sequence(self, input, hidden, nil)
+end
+
+local function next_seed(draw)
+    local seed = math.floor(draw() * 2147483646) + 1
+    if seed < 1 then return 1 end
+    if seed > 2147483646 then return 2147483646 end
+    return seed
+end
+
+local function make(name, run, step, gates, input, hidden, options, allow_stacked)
+    assert(type(input) == "number" and input >= 1 and input % 1 == 0, name .. " input_features must be a positive integer")
+    assert(type(hidden) == "number" and hidden >= 1 and hidden % 1 == 0, name .. " hidden_features must be a positive integer")
+    local rows = gates * hidden
+    assert(rows * math.max(input, hidden) < 2^51, name .. " weights exceed the tensor allocation range")
+    if options == nil then options = {} end
+    binding.options(options, allow_stacked and stacked_fields or fields, name)
+    assert(options.bias == nil or type(options.bias) == "boolean", name .. " bias must be a boolean")
+    local layers, bidirectional, dropout = 1, false, 0
+    if allow_stacked then
+        layers = options.num_layers == nil and 1 or options.num_layers
+        if options.bidirectional ~= nil then bidirectional = options.bidirectional end
+        dropout = options.dropout == nil and 0 or options.dropout
+        assert(type(layers) == "number" and layers >= 1 and layers % 1 == 0 and layers < 2^31,
+            name .. " num_layers must be a positive integer")
+        assert(type(bidirectional) == "boolean", name .. " bidirectional must be a boolean")
+        assert(type(dropout) == "number" and dropout >= 0 and dropout < 1,
+            name .. " dropout must be a number in [0, 1)")
+    end
+    local device = binding.device(options.device)
+    local draw = options.seed == nil and math.random or random(options.seed)
+    local use_bias = options.bias ~= false
+
+    if layers == 1 and not bidirectional then
+        local layer = new_layer(name, run, step, gates, input, hidden, draw, device, use_bias)
+        layer.dropout = dropout
+        return layer
+    end
+
+    local parent = Module(step == lstm_step and stacked_lstm_forward or stacked_gru_forward)
+    parent._name, parent._input_features, parent._hidden_features = name, input, hidden
+    parent._step, parent._run, parent._is_lstm = step, run, step == lstm_step
+    parent._layers_count = layers
+    parent._bidirectional = bidirectional
+    parent._state_count = layers * (bidirectional and 2 or 1)
+    parent.num_layers, parent.bidirectional, parent.dropout = layers, bidirectional, dropout
+    local forward_layers, reverse_layers = {}, {}
+    for layer_index = 1, layers do
+        local layer_input = layer_index == 1 and input or (bidirectional and 2 * hidden or hidden)
+        local forward_layer = new_layer(name, run, step, gates, layer_input, hidden, draw, device, use_bias)
+        parent:register_module("layer" .. layer_index, forward_layer)
+        forward_layers[layer_index] = forward_layer
+        if bidirectional then
+            local reverse_layer = new_layer(name, run, step, gates, layer_input, hidden, draw, device, use_bias)
+            parent:register_module("layer" .. layer_index .. "_reverse", reverse_layer)
+            reverse_layers[layer_index] = reverse_layer
+        end
+    end
+    local dropouts
+    if dropout > 0 and layers > 1 then
+        dropouts = {}
+        for layer_index = 1, layers - 1 do
+            local drop = Dropout(dropout, { seed = next_seed(draw) })
+            parent:register_module("dropout" .. layer_index, drop)
+            dropouts[layer_index] = drop
+        end
+    end
+    parent._forward_layers, parent._reverse_layers, parent._dropouts = forward_layers, reverse_layers, dropouts
+    return parent
+end
+
 local recurrent = {}
 
 function recurrent.LSTM(input, hidden, options)
-    return make("LSTM", sequence, lstm_step, 4, input, hidden, options)
+    return make("LSTM", sequence, lstm_step, 4, input, hidden, options, true)
 end
 
 function recurrent.GRU(input, hidden, options)
-    return make("GRU", sequence, gru_step, 3, input, hidden, options)
+    return make("GRU", sequence, gru_step, 3, input, hidden, options, true)
 end
 
 function recurrent.LSTMCell(input, hidden, options)
-    return make("LSTMCell", one_step, lstm_step, 4, input, hidden, options)
+    return make("LSTMCell", one_step, lstm_step, 4, input, hidden, options, false)
 end
 
 function recurrent.GRUCell(input, hidden, options)
-    return make("GRUCell", one_step, gru_step, 3, input, hidden, options)
+    return make("GRUCell", one_step, gru_step, 3, input, hidden, options, false)
 end
 
 return recurrent

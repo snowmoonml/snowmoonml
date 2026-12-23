@@ -6,6 +6,7 @@ local capture = require("snowmoon.core.capture")
 local device = require("snowmoon.core.device")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
+local comparisons = require("snowmoon.ops.composites.comparisons")
 local orthogonalize = require("snowmoon.backend.cpu.orthogonal")
 local prng = require("snowmoon.core.prng")
 local random = require("snowmoon.ops.random")
@@ -15,7 +16,7 @@ local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
 local init = {}
-local fields = { seed = true, source = true, device = true, dtype = true, requires_grad = true, gain = true }
+local fields = { seed = true, source = true, generator = true, device = true, dtype = true, requires_grad = true, gain = true }
 local fan_fields = { in_axis = true, out_axis = true, fan_in = true, fan_out = true }
 local gains = { linear = 1, sigmoid = 1, tanh = 5 / 3, relu = math.sqrt(2), selu = 3 / 4 }
 
@@ -60,11 +61,17 @@ local function scale_for(shape, options, family, gain)
 end
 
 local function source_for(options)
-    if options.source ~= nil then
+    local source = options.source
+    if source ~= nil then
+        assert(options.seed == nil and options.generator == nil, "initializer accepts either seed or source")
+    elseif options.generator ~= nil then
         assert(options.seed == nil, "initializer accepts either seed or source")
-        assert(prng.is_key(options.source) or prng.is_generator(options.source),
+        source = options.generator
+    end
+    if source ~= nil then
+        assert(prng.is_key(source) or prng.is_generator(source),
             "initializer source must be a random key or generator")
-        return options.source
+        return source
     end
     local seed = options.seed
     if seed == nil then seed = math.random(0, 2^53 - 1) end
@@ -168,5 +175,112 @@ define("xavier_normal", "xavier", false)
 define("kaiming_uniform", "kaiming", true)
 define("kaiming_normal", "kaiming", false)
 define("orthogonal", "orthogonal")
+
+local function finite(value, name)
+    assert(type(value) == "number" and value == value and math.abs(value) < math.huge,
+        name .. " must be a finite number")
+    return value
+end
+
+local function in_place_target(value, options, extra, name)
+    local state = assert(tensor.state(value), name .. " expects a tensor")
+    assert(dtype.is_floating(state.buffer.dtype), name .. " requires a floating-point tensor")
+    capture.require_eager("weight initialization")
+    replay.reject("weight initialization")
+    options = options or {}
+    assert(type(options) == "table", name .. " options must be a table")
+    local allowed = { seed = true, source = true, generator = true }
+    for key in pairs(extra or {}) do allowed[key] = true end
+    for key in pairs(options) do
+        assert(allowed[key], "unknown " .. name .. " option: " .. tostring(key))
+    end
+    tensor.assert_writable(state)
+    tape.assert_writes_allowed(value)
+    return state, options
+end
+
+local function copy_sample(value, state, sample)
+    if state.count == 0 then return value end
+    local format = state.buffer.dtype
+    if sample:dtype() ~= format then sample = sample:cast(format) end
+    return registry.copy_into(value, sample)
+end
+
+local function draw_random(state, source, normal, attempt)
+    if prng.is_key(source) and attempt ~= nil and attempt > 1 then
+        source = prng.fold_in(source, attempt - 1)
+    end
+    local options = { device = state.buffer.device }
+    return normal and random.randn(state.shape, source, options) or random.rand(state.shape, source, options)
+end
+
+function init.uniform_(value, options)
+    local state, config = in_place_target(value, options, { low = true, high = true }, "uniform_")
+    local low = config.low == nil and 0 or finite(config.low, "uniform_ low")
+    local high = config.high == nil and 1 or finite(config.high, "uniform_ high")
+    assert(low <= high, "uniform_ low cannot exceed high")
+    local source = source_for(config)
+    return tape.no_grad(function()
+        local sample = draw_random(state, source, false) * (high - low) + low
+        return copy_sample(value, state, sample)
+    end)
+end
+
+function init.normal_(value, options)
+    local state, config = in_place_target(value, options, { mean = true, std = true }, "normal_")
+    local mean = config.mean == nil and 0 or finite(config.mean, "normal_ mean")
+    local std = config.std == nil and 1 or finite(config.std, "normal_ std")
+    assert(std >= 0, "normal_ std must be non-negative")
+    local source = source_for(config)
+    return tape.no_grad(function()
+        local sample = draw_random(state, source, true) * std + mean
+        return copy_sample(value, state, sample)
+    end)
+end
+
+function init.constant_(value, scalar)
+    local state = assert(tensor.state(value), "constant_ expects a tensor")
+    capture.require_eager("weight initialization")
+    replay.reject("weight initialization")
+    tensor.assert_writable(state)
+    tape.assert_writes_allowed(value)
+    local filled = tensor.full(state.shape, scalar, { device = state.buffer.device, dtype = state.buffer.dtype })
+    return tape.no_grad(function() return registry.copy_into(value, filled) end)
+end
+
+function init.zeros_(value)
+    return init.constant_(value, 0)
+end
+
+function init.ones_(value)
+    return init.constant_(value, 1)
+end
+
+function init.trunc_normal_(value, options)
+    local state, config = in_place_target(value, options,
+        { mean = true, std = true, a = true, b = true }, "trunc_normal_")
+    local mean = config.mean == nil and 0 or finite(config.mean, "trunc_normal_ mean")
+    local std = config.std == nil and 1 or finite(config.std, "trunc_normal_ std")
+    local lower = config.a == nil and -2 or finite(config.a, "trunc_normal_ a")
+    local upper = config.b == nil and 2 or finite(config.b, "trunc_normal_ b")
+    assert(std >= 0, "trunc_normal_ std must be non-negative")
+    assert(lower <= upper, "trunc_normal_ a cannot exceed b")
+    if std == 0 then return init.constant_(value, mean) end
+    local source = source_for(config)
+    return tape.no_grad(function()
+        if state.count == 0 then return value end
+        local sample = draw_random(state, source, true, 1)
+        local attempt = 1
+        while true do
+            local inside = comparisons.ge(sample, lower) * registry.call("le", sample, upper)
+            if inside:all():get() then break end
+            attempt = attempt + 1
+            assert(attempt <= 1000, "trunc_normal_ could not sample within bounds")
+            sample = registry.call("where", inside, sample, draw_random(state, source, true, attempt))
+        end
+        sample = sample * std + mean
+        return copy_sample(value, state, sample)
+    end)
+end
 
 return init

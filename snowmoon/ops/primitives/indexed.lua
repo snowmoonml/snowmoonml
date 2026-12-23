@@ -82,12 +82,14 @@ end
 
 registry.define{
     name = "gather", arity = 2, parameters = 1, internal = true, index_argument = 2, mask_argument = 2,
-    save_inputs = { 2 }, bfloat16 = true, integer = true, boolean = true,
+    save_inputs = { 2 }, bfloat16 = true, float64 = true, integer = true, boolean = true,
     jvp = function(d, _, plan, input, indices)
-        return registry.call("gather", d[1] or tensor.full_like(input, 0, "float32"), indices, plan.axis)
+        local fallback = input:dtype() == "float64" and "float64" or "float32"
+        return registry.call("gather", d[1] or tensor.full_like(input, 0, fallback), indices, plan.axis)
     end,
     higher_order = function(g, node)
-        return registry.call("scatter_add", tensor.full_like(node.arguments[1], 0, "float32"),
+        local fallback = node.arguments[1]:dtype() == "float64" and "float64" or "float32"
+        return registry.call("scatter_add", tensor.full_like(node.arguments[1], 0, fallback),
             node.arguments[2], g, node.plan.axis)
     end,
     shape = function(inputs, axis)
@@ -99,7 +101,8 @@ registry.define{
     forward = { cpu = cpu.gather, cuda = cuda.gather },
     backward = function(g, node)
         local source, indices = node.arguments[1], tensor.state(node.arguments[2])
-        local result = tensor.full_like(source, 0, "float32")
+        local format = source:dtype() == "float64" and "float64" or "float32"
+        local result = tensor.full_like(source, 0, format)
         local backend = source:device() == "cuda" and cuda or cpu
         local state = tensor.state(result)
         local plan = index_plan("gather", state, indices, node.plan.axis, state.strides)
@@ -119,8 +122,9 @@ local function scatter_backward(gradient, node)
     if node.parents[1] then
         input_gradient = gradient
         if not plan.add then
-            input_gradient = tensor.empty(plan.shape, gradient:device(), "float32")
-            local zeros = tensor.full_like(source, 0, "float32")
+            local format = gradient:dtype() == "float64" and "float64" or "float32"
+            input_gradient = tensor.empty(plan.shape, gradient:device(), format)
+            local zeros = tensor.full_like(source, 0, format)
             local backend = gradient:device() == "cuda" and cuda or cpu
             backend.scatter(tensor.state(input_gradient), plan,
                 { tensor.state(gradient), tensor.state(indices), tensor.state(zeros) }, true)
@@ -133,10 +137,12 @@ end
 local function define_scatter(name, add)
     registry.define{
         name = name, arity = 3, parameters = 1, internal = true, index_argument = 2, mask_argument = 2,
-        save_inputs = { 2 }, bfloat16 = not add, integer = not add, boolean = not add,
+        save_inputs = { 2 }, bfloat16 = not add, float64 = true, integer = not add, boolean = not add,
         jvp = function(d, _, plan, input, indices, source)
-            return registry.call(name, d[1] or tensor.full_like(input, 0, "float32"), indices,
-                d[3] or tensor.full_like(source, 0, "float32"), plan.axis)
+            local input_fallback = input:dtype() == "float64" and "float64" or "float32"
+            local source_fallback = source:dtype() == "float64" and "float64" or "float32"
+            return registry.call(name, d[1] or tensor.full_like(input, 0, input_fallback), indices,
+                d[3] or tensor.full_like(source, 0, source_fallback), plan.axis)
         end,
         shape = function(inputs, axis)
             local target, indices, source = inputs[1], inputs[2], inputs[3]

@@ -160,6 +160,8 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/jit/random_test.lua cpu
 	"$(LUAJIT)" tests/ops/sampling_test.lua cpu
 	"$(LUAJIT)" tests/ops/token_sampling_test.lua cpu
+	"$(LUAJIT)" tests/generation_test.lua cpu
+	"$(LUAJIT)" tests/generation_constrained_test.lua cpu
 	sh tests/training/random_resume.sh "$(LUAJIT)" cpu
 	"$(LUAJIT)" tests/ops/primitives/concat_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/pad_test.lua cpu
@@ -169,8 +171,18 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/ops/primitives/nonzero_test.lua cpu
 	"$(LUAJIT)" -e 'require("tests.ops.primitives.order_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.metrics.classification_test")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.metrics.extra_test")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.metrics.standard_test")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.metrics.curves_test")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.metrics.text_test")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.metrics.weighted_test")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.metrics.report_test")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.metrics.multilabel_test")("cpu")'
 	"$(LUAJIT)" tests/ops.lua
 	"$(LUAJIT)" tests/ops/extras_test.lua cpu
+	"$(LUAJIT)" tests/ops/einsum_test.lua cpu
+	"$(LUAJIT)" tests/ops/linalg_test.lua cpu
+	"$(LUAJIT)" tests/ops/decompositions_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/reduction_axes_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/cumsum_test.lua cpu
 	"$(LUAJIT)" -e 'require("tests.ops.composites.logsumexp_test")("cpu")'
@@ -209,9 +221,21 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/nn/volume_test.lua cpu
 	"$(LUAJIT)" tests/nn/adaptive_pool_test.lua cpu
 	"$(LUAJIT)" tests/nn/recurrent_test.lua cpu
+	"$(LUAJIT)" tests/nn/recurrent_stacked_test.lua cpu
+	"$(LUAJIT)" tests/nn/transformer_test.lua cpu
 	"$(LUAJIT)" tests/nn/embedding_bag_test.lua cpu
 	"$(LUAJIT)" tests/nn/init_test.lua cpu
+	"$(LUAJIT)" tests/nn/init_extra_test.lua cpu
+	"$(LUAJIT)" tests/nn/module_list_test.lua cpu
+	"$(LUAJIT)" tests/nn/criterion_test.lua cpu
 	"$(LUAJIT)" tests/optim/adaptive_test.lua cpu
+	"$(LUAJIT)" tests/optim/adam_test.lua cpu
+	"$(LUAJIT)" tests/optim/pytorch_optimizers_test.lua cpu
+	"$(LUAJIT)" tests/optim/adafactor_test.lua cpu
+	"$(LUAJIT)" tests/optim/adafactor_hf_test.lua cpu
+	"$(LUAJIT)" tests/optim/shampoo_test.lua cpu
+	"$(LUAJIT)" tests/optim/lbfgs_test.lua cpu
+	"$(LUAJIT)" tests/optim/muon_test.lua cpu
 	"$(LUAJIT)" tests/deterministic.lua cpu
 	sh tests/training/adaptive_resume.sh "$(LUAJIT)" cpu
 	"$(LUAJIT)" -e 'require("tests.nn.resize2d_test")("cpu")'
@@ -226,6 +250,9 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/jit/onnx_export_test.lua
 	"$(LUAJIT)" tests/training.lua
 	"$(LUAJIT)" tests/data/batches_test.lua
+	"$(LUAJIT)" tests/core/json_test.lua
+	"$(LUAJIT)" tests/data/tokenizer_test.lua
+	"$(LUAJIT)" tests/data/sentencepiece_test.lua
 	"$(LUAJIT)" tests/data/stream_test.lua
 	"$(LUAJIT)" tests/data/prefetch_test.lua
 	sh tests/data/stream_resume.sh "$(LUAJIT)" cpu
@@ -243,6 +270,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/backend/cuda/runtime_test.lua
 	"$(LUAJIT)" tests/transformer.lua
 	"$(LUAJIT)" tests/models.lua cpu
+	"$(LUAJIT)" tests/hf_models.lua cpu
 	"$(LUAJIT)" tests/gpt_reference.lua cpu
 	"$(LUAJIT)" tests/checkpoint.lua cpu
 	"$(LUAJIT)" tests/checkpoint/safetensors_test.lua cpu
@@ -271,6 +299,8 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/jit/random_test.lua cuda
 	"$(LUAJIT)" tests/ops/sampling_test.lua cuda
 	"$(LUAJIT)" tests/ops/token_sampling_test.lua cuda
+	"$(LUAJIT)" tests/generation_test.lua cuda
+	"$(LUAJIT)" tests/generation_constrained_test.lua cuda
 	sh tests/training/random_resume.sh "$(LUAJIT)" cuda
 	"$(LUAJIT)" tests/ops/primitives/concat_test.lua cuda
 	"$(LUAJIT)" tests/ops/primitives/pad_test.lua cuda
@@ -289,6 +319,26 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/nn/volume_test.lua cuda
 	"$(LUAJIT)" tests/nn/adaptive_pool_test.lua cuda
 	"$(LUAJIT)" tests/nn/recurrent_test.lua cuda
+	"$(LUAJIT)" tests/nn/recurrent_stacked_test.lua cuda
+	"$(LUAJIT)" tests/nn/transformer_test.lua cuda
+	"$(LUAJIT)" -e 'require("tests.metrics.extra_test")("cuda")'
+	"$(LUAJIT)" -e 'require("tests.metrics.classification_test")("cuda")'
+	"$(LUAJIT)" -e 'require("tests.metrics.standard_test")("cuda")'
+	"$(LUAJIT)" -e 'require("tests.metrics.curves_test")("cuda")'
+	"$(LUAJIT)" -e 'require("tests.metrics.text_test")("cuda")'
+	"$(LUAJIT)" -e 'require("tests.metrics.weighted_test")("cuda")'
+	"$(LUAJIT)" -e 'require("tests.metrics.report_test")("cuda")'
+	"$(LUAJIT)" -e 'require("tests.metrics.multilabel_test")("cuda")'
+	"$(LUAJIT)" tests/ops/einsum_test.lua cuda
+	"$(LUAJIT)" tests/ops/linalg_test.lua cuda
+	"$(LUAJIT)" tests/ops/decompositions_test.lua cuda
+	"$(LUAJIT)" -e 'require("tests.ops.primitives.order_test")("cuda")'
+	"$(LUAJIT)" tests/optim/pytorch_optimizers_test.lua cuda
+	"$(LUAJIT)" tests/optim/adafactor_test.lua cuda
+	"$(LUAJIT)" tests/optim/adafactor_hf_test.lua cuda
+	"$(LUAJIT)" tests/optim/shampoo_test.lua cuda
+	"$(LUAJIT)" tests/optim/lbfgs_test.lua cuda
+	"$(LUAJIT)" tests/optim/muon_test.lua cuda
 	"$(LUAJIT)" tests/nn/embedding_bag_test.lua cuda
 	"$(LUAJIT)" tests/nn/init_test.lua cuda
 	"$(LUAJIT)" tests/optim/adaptive_test.lua cuda

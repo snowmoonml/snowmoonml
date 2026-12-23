@@ -209,4 +209,8 @@ function dtype.scalar(value, name)
     return tonumber(ffi.cast("float", value))
 end
 
+-- Keep the mixed Lua number to C float conversion in the interpreter on arm64.
+-- LuaJIT tracing can crash while compiling deep scalar-heavy graphs on that target.
+if jit and jit.arch == "arm64" then jit.off(dtype.scalar) end
+
 return dtype

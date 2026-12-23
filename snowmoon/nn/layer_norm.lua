@@ -3,6 +3,7 @@
 
 local Module = require("snowmoon.nn.module")
 local binding = require("snowmoon.nn.parameter_binding")
+local capture = require("snowmoon.core.capture")
 local normalize = require("snowmoon.ops.composites.layer_norm")
 local layout = require("snowmoon.core.layout")
 local policy = require("snowmoon.autograd.remat_policy")
@@ -20,8 +21,9 @@ local function forward(self, input)
         -- Each row normalizes independently. The view lets CUDA use its matrix kernels.
         input, axis = input:reshape({ input:numel() / width, width }), 2
     end
-    local single_use = cuda and tape.recording() and tape.graph().single_use
-    local select_replay = cuda and tape.recording() and tape.requires_grad(input) and policy.select
+    local recording = cuda and not capture.current() and tape.recording()
+    local single_use = recording and tape.graph().single_use
+    local select_replay = recording and tape.requires_grad(input) and policy.select
     local output = normalize(input, axis, width, self._epsilon, single_use, select_replay) * self.weight
     if self.bias then output = output + self.bias end
     return flatten and output:reshape(shape) or output

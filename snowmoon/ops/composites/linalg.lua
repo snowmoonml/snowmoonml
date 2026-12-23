@@ -1,0 +1,555 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local capture = require("snowmoon.core.capture")
+local device_module = require("snowmoon.core.device")
+local dtype = require("snowmoon.core.dtype")
+local einsum = require("snowmoon.ops.composites.einsum")
+local joining = require("snowmoon.ops.primitives.concat")
+local pad = require("snowmoon.ops.primitives.pad")
+local op = require("snowmoon.ops.registry").call
+local order = require("snowmoon.ops.primitives.order")
+local replay = require("snowmoon.core.replay")
+local tensor = require("snowmoon.core.tensor")
+
+local linalg = {}
+
+local function require_float_tensor(value, name)
+    local state = assert(tensor.state(value), name .. " expects a tensor")
+    local format = state.buffer.dtype
+    assert(format == "float32" or format == "float64", name .. " supports float32 and float64 tensors")
+    return state
+end
+
+local function integer(value, label, minimum)
+    assert(type(value) == "number" and value >= minimum and value < 2^53 and value % 1 == 0,
+        label .. " must be an integer >= " .. minimum)
+    return value
+end
+
+local function scalar_entry(row, column)
+    return row:slice(1, column, column):squeeze(1)
+end
+
+function linalg.eye(rows, columns, options)
+    if type(columns) == "table" and options == nil then
+        options, columns = columns, rows
+    end
+    if columns == nil then columns = rows end
+    integer(rows, "eye rows", 0)
+    integer(columns, "eye columns", 0)
+    if options == nil then options = {} end
+    assert(type(options) == "table", "eye options must be a table")
+    for key in pairs(options) do
+        assert(key == "dtype" or key == "device", "unknown eye option: " .. tostring(key))
+    end
+    local format = dtype.resolve(options.dtype or "float32")
+    assert(format.name == "float32" or format.name == "float64", "eye supports float32 and float64")
+    local target = device_module.normalize(options.device)
+    assert(rows * columns < 2^51, "eye matrix exceeds the tensor allocation range")
+    capture.require_eager("linalg.eye")
+    local values = {}
+    for row = 1, rows do
+        for column = 1, columns do
+            values[#values + 1] = row == column and 1 or 0
+        end
+    end
+    return tensor.new(values, { rows, columns }, { device = target, dtype = format.name })
+end
+
+function linalg.trace(input)
+    local state = require_float_tensor(input, "trace")
+    local shape = state.shape
+    assert(#shape >= 2, "trace expects a tensor with at least two dimensions")
+    assert(shape[#shape - 1] == shape[#shape], "trace requires equal trailing matrix dimensions")
+    return einsum("...ii->...", input)
+end
+
+local function empty_vector(input)
+    local shape = input:shape()
+    if shape[2] > 0 then return input:slice(1, 1, 0):select(2, 1) end
+    return input:slice(1, 1, 0):slice(2, 1, 0):reshape({ 0 })
+end
+
+local function diagonal_extract(input, offset)
+    local shape = input:shape()
+    local rows, columns = shape[1], shape[2]
+    local first = math.max(1, 1 - offset)
+    local last = math.min(rows, columns - offset)
+    if last < first then return empty_vector(input) end
+    local entries = {}
+    for row = first, last do
+        local column = row + offset
+        entries[#entries + 1] = input:select(1, row):select(1, column)
+    end
+    return joining.stack(entries, 1)
+end
+
+local function diagonal_embed(input, offset)
+    capture.require_eager("linalg.diag of a vector")
+    local state = require_float_tensor(input, "diag")
+    local length = state.shape[1]
+    local size = length + math.abs(offset)
+    assert(size * size < 2^51, "diag matrix exceeds the tensor allocation range")
+    local start_row = math.max(1, 1 - offset)
+    local before = start_row - 1
+    local after = size - before - length
+
+    local values = {}
+    for _ = 1, size * size do values[#values + 1] = 0 end
+    for index = 1, length do
+        local row = before + index
+        local column = row + offset
+        values[(row - 1) * size + column] = 1
+    end
+    local selector = tensor.new(values, { size, size },
+        { device = state.buffer.device, dtype = state.buffer.dtype })
+    local padded = pad(input, { { before, after } })
+    return selector * padded:reshape({ size, 1 })
+end
+
+function linalg.diag(input, offset)
+    if offset == nil then offset = 0 end
+    assert(type(offset) == "number" and offset > -2^53 and offset < 2^53 and offset % 1 == 0,
+        "diag offset must be an exact integer")
+    local state = require_float_tensor(input, "diag")
+    local rank = #state.shape
+    if rank == 1 then return diagonal_embed(input, offset) end
+    if rank == 2 then return diagonal_extract(input, offset) end
+    error("diag expects a 1D or 2D tensor")
+end
+
+function linalg.outer(left, right)
+    local left_state = require_float_tensor(left, "outer")
+    local right_state = require_float_tensor(right, "outer")
+    assert(#left_state.shape == 1 and #right_state.shape == 1, "outer expects two 1D tensors")
+    return einsum("i,j->ij", left, right)
+end
+
+function linalg.dot(left, right)
+    local left_state = require_float_tensor(left, "dot")
+    local right_state = require_float_tensor(right, "dot")
+    assert(#left_state.shape == 1 and #right_state.shape == 1, "dot expects two 1D tensors")
+    assert(left_state.shape[1] == right_state.shape[1], "dot tensors must have matching lengths")
+    return einsum("i,i->", left, right)
+end
+
+function linalg.cholesky(input)
+    local state = require_float_tensor(input, "cholesky")
+    local shape = state.shape
+    local rank = #shape
+    assert(rank >= 2 and shape[rank - 1] == shape[rank],
+        "cholesky expects a square matrix on the trailing two dimensions")
+    local n = shape[rank]
+    assert(n > 0, "cholesky expects a non-empty matrix")
+    local column_rank = rank - 1
+    local columns = {}
+    for column_index = 1, n do
+        local current = input:select(rank, column_index)
+        for previous = 1, column_index - 1 do
+            local earlier = columns[previous]
+            local coefficient = earlier:select(column_rank, column_index):unsqueeze(column_rank)
+            current = current - earlier * coefficient
+        end
+        local diagonal = current:select(column_rank, column_index)
+        if not capture.current() and not replay.current() then
+            assert(diagonal:detach():min():get() > 0,
+                "linalg.cholesky requires a positive-definite matrix")
+        end
+        local root = diagonal:sqrt()
+        local entries = {}
+        for row_index = 1, n do
+            local value = current:select(column_rank, row_index)
+            if row_index < column_index then
+                entries[row_index] = value * 0
+            elseif row_index == column_index then
+                entries[row_index] = root
+            else
+                entries[row_index] = value / root
+            end
+        end
+        columns[column_index] = joining.stack(entries, column_rank)
+    end
+    return joining.stack(columns, rank)
+end
+
+local function validate_matrix(value, name)
+    local state = require_float_tensor(value, name)
+    local shape = state.shape
+    local rank = #shape
+    assert(rank >= 2 and shape[rank - 1] == shape[rank],
+        name .. " expects a square matrix on the trailing two dimensions")
+    local n = shape[rank]
+    assert(n > 0, name .. " expects a non-empty matrix")
+    local batch_shape = {}
+    for index = 1, rank - 2 do
+        assert(shape[index] > 0, name .. " batch dimensions must be positive")
+        batch_shape[index] = shape[index]
+    end
+    return state, n, batch_shape
+end
+
+local function same_batch(left, right)
+    if #left ~= #right then return false end
+    for index = 1, #left do
+        if left[index] ~= right[index] then return false end
+    end
+    return true
+end
+
+local function axis_iota(matrix, axis, format)
+    local probe = matrix:select(axis, 1)
+    local zeros = probe:eq(0) * 0
+    local zero_rank = #tensor.state(zeros).shape
+    return order.argsort(zeros, zero_rank):cast(format)
+end
+
+local function identity_from_iota(iota, batch_rank)
+    return iota:unsqueeze(batch_rank + 2):eq(iota:unsqueeze(batch_rank + 1))
+end
+
+local function tensor_eliminate(matrix, rhs, name, determinant_only)
+    local state, n, batch_shape = validate_matrix(matrix, name)
+    local format = state.buffer.dtype
+    local batch_rank = #batch_shape
+    local rank = batch_rank + 2
+    local row_axis, column_axis = rank - 1, rank
+    local work = determinant_only and matrix or joining.concat({ matrix, rhs }, column_axis)
+    local width = tensor.state(work).shape[column_axis]
+    local rhs_width = width - n
+    local iota_rows = axis_iota(matrix, column_axis, format)
+    local determinant, sign
+    local function row_cast(vector) return vector:unsqueeze(batch_rank + 1) end
+    local function row_mask(vector) return vector:unsqueeze(batch_rank + 2) end
+    for column = 1, n do
+        local column_values = work:select(column_axis, column)
+        local active = iota_rows:ge(column)
+        local masked = op("where", active, column_values:abs(), -math.huge)
+        local pivot_integer = op("argmax", masked, batch_rank + 1, true)
+        local pivot_float = pivot_integer:cast(format)
+        local pivot_batch = pivot_float:squeeze(batch_rank + 1)
+        local mask_i = iota_rows:eq(column)
+        local mask_p = iota_rows:eq(pivot_float)
+        local pivot_row = (work * row_mask(mask_p)):sum(row_axis, false)
+        local current_row = work:select(row_axis, column)
+        work = work
+            + (row_cast(pivot_row) - row_cast(current_row)) * row_mask(mask_i)
+            + (row_cast(current_row) - row_cast(pivot_row)) * row_mask(mask_p)
+        local row_after = work:select(row_axis, column)
+        local pivot_value = row_after:select(batch_rank + 1, column)
+        if determinant_only then
+            local swap_sign = 1 - 2 * pivot_batch:ne(column)
+            if determinant == nil then
+                determinant = pivot_value
+                sign = pivot_batch:eq(pivot_batch) * swap_sign
+            else
+                determinant = determinant * pivot_value
+                sign = sign * swap_sign
+            end
+        elseif not capture.current() and not replay.current() then
+            assert(pivot_value:abs():min():get() ~= 0, name .. " matrix is singular")
+        end
+        local safe_pivot = determinant_only and (pivot_value + pivot_value:eq(0)) or pivot_value
+        local normalized_row = row_after / safe_pivot:unsqueeze(batch_rank + 1)
+        local normalized_matrix = row_cast(normalized_row)
+        local factors = work:select(column_axis, column):unsqueeze(batch_rank + 2)
+        local updated = work - factors * normalized_matrix
+        local target_mask = row_mask(mask_i)
+        work = updated * (1 - target_mask) + normalized_matrix * target_mask
+    end
+    if determinant_only then return determinant * sign end
+    return work:slice(column_axis, n + 1, n + rhs_width)
+end
+
+local function gaussian_solve(matrix, rhs, name)
+    local matrix_state, n, batch_shape = validate_matrix(matrix, name)
+    local rhs_state = assert(tensor.state(rhs), name .. " expects a tensor right-hand side")
+    assert(rhs_state.buffer.device == matrix_state.buffer.device and rhs_state.buffer.dtype == matrix_state.buffer.dtype,
+        name .. " matrix and right-hand side must share a device and dtype")
+    local rhs_shape = rhs_state.shape
+    local vector = #rhs_shape == #batch_shape + 1
+    assert(vector or (#rhs_shape == #batch_shape + 2),
+        name .. " right-hand side must be a vector or matrix matching the matrix batch dimensions")
+    local rhs_batch = {}
+    for index = 1, #batch_shape do rhs_batch[index] = rhs_shape[index] end
+    assert(same_batch(batch_shape, rhs_batch),
+        name .. " right-hand side batch dimensions must match the matrix")
+    assert(rhs_shape[#rhs_shape - (vector and 0 or 1)] == n,
+        name .. " right-hand side matrix dimension must match the matrix")
+    local right = vector and rhs:unsqueeze(#rhs_shape + 1) or rhs
+    local solution = tensor_eliminate(matrix, right, name, false)
+    if vector then solution = solution:squeeze(#batch_shape + 2) end
+    return solution
+end
+
+function linalg.solve(matrix, rhs)
+    return gaussian_solve(matrix, rhs, "linalg.solve")
+end
+
+function linalg.inv(matrix)
+    local state, n, batch_shape = validate_matrix(matrix, "linalg.inv")
+    local format = state.buffer.dtype
+    local batch_rank = #batch_shape
+    local iota_rows = axis_iota(matrix, batch_rank + 2, format)
+    local identity = identity_from_iota(iota_rows, batch_rank)
+    return tensor_eliminate(matrix, identity, "linalg.inv", false)
+end
+
+function linalg.det(matrix)
+    return tensor_eliminate(matrix, nil, "linalg.det", true)
+end
+
+local function matrix_entry(matrix, row, column, batch_rank)
+    local rank = batch_rank + 2
+    return matrix:select(rank - 1, row):select(rank - 1, column)
+end
+
+local function rotate_columns(matrix, first, second, c, s, batch_rank)
+    local rank = batch_rank + 2
+    local row_axis, column_axis = rank - 1, rank
+    local columns = tensor.state(matrix).shape[column_axis]
+    local iota = axis_iota(matrix, row_axis, tensor.state(matrix).buffer.dtype)
+    local first_column = matrix:select(column_axis, first)
+    local second_column = matrix:select(column_axis, second)
+    local c_vector = c:unsqueeze(batch_rank + 1)
+    local s_vector = s:unsqueeze(batch_rank + 1)
+    local new_first = c_vector * first_column - s_vector * second_column
+    local new_second = s_vector * first_column + c_vector * second_column
+    local mask_first = iota:unsqueeze(batch_rank + 1):eq(first)
+    local mask_second = iota:unsqueeze(batch_rank + 1):eq(second)
+    local function as_columns(value) return value:unsqueeze(batch_rank + 2) end
+    return matrix
+        + (as_columns(new_first) - as_columns(first_column)) * mask_first
+        + (as_columns(new_second) - as_columns(second_column)) * mask_second
+end
+
+local function rotate_rows(matrix, first, second, c, s, batch_rank)
+    local rank = batch_rank + 2
+    local row_axis = rank - 1
+    local iota = axis_iota(matrix, rank, tensor.state(matrix).buffer.dtype)
+    local first_row = matrix:select(row_axis, first)
+    local second_row = matrix:select(row_axis, second)
+    local c_vector = c:unsqueeze(batch_rank + 1)
+    local s_vector = s:unsqueeze(batch_rank + 1)
+    local new_first = c_vector * first_row - s_vector * second_row
+    local new_second = s_vector * first_row + c_vector * second_row
+    local mask_first = iota:unsqueeze(batch_rank + 2):eq(first)
+    local mask_second = iota:unsqueeze(batch_rank + 2):eq(second)
+    local function as_rows(value) return value:unsqueeze(batch_rank + 1) end
+    return matrix
+        + (as_rows(new_first) - as_rows(first_row)) * mask_first
+        + (as_rows(new_second) - as_rows(second_row)) * mask_second
+end
+
+local function permutation_vector(ids, iota, batch_rank, format)
+    local rows = ids:cast(format):unsqueeze(batch_rank + 2)
+    local columns = iota:unsqueeze(batch_rank + 1)
+    return rows:eq(columns)
+end
+
+local function permutation_matrix(ids, iota, batch_rank, format)
+    local old_columns = iota:unsqueeze(batch_rank + 2)
+    local new_columns = ids:cast(format):unsqueeze(batch_rank + 1)
+    return old_columns:eq(new_columns)
+end
+
+local function reorder_values(values, ids, iota, batch_rank, format)
+    local permutation = permutation_vector(ids, iota, batch_rank, format)
+    return permutation:matmul(values:unsqueeze(batch_rank + 2)):squeeze(batch_rank + 2)
+end
+
+local function reorder_columns(matrix, ids, iota, batch_rank, format)
+    local permutation = permutation_matrix(ids, iota, batch_rank, format)
+    return matrix:matmul(permutation)
+end
+
+local function rotation_coefficients(app, aqq, apq)
+    local zero = apq:eq(0)
+    local safe = apq + zero
+    local tau = (aqq - app) / (2 * safe)
+    local magnitude = tau:abs()
+    local sign = 2 * tau:ge(0) - 1
+    local t = sign / (magnitude + (1 + tau * tau):sqrt())
+    t = t * (1 - zero)
+    local c = 1 / (1 + t * t):sqrt()
+    return c, t * c
+end
+
+local function validate_decomposition_options(options, name)
+    if options == nil then return {} end
+    assert(type(options) == "table", name .. " options must be a table")
+    for key in pairs(options) do
+        assert(key == "sweeps", "unknown " .. name .. " option: " .. tostring(key))
+    end
+    return options
+end
+
+function linalg.eigh(input, options)
+    local state, n, batch_shape = validate_matrix(input, "linalg.eigh")
+    options = validate_decomposition_options(options, "linalg.eigh")
+    local sweeps = options.sweeps == nil and math.min(12, math.max(4, n)) or options.sweeps
+    assert(type(sweeps) == "number" and sweeps >= 1 and sweeps < 2^53 and sweeps % 1 == 0,
+        "linalg.eigh sweeps must be a positive exact integer")
+    local format = state.buffer.dtype
+    local batch_rank = #batch_shape
+    local rank = batch_rank + 2
+    local matrix = input
+    local iota = axis_iota(matrix, rank, format)
+    local identity = identity_from_iota(iota, batch_rank)
+    local vectors = identity
+    for _ = 1, sweeps do
+        for first = 1, n - 1 do
+            for second = first + 1, n do
+                local app = matrix_entry(matrix, first, first, batch_rank)
+                local aqq = matrix_entry(matrix, second, second, batch_rank)
+                local apq = matrix_entry(matrix, first, second, batch_rank)
+                local c, s = rotation_coefficients(app, aqq, apq)
+                matrix = rotate_columns(matrix, first, second, c, s, batch_rank)
+                matrix = rotate_rows(matrix, first, second, c, s, batch_rank)
+                vectors = rotate_columns(vectors, first, second, c, s, batch_rank)
+            end
+        end
+    end
+    local diagonal = (matrix * identity):sum(rank, false)
+    local ids = order.argsort(diagonal, batch_rank + 1)
+    local values = reorder_values(diagonal, ids, iota, batch_rank, format)
+    vectors = reorder_columns(vectors, ids, iota, batch_rank, format)
+    return values, vectors
+end
+
+local function validate_rectangular(value, name)
+    local state = require_float_tensor(value, name)
+    local shape = state.shape
+    local rank = #shape
+    assert(rank >= 2, name .. " expects a matrix with at least two dimensions")
+    local rows, columns = shape[rank - 1], shape[rank]
+    assert(rows > 0 and columns > 0, name .. " expects a non-empty matrix")
+    local batch_shape = {}
+    for index = 1, rank - 2 do
+        assert(shape[index] > 0, name .. " batch dimensions must be positive")
+        batch_shape[index] = shape[index]
+    end
+    return state, rows, columns, batch_shape
+end
+
+function linalg.svd(input, options)
+    local state, input_rows, input_columns, batch_shape = validate_rectangular(input, "linalg.svd")
+    options = validate_decomposition_options(options, "linalg.svd")
+    local transposed = input_rows < input_columns
+    local rank = #state.shape
+    local matrix = transposed and input:transpose(rank - 1, rank) or input
+    local rows, columns = transposed and input_columns or input_rows, transposed and input_rows or input_columns
+    local k = columns
+    local format = state.buffer.dtype
+    local batch_rank = #batch_shape
+    local row_axis, column_axis = batch_rank + 1, batch_rank + 2
+    local sweeps = options.sweeps == nil and math.min(12, math.max(4, k)) or options.sweeps
+    assert(type(sweeps) == "number" and sweeps >= 1 and sweeps < 2^53 and sweeps % 1 == 0,
+        "linalg.svd sweeps must be a positive exact integer")
+    local iota_columns = axis_iota(matrix, row_axis, format)
+    local vectors = identity_from_iota(iota_columns, batch_rank)
+    for _ = 1, sweeps do
+        for first = 1, k - 1 do
+            for second = first + 1, k do
+                local first_column = matrix:select(column_axis, first)
+                local second_column = matrix:select(column_axis, second)
+                local alpha = (first_column * first_column):sum(batch_rank + 1, false)
+                local beta = (second_column * second_column):sum(batch_rank + 1, false)
+                local gamma = (first_column * second_column):sum(batch_rank + 1, false)
+                local c, s = rotation_coefficients(alpha, beta, gamma)
+                matrix = rotate_columns(matrix, first, second, c, s, batch_rank)
+                vectors = rotate_columns(vectors, first, second, c, s, batch_rank)
+            end
+        end
+    end
+    local singular = ((matrix * matrix):sum(row_axis, false)):sqrt()
+    local ids = order.argsort(singular, batch_rank + 1, { descending = true })
+    local values = reorder_values(singular, ids, iota_columns, batch_rank, format)
+    matrix = reorder_columns(matrix, ids, iota_columns, batch_rank, format)
+    vectors = reorder_columns(vectors, ids, iota_columns, batch_rank, format)
+    local zero_values = values:eq(0)
+    local safe = values + zero_values
+    local left = matrix / safe:unsqueeze(row_axis)
+    local iota_rows = axis_iota(matrix, column_axis, format)
+    local identity_rows = identity_from_iota(iota_rows, batch_rank)
+    for column = 1, k do
+        local zero_mask = values:select(batch_rank + 1, column):eq(0)
+        local residual = identity_rows
+        if column > 1 then
+            local existing = left:slice(column_axis, 1, column - 1)
+            residual = identity_rows - existing:matmul(existing:transpose(row_axis, column_axis))
+        end
+        local norms = (residual * residual):sum(row_axis, true)
+        local pick = norms:argmax(column_axis, true):cast(format)
+        local column_positions = iota_rows:unsqueeze(batch_rank + 1):eq(pick)
+        local chosen = (residual * column_positions):sum(column_axis, false)
+        local norm_squared = (chosen * chosen):sum(batch_rank + 1, false)
+        local chosen_norm = (norm_squared + norm_squared:eq(0)):sqrt()
+        local chosen_unit = chosen / chosen_norm:unsqueeze(batch_rank + 1)
+        local old_column = left:select(column_axis, column)
+        local zero_vector = zero_mask:unsqueeze(batch_rank + 1)
+        local replacement = zero_vector * chosen_unit + (1 - zero_vector) * old_column
+        local column_mask = iota_columns:unsqueeze(batch_rank + 1):eq(column)
+        left = left + (replacement:unsqueeze(batch_rank + 2) - old_column:unsqueeze(batch_rank + 2))
+            * column_mask
+    end
+    local right_transposed = vectors:transpose(row_axis, column_axis)
+    if transposed then
+        return vectors, values, left:transpose(row_axis, column_axis)
+    end
+    return left, values, right_transposed
+end
+
+function linalg.qr(input, options)
+    local state, rows, columns, batch_shape = validate_rectangular(input, "linalg.qr")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "linalg.qr options must be a table")
+    for key in pairs(options) do
+        assert(key == "mode", "unknown linalg.qr option: " .. tostring(key))
+    end
+    local mode = options.mode == nil and "reduced" or options.mode
+    assert(mode == "reduced" or mode == "complete", "linalg.qr mode must be 'reduced' or 'complete'")
+    local format = state.buffer.dtype
+    local batch_rank = #batch_shape
+    local rank = batch_rank + 2
+    local row_axis, column_axis = rank - 1, rank
+    local iota_rows = axis_iota(input, column_axis, format)
+    local iota_columns = axis_iota(input, row_axis, format)
+    local matrix = input
+    local orthogonal = identity_from_iota(iota_rows, batch_rank)
+    local steps = math.min(rows, columns)
+    for step = 1, steps do
+        local column = matrix:select(column_axis, step)
+        local active = iota_rows:ge(step)
+        local x = column * active
+        local norm_squared = (x * x):sum(batch_rank + 1, false)
+        local norm = norm_squared:sqrt()
+        local diagonal = x:select(batch_rank + 1, step)
+        local sign = 2 * diagonal:ge(0) - 1
+        local alpha = -(sign * norm)
+        local alpha_column = alpha:unsqueeze(batch_rank + 1)
+        local row_mask = iota_rows:eq(step)
+        local vector = x - alpha_column * row_mask
+        local vector_norm_squared = (vector * vector):sum(batch_rank + 1, false)
+        local nonzero = norm_squared:ne(0)
+        local safe = vector_norm_squared + (1 - nonzero)
+        local unit = vector / safe:sqrt():unsqueeze(batch_rank + 1)
+        unit = unit * nonzero:unsqueeze(batch_rank + 1)
+        local unit_row = unit:unsqueeze(batch_rank + 2)
+        local projected = (unit_row * matrix):sum(batch_rank + 1, false)
+        matrix = matrix - 2 * unit_row * projected:unsqueeze(batch_rank + 1)
+        local unit_column = unit:unsqueeze(batch_rank + 1)
+        local projection = (orthogonal * unit_column):sum(column_axis, true)
+        orthogonal = orthogonal - 2 * projection * unit_column
+    end
+    local row_grid = iota_rows:unsqueeze(batch_rank + 2)
+    local column_grid = iota_columns:unsqueeze(batch_rank + 1)
+    matrix = matrix * (1 - row_grid:gt(column_grid))
+    if mode == "complete" then return orthogonal, matrix end
+    local k = steps
+    local reduced_orthogonal = orthogonal:slice(column_axis, 1, k)
+    local reduced_matrix = matrix:slice(row_axis, 1, k)
+    return reduced_orthogonal, reduced_matrix
+end
+
+return linalg

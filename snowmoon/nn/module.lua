@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local capture = require("snowmoon.core.capture")
+local device = require("snowmoon.core.device")
 local layout = require("snowmoon.core.layout")
 local replay = require("snowmoon.core.replay")
 local registry = require("snowmoon.ops.registry")
@@ -28,6 +29,7 @@ end
 
 local metatable = {
     __index = function(self, name)
+        if type(name) == "number" then name = tostring(name) end
         return bound(self._members[name]) or methods[name]
     end,
     __newindex = function(self, name, value)
@@ -76,6 +78,58 @@ function methods:parameters()
     local result = {}
     collect(self, "_parameters", function(entry) result[#result + 1] = bound(entry.value) end, {}, {})
     return result
+end
+
+function methods:zero_grad()
+    capture.require_eager("clearing gradients")
+    replay.reject("clearing gradients")
+    for _, parameter in ipairs(self:parameters()) do
+        rawset(parameter, "grad", nil)
+    end
+    return self
+end
+
+function methods:apply(fn)
+    capture.require_eager("applying a function to modules")
+    replay.reject("applying a function to modules")
+    assert(type(fn) == "function", "Module:apply expects a function")
+    for _, module in self:named_modules() do fn(module) end
+    return self
+end
+
+function methods:add_module(name, child)
+    return self:register_module(name, child)
+end
+
+function methods:to(target)
+    capture.require_eager("moving module tensors")
+    replay.reject("moving module tensors")
+    target = device.normalize(target)
+    local moved, seen = {}, {}
+    local function move(value)
+        local state = assert(tensor.state(value))
+        if state.buffer.device == target then return value end
+        if moved[value] then return moved[value] end
+        local result = tape.no_grad(function() return value:to(target) end)
+        moved[value] = result
+        return result
+    end
+    local function relocate(module)
+        if seen[module] then return end
+        seen[module] = true
+        for _, list in ipairs({ "_parameters", "_buffers" }) do
+            for _, entry in ipairs(module[list]) do
+                local updated = move(entry.value)
+                if updated ~= entry.value then
+                    entry.value = updated
+                    if not entry.positional then module._members[entry.name] = updated end
+                end
+            end
+        end
+        for _, child in ipairs(module._children) do relocate(child.value) end
+    end
+    relocate(self)
+    return self
 end
 
 local function named_members(module, list, seen_tensors)

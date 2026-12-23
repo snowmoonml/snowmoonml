@@ -20,9 +20,12 @@ return function(output, predictions, targets, mask, plan)
             else
                 result[1] = result[1] + 1
                 if plan.iou then
-                    local truth, predicted = tonumber(label) - 1, tonumber(ids[first]) - 1
+                    local truth = tonumber(label) - 1
                     result[2 + truth] = result[2 + truth] + 1
-                    result[2 + plan.classes + predicted] = result[2 + plan.classes + predicted] + 1
+                    for index = first, first + plan.k - 1 do
+                        local predicted = tonumber(ids[index]) - 1
+                        result[2 + plan.classes + predicted] = result[2 + plan.classes + predicted] + 1
+                    end
                     if correct then
                         result[2 + 2 * plan.classes + truth] = result[2 + 2 * plan.classes + truth] + 1
                     end
