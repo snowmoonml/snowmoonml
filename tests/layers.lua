@@ -14,6 +14,12 @@ for path in files:lines() do
     local number = 0
     for line in io.lines(path) do
         number = number + 1
+    end
+    assert(number <= 1000, path .. " has " .. number
+        .. " lines; split responsibility-focused modules instead of growing a monolith")
+    number = 0
+    for line in io.lines(path) do
+        number = number + 1
         if not line:match("^%s*%-%-") then
             for _, module in line:gmatch("%f[%w_]require%f[^%w_]%s*%(?%s*(['\"])([%w_.]+)%1") do
                 local target = module == "snowmoon" and "public" or module:match("^snowmoon%.([%w_]+)")

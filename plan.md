@@ -81,6 +81,34 @@ cli 8
   `sm.memory.scope`).
 - Keep public tables explicit in `snowmoon.lua` and register new APIs with the
   docs API probe.
+- Keep modules small and responsibility-focused; split subsystems into focused
+  files (for example `data/sentencepiece.lua` + `data/sentencepiece/{format,models}.lua`,
+  `data/tokenizer.lua` + `data/tokenizer/{text,common,files,bpe,wordpiece,loaders,training}.lua`,
+  `generation/init.lua` + `generation/{config,runtime,processors,search,beam,beam_sampling,beam_constrained,beam_group}.lua`,
+  `metrics/text.lua` + `metrics/text/{perplexity,bleu,rouge}.lua`, and
+  `data/batch_encoding.lua`) instead of growing monoliths. When touching a
+  multi-thousand-line file, prefer extracting a coherent verified slice rather
+  than adding more branches to it; preserve `require` paths and layer ordering.
+  A structural audit of 10 mature frameworks (PyTorch v2.16.0, JAX main,
+  Transformers v4.30.2, Tokenizers main, scikit-learn 1.5.2, TorchMetrics
+  v1.4.0, Optax main, Keras v3.6.0, SentencePiece v0.2.3, vLLM v0.8.5)
+  confirmed the pattern: small domain folders/files plus thin public facades,
+  with a few intentionally large cohesive algorithm modules (750-13,000 lines;
+  e.g. `sklearn/metrics/_classification.py` 3,370 lines, PyTorch
+  `torch/optim/adam.py` 998, Keras `multi_head_attention.py` 754,
+  SentencePiece `bpe_model.cc` 310). Snowmoon now follows that threshold:
+  public entry points stay as thin facades while implementation files are
+  generally <=~500 lines; coherent 500-900-line modules (`metrics/standard.lua`
+  867, `metrics/ranking.lua` 696, `nn/transformer.lua` 614, `optim/lbfgs.lua`
+  562, `ops/composites/{linalg,einsum}.lua`) are accepted as bounded domain
+  modules and should be extracted further only when a responsibility boundary
+  becomes clear. Split the pre-existing `backend/cuda/kernels.lua` (2,371
+  lines) into a 36-line facade plus `backend/cuda/kernels/{declarations,helpers,
+  quantized,indexed,tensor,random,pointwise,reductions,layers,cross_entropy,
+  softmax}.lua`; exact exported CUDA source strings were byte-verified equal
+  before/after. `tests/layers.lua` now also enforces a 1,000-line ceiling per
+  Lua module so monoliths cannot regress; current largest implementation module
+  is `metrics/standard.lua` at 867 lines.
 
 ### Numerical/API conventions
 
@@ -235,8 +263,9 @@ Last verified checks on current code before future changes:
   lifetime/layers). Tokenizer training/tokenization is eager host-side Lua;
   batch `return_tensors = "tensor"` creates engine tensors on the requested
   device and was verified on CPU and in the Modal L4 CUDA suite via
-  `tests/data/tokenizer_test.lua cuda`. SentencePiece tests are host-side CPU
-  only (`tests/data/sentencepiece_test.lua`). Adafactor PyTorch and HuggingFace modes
+  `tests/data/tokenizer_test.lua cuda`; SentencePiece tests
+  (`tests/data/sentencepiece_test.lua`) are host-side loading/encoding plus
+  structured batch tensors verified on CPU and Modal L4 CUDA. Adafactor PyTorch and HuggingFace modes
   are verified on CPU and CUDA via `tests/optim/adafactor_test.lua` and
   `tests/optim/adafactor_hf_test.lua`; balanced accuracy, MCC, calibration error,
   and ROC/precision-recall curves are verified on CPU and CUDA via
@@ -250,9 +279,15 @@ Last verified checks on current code before future changes:
   ROC AUC and OVR micro ranking are verified via `tests/metrics/extra_test.lua`;
   classification report summaries are verified via `tests/metrics/report_test.lua`;
   multilabel indicator metrics are verified on CPU/CUDA via
-  `tests/metrics/multilabel_test.lua`; Muon trajectories/momentum buffers are
-  verified on CPU/CUDA via `tests/optim/muon_test.lua`.
-- `tests/layers.lua`: PASS, **259 Lua files**.
+  `tests/metrics/multilabel_test.lua`; SentencePiece tokenizer loading,
+  encoding, structured batches, and checkpoint tests are verified on CPU/CUDA
+  via `tests/data/sentencepiece_test.lua`; SentencePiece `from_pretrained`
+  auto/config validation is covered by `tests/data/tokenizer_test.lua`; Muon
+  trajectories/momentum buffers are
+  verified on CPU/CUDA via `tests/optim/muon_test.lua`; generation streaming
+  callbacks and per-row stopping criteria are verified in
+  `tests/generation_test.lua` on CPU/CUDA/Modal.
+- `tests/layers.lua`: PASS, **291 Lua files** (layer ordering and <=1,000-line module ceiling).
 - `tests/module_lifetime.lua`: PASS, **38 module constructors and 4 optimizers**.
 - Modal NVIDIA L4 CUDA suite (`MODAL_PROFILE=default node
   build/modal/check-engine-new.cjs`): PASS including the expanded generation
@@ -520,7 +555,9 @@ documented limits, `[?]` needs design/research.
   trainer (EM/wordpiece/unigram if feasible), and protobuf/model file loading.
   Keep scale honest: split into decoding/loading first, then training if needed.
   Completed the decoding/loading phase with `snowmoon/data/sentencepiece.lua`
-  and public `sm.tokenizer.load_sentencepiece(path, options)` /
+  (public constructors/state/decode/batch methods) plus
+  `snowmoon/data/sentencepiece/{format,models}.lua` (protobuf/normalizer and
+  Unigram/BPE/WORD/CHAR encoders) and public `sm.tokenizer.load_sentencepiece(path, options)` /
   `sm.tokenizer.SentencePiece(state)`: strict protobuf ModelProto parser for
   pieces/scores/types, trainer_spec subset, and normalizer_spec (rejects
   malformed fields, unsupported model types, duplicate/empty/null/invalid pieces,
@@ -544,12 +581,81 @@ documented limits, `[?]` needs design/research.
   and custom unk_surface, whitespace-suffix) and
   `tests/data/sentencepiece_test.lua` covering all fixture pieces/scores/types/
   IDs/tokens/decode/normalize/BOS-EOS plus validation and checkpoint restore;
-  all match. Remaining for full T3: SentencePiece model training (EM/Unigram/
-  BPE/WordPiece trainers), SentencePiece BPE/WORD/CHAR inference models,
-  n-best/sampling/`unk_piece` extra options/denormalizer charsmap,
-  normalized-to-original alignment/offsets, automatic `.model` directory
-  detection in `from_pretrained`, and T4 structured batch encoding integration
-  for SentencePiece; host-side Lua has no CUDA path.
+  all match. Added SentencePiece BPE/WORD/CHAR inference: parser accepts
+  model_type 1..4 (`unigram`/`bpe`/`word`/`char`); deterministic BPE symbol
+  splitting with longest user-defined-prefix freeze, piece-score priority-queue
+  merging (score desc, left index asc), reserved/unused handling and UNUSED
+  merge-tree resegmentation; WORD `SplitIntoWords` word mapping; CHAR
+  user-defined-prefix/UTF-8 character mapping; model type preserved through
+  state_dict/load_state_dict/checkpoints. Research read SentencePiece 0.2.3
+  `bpe_model.cc`, `word_model.cc`, `char_model.cc`, `model_interface.cc`, and
+  `normalizer.cc`; trained and executed actual SentencePiece 0.2.3 BPE, BPE
+  byte-fallback, WORD, and CHAR models (identity normalizer) and added fixture
+  `tests/fixtures/sentencepiece_models.lua` plus four `.model` files; pieces,
+  scores, types, IDs, tokens, decode, normalize, BOS/EOS wrappers, state
+  round-trips, and checkpoint restore match. BPE dropout (`alpha > 0`) and
+  unbalanced `SampleEncode` are not exposed; tests keep existing UNIGRAM
+  fixtures plus model-specific validation/state/checkpoint coverage. Added
+  SentencePiece structured batch encoding by extracting the shared batch
+  encoder into `snowmoon/data/batch_encoding.lua` (used by BPE, WordPiece, and
+  SentencePiece) with identical legacy/structured dispatch, padding/truncation
+  sides, masks/type IDs, pad-to-multiple, one-based pad IDs, tensor conversion,
+  and validation messages. SentencePiece wrappers (`add_bos_token`/`add_eos_token`)
+  are preserved during truncation; explicit `pad_token_id` is required when the
+  model has no `<pad>` control piece. Fixture
+  `tests/fixtures/sentencepiece_batch.lua` combines actual SentencePiece 0.2.3
+  encode outputs with a Python reference implementing HuggingFace-style batch
+  padding/truncation; tests extend `tests/data/sentencepiece_test.lua` for
+  BPE/CHAR padded/left/truncated/no-special/pad-multiple/tensor cases on CPU
+  and CUDA (now wired into Modal) plus validation. Added automatic SentencePiece
+  directory loading in `sm.tokenizer.from_pretrained`: `kind` accepts
+  `"sentencepiece"` and auto-detection recognizes `tokenizer.model`,
+  `spiece.model`, `sentencepiece.bpe.model`, `spm.model`, and KerasHub
+  `vocabulary.spm`; ambiguous layout/model files error, and optional
+  `tokenizer_config.json`/`special_tokens_map.json` validates
+  `add_bos_token`/`add_eos_token`, named/additional roles against model pieces,
+  matching `added_tokens_decoder`/legacy `added_tokens.json` entries, ignored
+  boolean `legacy`/`use_default_system_prompt`, empty `sp_model_kwargs`, and
+  `extra_ids = 0`, while rejecting unsupported keys and config-added tokens.
+  Research compared HF Transformers v4.30.2/v5.27.1 Llama/T5 filenames and
+  config behavior (`tokenizer.model`, `spiece.model`, `legacy`,
+  `sp_model_kwargs`, Llama add_bos default true) and KerasHub v0.25.0
+  `SentencePieceTokenizer` assets (`vocabulary.spm`, add_bos/add_eos false).
+  Snowmoon defaults wrappers false via config/load_sentencepiece, validates
+  roles against model pieces, and ignores `tokenizer.json` when a native layout
+  exists. Extended `tests/data/tokenizer_test.lua` for auto/explicit
+  SentencePiece loading, `spiece.model`, `vocabulary.spm`, config wrappers/
+  roles/added-token validation, ambiguity/missing-file errors, and CPU/CUDA/
+  Modal coverage. Added the SentencePiece `unk_piece` extra encode option in
+  `tokenize(text, { unk_piece = true })`/`encode(..., { unk_piece = true })`:
+  matching inspected `sentencepiece_processor.cc` `EncodeOptimized`/
+  `HasUnkPieceOption`, contiguous unknown runs emit the model `unk_piece` string
+  once instead of merged raw surface, byte fallback still emits `<0xXX>` byte
+  pieces, IDs stay unchanged, and tokenization-only option handling is strict
+  (structured `encode_batch` rejects it). Tests in
+  `tests/data/sentencepiece_test.lua` cover BPE/WORD/CHAR/byte-fallback
+  behavior, IDs, legacy batch acceptance, defaults, and validation on CPU/CUDA/
+  Modal. Split the SentencePiece implementation into focused modules
+  `snowmoon/data/sentencepiece.lua` plus
+  `snowmoon/data/sentencepiece/{format,models}.lua` (protobuf/normalizer,
+  model encoders, public API/state/decode/batch) without changing the public
+  `require("snowmoon.data.sentencepiece")` interface. Also split
+  `data/tokenizer.lua` into a thin facade plus
+  `data/tokenizer/{text,common,files,bpe,wordpiece,loaders,training}.lua`,
+  `generation/init.lua` into a facade plus
+  `generation/{config,runtime,processors,search,beam,beam_sampling,beam_constrained,beam_group}.lua`,
+  and `metrics/text.lua` into `metrics/text/{perplexity,bleu,rouge}.lua`.
+  Added the SentencePiece `reverse` extra encode option in `encode` and
+  `tokenize` matching inspected C++ `ApplyExtraOptions` REVERSE semantics with
+  explicit Snowmoon ordering: encoded content is reversed before BOS/EOS
+  wrappers and before `max_length` truncation; `tokenize` reverses piece
+  strings and composes with `unk_piece`; IDs remain strict and tokenization-only
+  options are rejected in structured `encode_batch`. Tests cover reversed
+  IDs/tokens, wrapper/truncation ordering, `unk_piece` composition, legacy
+  batch acceptance, and validation on CPU/CUDA/Modal. Remaining for full T3:
+  SentencePiece model training (EM/Unigram/BPE/WordPiece trainers),
+  n-best/sampling, denormalizer charsmap, and normalized-to-original
+  alignment/offsets.
 - [x] **T4 Batch encoding helper.** `encode_batch` with padding/truncation,
   attention masks, token-type IDs, return tensors on device; align semantics with
   Transformers tokenizer fast/slow and test edge cases. Completed in
@@ -630,11 +736,44 @@ documented limits, `[?]` needs design/research.
   forced BOS applies at generation step 1 regardless of prompt length; forced
   processors override earlier masks and custom processors run last; constrained
   beam scores follow Snowmoon processed-log-probability convention.
-- [ ] **G3 Generation ergonomics and performance.** Decoder-only/encoder-decoder
+- [~] **G3 Generation ergonomics and performance.** Decoder-only/encoder-decoder
   convenience wrappers around callbacks if useful, cache-aware multi-token
   speculative/assisted generation hooks, per-row stopping criteria, streaming
   output callbacks, and optionally binned/threshold modes (document defaults).
-  Keep `sm.sample_token` semantics compatible.
+  Keep `sm.sample_token` semantics compatible. Completed synchronous streaming
+  callbacks: `options.streamer` accepts a table with required
+  `put(value, context)` and optional `["end"](context)` (or `false` to disable);
+  the prompt tensor is emitted first with a `prompt=true`, step-0 context, then
+  each appended `{rows, 1}` token column (including pad for finished rows) is
+  emitted with the post-step context, and `end` runs once after normal
+  completion including a zero-token budget. Callback errors propagate;
+  `num_beams > 1` (beam, beam sampling, group, constrained beam) rejects
+  streamer matching HF v4.30.2/v5.27.1. Context gained a `prompt` boolean.
+  Research read HuggingFace Transformers v4.30.2 and v5.27.1
+  `generation/utils.py` and `generation/streamers.py` (`BaseStreamer.put/end`,
+  prompt emit, per-step tokens, beam rejection, continuous-batching rejection
+  in v5), vLLM v0.8.5 `async_llm_engine.py` (async per-request output streams
+  rather than synchronous callback), and KerasHub v0.25.0
+  `causal_lm.py` (`generate` has no streamer callback). Tests extend
+  `tests/generation_test.lua` for prompt/generated shapes/dtypes/devices,
+  contexts, sampling repeats, EOS pad columns, zero budget, optional end,
+  disabling, beam rejection, validation, and error propagation; verified
+  CPU/CUDA/Modal. Added per-row stopping criteria for greedy/sampling:
+  `options.row_stopping_criteria` accepts a function or dense array of
+  `(input_ids, context) -> dense boolean array` callbacks (one per output row),
+  called after global `stopping_criteria`; callbacks are OR-aggregated, strict
+  boolean/length validation and error propagation apply, true entries finish
+  independent rows with `pad_token_id` on later steps, all rows finished stops
+  without requiring EOS, missing pad errors when other rows continue, and beam
+  modes reject the option. Research compared HuggingFace v4.30/v5
+  `StoppingCriteriaList` global `any(...)` semantics, vLLM per-request stop
+  strings/token IDs in async outputs, and KerasHub generate without callbacks;
+  Snowmoon's per-row option is a documented synchronous extension. Tests extend
+  `tests/generation_test.lua` for independent row stopping/padding, callback
+  lists, all-stop-without-pad, contexts, beam rejection, and validation; CPU/
+  CUDA/Modal verified. Remaining G3 work: decoder-only/encoder-decoder
+  convenience wrappers if useful, and cache-aware multi-token speculative/
+  assisted generation hooks.
 
 #### Metrics and evaluation
 

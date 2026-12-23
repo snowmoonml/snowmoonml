@@ -1,0 +1,281 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local capture = require("snowmoon.core.capture")
+local replay = require("snowmoon.core.replay")
+local bleu = require("snowmoon.metrics.text.bleu")
+
+local check_dense_array = bleu.check_dense_array
+local check_segment_references = bleu.check_segment_references
+
+local rouge_methods = {}
+local rouge_valid_types = { rouge1 = true, rouge2 = true, rougeL = true, rougeLsum = true }
+
+local function new_rouge(options)
+    assert(options == nil or type(options) == "table", "expected metric options table")
+    options = options or {}
+    for name in pairs(options) do
+        assert(name == "rouge_types" or name == "use_stemmer" or name == "split_summaries",
+            "unknown metric option: " .. tostring(name))
+    end
+    local types = options.rouge_types
+    if types == nil then types = { "rouge1", "rouge2", "rougeL", "rougeLsum" } end
+    local length = check_dense_array(types, "rouge rouge_types")
+    assert(length > 0, "rouge rouge_types must not be empty")
+    local selected, seen = {}, {}
+    for index = 1, length do
+        local name = types[index]
+        assert(type(name) == "string" and rouge_valid_types[name],
+            "rouge rouge_types entries must be rouge1, rouge2, rougeL, or rougeLsum")
+        assert(not seen[name], "rouge rouge_types contains duplicate: " .. name)
+        seen[name] = true
+        selected[#selected + 1] = name
+    end
+    local use_stemmer = options.use_stemmer
+    if use_stemmer == nil then use_stemmer = false end
+    assert(type(use_stemmer) == "boolean", "rouge use_stemmer must be a boolean")
+    assert(not use_stemmer, "rouge use_stemmer=true is not supported")
+    local split_summaries = options.split_summaries
+    if split_summaries == nil then split_summaries = false end
+    assert(type(split_summaries) == "boolean", "rouge split_summaries must be a boolean")
+    assert(not split_summaries, "rouge split_summaries=true is not supported")
+    local sums = {}
+    for _, name in ipairs(selected) do
+        sums[name] = { precision = 0, recall = 0, fmeasure = 0 }
+    end
+    return setmetatable({ _types = selected, _sums = sums, _count = 0 }, { __index = rouge_methods })
+end
+
+local function rouge_tokens(segment)
+    local text = segment:lower()
+    text = text:gsub("[^a-z0-9]+", " ")
+    local tokens = {}
+    for token in text:gmatch("%S+") do tokens[#tokens + 1] = token end
+    return tokens
+end
+
+local function rouge_fmeasure(precision, recall)
+    if precision + recall == 0 then return 0 end
+    return 2 * precision * recall / (precision + recall)
+end
+
+local function rouge_ngram_counts(tokens, order)
+    local counts = {}
+    local total = 0
+    for start = 1, #tokens - order + 1 do
+        local parts = {}
+        for offset = 0, order - 1 do
+            local token = tokens[start + offset]
+            parts[offset + 1] = #token .. ":" .. token
+        end
+        local key = table.concat(parts, "|")
+        counts[key] = (counts[key] or 0) + 1
+        total = total + 1
+    end
+    return counts, total
+end
+
+local function rouge_score_ngrams(reference, prediction, order)
+    local ref_ngrams, ref_total = rouge_ngram_counts(reference, order)
+    local pred_ngrams, pred_total = rouge_ngram_counts(prediction, order)
+    local intersection = 0
+    for key, count in pairs(ref_ngrams) do
+        local other = pred_ngrams[key]
+        if other ~= nil then intersection = intersection + math.min(count, other) end
+    end
+    local precision = intersection / math.max(pred_total, 1)
+    local recall = intersection / math.max(ref_total, 1)
+    return { precision = precision, recall = recall, fmeasure = rouge_fmeasure(precision, recall) }
+end
+
+local function rouge_lcs_table(reference, prediction)
+    local rows, columns = #reference, #prediction
+    local table_ = {}
+    for i = 0, rows do
+        table_[i] = {}
+        for j = 0, columns do table_[i][j] = 0 end
+    end
+    for i = 1, rows do
+        for j = 1, columns do
+            if reference[i] == prediction[j] then
+                table_[i][j] = table_[i - 1][j - 1] + 1
+            else
+                local up, left = table_[i - 1][j], table_[i][j - 1]
+                table_[i][j] = up > left and up or left
+            end
+        end
+    end
+    return table_
+end
+
+local function rouge_backtrack(table_, reference, prediction)
+    local i, j = #reference, #prediction
+    local indices = {}
+    while i > 0 and j > 0 do
+        if reference[i] == prediction[j] then
+            indices[#indices + 1] = i
+            i, j = i - 1, j - 1
+        elseif table_[i][j - 1] > table_[i - 1][j] then
+            j = j - 1
+        else
+            i = i - 1
+        end
+    end
+    local reversed = {}
+    for index = #indices, 1, -1 do reversed[#reversed + 1] = indices[index] end
+    return reversed
+end
+
+local function rouge_score_lcs(reference, prediction)
+    if #reference == 0 or #prediction == 0 then
+        return { precision = 0, recall = 0, fmeasure = 0 }
+    end
+    local table_ = rouge_lcs_table(reference, prediction)
+    local length = table_[#reference][#prediction]
+    local precision = length / #prediction
+    local recall = length / #reference
+    return { precision = precision, recall = recall, fmeasure = rouge_fmeasure(precision, recall) }
+end
+
+local function rouge_split_sentences(text)
+    local sentences = {}
+    for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+        if line ~= "" then sentences[#sentences + 1] = line end
+    end
+    return sentences
+end
+
+local function rouge_score_lcs_sum(reference_text, prediction_text)
+    local ref_sentences, pred_sentences = {}, {}
+    for _, line in ipairs(rouge_split_sentences(reference_text)) do
+        ref_sentences[#ref_sentences + 1] = rouge_tokens(line)
+    end
+    for _, line in ipairs(rouge_split_sentences(prediction_text)) do
+        pred_sentences[#pred_sentences + 1] = rouge_tokens(line)
+    end
+    if #ref_sentences == 0 or #pred_sentences == 0 then
+        return { precision = 0, recall = 0, fmeasure = 0 }
+    end
+    local ref_total, pred_total = 0, 0
+    local ref_counts, pred_counts = {}, {}
+    for _, sentence in ipairs(ref_sentences) do
+        ref_total = ref_total + #sentence
+        for _, token in ipairs(sentence) do ref_counts[token] = (ref_counts[token] or 0) + 1 end
+    end
+    for _, sentence in ipairs(pred_sentences) do
+        pred_total = pred_total + #sentence
+        for _, token in ipairs(sentence) do pred_counts[token] = (pred_counts[token] or 0) + 1 end
+    end
+    if ref_total == 0 or pred_total == 0 then
+        return { precision = 0, recall = 0, fmeasure = 0 }
+    end
+    local hits = 0
+    for _, ref_sentence in ipairs(ref_sentences) do
+        local union = {}
+        for _, pred_sentence in ipairs(pred_sentences) do
+            local table_ = rouge_lcs_table(ref_sentence, pred_sentence)
+            for _, index in ipairs(rouge_backtrack(table_, ref_sentence, pred_sentence)) do
+                union[index] = true
+            end
+        end
+        local indices = {}
+        for index in pairs(union) do indices[#indices + 1] = index end
+        table.sort(indices)
+        for _, index in ipairs(indices) do
+            local token = ref_sentence[index]
+            if (pred_counts[token] or 0) > 0 then
+                hits = hits + 1
+                pred_counts[token] = pred_counts[token] - 1
+                if (ref_counts[token] or 0) > 0 then
+                    ref_counts[token] = ref_counts[token] - 1
+                end
+            end
+        end
+    end
+    local precision = hits / pred_total
+    local recall = hits / ref_total
+    return { precision = precision, recall = recall, fmeasure = rouge_fmeasure(precision, recall) }
+end
+
+local function rouge_scores(reference_text, prediction_text, types)
+    local result = {}
+    local ref_tokens, pred_tokens = rouge_tokens(reference_text), rouge_tokens(prediction_text)
+    for _, name in ipairs(types) do
+        if name == "rouge1" then
+            result[name] = rouge_score_ngrams(ref_tokens, pred_tokens, 1)
+        elseif name == "rouge2" then
+            result[name] = rouge_score_ngrams(ref_tokens, pred_tokens, 2)
+        elseif name == "rougeL" then
+            result[name] = rouge_score_lcs(ref_tokens, pred_tokens)
+        else
+            result[name] = rouge_score_lcs_sum(reference_text, prediction_text)
+        end
+    end
+    return result
+end
+
+function rouge_methods:update(references, predictions)
+    capture.require_eager("updating a metric")
+    replay.reject("updating a metric")
+    local prediction_count = check_dense_array(predictions, "rouge predictions")
+    assert(prediction_count > 0, "rouge update expects at least one prediction")
+    local reference_count = check_dense_array(references, "rouge references")
+    assert(reference_count == prediction_count, "rouge references length must match predictions")
+    local additions = {}
+    for _, name in ipairs(self._types) do additions[name] = { precision = 0, recall = 0, fmeasure = 0 } end
+    for segment = 1, prediction_count do
+        local prediction = predictions[segment]
+        assert(type(prediction) == "string", "rouge predictions must be strings")
+        local targets = check_segment_references(references[segment], segment, "rouge")
+        local best = nil
+        for _, target in ipairs(targets) do
+            local scores = rouge_scores(target, prediction, self._types)
+            if best == nil then
+                best = scores
+            else
+                for _, name in ipairs(self._types) do
+                    if scores[name].fmeasure > best[name].fmeasure then best[name] = scores[name] end
+                end
+            end
+        end
+        for _, name in ipairs(self._types) do
+            additions[name].precision = additions[name].precision + best[name].precision
+            additions[name].recall = additions[name].recall + best[name].recall
+            additions[name].fmeasure = additions[name].fmeasure + best[name].fmeasure
+        end
+    end
+    for _, name in ipairs(self._types) do
+        local sum = self._sums[name]
+        sum.precision = sum.precision + additions[name].precision
+        sum.recall = sum.recall + additions[name].recall
+        sum.fmeasure = sum.fmeasure + additions[name].fmeasure
+    end
+    self._count = self._count + prediction_count
+    return self
+end
+
+function rouge_methods:compute()
+    local result = {}
+    for _, name in ipairs(self._types) do
+        local sum = self._sums[name]
+        if self._count == 0 then
+            result[name] = { precision = 0, recall = 0, fmeasure = 0 }
+        else
+            result[name] = { precision = sum.precision / self._count, recall = sum.recall / self._count,
+                fmeasure = sum.fmeasure / self._count }
+        end
+    end
+    return result
+end
+
+function rouge_methods:reset()
+    capture.require_eager("resetting a metric")
+    replay.reject("resetting a metric")
+    for _, name in ipairs(self._types) do
+        self._sums[name] = { precision = 0, recall = 0, fmeasure = 0 }
+    end
+    self._count = 0
+    return self
+end
+
+return { rouge = new_rouge }

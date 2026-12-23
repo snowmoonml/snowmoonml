@@ -1158,4 +1158,257 @@ fails("generating tokens is unavailable inside sm.jit", function()
     program(base_prompt)
 end)
 
-print("PASS " .. device .. " generation: greedy, sampling, beam search, beam sampling, diverse beam groups, processors, stopping, cache, and validation")
+-- Streaming output callbacks: prompt, per-step generated columns, end, and validation.
+local stream_prompt = prompt_tensor({ { 1, 3 }, { 2, 2 } }, "int32")
+local stream_calls, stream_end_count, stream_end_context = {}, 0, nil
+local streamer = {
+    put = function(value, context)
+        local shape = value:shape()
+        stream_calls[#stream_calls + 1] = {
+            shape = { shape[1], shape[2] }, dtype = value:dtype(), device = value:device(),
+            values = value:to_table({ flat = true }),
+            prompt = context.prompt, step = context.step, generated = context.generated,
+            length = context.length, input_length = context.input_length,
+            rows = context.rows, batch = context.batch,
+        }
+    end,
+    ["end"] = function(context)
+        stream_end_count = stream_end_count + 1
+        stream_end_context = context
+    end,
+}
+local streamed_greedy = sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), stream_prompt,
+    { max_new_tokens = 3, streamer = streamer })
+assert(#stream_calls == 4, "streamer should receive prompt plus three generated columns")
+local stream_prompt_call = stream_calls[1]
+assert(stream_prompt_call.prompt == true and stream_prompt_call.step == 0
+    and stream_prompt_call.generated == 0 and stream_prompt_call.length == 2
+    and stream_prompt_call.input_length == 2 and stream_prompt_call.rows == 2
+    and stream_prompt_call.batch == 2 and stream_prompt_call.dtype == "int32"
+    and stream_prompt_call.device == device, "streamer prompt context")
+assert(stream_prompt_call.shape[1] == 2 and stream_prompt_call.shape[2] == 2,
+    "streamer prompt shape")
+for index = 1, 4 do
+    assert(num(stream_prompt_call.values[index]) == num(stream_prompt_call.values[index]),
+        "streamer prompt values")
+end
+equal_rows({ stream_calls[1].shape }, { { 2, 2 } }, "streamer prompt shape")
+for step = 1, 3 do
+    local call = stream_calls[step + 1]
+    assert(call.prompt == false and call.step == step and call.generated == step
+        and call.length == 2 + step and call.input_length == 2 + step
+        and call.rows == 2 and call.batch == 2 and call.dtype == "int32" and call.device == device,
+        "streamer generated context step " .. step)
+    assert(call.shape[1] == 2 and call.shape[2] == 1, "streamer generated shape step " .. step)
+    assert(num(call.values[1]) == 2 and num(call.values[2]) == 2,
+        "streamer generated token values step " .. step)
+end
+assert(stream_end_count == 1 and stream_end_context ~= nil
+    and stream_end_context.prompt == false and stream_end_context.step == 3
+    and stream_end_context.generated == 3 and stream_end_context.length == 5
+    and stream_end_context.rows == 2, "streamer end context")
+assert(streamed_greedy.sequences:shape()[2] == 5)
+
+local sampled_calls, sampled_ended = {}, 0
+local sample_streamer = {
+    put = function(value, context)
+        local shape = value:shape()
+        sampled_calls[#sampled_calls + 1] = {
+            rows = shape[1], columns = shape[2], prompt = context.prompt, step = context.step,
+            context_rows = context.rows, batch = context.batch,
+            values = value:to_table({ flat = true }),
+        }
+    end,
+    ["end"] = function() sampled_ended = sampled_ended + 1 end,
+}
+local sampled_stream_result = sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4),
+    prompt_tensor({ { 1 } }, "int64"), {
+        do_sample = true, source = sm.random.generator(123), num_return_sequences = 2,
+        max_new_tokens = 2, streamer = sample_streamer,
+    })
+assert(#sampled_calls == 3 and sampled_calls[1].prompt == true
+    and sampled_calls[1].rows == 1 and sampled_calls[1].columns == 1
+    and sampled_calls[1].context_rows == 1, "sampling streamer prompt")
+assert(sampled_ended == 1, "sampling streamer end")
+for step = 1, 2 do
+    local call = sampled_calls[step + 1]
+    assert(call.prompt == false and call.rows == 2 and call.columns == 1
+        and call.context_rows == 2 and call.step == step, "sampling streamer generated step " .. step)
+    for row = 1, 2 do
+        assert(num(call.values[row]) == num(sampled_stream_result.sequences:to_table()[row][1 + step]),
+            "sampling streamer token row " .. row .. " step " .. step)
+    end
+end
+
+local eos_calls = {}
+local function eos_row_forward(ids, context)
+    local rows = ids:shape()[1]
+    local output = {}
+    for row = 1, rows do
+        for token = 1, 4 do
+            local score = 0
+            if context.step == 1 and row == 1 then
+                score = token == 2 and 10 or 0
+            else
+                score = token == 3 and 10 or 0
+            end
+            output[(row - 1) * 4 + token] = score
+        end
+    end
+    return sm.tensor(output, { rows, 4 }, { dtype = "float32", device = device })
+end
+local eos_stream_result = sm.generation.generate(eos_row_forward,
+    prompt_tensor({ { 1 }, { 2 } }, "int64"), {
+        max_new_tokens = 3, eos_token_id = 2, pad_token_id = 4,
+        streamer = { put = function(value) eos_calls[#eos_calls + 1] = value:to_table() end },
+    })
+assert(#eos_calls == 4, "eos streamer prompt plus generated calls")
+assert(num(eos_calls[1][1][1]) == 1 and num(eos_calls[1][2][1]) == 2, "eos streamer prompt")
+assert(num(eos_calls[2][1][1]) == 2 and num(eos_calls[2][2][1]) == 3, "eos streamer step 1")
+assert(num(eos_calls[3][1][1]) == 4 and num(eos_calls[3][2][1]) == 3, "eos streamer pad finished row")
+assert(num(eos_calls[4][1][1]) == 4 and num(eos_calls[4][2][1]) == 3, "eos streamer step 3")
+assert(num(eos_stream_result.sequences:to_table()[1][3]) == 4,
+    "eos finished row appended pad token")
+
+local zero_calls, zero_ended = 0, false
+sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1, 3 } }, "int64"), {
+    max_new_tokens = 0,
+    streamer = {
+        put = function() zero_calls = zero_calls + 1 end,
+        ["end"] = function(context)
+            zero_ended = true and context.length == 2 and context.rows == 1
+        end,
+    },
+})
+assert(zero_calls == 1 and zero_ended, "budget-zero streamer prompt and end")
+
+local disabled_called = false
+sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1 } }, "int64"), {
+    max_new_tokens = 1,
+    streamer = false,
+})
+local stream_boom = {
+    put = function() end,
+}
+local no_end_result = sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4),
+    prompt_tensor({ { 1 } }, "int64"), { max_new_tokens = 1, streamer = stream_boom })
+assert(no_end_result.sequences:shape()[2] == 2, "streamer without end")
+
+fails("streamer cannot be used with beam search", function()
+    sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1 } }, "int64"), {
+        max_new_tokens = 1, num_beams = 2, streamer = stream_boom,
+    })
+end)
+fails("generation streamer must be a table or false", function()
+    sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1 } }, "int64"), {
+        max_new_tokens = 1, streamer = 5,
+    })
+end)
+fails("generation streamer.put must be a function", function()
+    sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1 } }, "int64"), {
+        max_new_tokens = 1, streamer = {},
+    })
+end)
+fails("unknown generation streamer field: extra", function()
+    sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1 } }, "int64"), {
+        max_new_tokens = 1, streamer = { put = function() end, extra = true },
+    })
+end)
+fails("generation streamer.end must be a function", function()
+    sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1 } }, "int64"), {
+        max_new_tokens = 1, streamer = { put = function() end, ["end"] = 5 },
+    })
+end)
+fails("stream boom", function()
+    sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1 } }, "int64"), {
+        max_new_tokens = 1, streamer = { put = function() error("stream boom") end },
+    })
+end)
+fails("stream end boom", function()
+    sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1 } }, "int64"), {
+        max_new_tokens = 1, streamer = { put = function() end, ["end"] = function() error("stream end boom") end },
+    })
+end)
+
+-- Per-row stopping criteria for greedy/sampling generation ------------------
+local row_calls, row_contexts = 0, {}
+local row_prompt = prompt_tensor({ { 1, 3 }, { 2, 2 } }, "int32")
+local row_result = sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), row_prompt, {
+    max_new_tokens = 5, pad_token_id = 4,
+    row_stopping_criteria = function(ids, context)
+        row_calls = row_calls + 1
+        assert(context.prompt == false and ids:shape()[1] == context.rows)
+        row_contexts[#row_contexts + 1] = { step = context.step, length = context.length }
+        return { context.step >= 1, context.step >= 3 }
+    end,
+})
+assert(row_calls == 3, "row stopping call count")
+assert(row_contexts[1].step == 1 and row_contexts[1].length == 3
+    and row_contexts[3].step == 3 and row_contexts[3].length == 5, "row stopping contexts")
+assert(row_result.sequences:shape()[2] == 5, "row stopping total length")
+equal_rows(rows(row_result.sequences), { { 1, 3, 2, 4, 4 }, { 2, 2, 2, 2, 2 } },
+    "row stopping independent padding")
+
+local all_stop_calls = 0
+local all_stop_result = sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4),
+    prompt_tensor({ { 3 } }, "int64"), {
+        max_new_tokens = 4,
+        row_stopping_criteria = function()
+            all_stop_calls = all_stop_calls + 1
+            return { true }
+        end,
+    })
+assert(all_stop_calls == 1 and all_stop_result.sequences:shape()[2] == 2,
+    "row stopping all rows at first step without pad")
+
+local first_calls, second_calls = 0, 0
+local multi_row_stop = sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4),
+    prompt_tensor({ { 1 } }, "int64"), {
+        max_new_tokens = 3, pad_token_id = 4,
+        row_stopping_criteria = {
+            function() first_calls = first_calls + 1; return { false } end,
+            function(_, context) second_calls = second_calls + 1; return { context.step >= 2 } end,
+        },
+    })
+assert(first_calls == 2 and second_calls == 2 and multi_row_stop.sequences:shape()[2] == 3,
+    "row stopping callback list")
+
+fails("finished generation sequences require pad_token_id", function()
+    sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), row_prompt, {
+        max_new_tokens = 2,
+        row_stopping_criteria = function() return { true, false } end,
+    })
+end)
+fails("row_stopping_criteria cannot be used with beam search", function()
+    sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1 } }, "int64"), {
+        max_new_tokens = 1, num_beams = 2,
+        row_stopping_criteria = function() return { true, false } end,
+    })
+end)
+fails("generation row_stopping_criteria must be a function or a dense array of functions", function()
+    sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1 } }, "int64"), {
+        max_new_tokens = 1, row_stopping_criteria = 5,
+    })
+end)
+fails("generation row_stopping_criteria entries must be functions", function()
+    sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1 } }, "int64"), {
+        max_new_tokens = 1, row_stopping_criteria = { false },
+    })
+end)
+fails("row_stopping_criteria[1] result must be a dense array", function()
+    sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1 } }, "int64"), {
+        max_new_tokens = 1, row_stopping_criteria = function() return nil end,
+    })
+end)
+fails("row_stopping_criteria[1] must return one boolean per row", function()
+    sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1 } }, "int64"), {
+        max_new_tokens = 1, row_stopping_criteria = function() return { true, false } end,
+    })
+end)
+fails("row_stopping_criteria[1] result entry 1 must be a boolean", function()
+    sm.generation.generate(constant_forward({ 0, 4, 2, 1 }, 4), prompt_tensor({ { 1 } }, "int64"), {
+        max_new_tokens = 1, row_stopping_criteria = function() return { 1 } end,
+    })
+end)
+
+print("PASS " .. device .. " generation: greedy, sampling, beam search, beam sampling, diverse beam groups, processors, stopping, streaming, row stopping, cache, and validation")

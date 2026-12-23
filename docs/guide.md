@@ -1636,41 +1636,65 @@ loaders preserve declared zero-based file IDs as dense one-based Snowmoon IDs.
 `vocab.json` plus `merges.txt` (LF/CRLF, optional BOM, `#version` headers, strict
 two-token lines), and `sm.tokenizer.load_wordpiece(vocab_path, options)` loads
 BERT `vocab.txt`. `sm.tokenizer.from_pretrained(directory, options)` loads local
-classic directories (`vocab.json` + `merges.txt`, or `vocab.txt`) together with
+classic directories (`vocab.json` + `merges.txt`, or `vocab.txt`) or
+SentencePiece directories (`tokenizer.model`, `spiece.model`,
+`sentencepiece.bpe.model`, `spm.model`, or `vocabulary.spm`) together with
 `tokenizer_config.json`, `special_tokens_map.json`, `added_tokens.json`, and
-`added_tokens_decoder` metadata; configuration conflicts, non-consecutive added
-IDs, unknown active config keys, `tokenizer.json`-only directories, and
-SentencePiece model directories are rejected explicitly. Metadata keys are
-ignored as documented in the tokenizer API page.
+`added_tokens_decoder` metadata; layout conflicts, configuration conflicts,
+non-consecutive added IDs, unknown active config keys, and `tokenizer.json`-only
+directories are rejected explicitly. For SentencePiece directories, config
+`add_bos_token`/`add_eos_token` flags configure wrappers (default false),
+named/additional roles and added-token entries must match existing model pieces
+and IDs, `legacy`/`use_default_system_prompt` booleans are accepted as ignored
+metadata, and non-empty `sp_model_kwargs`, `extra_ids > 0`, runtime added tokens,
+or other unsupported config keys fail; `tokenizer.json` is ignored when a native layout is
+present. Metadata keys are ignored as documented in the tokenizer API page.
 `sm.tokenizer.load_sentencepiece(model_path, options)` directly loads existing
-SentencePiece Unigram `.model` protobuf files (SentencePiece 0.2.3 fixtures
-include identity, byte-fallback, `nmt_nfkc` precompiled-charsmap, user-defined/
-control-symbol, custom `unk_surface`, and whitespace-suffix models): normalization
-runs the Darts charsmap pipeline and user-defined-prefix protection, Viterbi
-scoring uses normal/user-defined/unknown costs, unknown runs merge or expand
-through 256 `<0xXX>` byte pieces, and decoding handles control skipping,
-unknown surfaces, byte queues, and dummy whitespace. SentencePiece tokenizers
-expose `piece_score`, type predicates, special IDs, `normalize`, one-based IDs,
-and state/checkpoint restore via `sm.tokenizer.SentencePiece(state)`;
-`load_sentencepiece` accepts `add_bos_token`/`add_eos_token` wrappers. SentencePiece
-model training and SentencePiece BPE/WORD/CHAR models, n-best/sampling, and
-denormalizer charsmap are not implemented; structured padded `encode_batch`
-remains BPE/WordPiece-only.
+SentencePiece `.model` protobuf files for UNIGRAM, BPE, WORD, and CHAR model
+types (SentencePiece 0.2.3 fixtures include identity, byte-fallback, `nmt_nfkc`
+precompiled-charsmap, user-defined/control-symbol, custom `unk_surface`,
+whitespace-suffix, BPE with user-defined/byte fallback, WORD, and CHAR models):
+normalization runs the Darts charsmap pipeline and user-defined-prefix
+protection; Unigram uses Viterbi scoring over normal/user-defined/unknown costs;
+BPE uses deterministic prefix symbolization with frozen user-defined symbols,
+piece-score priority merging and UNUSED resegmentation; WORD splits
+`▁`-prefixed words; CHAR prefers longest user-defined symbols; unknown runs
+merge or expand through 256 `<0xXX>` byte pieces; and decoding handles control
+skipping, unknown surfaces, byte queues, and dummy whitespace. SentencePiece
+tokenizers expose `piece_score`, type predicates, special IDs, `normalize`,
+one-based IDs, and state/checkpoint restore via
+`sm.tokenizer.SentencePiece(state)`; `load_sentencepiece` accepts
+`add_bos_token`/`add_eos_token` wrappers. `tokenize(text, { unk_piece = true })`
+emits the model's configured `unk_piece` string once per contiguous unknown run
+(byte-fallback models keep emitting `<0xXX>` byte pieces); `encode` accepts the
+same boolean while leaving IDs unchanged. `reverse = true` reverses encoded
+content before BOS/EOS wrappers and `max_length` truncation (and reverses
+`tokenize` piece strings). SentencePiece `encode_batch` supports
+legacy ID arrays and structured padding/truncation/masks/tensors through the
+shared batch encoder (`snowmoon/data/batch_encoding.lua`, also used by
+BPE/WordPiece), requiring an explicit `pad_token_id` when the model has no
+`<pad>` control piece. `from_pretrained` detects SentencePiece directories
+(`tokenizer.model`, `spiece.model`, `sentencepiece.bpe.model`, `spm.model`, or
+`vocabulary.spm`), validates optional config wrappers/roles/added-token IDs
+against model pieces, and rejects ambiguous layouts or unsupported metadata.
+SentencePiece model training, BPE dropout/n-best sampling, and denormalizer
+charsmap are not implemented.
 
-Both tokenizers expose `encode`, `encode_batch`, `decode`, `decode_batch`,
+All tokenizers expose `encode`, `encode_batch`, `decode`, `decode_batch`,
 `tokenize`, `convert_tokens_to_ids`, `convert_ids_to_tokens`, `token_to_id`,
 `id_to_token`, `vocab_size`, `get_vocab`, and state dictionaries compatible with
 `sm.checkpoint.save`/`load`; `sm.tokenizer.BPE(state)` and
 `sm.tokenizer.WordPiece(state)` rebuild from saved state. Pass
 `{ skip_special_tokens = true }` to `decode` to omit special tokens.
-`encode_batch(texts, options)` preserves the legacy array-of-ID-arrays return
-when only legacy single-sequence options are used, and returns a structured
+`encode_batch(texts, options)` (BPE/WordPiece/SentencePiece) preserves the
+legacy array-of-ID-arrays return when only legacy single-sequence options are
+used, and returns a structured
 `{ input_ids, attention_mask, token_type_ids }` batch when batch options such as
 `padding`, `truncation`, `return_attention_mask`, or `return_tensors` are
 provided. It supports longest/max-length and left/right padding, left/right
 truncation preserving wrapper specials, one-based pad IDs, and `int64` Snowmoon
 tensors on CPU/CUDA/Metal/ROCm via `return_tensors = "tensor", device = ...`.
-SentencePiece model training and SentencePiece BPE/WORD/CHAR models,
+SentencePiece model training, BPE dropout/n-best SentencePiece decoding,
 `tokenizer.json` pipelines, TF-Text threshold-style WordPiece learner options,
 sentence-pair/overflowing-window batch helpers, and custom WordPiece
 continuation prefixes/end-of-word suffixes are not bundled; token tensors are
@@ -2560,11 +2584,23 @@ end
 Optional `attention_mask` uses Snowmoon's zero-valid convention and is extended
 with zero columns and moved with expanded/reordered rows in
 `context.attention_mask`; encoder-decoder models capture encoder memory in a
-closure and receive decoder prefix tokens. Generation is eager (unavailable
-inside `sm.jit`) and does not bundle arbitrary grammar/structured-output
-constraints (JSON-schema/regex/FSM backends), custom constraint state machines,
-contrastive/assisted decoding, beam-index output, cached beam reordering, or
-multi-GPU synchronization.
+closure and receive decoder prefix tokens. Optional `streamer` tables with
+`put(value, context)` and `["end"](context)` provide synchronous HuggingFace-
+style token streaming for greedy/sampling modes: the prompt tensor is emitted
+first (`context.prompt = true`, step `0`), then each generated column
+`{rows, 1}` is emitted after it is appended (including pad tokens for finished
+rows), and `end` runs once after normal completion (including zero budget).
+Beam search rejects `streamer`, matching HuggingFace v4.30/v5.27; streaming
+passes device token tensors and an extra context argument. For greedy/sampling,
+`row_stopping_criteria` accepts a function or dense array of
+`(input_ids, context) -> dense boolean array` callbacks (one entry per output
+row); true entries mark rows finished independently, later steps pad those rows
+with `pad_token_id`, all-row completion stops even without EOS, and beam modes
+reject it. Generation is eager (unavailable inside `sm.jit`) and does not bundle
+arbitrary grammar/structured-output constraints (JSON-schema/regex/FSM
+backends), custom constraint state machines, contrastive/assisted decoding,
+beam-search streaming, beam-index output, cached beam reordering, or multi-GPU
+synchronization.
 
 ### Exchange tensors through DLPack
 
@@ -2887,13 +2923,13 @@ Important conventions when porting code:
 - Snowmoon bundles BPE/WordPiece tokenizers (`sm.tokenizer`), GPT-2/BERT
   file/directory loading with added-token metadata, deterministic
   BPE/WordPiece training, batch padding/truncation/mask/type-ID/tensor encoding,
-  SentencePiece Unigram `.model` loading/decoding/normalization/byte fallback,
+  SentencePiece UNIGRAM/BPE/WORD/CHAR `.model` loading/encoding/decoding/normalization/byte fallback,
   and `sm.generation.generate` for greedy, sampling, beam search, stochastic
   beam sampling, diverse group beam search, and constrained beam search with
   bad-word bans, forced tokens/prefix masking, weighted repetition penalties,
   logits processors, stopping criteria, EOS/padding, scores, and KV-cache
-  callbacks; SentencePiece model training and SentencePiece BPE/WORD/CHAR
-  models, `tokenizer.json` pipelines, custom WordPiece prefix/suffix and TF-Text
+  callbacks; SentencePiece model training, BPE dropout/n-best sampling,
+  `tokenizer.json` pipelines, custom WordPiece prefix/suffix and TF-Text
   threshold trainers, arbitrary grammar/structured-output constraints,
   contrastive or assisted generation, and dataset hub integrations are not
   bundled.
@@ -2930,7 +2966,9 @@ classwise reliability curves, and other metric families are not bundled; distrib
 data-parallel/sharded single-host training rather than multi-node
 tensor/pipeline parallelism; and text generation does not include arbitrary
 grammar/structured-output constraints, contrastive/assisted decoding,
-beam-index output, cached beam reordering, or multi-GPU synchronized generation. These are documented scope
+beam-search streaming, beam-index output, cached beam reordering, or multi-GPU
+synchronized generation (greedy/sampling `streamer` `put`/`end` callbacks and
+`row_stopping_criteria` are supported). These are documented scope
 choices and
 candidates for follow-up work, not silent failures. New layers and helpers
 such as `TransformerEncoderLayer`/`TransformerEncoder`,
