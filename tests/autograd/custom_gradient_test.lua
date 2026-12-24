@@ -148,4 +148,52 @@ tape.single_use({ a }, function()
     assert(next(saved) == nil, "single-use backward retained custom saved values")
 end)
 
-print("PASS " .. device .. " custom gradients, saved values, nil slots, and mutation guards")
+do
+    local point = tensor({ 1, 2, 3 }, { 3 })
+    local direction = tensor({ 4, 5, 6 }, { 3 })
+    local square = sm.custom_gradient(function(x)
+        return x * x, { input = x }
+    end, function(saved, dy)
+        return 2 * saved.input * dy
+    end, function(saved, _, tangent)
+        return 2 * saved.input * tangent
+    end)
+    local value, tangent = sm.jvp(square, { point }, { direction })
+    check.tensor(value, { 3 }, { 1, 4, 9 })
+    check.tensor(tangent, { 3 }, { 8, 20, 36 })
+    local no_grad_value, no_grad_tangent = sm.no_grad(sm.jvp, square, { point }, { direction })
+    check.tensor(no_grad_value, { 3 }, { 1, 4, 9 })
+    check.tensor(no_grad_tangent, { 3 }, { 8, 20, 36 })
+
+    local scaled = sm.custom_gradient(function(x, scale)
+        return x * scale, { input = x, scale = scale }
+    end, function(saved, dy)
+        return dy * saved.scale, nil
+    end, function(saved, _, input_tangent, scale_tangent)
+        assert(scale_tangent == nil, "scalar argument must have no tangent")
+        return input_tangent * saved.scale
+    end)
+    local scaled_value, scaled_tangent = sm.jvp(function(x)
+        return scaled(x, 4)
+    end, { point }, { direction })
+    check.tensor(scaled_value, { 3 }, { 4, 8, 12 })
+    check.tensor(scaled_tangent, { 3 }, { 16, 20, 24 })
+
+    local bad_shape = sm.custom_gradient(function(x) return x * x end, function(_, dy) return dy end,
+        function(_, _, tangent) return tangent:slice(1, 1, 1) end)
+    check.fails("jvp for custom_gradient requires matching primal and tangent shapes", function()
+        sm.jvp(bad_shape, { point }, { direction })
+    end)
+    local mutate_saved = sm.custom_gradient(function(x)
+        return x * x, { input = x }
+    end, function(saved, dy)
+        return 2 * saved.input * dy
+    end, function(saved, _, tangent)
+        saved.input:set_(5, 1)
+        return tangent
+    end)
+    check.fails("cannot modify", function() sm.jvp(mutate_saved, { point }, { direction }) end)
+    assert(point:get(1) == 1, "failed jvp rule modified its input")
+end
+
+print("PASS " .. device .. " custom gradients, saved values, nil slots, forward-mode, and mutation guards")

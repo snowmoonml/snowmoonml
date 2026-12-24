@@ -159,7 +159,19 @@ fails("nested jvp", sm.jvp, function(z) return sm.jvp(cubic, { z }, { v }) end, 
 fails("in-place tensor writes", sm.jvp, function(z) return z:add_(1) end, { x }, { v })
 local opaque = sm.custom_gradient(function(z) return z * z end, function(g) return g end)
 fails("unavailable for custom_gradient", sm.jvp, opaque, { x }, { v })
-fails("unavailable for remat", sm.jvp, sm.remat(cubic), { x }, { v })
+local square = sm.custom_gradient(function(z)
+    return z * z, { input = z }
+end, function(saved, dy)
+    return 2 * saved.input * dy
+end, function(saved, _, tangent)
+    return 2 * saved.input * tangent
+end)
+local square_value, square_tangent = sm.jvp(square, { x }, { v })
+assert(square_value:get() == 4 and square_tangent:get() == 12)
+fails("higher-order differentiation is unavailable for custom_gradient",
+    sm.jvp, sm.grad(square), { x }, { v })
+local remat_value, remat_direction = sm.jvp(sm.remat(cubic), { x }, { v })
+assert(remat_value:get() == 8 and remat_direction:get() == 36)
 fails("unavailable inside jvp; use sm.grad", sm.jvp, function(z) return cubic(z:requires_grad_()):backward() end,
     { x }, { v })
 

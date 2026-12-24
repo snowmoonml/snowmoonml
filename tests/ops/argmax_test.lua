@@ -43,3 +43,16 @@ local replay = compiled(x)
 assert(replay:dtype() == "int32")
 check.tensor(replay, { 2 }, { 2, 1 })
 check.tensor(compiled(sm.tensor({ 7, 2, 7, 1, 3, 9 }, { 2, 3 })), { 2 }, { 1, 3 })
+
+do
+    local values = { 1, 4, 2, 9, 3, 7, 5, 8, 6, 0, 4, 7 }
+    local base = sm.tensor(values, { 2, 2, 3 })
+    local transposed = base:transpose(1, 3) -- { 3, 2, 2 }
+    local contiguous = transposed:contiguous()
+    check.tensor(transposed:argmax(3), { 3, 2 }, contiguous:argmax(3):to_table({ flat = true }))
+    check.tensor(transposed:argmax(nil), {}, contiguous:argmax():to_table({ flat = true }))
+    check.tensor(base:argmin(3), { 2, 2 }, base:contiguous():argmin(3):to_table({ flat = true }))
+    check.tensor(base:argmin(3, true, "int32"), { 2, 2, 1 }, { 1, 2, 1, 1 })
+    local transposed = base:transpose(1, 3)
+    check.tensor(transposed:argmin(2), { 3, 2 }, transposed:contiguous():argmin(2):to_table({ flat = true }))
+end

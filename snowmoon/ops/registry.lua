@@ -166,9 +166,8 @@ end
 function registry.define(definition)
     local function register(name, inplace, metamethod)
         assert(operations[name] == nil, "operation already registered: " .. name)
-        local function apply(...)
+        local function apply(record, ...)
             local arity = definition.variadic and (select("#", ...) - definition.parameters) or definition.arity
-            local record = capture.current()
             if record then
                 if inplace then capture.require_eager("using in-place operators") end
                 local inputs, plan, device, dtype = prepare(definition, arity, true, ...)
@@ -203,16 +202,18 @@ function registry.define(definition)
             return result
         end
         local function run(...)
-            if not inplace and not capture.current() and definition.autocast_matmul
-                and select("#", ...) == 2 and not registry.higher_order() and (precision.get("autocast") == "float16"
-                    or precision.get("matmul") == "float16") then
-                return apply(half_matmul_arguments(...))
+            local record = capture.current()
+            if not inplace and not record then
+                if definition.autocast_matmul and select("#", ...) == 2 and not registry.higher_order()
+                    and (precision.get("autocast") == "float16" or precision.get("matmul") == "float16") then
+                    return apply(nil, half_matmul_arguments(...))
+                end
+                if precision.get("autocast") ~= "float32" then
+                    local arity = definition.variadic and (select("#", ...) - definition.parameters) or definition.arity
+                    return apply(nil, autocast_arguments(definition, arity, ...))
+                end
             end
-            if not inplace and not capture.current() and precision.get("autocast") ~= "float32" then
-                local arity = definition.variadic and (select("#", ...) - definition.parameters) or definition.arity
-                return apply(autocast_arguments(definition, arity, ...))
-            end
-            return apply(...)
+            return apply(record, ...)
         end
         operations[name] = run
         if not definition.internal then

@@ -14,7 +14,7 @@ local registry = require("snowmoon.ops.registry")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
-local fields = { forward = true, backward = true, mutates = true, aliases = true, cuda_kernels = true, infer = true }
+local fields = { forward = true, backward = true, jvp = true, mutates = true, aliases = true, cuda_kernels = true, infer = true }
 local contracts = setmetatable({}, { __mode = "k" })
 
 local function position(value)
@@ -120,20 +120,38 @@ local function register(name, specification)
     assert(next(implementations), "operator requires a forward implementation")
     assert(specification.backward == nil or type(specification.backward) == "function",
         "operator backward must be a function")
+    assert(specification.jvp == nil or type(specification.jvp) == "function",
+        "operator jvp must be a function")
     local infer = specification.infer
     assert(infer == nil or type(infer) == "function", "operator infer must be a function")
     local definition = specification.backward and custom.rule(name, specification.backward)
+    local forward_rule = specification.jvp
     local mutations = copy_mutations(specification.mutates)
     local aliases = copy_alias(specification.aliases, mutations)
     local kernels, compiled = copy_kernels(specification.cuda_kernels), {}
     assert(next(kernels) == nil or implementations.cuda, "operator CUDA kernels require a CUDA implementation")
 
     local function execute(expected, ...)
-        assert(not forward_ad.active(), "jvp is unavailable for custom operator " .. name)
         replay.reject("custom operator callbacks")
+        local active = forward_ad.active()
+        if active then
+            assert(next(mutations) == nil, "in-place tensor writes are unavailable inside jvp")
+        end
         local arguments = custom.pack(...)
         local call = prepare(name, mutations, arguments, definition)
         precision.require_builtin_cuda(call.device, name)
+        local tangents, has_tangent
+        if active then
+            tangents, has_tangent = {}, false
+            for index = 1, arguments.count do
+                local tangent = forward_ad.tangent(arguments[index])
+                tangents[index] = tangent
+                if tangent then has_tangent = true end
+            end
+            if has_tangent then
+                assert(forward_rule, "jvp is unavailable for custom operator " .. name)
+            end
+        end
         local forward = assert(implementations[call.device], name .. " is unavailable on " .. call.device)
         local aliased = aliases and arguments[aliases.input]
         assert(not aliases or tensor.state(aliased), name .. " alias requires a tensor at the declared input")
@@ -141,7 +159,8 @@ local function register(name, specification)
         for buffer in pairs(call.inputs) do readable[buffer] = true end
         local handle = context.open(call.device, call.dtype, readable, call.writable, kernels, compiled)
         local ok, results = pcall(function()
-            return custom.pack(tape.custom_callback(call.protected, forward, handle, unpack(arguments, 1, arguments.count)))
+            return custom.pack(forward_ad.suspend(tape.custom_callback, call.protected, forward,
+                handle, unpack(arguments, 1, arguments.count)))
         end)
         context.close(handle)
         if not ok then error(results, 0) end
@@ -150,11 +169,25 @@ local function register(name, specification)
         assert(state.buffer.device == call.device, name .. " must return a tensor on its input device")
         validate_alias(name, aliases, aliased, call.inputs, results[1], state)
         if expected then inference.verify(name, expected, state, tensor.state(aliased)) end
+        local output = results[1]
         if call.tracked then
             assert(dtype.is_floating(state.buffer.dtype), name .. " backward requires a floating-point output")
-            return custom.record(definition, state, results[2], ...)
+            output = custom.record(definition, state, results[2], ...)
         end
-        return results[1]
+        if has_tangent then
+            local rule_buffers = {}
+            for buffer in pairs(call.protected) do rule_buffers[buffer] = true end
+            for buffer in pairs(call.writable) do rule_buffers[buffer] = true end
+            local function protect(value)
+                local value_state = tensor.state(value)
+                if value_state then rule_buffers[value_state.buffer] = true end
+            end
+            protect(output)
+            for _, value in pairs(results[2] or {}) do protect(value) end
+            forward_ad.rule(name, output, tape.custom_callback, rule_buffers, forward_rule,
+                results[2], output, unpack(tangents, 1, arguments.count))
+        end
+        return output
     end
 
     local operation = registry.register_extension(name, function(...)
@@ -169,7 +202,7 @@ local function register(name, specification)
         record(name, output, metadata, ...)
         return output
     end, execute)
-    contracts[operation] = { name = name, mutates = mutations, backward = definition ~= nil }
+    contracts[operation] = { name = name, mutates = mutations, backward = definition ~= nil, jvp = forward_rule ~= nil }
     return operation
 end
 

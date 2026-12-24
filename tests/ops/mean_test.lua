@@ -49,3 +49,43 @@ check.tensor(rounded, {}, { 1 })
 check.gradient(sm.mean, { transposed })
 local compiled = sm.jit(function(input) return input:mean(2, true) end)
 check.gradient(compiled, { transposed })
+
+do
+    -- Rank-1/2/3 fast paths must match double accumulation without rounding
+    -- an intermediate stored sum back to float32.
+    local rounding = sm.tensor({ 16777218, 1, 2 })
+    assert(rounding:mean():get() == sm.tensor({ 5592407 }, {}):get(), "mean rounded an intermediate sum")
+
+    local values = {}
+    for index = 1, 24 do values[index] = (index - 12) / 4 end
+    local base = sm.tensor(values, { 2, 3, 4 })
+    local transposed = base:transpose(1, 3) -- { 4, 3, 2 }
+    local contiguous = transposed:contiguous()
+    local reduced = transposed:mean({ 2, 3 })
+    local reference = contiguous:mean({ 2, 3 })
+    assert(reduced:dtype() == "float32" and reference:dtype() == "float32")
+    check.tensor(reduced, { 4 }, reference:to_table({ flat = true }), 1e-6)
+    check.tensor(transposed:mean(3, true), { 4, 3, 1 }, contiguous:mean(3, true):to_table({ flat = true }), 1e-6)
+    local sliced = base:slice(3, 1, 4, 2)
+    check.tensor(sliced:mean(), {}, { sliced:contiguous():mean():get() }, 1e-6)
+
+    local low = transposed:cast("bfloat16")
+    local low_contiguous = low:contiguous()
+    check.tensor(low:mean(3), { 4, 3 }, low_contiguous:mean(3):to_table({ flat = true }), 1e-6)
+    check.tensor(low:mean({ 2, 3 }), { 4 }, low_contiguous:mean({ 2, 3 }):to_table({ flat = true }), 1e-6)
+
+    local integers = sm.indices({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 2, 2, 2 })
+    local int_mean = integers:transpose(1, 3):mean(3, false, "float64")
+    assert(int_mean:dtype() == "float64")
+    check.tensor(int_mean, { 2, 2 }, { 3, 5, 4, 6 }, 1e-12)
+    local int_float = integers:transpose(1, 3):mean({ 2, 3 }, true, "float32")
+    check.tensor(int_float, { 2, 1, 1 }, { 4, 5 }, 1e-6)
+
+    local empty = sm.tensor({}, { 2, 0, 3 })
+    check.tensor(empty:mean(1), { 0, 3 }, {})
+    local empty_rows = empty:mean(2)
+    assert(empty_rows:shape()[1] == 2 and empty_rows:shape()[2] == 3)
+    for row = 1, 2 do
+        for column = 1, 3 do assert(empty_rows:get(row, column) ~= empty_rows:get(row, column)) end
+    end
+end

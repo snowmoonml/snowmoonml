@@ -18,9 +18,19 @@ function forward.active()
     return scope ~= nil and not scope.paused
 end
 
+local function pack(...)
+    return { n = select("#", ...), ... }
+end
+
 function forward.tracks(value)
     local scope = scopes[thread()]
     return scope ~= nil and not scope.paused and scope.tangents[value] ~= nil
+end
+
+function forward.tangent(value)
+    local scope = scopes[thread()]
+    if not scope or scope.paused then return nil end
+    return scope.tangents[value]
 end
 
 function forward.alias(source, target)
@@ -39,6 +49,37 @@ local function check_tangent(primal, tangent, name)
         name .. " requires a float32 primal and tangent or a float64 primal and tangent")
     assert(state.buffer.device == primal.buffer.device and layout.same_shape(state.shape, primal.shape),
         name .. " requires matching primal and tangent shapes and devices")
+end
+
+-- Run an opaque callback without letting its internal operations record
+-- tangents. Custom operators and custom gradients install their own JVP rule.
+function forward.suspend(fn, ...)
+    assert(type(fn) == "function", "forward suspension expects a function")
+    local scope = scopes[thread()]
+    local previous = scope and scope.paused
+    if scope then scope.paused = true end
+    local results = pack(pcall(fn, ...))
+    if scope then scope.paused = previous end
+    if not results[1] then error(results[2], 0) end
+    return unpack(results, 2, results.n)
+end
+
+-- Evaluate a custom JVP rule with forward recording paused, validate its
+-- tangent, and attach it to the primal result.
+function forward.rule(name, result, rule, ...)
+    local scope = scopes[thread()]
+    if not scope or scope.paused then return nil end
+    local state = tensor.state(result)
+    if not state or not supports_tangents(state.buffer.dtype) then return nil end
+    assert(type(rule) == "function", "jvp rule must be a function")
+    local previous = scope.paused
+    scope.paused = true
+    local ok, tangent = pcall(rule, ...)
+    scope.paused = previous
+    if not ok then error(tangent, 0) end
+    check_tangent(state, tangent, "jvp for " .. name)
+    scope.tangents[result] = tangent
+    return tangent
 end
 
 function forward.record(definition, arity, result, plan, ...)
@@ -61,10 +102,6 @@ function forward.record(definition, arity, result, plan, ...)
     if not ok then error(tangent, 0) end
     check_tangent(tensor.state(result), tangent, "jvp for " .. definition.name)
     scope.tangents[result] = tangent
-end
-
-local function pack(...)
-    return { n = select("#", ...), ... }
 end
 
 local function evaluate(scope, alias, fn, primals, tangents, count)

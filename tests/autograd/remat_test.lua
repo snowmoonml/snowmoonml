@@ -144,4 +144,80 @@ local function second_hvp(fn)
 end
 close(second_hvp(higher_region), second_hvp(higher_normal), 0)
 
-print("PASS " .. device .. " explicit remat, backward replay guards, higher-order fallback, selective GELU, and automatic region selection")
+-- Forward-mode differentiation through explicit and automatic remat.
+do
+    local function same_shape(left, right)
+        if #left ~= #right then return false end
+        for axis = 1, #left do if left[axis] ~= right[axis] then return false end end
+        return true
+    end
+    local function forward_close(actual, expected, tolerance, label)
+        assert(actual and expected and same_shape(actual:shape(), expected:shape()),
+            (label or "forward") .. " shape mismatch")
+        assert(actual:dtype() == expected:dtype(), (label or "forward") .. " dtype mismatch")
+        close(actual, expected, tolerance or 0)
+    end
+    local point = sm.tensor({ 1.2, -0.7, 2.5, 0.3 }, { 2, 2 }, { device = device, dtype = "float64" })
+    local direction = sm.tensor({ 0.4, 0.8, -0.3, 0.5 }, { 2, 2 }, { device = device, dtype = "float64" })
+    local weight = sm.tensor({ 0.3, -0.6, 0.9, 0.2 }, { 2, 2 }, { device = device, dtype = "float64" })
+    local region_fn = function(a) return (a * a + a):tanh() end
+    local remat_region = sm.remat(region_fn)
+    local value, tangent = sm.jvp(remat_region, { point }, { direction })
+    local expected_value, expected_tangent = sm.jvp(region_fn, { point }, { direction })
+    forward_close(value, expected_value, 0, "explicit remat value")
+    forward_close(tangent, expected_tangent, 0, "explicit remat tangent")
+    local step = 1e-6
+    local high, low = remat_region(point + step * direction), remat_region(point - step * direction)
+    assert(((high - low) / (2 * step) - tangent):abs():max():get() < 1e-5)
+
+    -- Multiple arguments, strides, broadcast and view results.
+    local base = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }, { device = device })
+    local strided = base:transpose(1, 2):slice(1, 1, 3, 2)
+    local strided_direction = sm.tensor({ 0.2, -0.1, 0.4, 0.3 }, { 2, 2 }, { device = device }):transpose(1, 2)
+    local broadcast = sm.remat(function(a, b)
+        return (a:expand({ 4, 2, 2 }) + b:reshape({ 4, 2, 1 })):transpose(1, 3)
+    end)
+    local bias = sm.tensor({ 0.5, -0.2, 0.1, 0.4, 0.3, -0.5, 0.2, 0.7 }, { 4, 2 }, { device = device })
+    local bias_direction = sm.tensor({ -0.3, 0.2, 0.5, -0.1, 0.4, 0.1, -0.2, 0.6 }, { 4, 2 }, { device = device })
+    local actual_value, actual_tangent = sm.jvp(broadcast, { strided, bias }, { strided_direction, bias_direction })
+    local expected_broadcast = function(a, b)
+        return (a:expand({ 4, 2, 2 }) + b:reshape({ 4, 2, 1 })):transpose(1, 3)
+    end
+    local expected_broadcast_value, expected_broadcast_tangent =
+        sm.jvp(expected_broadcast, { strided, bias }, { strided_direction, bias_direction })
+    forward_close(actual_value, expected_broadcast_value, 0, "strided remat value")
+    forward_close(actual_tangent, expected_broadcast_tangent, 0, "strided remat tangent")
+    local view_remat = sm.remat(function(a) return a:transpose(1, 2) end)
+    local view_direction = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }, { device = device })
+    local _, view_tangent = sm.jvp(view_remat, { base }, { view_direction })
+    forward_close(view_tangent, view_direction:transpose(1, 2), 0, "view remat tangent")
+
+    -- Reverse of forward and forward of reverse stay composable.
+    local _, hvp = sm.jvp(sm.grad(function(a) return (remat_region(a) * weight):sum() end),
+        { point }, { direction })
+    local _, hvp_expected = sm.jvp(sm.grad(function(a) return (region_fn(a) * weight):sum() end),
+        { point }, { direction })
+    forward_close(hvp, hvp_expected, 0, "remat jvp of grad")
+    local scalar_remat = sm.remat(function(a) return (region_fn(a) * weight):sum() end)
+    local scalar_normal = function(a) return (region_fn(a) * weight):sum() end
+    local gradient, hv = sm.jvp(sm.grad(scalar_remat), { point }, { direction })
+    local gradient_expected, hv_expected = sm.jvp(sm.grad(scalar_normal), { point }, { direction })
+    forward_close(gradient, gradient_expected, 0, "remat grad value")
+    forward_close(hv, hv_expected, 0, "remat grad tangent")
+
+    -- Guards remain consistent in forward mode.
+    local tracked = sm.tensor({ 1, 2 }, { 2 }, { device = device }):requires_grad_()
+    local adaptive = sm.tensor({ 1.2, -0.7 }, { 2 }, { device = device })
+    local adaptive_direction = sm.tensor({ 0.4, 0.8 }, { 2 }, { device = device })
+    local captured = sm.remat(function(a) return a + tracked end)
+    check.fails("captured gradient tensors", function()
+        sm.jvp(captured, { adaptive }, { adaptive_direction })
+    end)
+    local nested = sm.remat(function(a) return sm.remat(region_fn)(a) end)
+    check.fails("nested remat", function() sm.jvp(nested, { point }, { direction }) end)
+    check.fails("in-place tensor writes", function()
+        sm.jvp(sm.remat(function(a) return a:transpose(1, 2):add_(1) end), { point }, { direction })
+    end)
+end
+
+print("PASS " .. device .. " explicit remat, backward replay guards, higher-order fallback, forward-mode composition, selective GELU, and automatic region selection")

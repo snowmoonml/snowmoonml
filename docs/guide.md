@@ -694,8 +694,9 @@ end
 Higher-order reverse mode covers supported tensor arithmetic, matrix products,
 broadcasts and views, and softmax and cross-entropy through their composition
 paths. It follows each primitive's derivative convention at ties and kinks.
-An opaque backward rule such as a custom callback or rematerialized region
-raises an error when the enclosing transform would need to differentiate it.
+An opaque backward rule such as a custom callback raises an error when the
+enclosing transform would need to differentiate it; explicit remat regions
+fall back to the ordinary differentiable graph during higher-order reverse.
 
 ### Compute a directional derivative
 
@@ -725,8 +726,12 @@ once. Operators without a forward rule report an error when given a
 tangent-bearing input.
 
 The current scope supports one forward transform at a time. Use functional
-`sm.grad` for higher derivatives. In-place writes, custom callbacks, and
-rematerialized regions cannot run inside `sm.jvp`.
+`sm.grad` for higher derivatives. In-place writes and custom callbacks without
+an explicit JVP rule cannot run inside `sm.jvp`; `sm.custom_gradient` and
+`sm.register_op` accept an explicit `jvp` callback for forward-mode
+differentiation. Explicit `sm.remat` regions support forward-mode `jvp`
+directly and compose with `sm.grad` in either order for supported rules,
+including Hessian-vector products.
 
 ### Batch a function with `sm.vmap`
 
@@ -781,8 +786,9 @@ arguments and reruns the function during backward to recover intermediate
 activations. Use it around a region whose intermediate tensors take more
 memory than its inputs. Nested reverse-mode differentiation through `remat`
 falls back to recording the ordinary differentiable graph (preserving values
-and derivatives; rematerialization remains a memory optimization), while
-forward-mode `jvp` through `remat` remains unsupported.
+and derivatives; rematerialization remains a memory optimization). Forward-mode
+`jvp` propagates tangents through explicit remat regions and composes with
+`sm.grad` in either order through the same replay guards.
 
 ```lua
 local projection = sm.remat(function(x, weight, seed)
@@ -799,7 +805,8 @@ returns one floating-point tensor and can take tensors, numbers, strings,
 booleans, `nil`, and immutable random keys. Pass a seed to dropout and
 an immutable key to random tensor draws so replay uses the same draws.
 Keep Lua state and captured constants stable between forward and backward.
-Remat regions support first-order gradients and reject nested remat,
+Remat regions support first-order gradients and forward-mode `jvp`, compose
+with `sm.grad` in either order for supported rules, and reject nested remat,
 custom operators, custom backward callbacks, and in-place tensor writes.
 
 `sm.nn.gelu_linear(x, weight, bias)` is an exact GELU followed by a
@@ -830,10 +837,12 @@ activation storage is enabled.
 
 ### Custom backward rules
 
-`sm.custom_gradient(forward, backward)` returns an eager Lua function.
+`sm.custom_gradient(forward, backward, jvp)` returns an eager Lua function.
 Forward returns one floating-point tensor with fresh storage relative to
 its inputs and an optional flat table of tensors or scalar values for
-backward. Pass every differentiable tensor as a positional argument.
+backward. Pass every differentiable tensor as a positional argument. The
+optional `jvp` callback enables `sm.jvp`; when omitted, an active tangent
+raises an explicit error.
 
 ```lua
 local cube = sm.custom_gradient(
@@ -857,13 +866,23 @@ with no contribution. Gradient tensors must be float32 with the matching
 input shape and device. Treat the supplied tensors as read-only, including
 their views. Snowmoon checks stored tensor versions before running backward.
 
+The optional `jvp(saved, output, tangent1, ..., tangentN)` receives the
+saved table, the primal output, and one tangent or `nil` per forward argument,
+in argument order. Return one tangent tensor matching the output's shape,
+dtype, and device. The forward callback runs without recording tangents;
+`saved` and the output must be treated as read-only. Custom backward
+callbacks remain opaque to higher-order reverse differentiation.
+
 ### Register a named operator
 
 `sm.register_op("package::name", specification)` returns a callable operator.
 `forward` maps `cpu` or `cuda` to functions invoked as `(context, ...)`.
 Snowmoon picks the implementation from the device of the tensor arguments.
 An optional `backward(saved, dy)` uses the same saved-table and gradient
-rules as `sm.custom_gradient`.
+rules as `sm.custom_gradient`. An optional `jvp(saved, output, tangent1, ...,
+tangentN)` uses the same forward-mode callback contract as `sm.custom_gradient`
+and is required when an active tangent reaches the operator. Mutating
+operators are rejected inside `sm.jvp`.
 
 ```lua
 local twice = sm.register_op("example::twice", {
@@ -878,6 +897,7 @@ local twice = sm.register_op("example::twice", {
         end,
     },
     backward = function(_, dy) return 2 * dy end,
+    jvp = function(_, _, tangent) return 2 * tangent end,
 })
 local x = sm.tensor({1, 2, 3}) -- one-dimensional float32 input for this kernel
 local y = twice(x) -- {2, 4, 6}
@@ -925,6 +945,8 @@ apply. Wrap a compiled call in `sm.no_grad` when it updates tracked
 parameters. Replay verifies each output's shape, dtype, device, strides,
 and offset against the inference result. Keep metadata independent of
 tensor values, and declare every input write and returned input alias.
+Forward-mode replay uses the operator's `jvp` rule after validating its
+output tangent against the primal result.
 
 ### Check a custom operator
 

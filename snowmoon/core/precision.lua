@@ -7,13 +7,16 @@ local replay = require("snowmoon.core.replay")
 local precision = {}
 local scopes = setmetatable({}, { __mode = "k" })
 local main_thread = {}
+local active = 0
 
 function precision.get(kind)
+    if active == 0 then return "float32" end
     local scope = scopes[coroutine.running() or main_thread]
     return scope and scope[kind] or "float32"
 end
 
 function precision.is_deterministic()
+    if active == 0 then return false end
     local scope = scopes[coroutine.running() or main_thread]
     return scope ~= nil and scope.deterministic == true
 end
@@ -24,6 +27,7 @@ function precision.require_builtin_cuda(device, operation)
 end
 
 local function restore(thread, previous, ok, ...)
+    if previous == nil then active = active - 1 end
     scopes[thread] = previous
     if not ok then error((...), 0) end
     return ...
@@ -39,6 +43,7 @@ function precision.scope(kind, dtype, fn, ...)
     local next_scope = precision.modes()
     next_scope[kind] = dtype
     if kind == "autocast" then next_scope.activations = "float32" end
+    if previous == nil then active = active + 1 end
     scopes[thread] = next_scope
     return restore(thread, previous, pcall(fn, ...))
 end
@@ -65,6 +70,7 @@ end
 function precision.restore_modes(modes, fn, ...)
     local thread = coroutine.running() or main_thread
     local previous = scopes[thread]
+    if previous == nil then active = active + 1 end
     scopes[thread] = modes
     return restore(thread, previous, pcall(fn, ...))
 end

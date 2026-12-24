@@ -66,6 +66,10 @@ local scale = sm.register_op("test::scale", {
     forward = { cpu = forward(cpu_scale), cuda = forward(cuda_scale) },
     cuda_kernels = { scale_vector = cuda_source },
     backward = function(saved, dy) return dy * saved.factor, nil end,
+    jvp = function(saved, _, tangent, factor_tangent)
+        assert(factor_tangent == nil)
+        return tangent and tangent * saved.factor or nil
+    end,
 })
 
 local x = tensor({ 2, 4, 6, 8 }, { 4 }, true)
@@ -90,6 +94,7 @@ local view = sm.register_op("test::view", {
     forward = { [device] = function(_, value) return value:transpose(1, 2), { input = value } end },
     aliases = { input = 1, kind = "view" },
     backward = function(_, dy) return dy:transpose(1, 2) end,
+    jvp = function(_, _, tangent) return tangent and tangent:transpose(1, 2) or nil end,
 })
 local matrix = tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }, true)
 local transposed = view(matrix)
@@ -173,4 +178,46 @@ check.fails("unavailable inside sm.jit without an infer function", function()
     sm.jit(function(v) return view(v) end)(matrix)
 end)
 
-print("PASS " .. device .. " named operators, native dispatch, gradients, and mutation/alias contracts")
+-- Forward-mode differentiation uses an explicit operator JVP rule, including
+-- through compiled replay and declared view aliases.
+do
+    local input = tensor({ 2, 4, 6, 8 }, { 4 })
+    local direction = tensor({ 1, 2, 3, 4 }, { 4 })
+    local value, tangent = sm.jvp(function(v) return scale(v, 3) end, { input }, { direction })
+    check.tensor(value, { 4 }, { 6, 12, 18, 24 })
+    check.tensor(tangent, { 4 }, { 3, 6, 9, 12 })
+    local compiled_value, compiled_tangent = sm.jvp(function(v)
+        return compiled_scale(v)
+    end, { input }, { direction })
+    check.tensor(compiled_value, { 4 }, { 4, 8, 12, 16 })
+    check.tensor(compiled_tangent, { 4 }, { 2, 4, 6, 8 })
+    local forward_matrix = tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 })
+    local forward_direction = tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 })
+    local matrix_value, matrix_tangent = sm.jvp(view, { forward_matrix }, { forward_direction })
+    check.tensor(matrix_value, { 3, 2 }, { 1, 4, 2, 5, 3, 6 })
+    check.tensor(matrix_tangent, { 3, 2 }, { 1, 4, 2, 5, 3, 6 })
+
+    local no_jvp = sm.register_op("test::no_jvp", {
+        forward = { [device] = function(_, v) return v * 2 end },
+    })
+    check.fails("jvp is unavailable for custom operator test::no_jvp", function()
+        sm.jvp(no_jvp, { ordinary }, { ordinary })
+    end)
+    check.fails("in-place tensor writes are unavailable inside jvp", function()
+        sm.jvp(function(v) return multiply_in_place(v) end, { mutable }, {
+            tensor({ 1, 1 }, { 2 }),
+        })
+    end)
+    local bad_jvp = sm.register_op("test::bad_jvp", {
+        forward = { [device] = function(_, v) return v * 2 end },
+        jvp = function(_, _, tangent) return tangent:slice(1, 1, 1) end,
+    })
+    check.fails("jvp for test::bad_jvp requires matching primal and tangent shapes", function()
+        sm.jvp(bad_jvp, { input }, { direction })
+    end)
+    local recovered_value, recovered_tangent = sm.jvp(function(v) return v * 3 end, { input }, { direction })
+    check.tensor(recovered_value, { 4 }, { 6, 12, 18, 24 })
+    check.tensor(recovered_tangent, { 4 }, { 3, 6, 9, 12 })
+end
+
+print("PASS " .. device .. " named operators, native dispatch, gradients, forward-mode, and mutation/alias contracts")

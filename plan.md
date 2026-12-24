@@ -758,6 +758,35 @@ behavior alone does not prove native mixed-precision acceleration.
   module lifetime, saved-version checks, JIT/replay contracts, and independent
   autograd references green. Measure performance-sensitive changes before/after
   against the 0B/Tensor microbenchmark contracts.
+- **Completed increment (post-0C commit, uncommitted at time of writing):**
+  CPU reduction fast paths in `backend/cpu/reductions.lua` remove per-element
+  `layout.offset` calls for rank-1/2/3 reductions (generic rank-4+ fallback
+  retained), preserve single-rounding double accumulation in `mean`, and avoid
+  redundant offset work in `extreme`; `core/precision.lua` bypasses weak-table/
+  coroutine lookup when no precision scope is active; `ops/registry.lua` records
+  capture state once per call. Added layout/dtype/rounding/empty-dimension
+  tests to `sum_test.lua`, `mean_test.lua`, `max_test.lua`, `argmax_test.lua`.
+  Measured on macOS arm64 CPU (0B shape 64x64 float32): `sum_axis2_ms`
+  0.0300 → 0.0133–0.0143 ms (0B accepted 0.0333 ms), `add_ms` 0.0164 → 0.0137 ms
+  (noise-level), `matmul_ms` ~0.416 → ~0.418 ms; direct CPU reduction
+  25.5 → 8.4–9.0 us. Full CPU `make test-ml`, `tests/ops.lua`, `tests/layers.lua`,
+  module lifetime, and Modal L4 full suite pass. Evidence:
+  `build/baseline/0C/candidate-reduction/{cpu,modal}.log` and
+  `/path/to/workspace/projects/snowmoon-stage2-candidate/`. Audit notes: existing
+  storage/version/allocator-fence/multistream tests cover shared storage,
+  writable-view rejection, saved-version invalidation, stream-scoped retirement,
+  and `memory.scope` GC-only behavior; no invariant failures were exposed by
+  this increment. Remaining audit work: stress-test multi-stream async
+  autograd/JIT graph lifetimes and run Compute Sanitizer on changed kernels.
+- **Completed Stage 2 autograd/JIT increments (uncommitted):** explicit
+  `sm.remat` forward-mode `jvp` and `jvp`/`sm.grad` composition; explicit
+  `jvp(saved, output, tangents...)` rules for `sm.custom_gradient` and
+  `sm.register_op` with forward-recording suspension, rule validation and
+  protection, JIT custom-operator replay, declared view-alias tangents, and
+  explicit missing-rule/in-place rejection. CPU focused tests, `make test-ml`,
+  layers/module lifetime, docs checks, and Modal L4 focused CUDA tests passed.
+  Evidence: `/path/to/workspace/projects/snowmoon-stage2-remat-candidate/` and
+  `/path/to/workspace/projects/snowmoon-stage2-jvp-candidate/`.
 
 #### Stage 3 — Profiling, memory and mixed precision
 - Bring performance/memory work forward (`S1`, `S4`, mixed precision `S3`):
@@ -1771,12 +1800,21 @@ above and wait for user selection before implementing an item.
   for both input and update partials. Enabled nested reverse-mode derivatives
   through explicit `sm.remat` by transparently using the ordinary differentiable
   graph during higher-order differentiation (matching numerical Hessian-vector
-  results; `jvp(remat)` remains explicitly unsupported), with CPU/CUDA/Modal
-  tests. Remaining C4: forward-mode/remat composition, remaining internal ops,
-  and broader saved-tensor version stress cases. Added `higher_order_test.lua cuda` and `forward_test.lua cuda` to
-  the Modal runner. Remaining C4: higher-order coverage for remaining custom
-  ops, remat/replay interactions, custom-op inference, and saved-tensor version
-  edge cases.
+  results), with CPU/CUDA/Modal tests. Explicit `remat` now supports forward-mode
+  `jvp` directly and composition with functional `sm.grad` in either order
+  (including Hessian-vector products, multi-argument/strided/broadcast/view
+  cases, and existing captured-gradient/nested-remat/in-place guards); added
+  `higher_order_test.lua cuda`, `forward_test.lua cuda`, and `remat_test.lua
+  cuda` to the Modal runner. Added explicit forward-mode `jvp` rules for
+  `sm.custom_gradient` and `sm.register_op`: callbacks receive `(saved, output,
+  tangents...)`, forward callbacks run with tangent recording suspended, custom
+  rules are validated/protected and compose with JIT custom-operator replay and
+  declared view aliases while mutating operators reject `jvp`; added CPU/Modal
+  forward tests and retained explicit missing-rule, bad-tangent, and
+  mutation-guard errors. Remaining C4: higher-order coverage for remaining
+  custom/internal ops, custom backward-rule higher-order support, remat/replay
+  interactions, custom-op inference edge cases, and saved-tensor version
+  stress/control-flow edge cases.
 - [~] **C5 Interop completeness.** Safetensors sharding/loading edge cases,
   DLPack revisions/devices, ONNX export coverage and validation, checkpoint
   resharding, dtype preservation. Progress: added sharded Safetensors writing
@@ -1900,7 +1938,7 @@ Competitive findings and priorities:
    linear spatial JVP, and spatial vmap. Remaining high-leverage gaps are
    complex tensors/autograd/einsum/linalg (C1), advanced linalg surface and
    convergence/scalability (C3), and transform composability (`vmap(grad)`,
-   control flow, custom-op/custom-gradient JVP, checkpoint hooks) (C4).
+   control flow, checkpoint hooks) (C4).
 2. **Optimizer maturity:** Snowmoon has broad coverage (Adam family, Adafactor
    HF, Muon, SOAP, Shampoo) with native/Meta trajectory fixtures. Remaining
    Shampoo gaps are eigenvalue-corrected SOAP/KL/spectral/sign-descent modes,

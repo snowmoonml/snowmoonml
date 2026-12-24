@@ -96,29 +96,48 @@ function custom.validate_forward(name, results)
     return state
 end
 
-function custom.wrap(forward, backward)
+function custom.wrap(forward, backward, jvp)
     assert(type(forward) == "function" and type(backward) == "function",
         "custom_gradient expects forward and backward functions")
+    assert(jvp == nil or type(jvp) == "function", "custom_gradient jvp must be a function")
     local definition = custom.rule("custom_gradient", backward)
     return function(...)
         capture.require_eager("custom_gradient")
-        assert(not forward_ad.active(), "jvp is unavailable for custom_gradient")
         replay.reject("custom_gradient callbacks")
-        local arity, buffers = select("#", ...), {}
+        local arguments = pack(...)
+        local arity, buffers = arguments.count, {}
+        local tangents, has_tangent = {}, false
         for index = 1, arity do
-            local value = select(index, ...)
+            local value = arguments[index]
             local input = protect(buffers, value)
             if input then precision.require_builtin_cuda(input.buffer.device, definition.name) end
             assert(input or value == nil or scalar(value),
                 "custom_gradient arguments must be tensors, scalar values, or nil")
+            local tangent = forward_ad.tangent(value)
+            tangents[index] = tangent
+            if tangent then has_tangent = true end
+        end
+        if has_tangent and jvp == nil then
+            error("jvp is unavailable for custom_gradient", 0)
         end
 
-        local results = pack(tape.custom_callback(buffers, forward, ...))
+        local results = pack(forward_ad.suspend(tape.custom_callback, buffers, forward,
+            unpack(arguments, 1, arity)))
         local state = custom.validate_forward(definition.name, results)
         precision.require_builtin_cuda(state.buffer.device, definition.name)
         assert(dtype.is_floating(state.buffer.dtype), "custom_gradient forward output must be a floating-point tensor")
         assert(not buffers[state.buffer], "custom_gradient forward output must not alias an input")
-        return custom.record(definition, state, results[2], ...)
+        local output = custom.record(definition, state, results[2], ...)
+        if has_tangent then
+            local rule_buffers = {}
+            for buffer in pairs(buffers) do rule_buffers[buffer] = true end
+            protect(rule_buffers, output)
+            local saved = results[2]
+            for _, value in pairs(saved or {}) do protect(rule_buffers, value) end
+            forward_ad.rule("custom_gradient", output, tape.custom_callback, rule_buffers, jvp,
+                saved, output, unpack(tangents, 1, arity))
+        end
+        return output
     end
 end
 

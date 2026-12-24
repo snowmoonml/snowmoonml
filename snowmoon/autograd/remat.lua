@@ -43,6 +43,7 @@ function remat.differentiate(fn, args, parents, count, seed, modes, expected)
         for i = 1, count do
             local state = tensor.state(args[i])
             inputs[i] = state and alias(state) or args[i]
+            if state then forward_ad.alias(args[i], inputs[i]) end
             if parents[i] then tape.require_grad(inputs[i], true) end
         end
         local replay_modes = { matmul = modes.matmul, autocast = modes.autocast, activations = modes.activations,
@@ -79,7 +80,6 @@ function remat.wrap(fn)
     assert(type(fn) == "function", "remat expects a function")
     return function(...)
         capture.require_eager("remat")
-        assert(not forward_ad.active(), "jvp is unavailable for remat")
         replay.reject("nested remat")
         -- Keep higher-order differentiation correct by falling back to the
         -- ordinary differentiable graph; rematerialization is a memory
@@ -94,6 +94,7 @@ function remat.wrap(fn)
                 "remat arguments must be tensors, scalars, or immutable random keys")
             inputs[i] = state and alias(state) or value
             if state then
+                forward_ad.alias(value, inputs[i])
                 saved[#saved + 1] = i
                 tracked[i] = tape.tracked_in(outer, value)
             end
@@ -108,9 +109,10 @@ function remat.wrap(fn)
             return invoke(outer, fn, unpack(inputs, 1, arity))
         end)
         local state = tensor.state(result)
-        local definition = { name = "remat", arity = arity, save_inputs = saved,
+        local definition = { name = "remat", arity = arity, save_inputs = saved, higher_order = true,
             backward = backward_region, allow_nil_gradient = true }
         local output = alias(state)
+        forward_ad.alias(result, output)
         tape.record(definition, arity, output, { fn = fn, modes = modes,
             output = { dtype = state.buffer.dtype, device = state.buffer.device, shape = state.shape,
                 single_use = outer.single_use } }, ...)
