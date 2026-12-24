@@ -24,13 +24,17 @@ local function packed(value, shape)
     return value:reshape(shape)
 end
 
-function attention.causal(query, key, value, causal, divisor, dropout, seed)
-    if dropout == nil and not capture.current() and not tape.recording() and not registry.forward_active()
-        and inference.supported(query)
+function attention.causal(query, key, value, causal, divisor, dropout, seed, scale)
+    if scale == nil and dropout == nil and not capture.current() and not tape.recording()
+        and not registry.forward_active() and inference.supported(query)
         and layout.same_shape(query:shape(), value:shape()) then
         return inference.call(query, key, value, divisor)
     end
     local scores = query:matmul(key:transpose(3, 4))
+    if scale ~= nil then
+        scores = scores * scale
+        divisor = 1
+    end
     local weights
     if type(dropout) == "number" then
         weights = causal_softmax(scores, divisor, causal, dropout, seed)
@@ -157,8 +161,28 @@ local function run(query, key, value, config, cache_offset)
     local dropout = config.dropout and config.dropout > 0 and config.dropout or nil
     local offset = cache_offset or config.query_offset or 0
     if causal and queries == keys and offset == 0 and heads == kv_heads
-        and format == "float32" and not mask and not bias and config.scale == nil then
-        return attention.causal(query, key, value, nil, divisor, dropout, config.seed)
+        and format == "float32" and not mask and not bias then
+        local causal_divisor, causal_scale = divisor, nil
+        if config.scale ~= nil then
+            if config.scale == 1 then
+                causal_divisor = 1
+            else
+                causal_scale = config.scale
+            end
+        end
+        return attention.causal(query, key, value, nil, causal_divisor, dropout, config.seed, causal_scale)
+    end
+    if causal and queries == 1 and offset >= keys - 1 and heads == kv_heads
+        and format == "float32" and not mask and not bias and dropout == nil then
+        -- A single query past the end of all keys attends to every key; avoid
+        -- materializing an all-visible causal mask and row-mask `where` chain.
+        local scores = query:matmul(key:transpose(3, 4))
+        if config.scale == nil then
+            scores = scores / divisor
+        elseif config.scale ~= 1 then
+            scores = scores * config.scale
+        end
+        return softmax(scores, 4):matmul(value)
     end
     local allowed = mask and mask:eq(0)
     if causal and offset < keys - 1 then

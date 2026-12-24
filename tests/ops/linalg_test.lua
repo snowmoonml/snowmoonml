@@ -247,4 +247,19 @@ do
         higher_rank_fixture.solve_rank4.values, 1e-8)
 end
 
+do
+    local symmetric = from_fixture("spd2", "float64")
+    local noncontiguous = symmetric:transpose(1, 2)
+    expect("solve2_vec", linalg.solve(noncontiguous, from_fixture("b2")))
+    expect("inv2", linalg.inv(noncontiguous))
+    expect("det2", linalg.det(noncontiguous))
+    local tracked = from_fixture("spd2", "float64"):requires_grad_()
+    local detached_det = sm.no_grad(linalg.det, tracked)
+    assert(not detached_det:requires_grad())
+    expect("det2", detached_det)
+    expect("chol2", linalg.cholesky(noncontiguous))
+    local detached_chol = sm.no_grad(linalg.cholesky, tracked)
+    assert(not detached_chol:requires_grad())
+    expect("chol2", detached_chol)
+end
 print("PASS " .. device .. " einsum-powered linalg: eye, trace, diag, outer, dot, cholesky, solve, inv, det, gradients, JIT, and validation")

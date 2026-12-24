@@ -6,9 +6,11 @@ local backward = require("snowmoon.autograd.backward")
 local capture = require("snowmoon.core.capture")
 local custom = require("snowmoon.autograd.custom_gradient")
 local contracts = require("snowmoon.autograd.custom_operator").contracts
+local cuda_stream = require("snowmoon.backend.cuda.stream")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local memory = require("snowmoon.core.memory")
+local registry = require("snowmoon.ops.registry")
 local replay = require("snowmoon.core.replay")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
@@ -233,6 +235,143 @@ function testing.gradcheck(fn, inputs, options)
         end
         return true
     end)
+end
+
+local profiling_active = false
+
+function testing.profile(fn, ...)
+    capture.require_eager("profiling")
+    replay.reject("profiling")
+    assert(type(fn) == "function", "profiling expects a function")
+    assert(not profiling_active, "nested profiling is unavailable")
+    local function pack(...) return { n = select("#", ...), ... } end
+    local args = pack(...)
+    local records, stack = {}, {}
+    local hook = {}
+    function hook.enter(name)
+        local entry = { name = name, started = os.clock(), children = 0 }
+        stack[#stack + 1] = entry
+        return entry
+    end
+    function hook.leave(entry)
+        local finished = os.clock()
+        assert(stack[#stack] == entry, "profiling stack mismatch")
+        stack[#stack] = nil
+        local elapsed = (finished - entry.started) * 1000
+        local parent = stack[#stack]
+        if parent then parent.children = parent.children + elapsed end
+        local record = records[entry.name]
+        if not record then
+            record = { name = entry.name, calls = 0, inclusive_ms = 0, exclusive_ms = 0 }
+            records[entry.name] = record
+        end
+        record.calls = record.calls + 1
+        record.inclusive_ms = record.inclusive_ms + elapsed
+        record.exclusive_ms = record.exclusive_ms + math.max(0, elapsed - entry.children)
+    end
+    profiling_active = true
+    registry.observe_profile(hook)
+    local started = os.clock()
+    local ok, results = pcall(function() return pack(fn(unpack(args, 1, args.n))) end)
+    local elapsed = (os.clock() - started) * 1000
+    registry.observe_profile(nil)
+    profiling_active = false
+    if not ok then error(results, 0) end
+    local operations, total_calls = {}, 0
+    for _, record in pairs(records) do
+        operations[#operations + 1] = record
+        total_calls = total_calls + record.calls
+    end
+    table.sort(operations, function(left, right)
+        if left.exclusive_ms == right.exclusive_ms then return left.name < right.name end
+        return left.exclusive_ms > right.exclusive_ms
+    end)
+    local report = { total_cpu_ms = elapsed, total_calls = total_calls, operations = operations }
+    return report, unpack(results, 1, results.n)
+end
+
+function testing.profile_cuda(fn, ...)
+    capture.require_eager("CUDA profiling")
+    replay.reject("CUDA profiling")
+    assert(type(fn) == "function", "CUDA profiling expects a function")
+    assert(not profiling_active, "nested profiling is unavailable")
+    local function pack(...) return { n = select("#", ...), ... } end
+    local args = pack(...)
+    local events = {}
+    local top_start = cuda_stream.event({ timing = true })
+    local top_end = cuda_stream.event({ timing = true })
+    events[#events + 1], events[#events + 2] = top_start, top_end
+    top_start:record()
+    local stack, entries = {}, {}
+    local hook = {}
+    function hook.enter(name)
+        local started = cuda_stream.event({ timing = true })
+        started:record()
+        events[#events + 1] = started
+        local entry = { name = name, start_event = started, parent = stack[#stack] }
+        stack[#stack + 1] = entry
+        entries[#entries + 1] = entry
+        return entry
+    end
+    function hook.leave(entry)
+        assert(stack[#stack] == entry, "profiling stack mismatch")
+        stack[#stack] = nil
+        local finished = cuda_stream.event({ timing = true })
+        finished:record()
+        events[#events + 1] = finished
+        entry.stop_event = finished
+    end
+    local function close_events()
+        for _, event in ipairs(events) do pcall(function() event:close() end) end
+    end
+    profiling_active = true
+    registry.observe_profile(hook)
+    local started = os.clock()
+    local ok, results = pcall(function() return pack(fn(unpack(args, 1, args.n))) end)
+    local cpu_elapsed = (os.clock() - started) * 1000
+    registry.observe_profile(nil)
+    profiling_active = false
+    top_end:record()
+    local synchronize_ok, synchronize_error = pcall(cuda_stream.synchronize)
+    if not ok then
+        close_events()
+        error(results, 0)
+    end
+    if not synchronize_ok then
+        close_events()
+        error(synchronize_error, 0)
+    end
+    local total_gpu_ms = top_start:elapsed_time(top_end)
+    for _, entry in ipairs(entries) do
+        if entry.stop_event then
+            entry.elapsed = entry.start_event:elapsed_time(entry.stop_event)
+            if entry.parent then entry.parent.children = (entry.parent.children or 0) + entry.elapsed end
+        end
+    end
+    local records, total_calls = {}, 0
+    for _, entry in ipairs(entries) do
+        if entry.elapsed then
+            local record = records[entry.name]
+            if not record then
+                record = { name = entry.name, calls = 0, gpu_inclusive_ms = 0, gpu_exclusive_ms = 0 }
+                records[entry.name] = record
+            end
+            record.calls = record.calls + 1
+            record.gpu_inclusive_ms = record.gpu_inclusive_ms + entry.elapsed
+            record.gpu_exclusive_ms = record.gpu_exclusive_ms + math.max(0, entry.elapsed - (entry.children or 0))
+            total_calls = total_calls + 1
+        end
+    end
+    close_events()
+    local operations = {}
+    for _, record in pairs(records) do operations[#operations + 1] = record end
+    table.sort(operations, function(left, right)
+        if left.gpu_exclusive_ms == right.gpu_exclusive_ms then return left.name < right.name end
+        return left.gpu_exclusive_ms > right.gpu_exclusive_ms
+    end)
+    local report = { total_cpu_ms = cpu_elapsed, total_gpu_ms = total_gpu_ms,
+        total_calls = total_calls, operations = operations }
+    return report, unpack(results, 1, results.n)
 end
 
 function testing.opcheck(operation, inputs, options)

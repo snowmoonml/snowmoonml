@@ -194,6 +194,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/autograd.lua
 	"$(LUAJIT)" tests/autograd/value_and_grad_test.lua cpu
 	"$(LUAJIT)" tests/autograd/higher_order_test.lua cpu
+	"$(LUAJIT)" tests/autograd/saved_versions_stress.lua cpu
 	"$(LUAJIT)" tests/autograd/forward_test.lua cpu
 	"$(LUAJIT)" tests/jit/vmap_test.lua cpu
 	"$(LUAJIT)" tests/jit/module_test.lua cpu
@@ -258,6 +259,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/data/tokenizer_test.lua
 	"$(LUAJIT)" tests/data/sentencepiece_test.lua
 	"$(LUAJIT)" tests/data/stream_test.lua
+	"$(LUAJIT)" tests/data/jsonl_test.lua
 	"$(LUAJIT)" tests/data/prefetch_test.lua
 	sh tests/data/stream_resume.sh "$(LUAJIT)" cpu
 	sh tests/data/stream_resume.sh "$(LUAJIT)" cpu prefetch
@@ -376,6 +378,7 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/jit/onnx_export_test.lua cuda
 	"$(LUAJIT)" tests/autograd/value_and_grad_test.lua cuda
 	"$(LUAJIT)" tests/autograd/higher_order_test.lua cuda
+	"$(LUAJIT)" tests/autograd/saved_versions_stress.lua cuda
 	"$(LUAJIT)" tests/autograd/forward_test.lua cuda
 	"$(LUAJIT)" tests/jit/vmap_test.lua cuda
 	"$(LUAJIT)" tests/jit/module_test.lua cuda

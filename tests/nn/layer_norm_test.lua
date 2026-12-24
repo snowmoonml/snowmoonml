@@ -95,6 +95,23 @@ return function(device)
     local empty = sm.tensor({}, { 0, 2, 2 }, { device = device })
     check.tensor(norm(empty), { 0, 2, 2 }, {})
 
+    do
+        local transform_norm = sm.nn.LayerNorm(4, 1e-3, device)
+        local point = sm.tensor({ 0.2, -0.4, 0.7, 0.1, -0.3, 0.5, 0.2, -0.1 }, { 2, 4 }, { device = device })
+        local direction = sm.tensor({ 0.1, 0.2, -0.1, 0.3, 0.2, -0.1, 0.3, 0.1 }, { 2, 4 }, { device = device })
+        local function objective(value)
+            local output = transform_norm(value)
+            return (output * output * output):sum()
+        end
+        local first = sm.grad(objective)
+        local reverse = sm.grad(function(value)
+            return (first(value) * direction):sum()
+        end)(point)
+        local _, mixed = sm.jvp(first, { point }, { direction })
+        assert((reverse - mixed):abs():max():get() <= 1e-4,
+            "LayerNorm jvp(grad) differs from grad(grad)")
+    end
+
     local compiled = sm.jit(norm)
     local compiled_input = sm.tensor({ -1, 2, 0.5, 0.8 }, { 2, 2 }, { device = device })
     local eager_output = sm.no_grad(function() return norm(compiled_input) end)
@@ -109,7 +126,15 @@ return function(device)
         for i = 1, 384 do values[i] = i / 128 end
         local wide_input = sm.tensor(values, { 1, 1, 384 }, { device = device })
         local _, allocations = check.allocations(wide, wide_input)
-        assert(allocations == 3, "contiguous wide LayerNorm should use one normalization, one gain, and one bias tensor")
+        assert(allocations == 3, "tracked/normal LayerNorm should use normalization, gain, and bias tensors")
+        sm.no_grad(function()
+            local affine_input = sm.tensor({ 0.2, -0.4, 1.1, 0.3, -0.8, 0.6 }, { 2, 3 }, { device = device })
+            local layer = sm.nn.LayerNorm(3, 1e-3, device)
+            local reference = require("snowmoon.ops.composites.layer_norm")(affine_input, 2, 3, 1e-3) * layer.weight + layer.bias
+            local fused, fused_allocations = check.allocations(function() return layer(affine_input) end)
+            assert(fused_allocations == 1, "fused CUDA LayerNorm affine inference should allocate one output")
+            assert((fused - reference):abs():max():get() <= 1e-6, "fused CUDA LayerNorm affine differs from composition")
+        end)
         check_recomputed_rows()
         print("PASS CUDA LayerNorm output and gradients, offset rows, and wide-row fallback")
         print("PASS CUDA LayerNorm row statistics, saved input versions, and retained snapshots")

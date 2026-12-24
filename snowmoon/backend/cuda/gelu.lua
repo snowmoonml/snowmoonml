@@ -19,4 +19,6 @@ end
 return {
     forward = function(output, _, inputs) launch("sm_gelu_forward", output, inputs[1]) end,
     backward = function(output, input, gradient) launch("sm_gelu_backward", output, input, gradient) end,
+    forward_tanh = function(output, _, inputs) launch("sm_gelu_tanh_forward", output, inputs[1]) end,
+    backward_tanh = function(output, input, gradient) launch("sm_gelu_tanh_backward", output, input, gradient) end,
 }

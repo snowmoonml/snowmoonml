@@ -109,6 +109,30 @@ extern "C" __global__ void sm_gelu_forward(sm_activation args)
     }
 }
 
+extern "C" __global__ void sm_gelu_tanh_forward(sm_activation args)
+{
+    SM_GRID_LOOP(i, args.count) {
+        const float x = activation_input(args, i);
+        const float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+        const float value = 0.5f * x * (1.0f + tanhf(inner));
+        if (args.output_bfloat16) ((unsigned short *)args.output)[i] = encode_bfloat16(value);
+        else ((float *)args.output)[i] = value;
+    }
+}
+
+extern "C" __global__ void sm_gelu_tanh_backward(sm_activation args)
+{
+    SM_GRID_LOOP(i, args.count) {
+        const float x = activation_input(args, i), g = args.gradient[i];
+        const float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+        const float value = tanhf(inner);
+        const float slope = 0.5f * (1.0f + value)
+            + (0.5f * x) * (1.0f - value * value) * 0.7978845608028654f
+                * (1.0f + 0.134145f * x * x);
+        ((float *)args.output)[i] = g * slope;
+    }
+}
+
 extern "C" __global__ void sm_gelu_backward(sm_activation args)
 {
     SM_GRID_LOOP(i, args.count) {

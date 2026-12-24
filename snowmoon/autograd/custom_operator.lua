@@ -201,7 +201,12 @@ local function register(name, specification)
     local operation = registry.register_extension(name, function(...)
         local record, transform = capture.current()
         if not record then return execute(nil, ...) end
-        if transform ~= "sm.jit" then capture.require_eager(name) end
+        if transform ~= "sm.jit" then
+            if transform == "sm.vmap" and next(mutations) == nil then
+                error(name .. " is unavailable inside sm.vmap: custom operator", 2)
+            end
+            capture.require_eager(name)
+        end
         local args = custom.pack(...)
         local call = prepare(name, mutations, args, definition)
         assert(implementations[call.device], name .. " is unavailable on " .. call.device)

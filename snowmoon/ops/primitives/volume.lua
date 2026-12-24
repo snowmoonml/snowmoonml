@@ -24,7 +24,7 @@ local function window_plan(shape, kernel, stride, padding, dilation, ceil_mode)
 end
 
 registry.define{
-    name = "unfold3d", arity = 1, parameters = 4, internal = true, bfloat16 = true,
+    name = "unfold3d", arity = 1, parameters = 4, internal = true, bfloat16 = true, higher_order = true,
     jvp = function(d, _, _, _, ...) return registry.call("unfold3d", d[1], ...) end,
     shape = function(inputs, kernel, stride, padding, dilation)
         local input = inputs[1].shape
@@ -41,7 +41,7 @@ registry.define{
 }
 
 registry.define{
-    name = "fold3d", arity = 1, parameters = 4, internal = true,
+    name = "fold3d", arity = 1, parameters = 4, internal = true, higher_order = true,
     jvp = function(d, _, _, _, ...) return registry.call("fold3d", d[1], ...) end,
     shape = function(inputs, shape, stride, padding, dilation)
         local _, d, h, w, kd, kh, kw = unpack(inputs[1].shape)
@@ -63,6 +63,76 @@ local function tracked_pool(forward)
         end
         forward(output, plan, inputs)
     end
+end
+
+local function pool_bounds(plan, index, axis)
+    local size = plan.volume[axis]
+    if plan.adaptive then
+        return math.floor(index * size / plan.grid[axis]),
+            math.floor(((index + 1) * size - 1) / plan.grid[axis])
+    end
+    local origin = index * plan.stride[axis] - plan.padding[axis]
+    local dilation = plan.dilation[axis]
+    local first = origin + math.max(0, math.ceil(-origin / dilation)) * dilation
+    local last = origin + math.min(plan.kernel[axis] - 1,
+        math.floor((size - 1 - origin) / dilation)) * dilation
+    return first, last
+end
+
+local function axis_divisor(plan, index, axis)
+    if plan.divisor then return axis == 1 and plan.divisor or 1 end
+    local size = plan.volume[axis]
+    if plan.adaptive then
+        local first, last = pool_bounds(plan, index, axis)
+        return last - first + 1
+    end
+    local pad = plan.include_padding and plan.padding[axis] or 0
+    local start = index * plan.stride[axis] - plan.padding[axis]
+    return math.min(size + pad, start + plan.kernel[axis]) - math.max(-pad, start)
+end
+
+local function axis_matrix(plan, axis, device)
+    local size, grid = plan.volume[axis], plan.grid[axis]
+    local values = {}
+    for index = 0, grid - 1 do
+        local factor = 1 / axis_divisor(plan, index, axis)
+        local row = index * size
+        for input = 0, size - 1 do values[row + input + 1] = 0 end
+        if plan.adaptive then
+            local first, last = pool_bounds(plan, index, axis)
+            for input = first, last do values[row + input + 1] = factor end
+        else
+            local first, last = pool_bounds(plan, index, axis)
+            if first <= last then
+                for input = first, last, plan.dilation[axis] do
+                    values[row + input + 1] = factor
+                end
+            end
+        end
+    end
+    return tensor.new(values, { grid, size }, { dtype = "float32", device = device })
+end
+
+local function pool_higher_order(gradient, node)
+    local plan = node.plan
+    if plan.maximum then
+        error("higher-order differentiation is unavailable for max pooling", 0)
+    end
+    local batch, depth, height, width, channels = unpack(plan.input_shape)
+    local out_d, out_h, out_w = unpack(plan.grid)
+    local device = gradient:device()
+    local d_matrix = axis_matrix(plan, 1, device):transpose(1, 2)
+    local h_matrix = axis_matrix(plan, 2, device):transpose(1, 2)
+    local w_matrix = axis_matrix(plan, 3, device):transpose(1, 2)
+    local stage = gradient:reshape({ batch * out_d * out_h, out_w, channels })
+    stage = registry.call("matmul", w_matrix:expand({ batch * out_d * out_h, width, out_w }), stage)
+    stage = stage:reshape({ batch, out_d, out_h, width, channels })
+    stage = stage:reshape({ batch * out_d, out_h, width * channels })
+    stage = registry.call("matmul", h_matrix:expand({ batch * out_d, height, out_h }), stage)
+    stage = stage:reshape({ batch, out_d, height, width, channels })
+    stage = stage:reshape({ batch, out_d, height * width * channels })
+    stage = registry.call("matmul", d_matrix:expand({ batch, depth, out_d }), stage)
+    return stage:reshape({ batch, depth, height, width, channels })
 end
 
 local function define_pool(name, parameters, plan_for)
@@ -101,6 +171,7 @@ local function define_pool(name, parameters, plan_for)
             backend.pool_backward(tensor.state(result), node.plan, tensor.state(g))
             return result
         end,
+        higher_order = pool_higher_order,
     }
 end
 

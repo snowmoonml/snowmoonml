@@ -98,6 +98,19 @@ assert_close(compiled_vectors:abs(), eager_vectors:abs(), "eigh JIT vectors", 1e
 check.fails("square matrix on the trailing two dimensions", function()
     linalg.eigh(from_fixture("svd32"))
 end)
+do
+    local symmetric = from_fixture("eigh2", "float64")
+    local noncontiguous = symmetric:transpose(1, 2)
+    assert(noncontiguous:strides()[1] == 1 and noncontiguous:strides()[2] == 2)
+    local values, vectors = linalg.eigh(noncontiguous)
+    expect("eigh2_values", values)
+    assert_close(vectors:matmul(diagonal_batch(values)):matmul(vectors:transpose(1, 2)),
+        noncontiguous, "non-contiguous eigh reconstruction")
+    local tracked = from_fixture("eigh2", "float64"):requires_grad_()
+    local detached_values, detached_vectors = sm.no_grad(linalg.eigh, tracked)
+    assert(not detached_values:requires_grad() and not detached_vectors:requires_grad())
+    expect("eigh2_values", detached_values)
+end
 check.fails("sweeps must be a positive exact integer", function()
     linalg.eigh(eigh32, { sweeps = 0 })
 end)
@@ -165,6 +178,20 @@ check.fails("unknown linalg.svd option", function() linalg.svd(svd_input, { mode
 check.fails("batch dimensions must be positive", function()
     linalg.svd(sm.zeros({ 0, 2, 3 }, { device = device }))
 end)
+do
+    local storage = from_fixture("svd23", "float64")
+    local noncontiguous = storage:transpose(1, 2)
+    assert(noncontiguous:strides()[1] == 1)
+    local left, values, right = linalg.svd(noncontiguous)
+    expect("svd23_values", values)
+    assert_close(left:matmul(diagonal_batch(values)):matmul(right), noncontiguous,
+        "non-contiguous SVD reconstruction")
+    local tracked = from_fixture("svd32", "float64"):requires_grad_()
+    local detached_left, detached_values, detached_right = sm.no_grad(linalg.svd, tracked)
+    assert(not detached_left:requires_grad() and not detached_values:requires_grad()
+        and not detached_right:requires_grad())
+    expect("svd32_values", detached_values)
+end
 
 -- QR decomposition
 for _, name in ipairs({ "qr32", "qr23", "qr_batch" }) do
@@ -218,6 +245,42 @@ check.fails("unknown linalg.qr option", function() linalg.qr(qr_input, { sweeps 
 check.fails("batch dimensions must be positive", function()
     linalg.qr(sm.zeros({ 0, 2, 3 }, { device = device }))
 end)
+do
+    local storage = from_fixture("qr23", "float64")
+    local noncontiguous = storage:transpose(1, 2)
+    assert(noncontiguous:strides()[1] == 1)
+    local orthogonal, upper = linalg.qr(noncontiguous)
+    assert_close(orthogonal:matmul(upper), noncontiguous, "non-contiguous QR reconstruction")
+    local reduced = math.min(noncontiguous:shape()[1], noncontiguous:shape()[2])
+    assert_close(orthogonal:transpose(1, 2):matmul(orthogonal),
+        linalg.eye(reduced, { device = device, dtype = "float64" }), "non-contiguous QR orthogonality")
+    local tracked = from_fixture("qr32", "float64"):requires_grad_()
+    local detached_q, detached_r = sm.no_grad(linalg.qr, tracked)
+    assert(not detached_q:requires_grad() and not detached_r:requires_grad())
+    assert_close(detached_q:matmul(detached_r), tracked, "no_grad QR reconstruction")
+end
+
+-- Eager Jacobi convergence tolerance controls (JIT replay keeps fixed sweeps).
+do
+    local tolerance_values, tolerance_vectors = linalg.eigh(from_fixture("eigh3"), { tol = 1e-10 })
+    expect("eigh3_values", tolerance_values)
+    local reconstructed_tol = tolerance_vectors:matmul(diagonal_batch(tolerance_values))
+        :matmul(tolerance_vectors:transpose(1, 2))
+    assert_close(reconstructed_tol, from_fixture("eigh3"), "eigh tol reconstruction", 1e-8)
+    local tol_left, tol_singular, tol_right = linalg.svd(from_fixture("svd23"), { tol = 1e-10 })
+    expect("svd23_values", tol_singular)
+    assert_close(tol_left:matmul(diagonal_batch(tol_singular)):matmul(tol_right),
+        from_fixture("svd23"), "svd tol reconstruction", 1e-8)
+    check.fails("linalg.eigh tol must be a positive finite number", function()
+        linalg.eigh(eigh32, { tol = 0 })
+    end)
+    check.fails("linalg.svd tol must be a positive finite number", function()
+        linalg.svd(svd_input, { tol = math.huge })
+    end)
+    check.fails("tol is unavailable during JIT capture or replay", function()
+        sm.jit(function(value) return linalg.eigh(value, { tol = 1e-6 }) end)(eigh32)
+    end)
+end
 
 -- Rank-4 batched decompositions (two leading batch dimensions).
 do

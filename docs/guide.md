@@ -423,6 +423,14 @@ local det = linalg.det(a)                      -- 36
 - `linalg.cholesky(x)` reads the lower triangle, supports leading batch
   dimensions, autograd, and JIT, and checks positive definiteness in eager
   mode. Upper-triangle gradients are zero.
+- On CPU, contiguous eager `float32`/`float64` `eigh`, `svd`, and `qr` on
+  untracked values use direct batched Jacobi/Householder backends;
+  `eigh`/`svd` return sorted eigenvalues/singular values with orthonormal
+  vectors and `qr` returns orthonormal/reduced or complete factors. JIT
+  capture/replay, forward/higher-order transforms, autograd-tracked inputs,
+  non-contiguous inputs, non-finite inputs, and CUDA use the differentiated
+  tensor composition. `options.sweeps`/`tol` (eigh/svd) and `qr` `mode` apply to
+  both paths.
 - `linalg.eigh(x, options)` computes sorted eigenvalues and an orthonormal
   eigenvector basis for symmetric matrices using cyclic Jacobi rotations.
   Leading batch dimensions (including rank-4 batched inputs), autograd, and JIT
@@ -439,6 +447,12 @@ local det = linalg.det(a)                      -- 36
   `mode = "reduced"` returns `Q, R` with `Q` `{..., m, k}` and `R`
   `{..., k, n}`; `mode = "complete"` returns `Q` `{..., m, m}` and `R`
   `{..., m, n}`. Lower-triangular entries of `R` are exactly zero.
+- Contiguous eager CPU `float32`/`float64` untracked `cholesky` uses a direct
+  batched lower-triangular backend with float32-aligned intermediate rounding;
+  `solve`, `inv`, and `det` use a direct batched partial-pivoting
+  Gaussian-elimination backend. Tracked inputs, transforms, JIT capture/replay,
+  non-contiguous inputs, non-finite values, and CUDA use the differentiated
+  tensor composition.
 - `linalg.solve(matrix, rhs)` performs Gaussian elimination with partial
   pivoting for square matrices `{n, n}` or batched matrices `{..., n, n}` and
   matching vector `{..., n}` or matrix `{..., n, k}` right-hand sides.
@@ -452,6 +466,10 @@ local det = linalg.det(a)                      -- 36
 Complex-valued linalg/einsum are not bundled yet. `eigh`, `svd`, and `qr` are
 iterative tensor decompositions supporting JIT replay and autograd (with
 arbitrary eigenvector/singular-vector signs and an `options.sweeps` knob).
+`eigh` and `svd` also accept an eager-only positive finite `options.tol` that
+stops Jacobi sweeps once the relative off-diagonal residual (or Gram orthogonality
+residual for SVD) reaches the tolerance; specifying `tol` during JIT capture or
+replay raises explicitly because early stopping needs a host value read.
 
 ### Activations, containers, and encoder attention
 
@@ -476,12 +494,36 @@ indexing, and eager `to(device)` migration of registered parameters/buffers.
 flattens after the batch axis by default using `flatten`; all axes are
 one-based, and negative end axes count from the right.
 
+Contiguous eager float32 last-axis CPU normalization in `sm.nn.LayerNorm`,
+`GroupNorm`, and `InstanceNorm` uses a fused row backend with float32-aligned
+intermediate rounding; JIT capture, forward/higher-order transforms,
+noncontiguous inputs, and other dtypes fall back to the differentiable
+composition. On CUDA, untracked eager `sm.nn.LayerNorm` inference with a bias
+and contiguous float32 rows of width `<=512` fuses normalization and the
+gain/bias affine into the existing warp-row kernel (one output allocation);
+tracked training, transforms, capture/replay, wider or non-contiguous inputs,
+and bias-less norms retain the composition.
+
 `sm.nn.Attention` accepts `causal = false` for bidirectional encoder
 attention. Non-causal layers use the same projections and mask options with
 masked softmax over the whole visible context; `padding_mask` and
 `attention_mask` still zero blocked rows and propagate gradients correctly.
 KV-cache decoding and the tiled-attention path require causal attention.
-`layer.causal` records the selected mode. Cached causal chunks accept masks
+`layer.causal` records the selected mode. Full square float32 causal attention
+without masks or bias uses the direct causal softmax path for explicit finite
+scales, including GPT-Neo's unscaled `scale = 1`; explicit scales multiply the
+scores once and normalize with divisor 1, matching the generic path's output
+and gradients while avoiding redundant row-mask `where` operations. On CUDA,
+contiguous FP32 square causal softmax uses the fused warp-row kernel for widths
+`1..1024`, saving its row statistics instead of materializing masked score and
+weight intermediates; wider or non-contiguous cases retain the composition.
+Single-query causal attention whose `query_offset` reaches the final key (such
+as one-token KV-cache decode without masks) routes directly through score
+scale/divisor, softmax, and the value product; for an explicit `scale = 1` it
+avoids the identity score-scale operation while matching the generic path's
+output and gradients. Masks, bias, GQA, non-float32 inputs, and non-full
+visibility retain the generic path. Cached causal
+chunks accept masks
 with zero-dropout, no seed: `padding_mask` has shape `{batch, offset + time}`
 (the prefix mask through the current chunk, zero valid/nonzero padded) and
 `attention_mask` has shape `{time, offset + time}` or
@@ -645,7 +687,8 @@ result and returns them in tensor-argument order. Unused inputs return
 zeros. It leaves the input tensors' `.grad` fields alone. Use
 `sm.no_grad(fn, ...)` for parameter updates or evaluation. Backward checks
 the storage versions of values saved during forward, including writes made
-through their views. `loss:backward()` releases the backward records it
+through their views; this applies through JIT replay, custom gradient/operator
+callbacks, higher-order transforms, and remat regions. `loss:backward()` releases the backward records it
 uses. If you need another backward pass through the same computation, use
 `loss:backward(nil, { retain_graph = true })` on the earlier call. Pass an
 explicit gradient in place of `nil` for a non-scalar result. A subsequent
@@ -733,14 +776,23 @@ once. Fused CUDA cross-entropy rows propagate forward tangents and support
 higher-order reverse differentiation through their composition rule.
 EmbeddingBag sum/mean and per-sample weighted pooling support forward-mode
 and higher-order reverse differentiation (including Hessian-vector products);
-pooling layout helpers are non-differentiable integer-index mappings. CTC
+pooling layout helpers are non-differentiable integer-index mappings.
+`Conv1d`, `Conv3d`, transposed convolutions, and average 2D/3D and adaptive
+average 2D/3D pooling support forward-over-reverse and nested reverse
+Hessian-vector products through differentiable unfold/fold and separable
+pooling adjoints; max-pooling derivatives explicitly reject forward and
+higher-order transforms. CTC
 loss supports forward-mode through its exact logit derivative (the scalar
 directional derivative is the gradient/logit dot product); reverse-differentiating
 that first-order JVP explicitly raises because the CTC posterior Hessian is not
 yet implemented. Recurrent sequence and cell layers support forward-mode with
 both explicit initial states and default zero-initialized states. Weighted
 binary cross-entropy with logits supports forward-mode and higher-order reverse
-through its differentiable elementwise derivative rules. Depthwise `Conv2d`
+through its differentiable elementwise derivative rules. Training-mode
+`sm.nn.BatchNorm` supports forward-mode and higher-order reverse while keeping
+its non-differentiable running-stat updates (their in-place writes run with
+forward tangent recording paused, so output derivatives are unaffected and
+statistics advance once per forward). Depthwise `Conv2d`
 transparently uses the differentiable grouped composition path under forward
 mode and higher-order transforms instead of the inference-oriented CUDA fast
 path.
@@ -791,8 +843,16 @@ gradients, map a parameter tensor with one slice per example and
 differentiate the sum of those losses with respect to that tensor.
 
 The traced function must return tensors. Data reads into Lua, in-place
-writes, randomness, and `sm.vmap(sm.grad(fn))` are unsupported. When a
-mapped operator has no batching rule, Snowmoon raises an error naming it.
+writes, and randomness are unsupported. When a mapped operator has no batching
+rule, Snowmoon raises an error naming it. If the mapped function invokes an
+autograd transform (`sm.vmap(sm.grad(fn))`, `sm.value_and_grad`, or an inline
+`sm.grad`), a custom gradient, a non-mutating registered custom operator, or a
+precompiled `sm.jit` callable, Snowmoon runs the callback once per example
+eagerly because symbolic tracing cannot build those graphs; the outputs are
+stacked along `out_axes` and compose with an outer `sm.grad` where supported.
+Mutating custom operators remain rejected. This fallback requires a positive
+mapped axis and does not support `out_axes = false`; tensor-only mapped
+callbacks continue to use the traced batched path.
 Spatial convolution/pooling/unfold/fold primitives (including transposed
 convolutions and 3D pooling) have batching rules that flatten the mapped batch
 axis with their native batch axis, so tracing `Conv1d`/`Conv2d`/`Conv3d`,
@@ -1011,6 +1071,17 @@ Both return `true` or raise an error. For output values, compare against
 a separate reference. Use `sm.jit` with representative inputs to check
 the operator's inference metadata and replay behavior.
 
+`sm.testing.profile(fn, ...)` runs an eager function and returns a report
+followed by the function's results. The report records CPU-clock call counts
+and inclusive/exclusive milliseconds for registered Snowmoon operations,
+including nested composites and backward passes. Nested profiling and use
+during capture/replay are rejected. Synchronize asynchronous GPU work before
+timing GPU segments. On CUDA, `sm.testing.profile_cuda(fn, ...)` records
+timing events around each registered operation and the whole call, synchronizes
+once, and reports per-operation counts with `gpu_inclusive_ms`/
+`gpu_exclusive_ms` plus `total_gpu_ms` and CPU wall time. Event overhead makes
+very small kernels look larger, so use it for relative GPU shares.
+
 ### Use bfloat16 matrix inputs
 
 ```lua
@@ -1211,8 +1282,17 @@ tensor argument tracks gradients. Use `sm.no_grad(compiled, ...)` to run
 inference with tracked arguments.
 
 `sm.nn.softmax(x, axis)` also uses a fused CPU or CUDA kernel for inference,
-in both eager and JIT calls. The default axis is the last dimension.
-Tracked softmax calls use the original composite and its gradient rules.
+in both eager and JIT calls. The default axis is the last dimension. Softmax
+now has explicit gradient, JVP, and higher-order rules using tail-preserving
+output-dot formulas; tracked CPU calls with row width at least 8 use the fused
+operator path, while smaller CPU rows keep the reference composition to preserve
+exact small-model training trajectories. The CPU row kernel keeps its
+intermediate float32 rounding in a reusable FFI float scratch cell instead of
+calling the non-JIT-rounded scalar helper per element, preserving bitwise
+outputs/gradients while making the row loop traceable. Contiguous eager float32 CPU
+`log_softmax` on the last axis also uses a fused log-softmax row kernel with
+saved-input version checks (small tracked rows and transforms/capture use the
+composition).
 
 ### Two-dimensional convolution
 
@@ -1844,6 +1924,10 @@ so identical content can move paths and edited content is rejected on restore.
 For a source whose content identity is verified externally, pass
 `{ fingerprint = stable_id }` to skip that scan. Keep source files immutable
 while reading. The default fingerprint detects accidental content changes.
+`sm.data.jsonl(path, options)` layers strict one-JSON-value-per-line decoding
+onto that line source, validates `max_depth` (default 64), includes the JSONL
+decoder/depth in its fingerprint, and reports malformed records with their
+byte offset while preserving stream rollback semantics.
 
 ### Prefetch input batches
 
@@ -2096,7 +2180,11 @@ membership before loading.
 
 `sm.nn.cross_entropy(logits, targets, options)` interprets the last axis
 as classes. Set `axis` to a different one-based class axis for a
-channels-first layout. Integer class IDs match the logits shape with that
+channels-first layout. Contiguous eager float32 CPU rows with unsmoothed
+integer IDs and at least 16 classes use a fused forward/backward kernel with
+tail-preserving gradient arithmetic and saved-input version checks; smaller
+class counts, probability targets, smoothing, transforms/JIT, and other
+layouts/dtypes fall back to the differentiable composition. Integer class IDs match the logits shape with that
 axis removed. Floating-point probability targets match the full logits
 shape, with a distribution over classes per token or pixel. Gradients flow
 to floating-point targets when they track gradients. Use `targets:detach()`
@@ -2855,16 +2943,87 @@ The larger Stage 4 workload at `benchmarks/stage4/workload.lua` exercises
 context 24 training and three-process checkpoint resume parity, plus batch-2
 context-32 prefill decode with cache parity against both full forward and the
 independent Lua GPT reference, trailing-padding mask parity, and valid-prefix
-parity against unpadded sequences. Run `luajit benchmarks/stage4/workload.lua all cpu`
-or `MODAL_PROFILE=default node benchmarks/stage4/modal.cjs`. The Modal launcher accepts
+parity against unpadded sequences. On CUDA it also runs a native BF16
+`sm.autocast("bfloat16")` + `sm.matmul_precision("bfloat16")` training and
+three-process resume pass with FP32 master weights, plus a native FP16
+`sm.autocast("float16")` pass using `sm.optim.GradScaler` (saving and restoring
+scaler scale/growth-tracker state across fresh-process resume), checks loss
+decrease and dtype invariants, and reports timing and CUDA memory. GradScaler
+updates match plain optimizer updates, reject non-finite gradients atomically,
+and back off the scale across SGD, Adam, AdamW, Adamax, NAdam, Adadelta,
+Adafactor, Shampoo, Muon, and SOAP on CPU and L4 CUDA. Run
+`luajit benchmarks/stage4/workload.lua all cpu` or
+`MODAL_PROFILE=default node benchmarks/stage4/modal.cjs`. The Modal launcher accepts
 `--plan-gpt`, `--prepare-gpt`, and `--run-gpt`. Its CPU image downloads and
 verifies the corpus before the GPU sandbox starts. Set
 `SNOWMOON_GPT_VERIFY_STEPS` with `--verify-gpt IMAGE_ID` to run a longer
 experiment on the prepared image.
 
-`sm.nn.gelu(x)` uses the tanh approximation. Pass `"none"` as the second
-argument for the erf-based form. For contiguous float32 tensors on CUDA,
-its eager forward and backward can each use a single kernel.
+A real pretrained GPT-Neo workload uses the pinned HuggingFace
+`roneneldan/TinyStories-1M` checkpoint
+(`77f1b168e219585646439073245fe87e56b3023e`) through
+`examples/tinystories/gpt_neo.lua`; `gpt_neo.from_pretrained(directory,
+options)` reads `config.json` and loads `model.safetensors`, a sharded
+`model.safetensors.index.json`, `engine.safetensors`, or its sharded index with
+device/context/seed/weights overrides, and the loader also accepts a tied
+HuggingFace Safetensors file that omits `lm_head.weight` by using the token
+embedding matrix. Prepare the local benchmark artifact with
+`benchmarks/stage4/prepare_tinystories.py` (development-time Python helper) and
+run `luajit benchmarks/stage4/pretrained.lua cpu` or
+`MODAL_PROFILE=default node benchmarks/stage4/pretrained_modal.cjs`; the
+committed `benchmarks/stage4/tinystories_reference.json` fixture contains
+independent PyTorch 2.16.0/Transformers 5.27.1 sampled logits and greedy tokens.
+The model uses GPT-Neo's unscaled attention (`scale=1`) and implements
+sliding-window local-attention masks so it supports contexts up to
+`max_position_embeddings` (synthetic tests verify window-2 causality and cached
+parity; `benchmarks/stage4/pretrained_long.lua` verifies a real 260-token
+TinyStories sequence beyond its 256-token local window with a 200+60 cached
+split against `tinystories_long_reference.json`, reporting cold and warmed
+forward timings because the first CUDA call includes kernel compilation), with
+tokenizer ID parity,
+full/cached/chunked prefill parity, and greedy decode parity verified on CPU
+and Modal L4. Forward options also accept `padding_mask` shaped
+`[batch, offset + time]` with zero valid and nonzero padded positions and
+explicit per-row `position_ids` shaped `[batch, time]`; batched trailing-padded
+prefill and cached chunks are checked against unpadded row forwards, and local
+layers combine padding with any sliding-window mask. A cached callback passes
+`sm.generation.generate` parity against the independent greedy tokens, and
+left-padded batched generation with explicit positions matches cached vs
+uncached full-sequence generation and both rows' independent greedy reference
+tokens. A per-layer cache-group wrapper implements `reorder(sources)` for
+cached beam search, and real-model cached beam sequences/scores match uncached
+beam search, including left-padded batches with attention masks and explicit
+positions. `config_from_hf`/`from_pretrained` default `tie_word_embeddings`
+to true (matching HuggingFace GPT-Neo) so `lm_head.weight` shares the token
+embedding parameter; `benchmarks/stage4/pretrained_finetune.lua` checks real
+causal-LM loss and selected tied-embedding/attention/MLP/norm gradients against
+`tinystories_finetune_reference.json` from an independent PyTorch backward,
+then applies an AdamW step, saves/restores the model+optimizer through
+`sm.checkpoint`, and verifies tied weights and logits remain identical.
+
+CPU dense matmul without OpenBLAS processes eight output rows per block for
+non-narrow dtypes, with four-row and scalar tails, reusing each right-hand
+value across the accumulators while keeping every output's multiply/add order
+unchanged; results match the unblocked path bitwise and narrow dtypes keep the
+rounded scalar kernel.
+
+CPU `where` uses a row-wise mask fast path when one branch is a contiguous
+tensor and the other is a scalar, including masks broadcast over leading
+axes; other broadcasts and layouts use the generic elementwise path. A
+broadcast attention-mask microbenchmark median moved from `1.345 ms` to
+`0.958 ms` (allocation-inclusive call timing), and an eager GPT-Neo forward
+profile reduced `where` exclusive time from `13.07 ms` to `4.66 ms` in a
+single run (profiling timings are diagnostic, not regression thresholds).
+
+`sm.nn.gelu(x)` uses the tanh approximation. On CPU, contiguous eager
+float32 tanh-approximation GELU uses a fused elementwise backend with analytic
+derivative backward; JIT capture, forward/higher-order transforms,
+noncontiguous inputs, and other dtypes fall back to the composition. On CUDA,
+contiguous eager float32 tanh-approximation GELU uses fused forward/backward
+kernels (with a composition backward fallback for strided gradients and
+composition fallback for capture/forward/higher-order transforms). Pass
+`"none"` as the second argument for the erf-based form; contiguous float32
+CUDA eager forward and backward can each use a single kernel.
 
 ### Train the Shakespeare-char recipe
 

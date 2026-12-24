@@ -38,7 +38,53 @@ return function(device)
     assert(exact(sm.tensor({}, { 2, 0 }, { device = device })):numel() == 0)
     local compiled = sm.jit(exact)
     assert((compiled(a) - reference(b)):abs():max():get() <= 2e-6)
+    do
+        local point = sm.tensor({ 0.2, -0.4, 0.7, 0.1, -0.3, 0.5, 0.2, -0.1 }, { 2, 4 }, { device = device })
+        local direction = sm.tensor({ 0.1, 0.2, -0.1, 0.3, 0.2, -0.1, 0.3, 0.1 }, { 2, 4 }, { device = device })
+        local function objective(value)
+            local output = sm.nn.gelu(value)
+            return (output * output * output):sum()
+        end
+        local first = sm.grad(objective)
+        local reverse = sm.grad(function(value)
+            return (first(value) * direction):sum()
+        end)(point)
+        local _, mixed = sm.jvp(first, { point }, { direction })
+        assert((reverse - mixed):abs():max():get() <= 1e-4,
+            "GELU tanh jvp(grad) differs from grad(grad)")
+    end
     if device == "cuda" then
+        local values, seed_values = {}, {}
+        for index = 1, 24 do
+            values[index] = ((index * 13 + 5) % 29 - 14) / 9
+            seed_values[index] = ((index * 11 + 1) % 23 - 11) / 13
+        end
+        local function run(target)
+            local value = sm.tensor(values, { 2, 3, 4 }, { device = target })
+            local seed = sm.tensor(seed_values, { 2, 3, 4 }, { device = target })
+            local output = sm.nn.gelu(value)
+            local gradient = sm.grad(function(a) return (sm.nn.gelu(a) * seed):sum() end)(value)
+            return output:to("cpu"), gradient:to("cpu")
+        end
+        local cpu_values, cuda_values = { run("cpu") }, { run("cuda") }
+        for index = 1, 2 do
+            assert((cpu_values[index] - cuda_values[index]):abs():max():get() <= 3e-6,
+                "GELU tanh CPU/CUDA mismatch in output or gradient " .. index)
+        end
+        sm.no_grad(function()
+            local fused, allocations = check.allocations(sm.nn.gelu, a)
+            assert(allocations == 1, "CUDA tanh GELU forward should allocate only its result")
+            local inner = math.sqrt(2 / math.pi) * b * (1 + 0.044715 * b * b)
+            local expected_tanh = 0.5 * b * (1 + inner:tanh())
+            assert((fused - expected_tanh):abs():max():get() <= 3e-6,
+                "fused CUDA tanh GELU differs from composition")
+        end)
+        local tanh_saved_input = sm.tensor(values, { 2, 3, 4 }, { device = "cuda" }):requires_grad_()
+        local tanh_saved = sm.nn.gelu(tanh_saved_input)
+        sm.no_grad(function() tanh_saved_input:set_(0.5, 1, 1, 1) end)
+        check.fails("gelu_tanh saved input 1 was modified in place", function()
+            tanh_saved:sum():backward()
+        end)
         local saved = exact(a)
         sm.no_grad(function() a:set_(0.5, 1, 1) end)
         check.fails("modified in place", function() saved:backward(seed) end)

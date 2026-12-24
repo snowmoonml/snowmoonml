@@ -350,8 +350,8 @@ return function(device)
     attention_masks(device)
     cached_masks(device)
     if device == "cuda" then
-        for _, time in ipairs({ 129, 257, 512, 1024 }) do wide_causal_softmax(time) end
-        print("PASS CUDA causal softmax at widths 129, 257, 512 and 1024 with mask, dropout, offsets and strided gradients")
+        for _, time in ipairs({ 2, 13, 64, 128, 129, 257, 512, 1024 }) do wide_causal_softmax(time) end
+        print("PASS CUDA causal softmax at widths 2, 13, 64, 128, 129, 257, 512 and 1024 with mask, dropout, offsets and strided gradients")
         long_attention_inference()
         print("PASS CUDA long FP32 causal inference with offset, non-contiguous QKV")
     end

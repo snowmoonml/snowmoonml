@@ -2,12 +2,19 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local capture = require("snowmoon.core.capture")
+local cpu_cholesky = require("snowmoon.backend.cpu.cholesky")
+local cpu_eigh = require("snowmoon.backend.cpu.eigh")
+local cpu_qr = require("snowmoon.backend.cpu.qr")
+local cpu_solve = require("snowmoon.backend.cpu.solve")
+local cpu_svd = require("snowmoon.backend.cpu.svd")
 local device_module = require("snowmoon.core.device")
 local dtype = require("snowmoon.core.dtype")
 local einsum = require("snowmoon.ops.composites.einsum")
 local joining = require("snowmoon.ops.primitives.concat")
+local layout = require("snowmoon.core.layout")
 local pad = require("snowmoon.ops.primitives.pad")
-local op = require("snowmoon.ops.registry").call
+local registry = require("snowmoon.ops.registry")
+local op = registry.call
 local order = require("snowmoon.ops.primitives.order")
 local replay = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
@@ -142,6 +149,15 @@ function linalg.cholesky(input)
         "cholesky expects a square matrix on the trailing two dimensions")
     local n = shape[rank]
     assert(n > 0, "cholesky expects a non-empty matrix")
+    local format = state.buffer.dtype
+    if state.buffer.device == "cpu" and layout.is_contiguous(state)
+        and not capture.current() and not replay.current()
+        and not registry.tracked(input) and not registry.forward_active() and not registry.higher_order() then
+        local batches = 1
+        for index = 1, rank - 2 do batches = batches * shape[index] end
+        local result = tensor.empty(shape, "cpu", format)
+        if cpu_cholesky.run(state, tensor.state(result), batches, n, "linalg.cholesky") then return result end
+    end
     local column_rank = rank - 1
     local columns = {}
     for column_index = 1, n do
@@ -276,6 +292,26 @@ local function gaussian_solve(matrix, rhs, name)
         name .. " right-hand side batch dimensions must match the matrix")
     assert(rhs_shape[#rhs_shape - (vector and 0 or 1)] == n,
         name .. " right-hand side matrix dimension must match the matrix")
+    local width = vector and 1 or rhs_shape[#rhs_shape]
+    if matrix_state.buffer.device == "cpu" and layout.is_contiguous(matrix_state)
+        and layout.is_contiguous(rhs_state)
+        and not capture.current() and not replay.current()
+        and not registry.tracked(matrix) and not registry.tracked(rhs)
+        and not registry.forward_active() and not registry.higher_order() then
+        local batches = 1
+        for index = 1, #batch_shape do batches = batches * batch_shape[index] end
+        local shape = {}
+        for index = 1, #batch_shape do shape[index] = batch_shape[index] end
+        if vector then
+            shape[#shape + 1] = n
+        else
+            shape[#shape + 1], shape[#shape + 2] = n, width
+        end
+        local solution = tensor.empty(shape, "cpu", matrix_state.buffer.dtype)
+        if cpu_solve.solve(matrix_state, rhs_state, tensor.state(solution), batches, n, width, name) then
+            return solution
+        end
+    end
     local right = vector and rhs:unsqueeze(#rhs_shape + 1) or rhs
     local solution = tensor_eliminate(matrix, right, name, false)
     if vector then solution = solution:squeeze(#batch_shape + 2) end
@@ -290,12 +326,35 @@ function linalg.inv(matrix)
     local state, n, batch_shape = validate_matrix(matrix, "linalg.inv")
     local format = state.buffer.dtype
     local batch_rank = #batch_shape
+    if state.buffer.device == "cpu" and layout.is_contiguous(state)
+        and not capture.current() and not replay.current()
+        and not registry.tracked(matrix) and not registry.forward_active() and not registry.higher_order() then
+        local batches = 1
+        for index = 1, #batch_shape do batches = batches * batch_shape[index] end
+        local shape = {}
+        for index = 1, #batch_shape do shape[index] = batch_shape[index] end
+        shape[#shape + 1], shape[#shape + 2] = n, n
+        local result = tensor.empty(shape, "cpu", format)
+        if cpu_solve.inverse(state, tensor.state(result), batches, n, "linalg.inv") then return result end
+    end
     local iota_rows = axis_iota(matrix, batch_rank + 2, format)
     local identity = identity_from_iota(iota_rows, batch_rank)
     return tensor_eliminate(matrix, identity, "linalg.inv", false)
 end
 
 function linalg.det(matrix)
+    local state, n, batch_shape = validate_matrix(matrix, "linalg.det")
+    local format = state.buffer.dtype
+    if state.buffer.device == "cpu" and layout.is_contiguous(state)
+        and not capture.current() and not replay.current()
+        and not registry.tracked(matrix) and not registry.forward_active() and not registry.higher_order() then
+        local batches = 1
+        for index = 1, #batch_shape do batches = batches * batch_shape[index] end
+        local shape = {}
+        for index = 1, #batch_shape do shape[index] = batch_shape[index] end
+        local result = tensor.empty(shape, "cpu", format)
+        if cpu_solve.det(state, tensor.state(result), batches, n) then return result end
+    end
     return tensor_eliminate(matrix, nil, "linalg.det", true)
 end
 
@@ -392,7 +451,14 @@ local function validate_decomposition_options(options, name)
     if options == nil then return {} end
     assert(type(options) == "table", name .. " options must be a table")
     for key in pairs(options) do
-        assert(key == "sweeps", "unknown " .. name .. " option: " .. tostring(key))
+        assert(key == "sweeps" or key == "tol", "unknown " .. name .. " option: " .. tostring(key))
+    end
+    if options.tol ~= nil then
+        local tol = options.tol
+        assert(type(tol) == "number" and tol > 0 and tol < math.huge,
+            name .. " tol must be a positive finite number")
+        assert(not capture.current() and not replay.current(),
+            name .. " tol is unavailable during JIT capture or replay")
     end
     return options
 end
@@ -406,6 +472,24 @@ function linalg.eigh(input, options)
     local format = state.buffer.dtype
     local batch_rank = #batch_shape
     local rank = batch_rank + 2
+    if state.buffer.device == "cpu" and layout.is_contiguous(state)
+        and not capture.current() and not replay.current()
+        and not registry.tracked(input) and not registry.forward_active() and not registry.higher_order() then
+        local batches = 1
+        for index = 1, #batch_shape do batches = batches * batch_shape[index] end
+        local value_shape, vector_shape = {}, {}
+        for index = 1, #batch_shape do
+            value_shape[index], vector_shape[index] = batch_shape[index], batch_shape[index]
+        end
+        value_shape[#value_shape + 1] = n
+        vector_shape[#vector_shape + 1] = n
+        vector_shape[#vector_shape + 1] = n
+        local values = tensor.empty(value_shape, "cpu", format)
+        local vectors = tensor.empty(vector_shape, "cpu", format)
+        if cpu_eigh.run(state, tensor.state(values), tensor.state(vectors), batches, n, sweeps, options.tol) then
+            return values, vectors
+        end
+    end
     local matrix = input
     local row_iota = axis_iota(matrix, rank, format)
     local column_iota = axis_iota(matrix, rank - 1, format)
@@ -423,6 +507,13 @@ function linalg.eigh(input, options)
                 matrix = rotate_rows(matrix, first, second, c, s, batch_rank)
                 vectors = rotate_columns(vectors, first, second, c, s, batch_rank)
             end
+        end
+        if options.tol ~= nil then
+            local diagonal = matrix * identity
+            local off_diagonal = matrix - diagonal
+            local off_max = off_diagonal:abs():max():get()
+            local diagonal_max = diagonal:abs():max():get()
+            if off_max <= options.tol * math.max(1, diagonal_max) then break end
         end
     end
     local diagonal = (matrix * identity):sum(rank, false)
@@ -461,8 +552,30 @@ function linalg.svd(input, options)
     local sweeps = options.sweeps == nil and math.min(12, math.max(4, k)) or options.sweeps
     assert(type(sweeps) == "number" and sweeps >= 1 and sweeps < 2^53 and sweeps % 1 == 0,
         "linalg.svd sweeps must be a positive exact integer")
+    if state.buffer.device == "cpu" and layout.is_contiguous(state)
+        and not capture.current() and not replay.current()
+        and not registry.tracked(input) and not registry.forward_active() and not registry.higher_order() then
+        local batches = 1
+        for index = 1, #batch_shape do batches = batches * batch_shape[index] end
+        local left_shape, value_shape, right_shape = {}, {}, {}
+        for index = 1, #batch_shape do
+            left_shape[index], value_shape[index], right_shape[index] =
+                batch_shape[index], batch_shape[index], batch_shape[index]
+        end
+        left_shape[#left_shape + 1], left_shape[#left_shape + 2] = input_rows, k
+        value_shape[#value_shape + 1] = k
+        right_shape[#right_shape + 1], right_shape[#right_shape + 2] = k, input_columns
+        local left = tensor.empty(left_shape, "cpu", format)
+        local values = tensor.empty(value_shape, "cpu", format)
+        local right = tensor.empty(right_shape, "cpu", format)
+        if cpu_svd.run(state, tensor.state(left), tensor.state(values), tensor.state(right),
+            batches, input_rows, input_columns, sweeps, options.tol) then
+            return left, values, right
+        end
+    end
     local iota_columns = axis_iota(matrix, row_axis, format)
-    local vectors = identity_from_iota(iota_columns, batch_rank)
+    local identity = identity_from_iota(iota_columns, batch_rank)
+    local vectors = identity
     for _ = 1, sweeps do
         for first = 1, k - 1 do
             for second = first + 1, k do
@@ -475,6 +588,14 @@ function linalg.svd(input, options)
                 matrix = rotate_columns(matrix, first, second, c, s, batch_rank)
                 vectors = rotate_columns(vectors, first, second, c, s, batch_rank)
             end
+        end
+        if options.tol ~= nil then
+            local gram = matrix:transpose(row_axis, column_axis):matmul(matrix)
+            local diagonal = gram * identity
+            local off_diagonal = gram - diagonal
+            local off_max = off_diagonal:abs():max():get()
+            local diagonal_max = diagonal:abs():max():get()
+            if off_max <= options.tol * math.max(1, diagonal_max) then break end
         end
     end
     local singular = ((matrix * matrix):sum(row_axis, false)):sqrt()
@@ -528,6 +649,26 @@ function linalg.qr(input, options)
     local batch_rank = #batch_shape
     local rank = batch_rank + 2
     local row_axis, column_axis = rank - 1, rank
+    if state.buffer.device == "cpu" and layout.is_contiguous(state)
+        and not capture.current() and not replay.current()
+        and not registry.tracked(input) and not registry.forward_active() and not registry.higher_order() then
+        local batches = 1
+        for index = 1, #batch_shape do batches = batches * batch_shape[index] end
+        local complete = mode == "complete"
+        local q_columns = complete and rows or math.min(rows, columns)
+        local r_rows = complete and rows or math.min(rows, columns)
+        local q_shape, r_shape = {}, {}
+        for index = 1, #batch_shape do
+            q_shape[index], r_shape[index] = batch_shape[index], batch_shape[index]
+        end
+        q_shape[#q_shape + 1], q_shape[#q_shape + 2] = rows, q_columns
+        r_shape[#r_shape + 1], r_shape[#r_shape + 2] = r_rows, columns
+        local orthogonal = tensor.empty(q_shape, "cpu", format)
+        local upper = tensor.empty(r_shape, "cpu", format)
+        if cpu_qr.run(state, tensor.state(orthogonal), tensor.state(upper), batches, rows, columns, complete) then
+            return orthogonal, upper
+        end
+    end
     local iota_rows = axis_iota(input, column_axis, format)
     local iota_columns = axis_iota(input, row_axis, format)
     local matrix = input

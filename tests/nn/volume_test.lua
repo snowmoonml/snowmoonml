@@ -53,6 +53,87 @@ check.tensor(no_windows, { 1, 0, 1, 1, 1 }, {})
 no_windows:sum():backward()
 check.tensor(short.grad, { 1, 1, 1, 1, 1 }, { 0 })
 
+do
+    local layer = sm.nn.Conv3d(1, 1, { 2, 2, 2 },
+        { stride = { 1, 2, 1 }, padding = { 1, 0, 1 }, seed = 77, device = device })
+    local function values(shape, offset)
+        local data, count = {}, 1
+        for _ = 1, shape[1] * shape[2] * shape[3] * shape[4] * shape[5] do
+            data[count] = ((count * 7 + offset) % 13 - 6) / 17
+            count = count + 1
+        end
+        return tensor(data, shape)
+    end
+    local point = values({ 1, 2, 2, 2, 1 }, 1)
+    local direction = values({ 1, 2, 2, 2, 1 }, 5)
+    local function objective(x)
+        local y = layer(x)
+        return (y * y * y):sum()
+    end
+    local first = sm.grad(objective)
+    local reverse = sm.grad(function(x)
+        return (first(x) * direction):sum()
+    end)(point)
+    local _, mixed = sm.jvp(first, { point }, { direction })
+    assert((reverse - mixed):abs():max():get() <= (device == "cuda" and 1e-4 or 2e-5),
+        "Conv3d jvp(grad) differs from grad(grad)")
+    local step = 1e-2
+    local numeric = (first(point + step * direction) - first(point - step * direction)) / (2 * step)
+    assert((reverse - numeric):abs():max():get() <= (device == "cuda" and 3e-2 or 2e-2),
+        "Conv3d higher-order derivative differs from finite difference")
+end
+
+do
+    local function values(shape, offset)
+        local data, count = {}, 1
+        for _ = 1, shape[1] * shape[2] * shape[3] * shape[4] * shape[5] do
+            data[count] = ((count * 7 + offset) % 13 - 6) / 17
+            count = count + 1
+        end
+        return tensor(data, shape)
+    end
+    local cases = {
+        { layer = sm.nn.AvgPool3d(2), shape = { 1, 2, 2, 2, 1 } },
+        { layer = sm.nn.AvgPool3d({ 1, 1, 3 },
+            { stride = { 1, 1, 4 }, padding = { 0, 0, 1 }, ceil_mode = true }), shape = { 1, 1, 1, 5, 1 } },
+        { layer = sm.nn.AvgPool3d({ 1, 1, 3 },
+            { stride = { 1, 1, 4 }, padding = { 0, 0, 1 }, ceil_mode = true, count_include_pad = false }),
+            shape = { 1, 1, 1, 5, 1 } },
+        { layer = sm.nn.AvgPool3d({ 1, 1, 3 },
+            { stride = { 1, 1, 4 }, padding = { 0, 0, 1 }, ceil_mode = true, divisor_override = 7 }),
+            shape = { 1, 1, 1, 5, 1 } },
+        { layer = sm.nn.AdaptiveAvgPool3d({ 1, 1, 2 }), shape = { 1, 1, 1, 5, 1 } },
+    }
+    for _, case in ipairs(cases) do
+        local point, direction = values(case.shape, 1), values(case.shape, 5)
+        local layer = case.layer
+        local function objective(x)
+            local y = layer(x)
+            return (y * y * y):sum()
+        end
+        local first = sm.grad(objective)
+        local reverse = sm.grad(function(x)
+            return (first(x) * direction):sum()
+        end)(point)
+        local _, mixed = sm.jvp(first, { point }, { direction })
+        assert((reverse - mixed):abs():max():get() <= (device == "cuda" and 1e-4 or 2e-5),
+            "AvgPool3d/AdaptiveAvgPool3d jvp(grad) differs from grad(grad)")
+        local step = 1e-2
+        local numeric = (first(point + step * direction) - first(point - step * direction)) / (2 * step)
+        assert((reverse - numeric):abs():max():get() <= (device == "cuda" and 3e-2 or 2e-2),
+            "AvgPool3d/AdaptiveAvgPool3d higher-order derivative differs from finite difference")
+    end
+    check.fails("higher-order differentiation is unavailable for max pooling", function()
+        local layer = sm.nn.MaxPool3d(2)
+        local point = values({ 1, 2, 2, 2, 1 }, 1)
+        local direction = values({ 1, 2, 2, 2, 1 }, 5)
+        local first = sm.grad(function(x) return layer(x):sum() end)
+        return sm.grad(function(x)
+            return (first(x) * direction):sum()
+        end)(point)
+    end)
+end
+
 local volume = tensor({ 1, 9, 9, 5, 9, 0, 4, 2 }, { 1, 2, 2, 2, 1 }):requires_grad_()
 local maximum = sm.nn.MaxPool3d(2)
 local pooled = maximum(volume)
@@ -89,4 +170,4 @@ check.fails("expects a triple", function() sm.nn.Conv3d(2, 2, { 2, 2, 2, 2 }) en
 check.fails("ceil_mode must be a boolean", function() sm.nn.AvgPool3d(2, { ceil_mode = 1 }) end)
 check.fails("padding exceeds half", function() sm.nn.MaxPool3d(2, { padding = { 0, 2, 0 } }) end)
 
-print("PASS " .. device .. " volumetric convolution, grouped and strided gradients, max/average pooling, and JIT")
+print("PASS " .. device .. " volumetric convolution, grouped and strided gradients, max/average pooling, higher-order, and JIT")

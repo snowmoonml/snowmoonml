@@ -41,6 +41,23 @@ return function(device)
     }
     check.tensor(norm(x), shape, last_expected, 5e-7)
     check.tensor(norm(x, { normalized_shape = 2 }), shape, last_expected, 5e-7)
+    do
+        local transform_norm = RMSNorm(4, { device = device })
+        local point = input({ 0.2, -0.4, 0.7, 0.1, -0.3, 0.5, 0.2, -0.1 }, { 2, 4 })
+        local direction = input({ 0.1, 0.2, -0.1, 0.3, 0.2, -0.1, 0.3, 0.1 }, { 2, 4 })
+        local function objective(value)
+            local output = transform_norm(value)
+            return (output * output * output):sum()
+        end
+        local first = sm.grad(objective)
+        local reverse = sm.grad(function(value)
+            return (first(value) * direction):sum()
+        end)(point)
+        local _, mixed = sm.jvp(first, { point }, { direction })
+        assert((reverse - mixed):abs():max():get() <= 1e-4,
+            "RMSNorm jvp(grad) differs from grad(grad)")
+    end
+
     local compiled = sm.jit(joint)
     check.tensor(compiled(x, w), shape, expected, 5e-7)
 
@@ -91,5 +108,30 @@ return function(device)
     check.fails("unknown RMSNorm option", function() RMSNorm(2, { bias = true }) end)
     check.fails("affine must be a boolean", function() RMSNorm(2, { affine = 1 }) end)
     check.fails("at least one axis", function() norm(input({ 1 }, {})) end)
+    if device == "cuda" then
+        local values, scale_values, seed_values = {}, {}, {}
+        for index = 1, 24 do
+            values[index] = ((index * 13 + 5) % 29 - 14) / 9
+            seed_values[index] = ((index * 11 + 1) % 23 - 11) / 13
+        end
+        for index = 1, 12 do
+            scale_values[index] = ((index * 7 + 3) % 19 - 9) / 11
+        end
+        local function run(target)
+            local value = sm.tensor(values, { 2, 3, 4 }, { device = target })
+            local scale = sm.tensor(scale_values, { 3, 4 }, { device = target })
+            local seed = sm.tensor(seed_values, { 2, 3, 4 }, { device = target })
+            local output = norm(value, { normalized_shape = { 3, 4 }, weight = scale })
+            local dx, dw = sm.grad(function(a, w)
+                return (norm(a, { normalized_shape = { 3, 4 }, weight = w }) * seed):sum()
+            end)(value, scale)
+            return output:to("cpu"), dx:to("cpu"), dw:to("cpu")
+        end
+        local cpu_values, cuda_values = { run("cpu") }, { run("cuda") }
+        for index = 1, 3 do
+            assert((cpu_values[index] - cuda_values[index]):abs():max():get() <= 3e-6,
+                "RMSNorm CPU/CUDA mismatch in output or gradient " .. index)
+        end
+    end
     print("PASS " .. device .. " RMSNorm LibTorch forward and gradients, BF16 rounding, JIT, and module state")
 end

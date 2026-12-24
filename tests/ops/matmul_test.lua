@@ -23,3 +23,18 @@ check.gradient(sm.matmul, { vector, sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 2, 2
 check.gradient(sm.matmul, { vector, sm.tensor({ 3, 4 }) })
 check.gradient(function(a, b) return a:transpose(1, 2):matmul(b) end, { x, vector })
 check.gradient(sm.matmul, { sm.tensor({}, { 2, 0 }), sm.tensor({}, { 0, 3 }) })
+
+local blocked_left = sm.tensor({ 1, 2, 3, -1, 0, 4, 2, 5, 1, 0, 3, -2, 4, -1, 2 }, { 5, 3 })
+local blocked_right = sm.tensor({ 2, -1, 3, 0, 1, 4, 0, 2, -2, 3, 1, 0 }, { 4, 3 }):transpose(1, 2)
+check.tensor(sm.matmul(blocked_left, blocked_right), { 5, 4 }, {
+    9, 14, -2, 5, 10, 16, -8, -3, 2, 9, 8, 11, -9, -5, 10, 3, 15, 7, -6, 11,
+})
+local contiguous_right = sm.tensor({ 2, -1, 3, 0, 1, 4, 0, 2, -2, 3, 1, 0 }, { 3, 4 })
+local expected_contiguous = { -2, 16, 6, 4, -10, 13, 1, 0, 7, 21, 7, 10, 7, 6, -2, 6, 3, -2, 14, -2 }
+check.tensor(sm.matmul(blocked_left, contiguous_right), { 5, 4 }, expected_contiguous)
+local batched_left = sm.concat({ blocked_left, blocked_left }, 1):reshape({ 2, 5, 3 })
+check.tensor(sm.matmul(batched_left, contiguous_right), { 2, 5, 4 }, {
+    -2, 16, 6, 4, -10, 13, 1, 0, 7, 21, 7, 10, 7, 6, -2, 6, 3, -2, 14, -2,
+    -2, 16, 6, 4, -10, 13, 1, 0, 7, 21, 7, 10, 7, 6, -2, 6, 3, -2, 14, -2,
+})
+check.gradient(sm.matmul, { blocked_left, contiguous_right })

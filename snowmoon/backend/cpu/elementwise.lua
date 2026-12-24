@@ -97,9 +97,10 @@ function cpu.where(output, plan, inputs)
     if not choose_nonzero then value, scalar = no, yes end
     local source = not scalar.buffer and flat(value, output.count)
     if source then
-        local axis = #plan.shape
+        local shape = plan.shape
+        local axis = #shape
         -- Common for frame and token masks with one value per contiguous row.
-        local width = plan.input_strides[1][axis] == 0 and plan.shape[axis] or 1
+        local width = plan.input_strides[1][axis] == 0 and shape[axis] or 1
         local rows = output.count / width
         local mask = flat(condition, rows)
         if mask then
@@ -112,6 +113,28 @@ function cpu.where(output, plan, inputs)
                 for row = 0, rows - 1 do
                     local first, last = row * width, (row + 1) * width - 1
                     if (mask[row] ~= 0) == choose_nonzero then
+                        for index = first, last do data[index] = source[index] end
+                    else
+                        for index = first, last do data[index] = fallback end
+                    end
+                end
+            end
+            return
+        end
+        if condition.buffer then
+            local mask, mask_strides = condition.buffer.data, plan.input_strides[1]
+            local mask_base, fallback = condition.offset, scalar.scalar
+            if width == 1 then
+                for row = 0, rows - 1 do
+                    local selected = mask[layout.offset(row, shape, mask_strides, mask_base)]
+                    data[row] = ((selected ~= 0) == choose_nonzero) and source[row] or fallback
+                end
+            else
+                for row = 0, rows - 1 do
+                    local selected = (mask[layout.offset(row * width, shape, mask_strides, mask_base)] ~= 0)
+                        == choose_nonzero
+                    local first, last = row * width, (row + 1) * width - 1
+                    if selected then
                         for index = first, last do data[index] = source[index] end
                     else
                         for index = first, last do data[index] = fallback end

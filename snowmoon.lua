@@ -417,7 +417,7 @@ local api = registry.export({
         clip_grad_norm_ = grad_clip.clip_grad_norm_, clip_by_global_norm = grad_clip.clip_by_global_norm,
         accumulate_gradients = accumulate_gradients },
     data = { batches = batches, stream = require("snowmoon.data.stream"), lines = require("snowmoon.data.lines"),
-        prefetch = require("snowmoon.data.prefetch"),
+        jsonl = require("snowmoon.data.jsonl"), prefetch = require("snowmoon.data.prefetch"),
         wav = wav, log_mel = log_mel, word_errors = word_errors },
     tokenizer = tokenizer,
     metrics = { accuracy = classification_metrics.accuracy, iou = classification_metrics.iou,

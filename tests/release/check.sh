@@ -95,6 +95,7 @@ export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH="$tree/lib/lua
 "$runner" tests/autograd/custom_operator_test.lua "$device"
 "$runner" tests/jit/custom_operator_test.lua "$device"
 "$tree/bin/snowmoon" run tests/data/prefetch_test.lua
+"$tree/bin/snowmoon" run tests/data/jsonl_test.lua
 "$runner" tests/checkpoint.lua "$device"
 "$runner" tests/checkpoint/safetensors_test.lua "$device"
 "$runner" tests/nn/lora_test.lua "$device"

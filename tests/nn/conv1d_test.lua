@@ -39,6 +39,44 @@ return function(device)
     check.tensor(signal.grad:to("cpu"), { 1, 5, 1 }, { 0, 5, 0, 5, 0 })
     check.tensor(dilated.weight.grad:to("cpu"), { 1, 2, 1 }, { 6, 6 })
 
+    do
+        local function values(shape, offset)
+            local data, count = {}, 1
+            for _ = 1, shape[1] * shape[2] * shape[3] do
+                data[count] = ((count * 7 + offset) % 13 - 6) / 17
+                count = count + 1
+            end
+            return sm.tensor(data, shape, { device = device })
+        end
+        for _, config in ipairs({
+            { stride = 2, padding = 1, dilation = 2, groups = 1 },
+            { stride = 1, padding = 2, dilation = 1, groups = 2 },
+        }) do
+            local grouped = config.groups == 2
+            local in_channels, out_channels = grouped and 2 or 1, grouped and 2 or 1
+            local layer = sm.nn.Conv1d(in_channels, out_channels, 3,
+                { stride = config.stride, padding = config.padding, dilation = config.dilation,
+                    groups = config.groups, bias = true, seed = 91, device = device })
+            local point = values({ 1, 5, in_channels }, 1)
+            local direction = values({ 1, 5, in_channels }, 5)
+            local function objective(x)
+                local y = layer(x)
+                return (y * y * y):sum()
+            end
+            local first = sm.grad(objective)
+            local reverse = sm.grad(function(x)
+                return (first(x) * direction):sum()
+            end)(point)
+            local _, forward_over_reverse = sm.jvp(first, { point }, { direction })
+            assert((reverse - forward_over_reverse):abs():max():get() <= 2e-5,
+                "Conv1d jvp(grad) differs from grad(grad)")
+            local step = 1e-2
+            local numeric = (first(point + step * direction) - first(point - step * direction)) / (2 * step)
+            assert((reverse - numeric):abs():max():get() <= 2e-2,
+                "Conv1d higher-order derivative differs from finite difference")
+        end
+    end
+
     local frames = sm.arange(48, { device = device, dtype = "float32" })
         :reshape({ 2, 4, 6 }):transpose(2, 3):requires_grad_()
     for _, groups in ipairs({ 2, 4 }) do

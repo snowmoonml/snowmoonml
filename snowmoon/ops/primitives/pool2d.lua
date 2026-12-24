@@ -41,4 +41,27 @@ registry.define{
         backend.backward(tensor.state(result), node.plan, tensor.state(gradient))
         return result
     end,
+    higher_order = function(gradient, node)
+        local plan = node.plan
+        if plan.maximum then
+            error("higher-order differentiation is unavailable for max pooling", 0)
+        end
+        local input = node.arguments[1]
+        local batch, height, width, channels = unpack(plan.input_shape)
+        local out_h, out_w = plan.shape[2], plan.shape[3]
+        local reshaped = gradient:reshape({ batch, out_h, out_w, 1, 1, channels })
+        local weighted
+        if plan.include_padding then
+            weighted = reshaped / (plan.kh * plan.kw)
+        else
+            local ones = tensor.full_like(input, 1)
+            local patches = registry.call("unfold2d", ones, plan.kh, plan.kw, plan.sh, plan.sw,
+                plan.ph, plan.pw, 1, 1)
+            local counts = patches:sum({ 4, 5 }, true)
+            weighted = reshaped / counts
+        end
+        local expanded = weighted:expand({ batch, out_h, out_w, plan.kh, plan.kw, channels })
+        return registry.call("fold2d", expanded, height, width, plan.sh, plan.sw,
+            plan.ph, plan.pw, 1, 1)
+    end,
 }

@@ -144,7 +144,7 @@ extern "C" __global__ void sm_layer_norm_forward(sm_layer_norm args)
     float *values = scratch[threadIdx.x / 32];
     SM_WARP_ROWS(row, args.rows) {
         const float *input = args.input + row * args.row_stride;
-        float *centered = args.centered + row * args.width;
+        float *centered = args.centered ? args.centered + row * args.width : nullptr;
         float *output = args.output + row * args.width;
         for (sm_index col = lane; col < args.width; col += 32) {
             values[col] = input[col * args.column_stride];
@@ -152,14 +152,17 @@ extern "C" __global__ void sm_layer_norm_forward(sm_layer_norm args)
         const float mean = ordered_row_sum(values, args.width, lane) / (float)args.width;
         for (sm_index col = lane; col < args.width; col += 32) {
             const float value = values[col] - mean;
-            centered[col] = value;
+            if (centered) centered[col] = value;
             values[col] = value * value;
         }
         const float variance = ordered_row_sum(values, args.width, lane) / (float)args.width;
         const float deviation = sqrtf(variance + args.epsilon);
-        if (lane == 0) args.deviation[row] = deviation;
+        if (lane == 0 && args.deviation) args.deviation[row] = deviation;
         for (sm_index col = lane; col < args.width; col += 32) {
-            output[col] = centered[col] / deviation;
+            float value = (centered ? centered[col] : input[col * args.column_stride] - mean) / deviation;
+            if (args.weight) value *= args.weight[col];
+            if (args.bias) value += args.bias[col];
+            output[col] = value;
         }
     }
 }
@@ -190,10 +193,15 @@ extern "C" __global__ void sm_layer_norm_wide_forward(sm_layer_norm args)
         const float variance = warp_row_sum(squares) / (float)args.width;
         const float deviation = sqrtf(variance + args.epsilon);
         if (lane == 0) {
-            args.deviation[row] = deviation;
+            if (args.deviation) args.deviation[row] = deviation;
             if (args.mean) args.mean[row] = mean;
         }
-        for (sm_index col = lane; col < args.width; col += 32) output[col] = values[col] / deviation;
+        for (sm_index col = lane; col < args.width; col += 32) {
+            float value = values[col] / deviation;
+            if (args.weight) value *= args.weight[col];
+            if (args.bias) value += args.bias[col];
+            output[col] = value;
+        }
     }
 }
 

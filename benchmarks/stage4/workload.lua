@@ -69,44 +69,105 @@ local function new_training_model_optimizer()
     return data, model, parameters, optimizer
 end
 
-local function loss_for(model, data, inputs, targets)
-    local count = targets:numel()
-    return sm.nn.cross_entropy(model(inputs):reshape({ count, data.vocabulary }), targets:reshape({ count }))
+local function normalize_precision(precision)
+    if precision == true then return "bfloat16" end
+    if precision == false or precision == nil then return "float32" end
+    assert(precision == "float32" or precision == "bfloat16" or precision == "float16",
+        "unknown Stage 4 precision: " .. tostring(precision))
+    return precision
 end
 
-local function validation_loss(model, data)
+local function loss_for(model, data, inputs, targets, precision)
+    precision = normalize_precision(precision)
+    local function compute()
+        local count = targets:numel()
+        return sm.nn.cross_entropy(model(inputs):reshape({ count, data.vocabulary }), targets:reshape({ count }))
+    end
+    if precision == "bfloat16" then
+        return sm.matmul_precision("bfloat16", function()
+            return sm.autocast("bfloat16", compute)
+        end)
+    elseif precision == "float16" then
+        return sm.autocast("float16", compute)
+    end
+    return compute()
+end
+
+local function validation_loss(model, data, precision)
+    precision = normalize_precision(precision)
     local next_batch = data:batches("validation", TRAIN_BATCH, TRAIN_CONTEXT, TRAIN_VALIDATION_SEED, device)
     local sum = 0
     for _ = 1, TRAIN_VALIDATION_BATCHES do
         local inputs, targets = next_batch()
-        sum = sum + sm.no_grad(function() return loss_for(model, data, inputs, targets):get() end)
+        sum = sum + sm.no_grad(function() return loss_for(model, data, inputs, targets, precision):get() end)
     end
     return sum / TRAIN_VALIDATION_BATCHES
 end
 
-local function train_step(model, data, optimizer, batch)
+local function optimizer_update(objective, optimizer, precision, scaler)
+    precision = normalize_precision(precision)
+    if precision == "float16" then
+        local scaled = scaler:scale(objective)
+        scaled:backward()
+        local applied = scaler:step(optimizer)
+        assert(applied, "float16 optimizer step was skipped due to non-finite gradients")
+        return objective
+    elseif precision == "bfloat16" then
+        sm.matmul_precision("bfloat16", function() objective:backward() end)
+    else
+        objective:backward()
+    end
+    optimizer:step()
+    return objective
+end
+
+local function train_step(model, data, optimizer, batch, precision, scaler)
+    precision = normalize_precision(precision)
     local inputs, targets = batch()
     optimizer:zero_grad()
     synchronize()
     local start = now()
-    local objective = loss_for(model, data, inputs, targets)
+    local objective = loss_for(model, data, inputs, targets, precision)
+    local value = objective:get()
     synchronize()
     local forward = now() - start
     start = now()
-    objective:backward()
+    if precision == "float16" then
+        local scaled = scaler:scale(objective)
+        scaled:backward()
+        synchronize()
+        local backward = now() - start
+        start = now()
+        local applied = scaler:step(optimizer)
+        assert(applied, "float16 optimizer step was skipped due to non-finite gradients")
+        synchronize()
+        return value, forward, backward, now() - start
+    elseif precision == "bfloat16" then
+        sm.matmul_precision("bfloat16", function() objective:backward() end)
+    else
+        objective:backward()
+    end
     synchronize()
     local backward = now() - start
     start = now()
     optimizer:step()
     synchronize()
     local optimizer_time = now() - start
-    return objective:get(), forward, backward, optimizer_time
+    return value, forward, backward, optimizer_time
 end
 
-local function train_worker(kind, input_path, output_path, result_path)
+local function train_worker(kind, input_path, output_path, result_path, precision)
+    precision = normalize_precision(precision)
+    local mixed = precision ~= "float32"
+    local fp16 = precision == "float16"
+    if mixed then assert(device == "cuda", precision .. " training requires cuda") end
     local data, model, parameters, optimizer = new_training_model_optimizer()
+    local scaler = fp16 and sm.optim.GradScaler({ initial_scale = 4096, growth_interval = 8 }) or nil
     local completed = 0
-    if kind == "resume" then completed = training_checkpoint.load(input_path, parameters, optimizer) end
+    if kind == "resume" then
+        completed = training_checkpoint.load(input_path, parameters, optimizer)
+        if scaler then sm.checkpoint.load(input_path .. ".scaler", { scaler = scaler }) end
+    end
     local first = completed + 1
     local last = kind == "part1" and TRAIN_HALF or TRAIN_STEPS
     local batch = data:batches("train", TRAIN_BATCH, TRAIN_CONTEXT, TRAIN_DATA_SEED, device, completed)
@@ -114,18 +175,28 @@ local function train_worker(kind, input_path, output_path, result_path)
     for _ = first, last do
         local inputs, targets = batch()
         optimizer:zero_grad()
-        local objective = loss_for(model, data, inputs, targets)
+        local objective = loss_for(model, data, inputs, targets, precision)
         local value = objective:get()
         assert(value == value and value < math.huge, "training loss became non-finite")
-        objective:backward()
-        optimizer:step()
+        optimizer_update(objective, optimizer, precision, scaler)
+        if mixed and _ == first then
+            for _, parameter in ipairs(parameters) do
+                assert(parameter:dtype() == "float32", precision .. " training changed a master weight dtype")
+                assert(parameter.grad and parameter.grad:dtype() == "float32",
+                    precision .. " training produced a non-float32 gradient")
+            end
+        end
         losses[#losses + 1] = value
     end
-    local final_validation = validation_loss(model, data)
+    local final_validation = validation_loss(model, data, precision)
     training_checkpoint.save(output_path, parameters, optimizer, last)
+    if scaler then sm.checkpoint.save(output_path .. ".scaler", { scaler = scaler }) end
     local out = assert(io.open(result_path, "w"))
     out:write(("step=%d\nloss=%.9g\nvalidation=%.9g\n")
         :format(last, losses[#losses] or 0, final_validation))
+    if scaler then
+        out:write(("scale=%.9g\ngrowth_tracker=%d\n"):format(scaler:get_scale(), scaler:state_dict().growth_tracker))
+    end
     out:close()
 end
 
@@ -142,13 +213,13 @@ local function command_quote(value)
     return "'" .. value:gsub("'", "'\\''") .. "'"
 end
 
-local function run_child(kind, input_path, output_path, result_path)
+local function run_child(kind, input_path, output_path, result_path, precision)
     local interpreter = arg[-1] or "luajit"
     local script = arg[0]
-    local command = string.format("%s %s __resume_child %s %s %s %s %s %s",
+    local command = string.format("%s %s __resume_child %s %s %s %s %s %s %s",
         command_quote(interpreter), command_quote(script), device, kind,
         command_quote(input_path or "-"), command_quote(output_path), command_quote(result_path),
-        command_quote(corpus_path))
+        command_quote(corpus_path), command_quote(precision or "float32"))
     local first, _, code = os.execute(command)
     if first ~= true and first ~= 0 and code ~= 0 then error("resume worker failed: " .. kind) end
 end
@@ -180,7 +251,7 @@ local function compare_checkpoints(path_a, path_b)
     return step_a, parameter_error, optimizer_error
 end
 
-local function run_resume()
+local function run_resume(precision, label, tolerance_override)
     local prefix = os.tmpname()
     os.remove(prefix)
     local final_uninterrupted = prefix .. ".uninterrupted.chk"
@@ -188,39 +259,44 @@ local function run_resume()
     local final_resumed = prefix .. ".resumed.chk"
     local result_uninterrupted = prefix .. ".uninterrupted.result"
     local result_resumed = prefix .. ".resumed.result"
-    run_child("uninterrupted", nil, final_uninterrupted, result_uninterrupted)
-    run_child("part1", nil, mid, prefix .. ".part1.result")
-    run_child("resume", mid, final_resumed, result_resumed)
+    run_child("uninterrupted", nil, final_uninterrupted, result_uninterrupted, precision)
+    run_child("part1", nil, mid, prefix .. ".part1.result", precision)
+    run_child("resume", mid, final_resumed, result_resumed, precision)
     local step_a, parameter_error, optimizer_error = compare_checkpoints(final_uninterrupted, final_resumed)
     local result_a, result_b = read_result(result_uninterrupted), read_result(result_resumed)
     local loss_error = math.abs((result_a.loss or 0) - (result_b.loss or 0))
     local validation_error = math.abs((result_a.validation or 0) - (result_b.validation or 0))
-    local tolerance = device == "cuda" and 5e-5 or 2e-6
+    local scale_error = math.abs((result_a.scale or 0) - (result_b.scale or 0))
+    local tracker_error = math.abs((result_a.growth_tracker or 0) - (result_b.growth_tracker or 0))
+    local tolerance = tolerance_override or (device == "cuda" and 5e-5 or 2e-6)
     local passed = step_a == TRAIN_STEPS and parameter_error <= tolerance
         and optimizer_error <= tolerance and loss_error <= tolerance and validation_error <= tolerance
-    print(("STAGE4 resume_result passed=%s steps=%d fresh_process_workers=3 parameter_max_error=%.9g optimizer_max_error=%.9g loss_error=%.9g validation_error=%.9g tolerance=%g")
-        :format(tostring(passed), step_a, parameter_error, optimizer_error, loss_error, validation_error, tolerance))
-    os.remove(final_uninterrupted); os.remove(mid); os.remove(final_resumed)
-    os.remove(result_uninterrupted); os.remove(result_resumed)
-    os.remove(prefix .. ".part1.result")
-    assert(passed, "checkpoint resume parity exceeded tolerance")
+        and scale_error <= tolerance and tracker_error <= tolerance
+    print(("STAGE4 %s passed=%s precision=%s steps=%d fresh_process_workers=3 parameter_max_error=%.9g optimizer_max_error=%.9g loss_error=%.9g validation_error=%.9g scale_error=%.9g growth_tracker_error=%.9g tolerance=%g")
+        :format(label, tostring(passed), precision or "float32", step_a, parameter_error,
+            optimizer_error, loss_error, validation_error, scale_error, tracker_error, tolerance))
+    for _, path in ipairs({ final_uninterrupted, mid, final_resumed, result_uninterrupted, result_resumed,
+        prefix .. ".part1.result", final_uninterrupted .. ".scaler", mid .. ".scaler", final_resumed .. ".scaler" }) do
+        os.remove(path)
+    end
+    assert(passed, label .. " parity exceeded tolerance")
 end
 
 local function run_train()
     local data, model, _, optimizer = new_training_model_optimizer()
-    local initial_loss = validation_loss(model, data)
+    local initial_loss = validation_loss(model, data, "float32")
     local batch = data:batches("train", TRAIN_BATCH, TRAIN_CONTEXT, TRAIN_DATA_SEED, device)
     local forward_samples, backward_samples, optimizer_samples, losses = {}, {}, {}, {}
     local total_tokens, total_time = 0, 0
     for step = 1, TRAIN_STEPS do
-        local loss, forward, backward, optimizer_time = train_step(model, data, optimizer, batch)
+        local loss, forward, backward, optimizer_time = train_step(model, data, optimizer, batch, "float32")
         losses[step], forward_samples[step], backward_samples[step], optimizer_samples[step] =
             loss, forward, backward, optimizer_time
         total_tokens = total_tokens + TRAIN_BATCH * TRAIN_CONTEXT
         total_time = total_time + forward + backward + optimizer_time
         assert(loss == loss and loss < math.huge, "training loss became non-finite")
     end
-    local final_loss = validation_loss(model, data)
+    local final_loss = validation_loss(model, data, "float32")
     local initial_train_avg, final_train_avg = 0, 0
     for step = 1, 3 do initial_train_avg = initial_train_avg + losses[step] end
     for step = TRAIN_STEPS - 2, TRAIN_STEPS do final_train_avg = final_train_avg + losses[step] end
@@ -251,6 +327,73 @@ local function reference_weights(model)
         final_gain = values(model.final_norm.weight), final_bias = values(model.final_norm.bias),
         head = values(model.head.weight), head_bias = values(model.head.bias),
     }
+end
+
+local function run_precision_training(precision, label, resume_label, tone_tolerance)
+    assert(device == "cuda", "Stage 4 " .. precision .. " workload requires cuda")
+    local data, model, parameters, optimizer = new_training_model_optimizer()
+    local scaler = precision == "float16" and sm.optim.GradScaler({ initial_scale = 4096, growth_interval = 8 }) or nil
+    local initial_loss = validation_loss(model, data, precision)
+    local batch = data:batches("train", TRAIN_BATCH, TRAIN_CONTEXT, TRAIN_DATA_SEED, device)
+    local forward_samples, backward_samples, optimizer_samples, losses = {}, {}, {}, {}
+    local total_tokens, total_time = 0, 0
+    for step = 1, TRAIN_STEPS do
+        local loss, forward, backward, optimizer_time = train_step(model, data, optimizer, batch, precision, scaler)
+        losses[step], forward_samples[step], backward_samples[step], optimizer_samples[step] =
+            loss, forward, backward, optimizer_time
+        total_tokens = total_tokens + TRAIN_BATCH * TRAIN_CONTEXT
+        total_time = total_time + forward + backward + optimizer_time
+        assert(loss == loss and loss < math.huge, precision .. " training loss became non-finite")
+        if step == 1 then
+            for _, parameter in ipairs(parameters) do
+                assert(parameter:dtype() == "float32", precision .. " training changed a master weight dtype")
+                assert(parameter.grad and parameter.grad:dtype() == "float32",
+                    precision .. " training produced a non-float32 gradient")
+            end
+        end
+    end
+    local final_loss = validation_loss(model, data, precision)
+    local initial_train_avg, final_train_avg = 0, 0
+    for step = 1, 3 do initial_train_avg = initial_train_avg + losses[step] end
+    for step = TRAIN_STEPS - 2, TRAIN_STEPS do final_train_avg = final_train_avg + losses[step] end
+    initial_train_avg, final_train_avg = initial_train_avg / 3, final_train_avg / 3
+    local passed = final_loss < initial_loss
+    local probe
+    if precision == "bfloat16" then
+        probe = sm.autocast("bfloat16", function()
+            return sm.nn.gelu(sm.ones({ 2, 2 }, { device = device }), "none")
+        end)
+        assert(probe:dtype() == "bfloat16", "bfloat16 autocast probe did not produce bfloat16")
+    else
+        probe = sm.autocast("float16", function()
+            return sm.nn.Linear(2, 2, 41, device)(sm.ones({ 2, 2 }, { device = device }))
+        end)
+        assert(probe:dtype() == "float16", "float16 autocast probe did not produce float16")
+    end
+    print(("STAGE4 %s device=%s autocast=%s matmul_precision=%s master_dtype=float32 gradient_scaling=%s config=context:%d,width:%d,heads:%d,batch:%d,steps:%d,lr:%g,seed:%d probe_dtype=%s")
+        :format(label, device, precision, precision, scaler and "GradScaler" or "none", TRAIN_CONTEXT, TRAIN_WIDTH,
+            TRAIN_HEADS, TRAIN_BATCH, TRAIN_STEPS, TRAIN_LR, TRAIN_DATA_SEED, probe:dtype()))
+    print(("STAGE4 %s_result passed_loss_decrease=%s validation_initial=%.6f validation_final=%.6f train_initial_avg=%.6f train_final_avg=%.6f")
+        :format(label, tostring(passed), initial_loss, final_loss, initial_train_avg, final_train_avg))
+    print(("STAGE4 %s_timing_median_ms forward=%.3f backward=%.3f optimizer=%.3f total_step=%.3f tokens_per_sec=%.2f")
+        :format(label, median(forward_samples), median(backward_samples), median(optimizer_samples),
+            median(forward_samples) + median(backward_samples) + median(optimizer_samples),
+            total_tokens / (total_time / 1000)))
+    print(("STAGE4 %s_memory %s"):format(label, memory_summary()))
+    if scaler then
+        print(("STAGE4 %s_scaler scale=%.9g growth_tracker=%d"):format(
+            label, scaler:get_scale(), scaler:state_dict().growth_tracker))
+    end
+    assert(passed, "Stage 4 " .. precision .. " validation loss did not decrease")
+    run_resume(precision, resume_label or (label .. "_resume_result"), tone_tolerance or 5e-4)
+end
+
+local function run_mixed()
+    run_precision_training("bfloat16", "mixed_train", "mixed_resume_result", 5e-4)
+end
+
+local function run_fp16()
+    run_precision_training("float16", "fp16_train", "fp16_resume_result", 5e-4)
 end
 
 local function run_inference()
@@ -367,13 +510,22 @@ local function run_inference()
 end
 
 if mode == "__resume_child" then
-    train_worker(arg[3], arg[4], arg[5], arg[6])
+    train_worker(arg[3], arg[4], arg[5], arg[6], arg[8])
     return
 end
 if mode == "train" then run_train() return end
-if mode == "resume" then run_resume() return end
+if mode == "resume" then run_resume("float32", "resume_result") return end
 if mode == "inference" then run_inference() return end
+if mode == "mixed" then run_mixed() return end
+if mode == "fp16" then run_fp16() return end
 assert(mode == "all", "unknown Stage 4 mode: " .. tostring(mode))
 run_train()
-run_resume()
+run_resume("float32", "resume_result")
 run_inference()
+if device == "cuda" then
+    run_mixed()
+    run_fp16()
+else
+    print("STAGE4 mixed_skipped reason=bfloat16_autocast_requires_cuda")
+    print("STAGE4 fp16_skipped reason=float16_autocast_requires_cuda")
+end

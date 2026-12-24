@@ -56,6 +56,57 @@ return function(device)
     close(attention(sequence, keys, values, seeded), attention(sequence, keys, values, seeded))
     local wide = attention(sequence:cast("bfloat16"), keys:cast("bfloat16"), values:cast("bfloat16"), { causal = true })
     assert(wide:dtype() == "float32" and (wide - full):abs():max():get() < 0.008)
+    do
+        local q = input({ 0.2, -0.4, 0.7, 0.1, -0.3, 0.5, 0.6, -0.8 }, { 1, 2, 2, 2 }):requires_grad_()
+        local k = input({ 0.3, 0.1, -0.6, 0.4, 0.8, -0.2, 0.5, -0.7 }, { 1, 2, 2, 2 }):requires_grad_()
+        local v = input({ 0.5, -0.1, 0.2, 0.9, -0.3, 0.7, 0.4, -0.6 }, { 1, 2, 2, 2 }):requires_grad_()
+        local fast = attention(q, k, v, { causal = true, scale = 1 })
+        local generic = attention(q, k, v, {
+            causal = true, scale = 1,
+            attention_mask = input({ 0, 0, 0, 0 }, { 2, 2 }),
+        })
+        close(fast, generic)
+        fast:sum():backward()
+        local q_grad, k_grad, v_grad = q.grad:clone(), k.grad:clone(), v.grad:clone()
+        q:zero_grad(); k:zero_grad(); v:zero_grad()
+        generic:sum():backward()
+        close(q.grad, q_grad); close(k.grad, k_grad); close(v.grad, v_grad)
+        q:zero_grad(); k:zero_grad(); v:zero_grad()
+        for _, scale in ipairs({ 0, 0.5, -1.25 }) do
+            local fast_scaled = attention(q, k, v, { causal = true, scale = scale })
+            local generic_scaled = attention(q, k, v, {
+                causal = true, scale = scale,
+                attention_mask = input({ 0, 0, 0, 0 }, { 2, 2 }),
+            })
+            close(fast_scaled, generic_scaled)
+            fast_scaled:sum():backward()
+            local scaled_q_grad, scaled_k_grad, scaled_v_grad = q.grad:clone(), k.grad:clone(), v.grad:clone()
+            q:zero_grad(); k:zero_grad(); v:zero_grad()
+            generic_scaled:sum():backward()
+            close(q.grad, scaled_q_grad); close(k.grad, scaled_k_grad); close(v.grad, scaled_v_grad)
+            q:zero_grad(); k:zero_grad(); v:zero_grad()
+        end
+    end
+    do
+        local q = input({ 0.2, -0.4, 0.7, 0.1 }, { 1, 2, 1, 2 }):requires_grad_()
+        local k = input({ 0.3, 0.1, -0.6, 0.4, 0.8, -0.2, 0.5, -0.7, 0.2, 0.6, -0.1, 0.9 }, { 1, 2, 3, 2 }):requires_grad_()
+        local v = input({ 0.5, -0.1, 0.2, 0.9, -0.3, 0.7, 0.4, -0.6, 0.8, 0.2, -0.5, 0.3 }, { 1, 2, 3, 2 }):requires_grad_()
+        local mask = input({ 0, 0, 0 }, { 1, 3 })
+        for _, scale in ipairs({ false, 1, 0.5 }) do
+            local options = { causal = true, query_offset = 2 }
+            local generic_options = { causal = true, query_offset = 2, attention_mask = mask }
+            if scale then options.scale, generic_options.scale = scale, scale end
+            local fast = attention(q, k, v, options)
+            local generic = attention(q, k, v, generic_options)
+            close(fast, generic)
+            fast:sum():backward()
+            local q_grad, k_grad, v_grad = q.grad:clone(), k.grad:clone(), v.grad:clone()
+            q:zero_grad(); k:zero_grad(); v:zero_grad()
+            generic:sum():backward()
+            close(q.grad, q_grad); close(k.grad, k_grad); close(v.grad, v_grad)
+            q:zero_grad(); k:zero_grad(); v:zero_grad()
+        end
+    end
 
     local one = input({ 2 }, { 1, 1, 1, 1 }):requires_grad_()
     local two = input({ -1, 3 }, { 1, 1, 2, 1 }):requires_grad_()

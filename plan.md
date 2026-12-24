@@ -816,6 +816,51 @@ behavior alone does not prove native mixed-precision acceleration.
   add microbenchmark median ~0.0109–0.0136 ms vs ~0.012–0.015 ms before, with
   focused add/where/movement and full CPU suite checks; training timing remains
   noisy and is not claimed as a regression improvement.
+- Added a fused CPU row backend for contiguous eager float32 last-axis
+  `LayerNorm`/`GroupNorm` normalization (`backend/cpu/layer_norm.lua`,
+  `layer_norm_cpu_rows`), with float32-aligned intermediate rounding matching
+  CUDA row kernels and fallback to the differentiable composition under JIT
+  capture, higher-order/forward transforms, noncontiguous inputs, and other
+  dtypes. CPU `LayerNorm` 4x24x64 forward+backward microbenchmark median moved
+  from `5.769 ms` to `1.072 ms` (~5.4x); CPU/CUDA parity tests (widths 1–513,
+  offset rows, gradients, GroupNorm/InstanceNorm) and LayerNorm `jvp(grad)` vs
+  `grad(grad)` tests passed, as did full CPU `make test-ml`; evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-cpu-layernorm/`. Single-run Stage4 CPU
+  training timing was noisy (`41.17 ms` vs prior ~`42.39 ms`) and is not claimed
+  as a workload speedup. Added analogous fused CPU `RMSNorm` row backend
+  (`backend/cpu/rms_norm.lua`, `rms_norm_cpu_rows`) with float32-aligned
+  intermediate rounding and transform/capture/layout fallbacks; CPU RMSNorm
+  4x24x64 forward+backward microbenchmark median moved from `1.852 ms` to
+  `0.986 ms` (~1.88x), LibTorch forward/gradient/BF16/JIT/module tests and a new
+  `jvp(grad)` vs `grad(grad)` check passed; evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-cpu-rmsnorm/`. Added fused CPU
+  tanh-approximation GELU (`backend/cpu/gelu.lua`, `gelu_tanh_cpu`) with
+  analytic derivative backward, saved-input version checking, and
+  transform/capture/layout fallbacks; CPU `4x24x64` forward+backward median
+  moved from `2.193 ms` to `0.724 ms` (~3.0x), with output/gradient/JVP-HVP and
+  CPU/CUDA contiguous parity tests passing; evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-cpu-gelu/`. Added fused CPU
+  cross-entropy rows (`backend/cpu/cross_entropy.lua`) for contiguous eager
+  float32 integer-target unsmoothed rows with at least 16 classes, preserving
+  small-tail gradients without cancellation and saved-input version checks;
+  CPU microbenchmarks moved from `1.504 ms` to `0.369 ms` (96x26) and
+  `10.022 ms` to `1.048 ms` (8x4096), ~4.1x/~9.6x. Small-vocabulary rows stay
+  on the composition to preserve the exact convergence trajectory of toy
+  regression fixtures; `categorical_targets_test`, `cross_entropy_test`,
+  `hf_models.lua`, and full `make test-ml` passed. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-cpu-cross-entropy/`. Added explicit
+  softmax backward/JVP/higher-order rules (recomputing output from saved input
+  for mutation compatibility) and enabled tracked CPU fusion for row width >= 8
+  via `registry.tracked`; CPU `2x4x8x8` softmax forward+backward median moved
+  from `1.254 ms` to `0.986 ms` (~1.27x), with CPU/CUDA tests, JVP/HVP parity,
+  layers, `hf_models`, and full `make test-ml` passing; evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-cpu-softmax/`. Added a fused CPU
+  `log_softmax` last-axis kernel (`backend/cpu/log_softmax.lua`) with float32
+  rounding, saved-input version checks, and composition fallback for small
+  tracked rows/transforms/JIT; CPU `2x4x8x8` forward+backward median moved from
+  `1.146 ms` to `0.248 ms` (~4.6x), with CPU/CUDA tests, log-softmax JVP/HVP
+  parity, and full `make test-ml` passing; evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-cpu-log-softmax/`.
 
 #### Stage 4 — Scale and refine end-to-end training and pretrained inference workloads
 - Scale/refine the 0B minimal benchmarks into real transformer workloads:
@@ -856,6 +901,207 @@ behavior alone does not prove native mixed-precision acceleration.
   `/path/to/workspace/projects/snowmoon-stage4-masked-cache/`. Full CPU `make test-ml`,
   layers, module lifetime, docs checks, and clean Modal L4 transformer +
   non-causal encoder tests (`[private Modal run]`) passed.
+- Extended Stage 4 training/resume with native BF16 CUDA mixed precision:
+  `sm.autocast("bfloat16")` plus `sm.matmul_precision("bfloat16")` around forward
+  and backward, FP32 master weights/optimizer state, dtype invariants, loss
+  decrease, timing, and fresh-process resume parity. Modal L4 (`[private Modal run]`,
+  driver 620.70.10): validation `3.257490 -> 2.901936`, three-process resume
+  max errors `0`, median step `5.503 ms` (`16319.96` tok/s) vs FP32
+  `8.215 ms` (`10618.54` tok/s) in the same run, `probe_dtype=bfloat16`;
+  CPU `all` reports mixed skipped. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-mixed/`.
+- Added native FP16 Stage 4 training/resume with `sm.autocast("float16")` and
+  `sm.optim.GradScaler` (`initial_scale=4096`, `growth_interval=8`), saving and
+  restoring scaler state (`scale` and `growth_tracker`) alongside parameters and
+  optimizer state in fresh-process resume workers. Modal L4 (`[private Modal run]`
+  probe; final sandbox `[private Modal run]`, driver 620.70.10):
+  validation `3.257476 -> 2.901931`, `probe_dtype=float16`, scaler
+  `4096 -> 16384` (`growth_tracker=0` after 16 updates), resume
+  parameter/optimizer/loss/validation/scale/tracker max errors `0`; median step
+  `8.760 ms` (`8335.58 tok/s`), peak allocated `155,466,752` bytes. CPU `all`
+  reports FP16 skipped. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-fp16/`. Expanded `GradScaler` coverage
+  across SGD, Adam, AdamW, Adamax, NAdam, Adadelta, Adafactor, Shampoo, Muon,
+  and SOAP: scaled updates match plain unscaled updates, non-finite gradients
+  skip atomically without parameter writes, and scale backoff is verified; CPU
+  and Modal L4 (`[private Modal run]`) passed. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-gradscaler-optimizers/`. Added
+  `sm.testing.profile(fn, ...)` with a registry profiling hook that reports
+  per-operation eager CPU call counts and inclusive/exclusive milliseconds
+  (including nested composites and backward operations), rejects nested
+  profiling/capture/replay, and cleans up after errors; documented in
+  `snowmoon-docs/fern/pages/api/autograd/testing.md` and covered by
+  `tests/autograd/testing_test.lua` on CPU and L4 CUDA. Added
+  `sm.testing.profile_cuda(fn, ...)`: records timing CUDA events around each
+  registered op and the whole eager call, synchronizes once, and reports
+  per-op call counts with inclusive/exclusive GPU milliseconds plus
+  `total_gpu_ms`/`total_cpu_ms`; rejects nested profiling/capture/replay,
+  cleans up events after errors, and is documented/tested on CPU host and L4
+  CUDA (`tests/autograd/testing_test.lua`); evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-cuda-profile/`. Used the profiler on
+  eager CPU TinyStories GPT-Neo forward (`matmul` dominates at 65 calls /
+  ~71 ms; attention `where`+`softmax` next) to identify a broadcast-mask
+  `cpu.where` row fast path: when a branch is contiguous and the other is a
+  scalar, compute the mask offset once per row instead of per element,
+  including leading-axis mask broadcasts. Broadcast attention-mask microbenchmark
+  median `1.3452 -> 0.9575 ms`; GPT-Neo profiled forward `where` exclusive
+  `13.07 -> 4.66 ms` (single profiler run, diagnostic). Added leading-broadcast
+  where test; full CPU `make test-ml` and `make test-rock` green. Also replaced
+  per-element `dtype.scalar` calls in `backend/cpu/softmax.lua` with a reusable
+  FFI float scratch cell (preserving bitwise forward/backward outputs on finite,
+  infinite, and NaN inputs), making the CPU row loop traceable: balanced
+  `[1,16,13,13]` softmax forward microbenchmark median `1.0942 -> 0.0555 ms`
+  (~19.7x), and single-run GPT-Neo forward profile `softmax` exclusive
+  `9.53 -> 1.14 ms` (total `95.57 -> 88.92 ms`). Full CPU `make test-ml` and
+  `make test-rock` green; evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-cpu-softmax-scratch/`. Added a
+  direct causal attention path for full square float32 attention with
+  `scale = 1` (GPT-Neo unscaled attention), avoiding redundant row-mask
+  `where` ops while retaining the generic path for masks/bias/GQA/other scales;
+  added fast-vs-generic output/gradient parity coverage. TinyStories GPT-Neo
+  CPU no-profiler forward median `76.081 -> 75.143 ms` (checksum unchanged),
+  profiled operator calls `377 -> 329` (`where` calls `32 -> 8`), and Modal L4
+  pretrained parity/prefill/decode checks (`[private Modal run]`,
+  prefill `10.703 ms`, decode `6.530 ms`) passed; full CPU `make test-ml` and
+  `make test-rock` green. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-attention-scale1/`. Optimized pure
+  CPU non-narrow dense matmul in `backend/cpu/matmul.lua` with output-row
+  blocking (four rows initially, extended to eight rows plus four-row/scalar
+  tails): each right-hand value is loaded once per k step for the block,
+  preserving per-output summation order and bitwise results against the
+  unblocked path. Engine `[13,64] x [64,4096]` transposed-weight matmul median
+  `5.0448 -> 2.7972 ms` (four-row) `-> 2.6608 ms` (eight-row) (~1.90x overall,
+  checksum unchanged); TinyStories GPT-Neo CPU forward median `75.143 ->
+  43.784 -> 42.225 ms` (~1.78x overall, checksum unchanged); pretrained and
+  tied-finetune CPU fixture parity passed. Added blocked/transposed/batched
+  row-block tests to `tests/ops/matmul_test.lua`; full CPU `make test-ml` and
+  `make test-rock` green; evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-cpu-matmul-row-tiling/`. Tried
+  two-step inner-loop unrolling in the blocked matmul and reverted after engine
+  benchmarks regressed (`2.6608 -> 2.8442 ms`, GPT-Neo `42.225 -> 45.230 ms`).
+  Ran the accepted Phase 0B CPU regression gate on the optimized candidate:
+  `benchmarks/phase0b/regression.lua check ... cpu` passed, with training loss
+  decrease, 3-worker resume exact parity, KV-cache parity/reference tolerances,
+  and all accepted regression allowances satisfied (evidence in the same
+  matmul evidence directory). Generalized the direct full-square float32
+  causal attention path to arbitrary explicit finite scales (multiply scores
+  once, normalize with divisor 1) while retaining generic path for masks,
+  bias, GQA, offsets, non-float32; added fast-vs-generic output/gradient parity
+  coverage for scales `0`, `0.5`, `-1.25`, and focused CPU/L4 CUDA tests passed
+  (`[private Modal run]`); evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-attention-scaled-fast-path/`. Lowered
+  the CUDA fused causal-softmax width threshold from `>128` to all positive
+  widths `<=1024`; the warp-row kernel now covers widths 2/13/64/128 as well
+  as 129/257/512/1024, with allocation/stat-retention, mask/dropout/offset,
+  strided gradient, and CPU/CUDA parity tests. TinyStories GPT-Neo L4 prefill
+  median improved `10.703 -> 9.363 ms` with parity preserved (`prompt error
+  4.34e-5`, all generation/beam flags true) and peak CUDA allocation dropped
+  `366,808,832 -> 361,947,904` bytes; evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-cuda-causal-softmax-small-widths/`.
+  Added a single-query full-visibility causal attention fast path for
+  `query_offset >= keys - 1` with no mask/bias/dropout, routing directly through
+  score scale/divisor, softmax, and value product (and skipping the identity
+  score-scale operation when `scale = 1`) during masked-free KV-cache decode;
+  added scale variants (`nil`, `1`, `0.5`) fast-vs-generic output/gradient
+  parity tests in `scaled_dot_product_attention_test.lua`. L4 TinyStories
+  pretrained parity remains green (`[private Modal run]`, all generation/
+  beam flags true; peak allocation `361,602,304` bytes; decode/prefill timing
+  within run-to-run noise). Evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-single-query-causal-attention/`.
+  Added fused CUDA inference LayerNorm affine support in the existing
+  warp-row kernels (`layer_norm_affine_rows`, optional weight/bias pointers)
+  for untracked eager float32 contiguous rows width `<=512`, with composition
+  fallback for tracked/transform/JIT/replay/wide/non-contiguous/bias-less
+  cases; layer_norm_test passed on CPU/L4, including one-allocation and parity
+  assertions. L4 TinyStories pretrained benchmark improved prefill
+  `9.363 -> 8.821 ms` and decode `6.623 -> 5.224 ms` with unchanged fixture
+  errors and all parity flags true; peak CUDA allocation dropped
+  `361,947,904 -> 352,041,472` bytes. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-cuda-layernorm-affine-inference/`.
+  Added fused CUDA tanh-approximation GELU forward/backward kernels
+  (`gelu_tanh` internal op, `sm_gelu_tanh_forward/backward`) for contiguous
+  eager float32 inputs with analytic derivative backward, composition fallback
+  for capture/forward/higher-order/non-contiguous/other dtypes and non-contiguous
+  gradients, plus saved-input version checks; CUDA gelu_test covers output,
+  gradients, CPU/CUDA parity, JVP composition, JIT fallback, non-contiguous
+  views, and one-allocation inference. TinyStories GPT-Neo L4 pretrained
+  benchmark improved from LayerNorm-affine baseline `prefill 8.821 -> 6.303 ms`
+  and `decode 5.224 -> 4.433 ms`, peak allocation `352,041,472 -> 299,254,272`
+  bytes, with fixture errors below tolerance (`prompt 3.76e-5`, `cached 5.33e-5`)
+  and all parity flags true. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-cuda-gelu-tanh/`.
+- Resolved the external pretrained-inference blocker with a real pinned
+  HuggingFace GPT-Neo checkpoint: added `examples/tinystories/gpt_neo.lua`,
+  `benchmarks/stage4/pretrained.lua`, `prepare_tinystories.py`,
+  `pretrained_modal.cjs`, `tests/nn/gpt_neo_test.lua`, and committed
+  `benchmarks/stage4/tinystories_reference.json` (model
+  `roneneldan/TinyStories-1M`, revision
+  `77f1b168e219585646439073245fe87e56b3023e`, independent reference generated
+  with PyTorch 2.16.0 / Transformers 5.27.1 / safetensors 0.8.0). The model
+  loads the pinned Safetensors conversion through `sm.checkpoint.read_tensors`,
+  uses GPT-Neo's actual unscaled attention (`scale=1`) via
+  `scaled_dot_product_attention`, FP32 weights, learned position embeddings, and
+  sliding-window local-attention masks for contexts up to `max_positions`
+  (synthetic window-2 tests verify that tokens older than `window_size` do not
+  leak and cached chunks match full forward; TinyStories workload uses context
+  64), plus `padding_mask` batched trailing-padding parity. Verified
+  tokenizer ID parity, full prompt logits, cached/chunked prefill parity, and
+  greedy token parity against the independent reference on CPU and CUDA:
+  CPU prompt max error `3.52e-5`, cached `4.61e-5`, padded `0`/`0`, generated
+  text `" She loved to play outside in the sunshine"`, prefill `169.253 ms`
+  (`76.81 tok/s`), decode `17.879 ms` (`55.93 tok/s`); Modal L4
+  (`[private Modal run]`) prompt `4.00e-5`, cached `4.76e-5`,
+  padded `2.77e-5`, padded cached `5.87e-5`, peak allocated
+  `216,706,816` bytes in the earlier run. Added explicit per-row `position_ids`
+  support and fixed local layers to combine `padding_mask` with the sliding
+  window when no window mask is needed; left-padded batched generation now
+  matches both rows' independent greedy reference tokens as well as cached vs
+  uncached full generation. Latest runs: CPU prefill `110.176 ms`, decode
+  `8.516 ms` per token; Modal L4 (`[private Modal run]`) prompt `4.00e-5`,
+  cached `4.76e-5`, padded `2.77e-5`, padded cached `5.87e-5`, prefill
+  `10.243 ms` (`1269.14 tok/s`), decode `5.651 ms` (`176.96 tok/s`), peak
+  allocated `214,066,944` bytes. `sm.generation.generate` cached greedy tokens
+  and both batched padded rows match the independent reference on CPU and CUDA.
+  The GPT-Neo loader also accepts HuggingFace Safetensors that omit a tied
+  `lm_head.weight` and falls back to `transformer.wte.weight`. Added
+  `gpt_neo.from_pretrained(directory, options)` supporting single or sharded
+  `model.safetensors`/`engine.safetensors` and tied state directories, plus a
+  per-layer `reorder(sources)` cache-group wrapper for real-model cached beam
+  search; cached vs uncached beam sequences/scores match on CPU and Modal L4
+  (`[private Modal run]`, prefill `15.138 ms`, decode `7.100 ms`, peak
+  allocated `370,851,328` bytes), including left-padded batches with
+  `attention_mask` and explicit positions. `gpt_neo.from_pretrained(directory,
+  options)` reads `config.json`, selects single/sharded
+  `model.safetensors`/`engine.safetensors`, applies device/context/seed/weights
+  overrides, and loads through the checkpoint reader; it also auto-detects
+  sharded indexes (synthetic tied/sharded directory tests added), and the
+  benchmark uses this directory loader. `config_from_hf` defaults tied word
+  embeddings on and `gpt_neo.new` shares `wte.weight` with `lm_head.weight`.
+  Added `benchmarks/stage4/pretrained_finetune.lua` + Modal runner and
+  `tinystories_finetune_reference.json` (independent PyTorch loss and selected
+  tied/attention/MLP/norm gradients): CPU loss error `5.72e-5`, gradient max
+  error `1.68e-4`, warm forward/backward `106/1052 ms`; Modal L4
+  (`[private Modal run]`) loss error `5.72e-5`, gradient max error
+  `1.68e-4`, warm forward/backward `33.3/62.4 ms`, all 108 tied-model gradient
+  tensors finite; after an AdamW step, checkpoint save/restore preserved tied
+  weights and logits exactly (`checkpoint_logit_error=0`) on CPU and Modal L4
+  (`[private Modal run]`). Synthetic loader/config/cache/sliding-window/padding/position
+  validation passed on CPU and Modal L4 (`[private Modal run]`). Added a real 260-token (>256 local-window) reference
+  fixture/check in `benchmarks/stage4/pretrained_long.lua` +
+  `pretrained_long_modal.cjs` with a 200+60 cached split: CPU prompt max error
+  `4.39e-5`, cached `0` (cold/warm full forward `18.47/18.10 s`), Modal L4
+  (`[private Modal run]`) prompt `4.39e-5`, cached `1.35e-4`, cold
+  forward `14.47 s` vs warmed `46.66 ms` (first call compiles the CUDA kernels);
+  evidence updated in
+  `/path/to/workspace/projects/snowmoon-stage4-pretrained-tinystories/`.
+  Tried a fused qkv projection in an alternating same-process CPU microbenchmark;
+  two runs disagreed in direction (135.227->128.976 ms and 163.867->171.703 ms
+  full prompt), so the experiment was reverted rather than claiming an unstable
+  speedup. Earlier pinned runs (`[private Modal run]` and `[private Modal run]`
+  on L4, `[private Modal run]` and `[private Modal run]` unit) are
+  preserved in evidence logs. Weights remain
+  external, not committed; fixture provenance/hashes are recorded. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-pretrained-tinystories/`.
 - **Checkpoint-resume parity:** compare an uninterrupted N-step run against a
   halfway save/restart in a fresh process and continuation. Compare parameters,
   optimizer state, loss, RNG state, data position, and scheduler/scaler state
@@ -868,6 +1114,18 @@ behavior alone does not prove native mixed-precision acceleration.
   contract supports them; CPU/CUDA numerical differences are legitimate.
 - Support this with the minimum needed data/weight loading (`E1`/`E2` focused
   subset, `E3` recipes) rather than broad ecosystem parity.
+
+- **E1 data pipeline increment (uncommitted):** Added checkpointable
+  `sm.data.jsonl(path, options)` source built on `sm.data.lines` with strict
+  RFC 8259 per-line decoding via the core JSON parser, validated `max_depth`
+  (default 64), derived fingerprint including decoder version/depth/source
+  fingerprint, atomic byte-offset errors, `null` handling, close lifecycle,
+  and compatibility with `sm.data.stream`/checkpoint restore and rollback.
+  Exported through `sm.data.jsonl`, added to the rockspec, docs API/guide,
+  Makefile CPU gate, and release check; `tests/data/jsonl_test.lua`,
+  `make test-ml`, `make test-rock`, layers (314 files), and docs checks (`277`
+  pages / `528` API symbols) passed. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-jsonl-source/`.
 
 #### Stage 5 — Distributed training and broader ecosystem parity (deferred unless needed)
 - `S2` distributed/FSDP/ZeRO/multi-node, remaining `C5` breadth, `O2`/`O3`
@@ -1824,9 +2082,60 @@ above and wait for user selection before implementing an item.
   symmetric `float32` matrix); added higher-rank (rank-4) batched `eigh`/`svd`/`qr`/`solve`/
   `inv`/`det`/`cholesky` NumPy 2.5.4 fixture
   `tests/fixtures/linalg_higher_rank.lua` with reconstruction/orthogonality/
-  value parity/JIT checks on CPU/CUDA/Modal. Remaining C3: convergence/tolerance
-  control, pivoted/iterative scalability for large matrices, and broader
-  condition-number/accuracy benchmarks.
+  value parity/JIT checks on CPU/CUDA/Modal. Added eager-only `options.tol`
+  convergence controls to `eigh` and `svd` (relative off-diagonal / Gram
+  orthogonality early stopping, explicit JIT capture/replay rejection) with
+  fixture/reconstruction/invalid-option/JIT-rejection tests in
+  `tests/ops/decompositions_test.lua`; evidence in
+  `/path/to/workspace/projects/snowmoon-stage2-linalg-tol/`. Added
+  `benchmarks/stage2/linalg.lua` condition-number/accuracy checks and timing
+  evidence: Hilbert 4/8 solve/inv residuals, ill-conditioned (condition 1e6)
+  eigh/svd reconstruction/orthogonality/eigenvalue checks, repeated-eigenvalue
+  reconstruction, all passing on CPU and Modal L4
+  (`[private Modal run]`, driver 620.70.10), with 8x8 float32 medians
+  CPU eigh `86.13 ms` / svd `70.25 ms` / qr `1.32 ms`, CUDA `275.00 ms` /
+  `272.59 ms` / `4.83 ms` (tiny 8x8 CUDA runs are dispatch/synchronization
+  dominated; CPU faster). Evidence in
+  `/path/to/workspace/projects/snowmoon-stage2-linalg-condition/`. Added a direct
+  eager CPU batched cyclic-Jacobi `eigh` backend (`backend/cpu/eigh.lua`) for
+  contiguous `float32`/`float64` untracked values, retaining the differentiable
+  tensor composition for autograd/forward/higher-order/JIT/replay/non-contiguous/
+  non-finite/CUDA fallbacks. CPU 8x8 float32 timing in
+  `benchmarks/stage2/linalg.lua` moved `eigh 73.9070 -> 0.1150 ms` (~643x)
+  while Hilbert/ill-conditioned/repeated-eigenvalue, reconstruction,
+  orthogonality, gradient, JIT, batched, non-contiguous, and `no_grad` tests
+  passed; evidence in `/path/to/workspace/projects/snowmoon-stage2-cpu-eigh/`.
+  Added analogous direct eager CPU one-sided Jacobi `svd` backend
+  (`backend/cpu/svd.lua`) for contiguous `float32`/`float64` untracked values,
+  including tall/wide shape swaps, rank-deficient/zero singular-value
+  orthonormal completion, descending sorting, `sweeps`/`tol`, and fallbacks
+  for tracked/forward/higher-order/JIT/replay/non-contiguous/non-finite/CUDA
+  inputs. CPU 8x8 float32 timing moved `svd 66.4570 -> 0.3070 ms` (~216x); all
+  SVD reconstruction/orthogonality, rank-deficient, zero, wide/tall, batched,
+  gradient, JIT, non-contiguous, and `no_grad` tests passed; evidence in
+  `/path/to/workspace/projects/snowmoon-stage2-cpu-svd/`. Added a direct eager CPU
+  Householder `qr` backend (`backend/cpu/qr.lua`) supporting reduced/complete
+  modes, batched/tall/wide shapes, and the same eager/fallback contract;
+  benchmark 8x8 float32 timing moved `qr 1.8640 -> 0.1930 ms` (~9.7x), with
+  reconstruction, orthogonality, triangularity, complete mode,
+  non-contiguous/no_grad, gradient, JIT, and CPU/CUDA tests passing; evidence
+  in `/path/to/workspace/projects/snowmoon-stage2-cpu-qr/`.
+  Added a direct eager CPU partial-pivoting Gaussian-elimination backend
+  (`backend/cpu/solve.lua`) for contiguous untracked `solve` (vector/matrix RHS),
+  `inv`, and `det`, preserving batched shapes, singularity errors, fallback for
+  tracked/transform/JIT/non-contiguous/non-finite/CUDA inputs, and rank-4
+  fixtures. CPU 8x8 float64 timing moved `solve 1.3280 -> 0.0440 ms`,
+  `inv 1.4750 -> 0.0680 ms`, `det 1.2160 -> 0.0460 ms`, and matrix-RHS solve
+  `1.1100 -> 0.0110 ms`; evidence in
+  `/path/to/workspace/projects/snowmoon-stage2-cpu-solve/`. Added a direct eager
+  CPU batched Cholesky backend (`backend/cpu/cholesky.lua`) with
+  float32-aligned intermediate rounding so eager float32 matches composed/JIT
+  parity, positive-definite errors, and tracked/transform/JIT/non-contiguous/
+  non-finite/CUDA fallbacks; CPU 8x8 float64 benchmark moved `cholesky 1.3238
+  -> 0.0308 ms` (~43x), with `expect("chol2")`, rank-4 Cholesky, JIT/gradient,
+  non-contiguous, `no_grad`, and positive-definite validation tests passing;
+  evidence in `/path/to/workspace/projects/snowmoon-stage2-cpu-cholesky/`.
+  Remaining C3: pivoted/iterative scalability for large matrices.
 - [~] **C4 Autograd/JIT robustness.** Higher-order gradients through more
   primitives/composites, `vmap` coverage, remat interaction, control-flow and
   masked ops under replay, custom op inference, saved-tensor version handling,
@@ -1905,8 +2214,28 @@ above and wait for user selection before implementing an item.
   operator/custom gradient/grad-state rejections, JIT/vmap rejection of remat,
   multi-output and non-floating result errors, zero-tangent forward mode, and
   forward-mode JVP inside remat value/gradient parity. Remaining C4:
-  higher-order coverage for remaining custom/internal ops, broader
-  control-flow interactions, and broader saved-tensor version stress cases.
+  higher-order coverage for remaining custom/internal ops and broader
+  control-flow interactions. Added `sm.vmap` autograd-transform fallback for
+  mapped callbacks invoking `sm.grad`/`sm.value_and_grad` (including inline
+  gradients and outer `sm.grad` composition): symbolic tracing still handles
+  ordinary tensor callbacks, while autograd callbacks run per example and stack
+  outputs along `out_axes`; added CPU/CUDA `tests/jit/vmap_test.lua` coverage
+  for `vmap(grad)`, inline `grad`, `value_and_grad`, output-axis mapping, outer
+  `grad` composition, and empty-axis rejection; extended the fallback to
+  `custom_gradient` callbacks (including outer `sm.grad` coverage),
+  precompiled `sm.jit` callables, and non-mutating registered custom operators
+  (mutating operators remain rejected); evidence in
+  `/path/to/workspace/projects/snowmoon-stage2-vmap-autograd-fallback/`.
+  Added `tests/autograd/saved_versions_stress.lua`
+  (CPU/CUDA Makefile gates) covering failed-backward leaf-gradient atomicity and
+  stale saved values through base views, sibling aliases, JIT replay, custom
+  saved views, protected custom backward/JVP aliases, higher-order
+  outer-forward mutation, and remat; all expected version/protection errors
+  fired without partial gradient writes. Extended the stress suite with
+  CPU fused `LayerNorm`, `RMSNorm`, `GELU`, `softmax`, `log_softmax`, and
+  `cross_entropy` saved-input mutation checks (all reject with no partial
+  gradients). Full CPU `make test-ml` passed. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage2-saved-stress/`.
   Enabled differentiable higher-order reverse/forward-over-reverse through
   `custom_gradient`/`register_op` backward callbacks by preserving active tape
   recording under `tape.protected_callback` and marking custom rules
@@ -1920,7 +2249,22 @@ above and wait for user selection before implementing an item.
   Guarded the CUDA `depthwise2d` fast path with `not registry.higher_order()` so
   depthwise `Conv2d` falls back to the differentiable grouped/unfold
   composition for JVP/higher-order reverse, with CPU/CUDA JVP finite-difference
-  parity tests. Fixed an observed
+  parity tests. Added differentiable higher-order reverse adjoints for
+  `unfold1d` (functional `scatter_add` path, keeping the fast in-place
+  first-order path), `unfold3d`/`fold3d`, and average `pool2d` (unfold/fold
+  composition with exact constant or valid-count divisors); added CPU/CUDA
+  `jvp(grad)` vs `grad(grad)` and finite-difference HVP tests for `Conv1d`,
+  `Conv3d`, and `AvgPool2d`, with explicit max-pooling higher-order rejection.
+  Added separable differentiable higher-order adjoints for average `pool3d` and
+  `adaptive_pool3d` (per-axis window/divisor matrices covering ceil_mode,
+  count_include_pad, divisor_override, and uneven adaptive bins), with CPU/CUDA
+  HVP/finite-difference tests for pool3d and adaptive 2D/3D pooling; max-pooling
+  higher-order remains explicitly rejected. Fixed training-mode `BatchNorm`
+  forward-mode/higher-order failure by suspending tangent recording around its
+  non-differentiable in-place running-stat updates, preserving single forward
+  statistics updates and output derivatives; added CPU/CUDA JVP finite-difference
+  and HVP parity tests in `tests/nn/batch_norm_test.lua`. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage2-spatial-higher/`. Fixed an observed
   custom-JVP mutation bug: both `sm.custom_gradient` and `sm.register_op` JVP
   callbacks could modify input tangent tensors in place because tangent buffers
   were omitted from callback write-protection; tangent buffers are now

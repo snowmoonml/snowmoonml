@@ -67,8 +67,40 @@ local function backward(g, node)
     return result
 end
 
+local function higher_order(g, node)
+    local plan = node.plan
+    local input = node.arguments[1]
+    local batch, time, channels = unpack(input:shape())
+    local windows, width = plan.shape[2], plan.shape[3]
+    local result = tensor.full_like(input, 0)
+    if result:numel() == 0 or windows == 0 then return result end
+    local format = g:dtype()
+    local working = format == "bfloat16" and result:cast("float32") or result
+    for tap = 1, width do
+        local origin = (tap - 1) * plan.dilation + 1 - plan.padding
+        local first = math.max(0, math.ceil((1 - origin) / plan.step))
+        local last = math.min(windows - 1, math.floor((time - origin) / plan.step))
+        if first <= last then
+            local count = last - first + 1
+            local values = g:select(3, tap):slice(2, first + 1, last + 1)
+            local destinations = {}
+            for _ = 1, batch do
+                for window = first, last do
+                    local position = origin + window * plan.step
+                    for _ = 1, channels do destinations[#destinations + 1] = position end
+                end
+            end
+            local indices = tensor.new_indices(destinations, { batch, count, channels },
+                { dtype = "int64", device = input:device() })
+            if format == "bfloat16" then values = values:cast("float32") end
+            working = registry.call("scatter_add", working, indices, values, 2)
+        end
+    end
+    return format == "bfloat16" and working:cast("bfloat16") or working
+end
+
 registry.define{
-    name = "unfold1d", arity = 1, parameters = 4, shape = shape, backward = backward, higher_order = true,
+    name = "unfold1d", arity = 1, parameters = 4, shape = shape, backward = backward, higher_order = higher_order,
     jvp = function(d, _, _, _, ...) return registry.call("unfold1d", d[1], ...) end,
     forward = { cpu = cpu, cuda = forward(cuda.operation("identity"), cuda.copy) },
 }

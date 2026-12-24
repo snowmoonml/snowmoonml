@@ -186,7 +186,7 @@ typedef struct {
 } sm_column_sum;
 typedef struct {
     float *output, *centered, *deviation, *mean;
-    const float *input, *original;
+    const float *input, *original, *weight, *bias;
     sm_index rows, width, row_stride, column_stride;
     float epsilon;
 } sm_layer_norm;

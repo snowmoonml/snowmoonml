@@ -5,6 +5,7 @@ local Module = require("snowmoon.nn.module")
 local binding = require("snowmoon.nn.parameter_binding")
 local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
+local forward_ad = require("snowmoon.autograd.forward")
 local layout = require("snowmoon.core.layout")
 local policy = require("snowmoon.autograd.remat_policy")
 local registry = require("snowmoon.ops.registry")
@@ -80,7 +81,12 @@ local function training_forward(input, weight, bias, running_mean, running_var, 
         output, mean, variance = normalize(input, width, weight, bias, epsilon)
     end
     if rate ~= 0 then
-        tape.no_grad(update_statistics, running_mean, running_var, mean, variance, count, rate)
+        if forward_ad.active() then
+            forward_ad.suspend(tape.no_grad, update_statistics,
+                running_mean, running_var, mean, variance, count, rate)
+        else
+            tape.no_grad(update_statistics, running_mean, running_var, mean, variance, count, rate)
+        end
     end
     return output
 end

@@ -2,6 +2,9 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local Module = require("snowmoon.nn.module")
+local capture = require("snowmoon.core.capture")
+local registry = require("snowmoon.ops.registry")
+local cpu_backend = require("snowmoon.backend.cpu.rms_norm")
 local binding = require("snowmoon.nn.parameter_binding")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
@@ -9,6 +12,25 @@ local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
 local rms_norm = {}
+
+registry.define{
+    name = "rms_norm_cpu_rows", arity = 1, parameters = 2, internal = true,
+    shape = function(inputs, epsilon, width)
+        assert(type(width) == "number" and width >= 1 and width < 2^53 and width % 1 == 0,
+            "rms_norm_cpu_rows width must be a positive integer")
+        return { shape = inputs[1].shape, width = width, epsilon = epsilon }
+    end,
+    forward = { cpu = cpu_backend.forward },
+    save_inputs = { 1 },
+    backward = function(gradient, node)
+        local value = gradient
+        if not layout.is_contiguous(tensor.state(value)) then value = value:to(value:device()) end
+        local result = tensor.empty(node.plan.shape, "cpu", "float32")
+        cpu_backend.backward(tensor.state(result), node.plan, tensor.state(value),
+            tensor.state(node.arguments[1]))
+        return result
+    end,
+}
 local functional_options = { normalized_shape = true, weight = true, epsilon = true }
 local module_options = { affine = true, device = true, dtype = true, epsilon = true, weight = true }
 
@@ -71,16 +93,23 @@ local function normalize(input, normalized, width, epsilon, weight)
     end
 
     local wide = in_float32(input)
-    local squares = wide * wide
-    local mean
-    if #normalized == 1 then
-        mean = squares:mean(first, true)
+    local output
+    if state.buffer.device == "cpu" and state.buffer.dtype == "float32"
+        and state.count > 0 and layout.is_contiguous(state)
+        and not capture.current() and not registry.higher_order() then
+        output = registry.call("rms_norm_cpu_rows", wide, epsilon, width)
     else
-        local broadcast = layout.copy(shape)
-        for axis = first, #shape do broadcast[axis] = 1 end
-        mean = squares:reshape({ state.count / width, width }):mean(2, true):reshape(broadcast)
+        local squares = wide * wide
+        local mean
+        if #normalized == 1 then
+            mean = squares:mean(first, true)
+        else
+            local broadcast = layout.copy(shape)
+            for axis = first, #shape do broadcast[axis] = 1 end
+            mean = squares:reshape({ state.count / width, width }):mean(2, true):reshape(broadcast)
+        end
+        output = wide * (1 / (mean + epsilon):sqrt())
     end
-    local output = wide * (1 / (mean + epsilon):sqrt())
     if weight ~= nil then output = output * in_float32(weight) end
     if state.buffer.dtype == "bfloat16" then output = output:cast("bfloat16") end
     return output

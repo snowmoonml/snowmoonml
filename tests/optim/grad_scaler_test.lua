@@ -73,4 +73,39 @@ assert(unscaled[1] == false)
 check.tensor(unscaled[2], { 2, 2 }, { 1 / 65536, 3 / 65536, 2 / 65536, 4 / 65536 }, 0)
 check.fails("GradScaler requires at least one gradient", function() restored:unscale({ false }) end)
 
-print("PASS " .. device .. " loss scaling underflow, overflow skip, accumulation, clipping, growth, and checkpoint restore")
+do
+    local unscaled_values = { 2.0, 1.0, 0.5, 3.0 }
+    local scaled_values = { 2048.0, 1024.0, 512.0, 3072.0 }
+    local constructors = {
+        { "SGD", function(parameters) return sm.optim.SGD(parameters, { lr = 0.1 }) end },
+        { "Adam", function(parameters) return sm.optim.Adam(parameters, { lr = 0.1 }) end },
+        { "AdamW", function(parameters) return sm.optim.AdamW(parameters, { lr = 0.1 }) end },
+        { "Adamax", function(parameters) return sm.optim.Adamax(parameters, { lr = 0.1 }) end },
+        { "NAdam", function(parameters) return sm.optim.NAdam(parameters, { lr = 0.1 }) end },
+        { "Adadelta", function(parameters) return sm.optim.Adadelta(parameters, { lr = 0.1 }) end },
+        { "Adafactor", function(parameters) return sm.optim.Adafactor(parameters, { lr = 0.1 }) end },
+        { "Shampoo", function(parameters) return sm.optim.Shampoo(parameters, { lr = 0.1 }) end },
+        { "Muon", function(parameters) return sm.optim.Muon(parameters, { lr = 0.1 }) end },
+        { "SOAP", function(parameters) return sm.optim.SOAP(parameters, { lr = 0.1 }) end },
+    }
+    for _, entry in ipairs(constructors) do
+        local name, construct = entry[1], entry[2]
+        local plain = sm.tensor({ 1, 0.5, 0.2, 1.5 }, { 2, 2 }, options):requires_grad_()
+        local scaled = plain:clone():detach():requires_grad_()
+        local plain_optimizer, scaled_optimizer = construct({ plain }), construct({ scaled })
+        plain.grad = sm.tensor(unscaled_values, { 2, 2 }, options)
+        scaled.grad = sm.tensor(scaled_values, { 2, 2 }, options)
+        local scaler = sm.optim.GradScaler({ initial_scale = 1024 })
+        assert(scaler:step(scaled_optimizer) == true, name .. " GradScaler step should succeed")
+        plain_optimizer:step()
+        assert((plain - scaled):abs():max():get() <= 1e-5, name .. " GradScaler update differs from plain optimizer")
+        local before = assert(scaled:clone():detach():to("cpu"):to_table({ flat = true }))
+        scaled.grad = sm.full({ 2, 2 }, 0 / 0, options)
+        assert(scaler:step(scaled_optimizer) == false, name .. " GradScaler should skip non-finite gradients")
+        local after = assert(scaled:clone():detach():to("cpu"):to_table({ flat = true }))
+        assert(table.concat(before) == table.concat(after), name .. " failed GradScaler step changed parameters")
+        assert(scaler:get_scale() == 512, name .. " GradScaler should back off scale")
+    end
+end
+
+print("PASS " .. device .. " loss scaling underflow, overflow skip, accumulation, clipping, growth, checkpoint restore, and optimizer coverage")

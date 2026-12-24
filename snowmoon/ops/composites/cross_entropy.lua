@@ -1,6 +1,7 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local cpu = require("snowmoon.backend.cpu.cross_entropy")
 local cuda = require("snowmoon.backend.cuda.cross_entropy")
 local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
@@ -45,12 +46,19 @@ registry.define{
     name = "cross_entropy_rows", arity = 2, internal = true,
     index_argument = 2, mask_argument = 2, save_inputs = { 1, 2 },
     shape = function(inputs) return { shape = { inputs[1].shape[1] } } end,
-    forward = { cuda = cuda.forward },
+    forward = { cpu = cpu.forward, cuda = cuda.forward },
     backward = function(gradient, node)
         local scores = tensor.state(node.arguments[1])
         local labels = tensor.state(node.arguments[2])
+        local value = gradient
+        if not layout.is_contiguous(tensor.state(value)) then value = value:to(value:device()) end
+        if gradient:device() == "cpu" then
+            local result = tensor.empty(scores.shape, "cpu", "float32")
+            cpu.backward(tensor.state(result), node.plan, tensor.state(value), scores, labels)
+            return result
+        end
         local result = tensor.empty(scores.shape, "cuda", "float32")
-        cuda.backward(tensor.state(result), node.plan, scores, labels, tensor.state(gradient))
+        cuda.backward(tensor.state(result), node.plan, scores, labels, tensor.state(value))
         return result
     end,
     jvp = function(d, output, plan, logits, labels)
@@ -75,13 +83,16 @@ registry.define{
     end,
 }
 
+local min_cpu_fused_classes = 16
+
 local function row_losses(logits, targets, scores, labels)
-    if scores.buffer.device == "cuda" and scores.buffer.dtype == "float32"
-        and scores.shape[2] <= max_fused_classes
+    local classes = scores.shape[#scores.shape]
+    local fused = scores.buffer.dtype == "float32"
         and not capture.current() and not registry.higher_order()
-        and layout.is_contiguous(scores) and layout.is_contiguous(labels) then
-        return op("cross_entropy_rows", logits, targets)
-    end
+        and layout.is_contiguous(scores) and layout.is_contiguous(labels)
+        and ((classes >= min_cpu_fused_classes and scores.buffer.device == "cpu")
+            or (scores.buffer.device == "cuda" and classes <= max_fused_classes))
+    if fused then return op("cross_entropy_rows", logits, targets) end
     local shifted = logits - logits:max(2, true)
     local log_norm = shifted_log_sum(shifted, 2):reshape({ scores.shape[1] })
     return log_norm - op("select_class", shifted, targets)

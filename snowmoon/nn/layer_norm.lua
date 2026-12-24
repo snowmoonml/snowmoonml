@@ -1,12 +1,15 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local cuda_layer_norm = require("snowmoon.backend.cuda.layer_norm")
 local Module = require("snowmoon.nn.module")
 local binding = require("snowmoon.nn.parameter_binding")
 local capture = require("snowmoon.core.capture")
 local normalize = require("snowmoon.ops.composites.layer_norm")
 local layout = require("snowmoon.core.layout")
 local policy = require("snowmoon.autograd.remat_policy")
+local registry = require("snowmoon.ops.registry")
+local replay = require("snowmoon.core.replay")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 local fields = { epsilon = true, device = true, weight = true, bias = true }
@@ -22,6 +25,20 @@ local function forward(self, input)
         input, axis = input:reshape({ input:numel() / width, width }), 2
     end
     local recording = cuda and not capture.current() and tape.recording()
+    if cuda and self.bias ~= nil and input:dtype() == "float32" and input:numel() > 0
+        and axis <= 2 and width <= cuda_layer_norm.max_width
+        and layout.is_contiguous(tensor.state(input))
+        and layout.is_contiguous(tensor.state(self.weight))
+        and layout.is_contiguous(tensor.state(self.bias))
+        and tensor.state(self.weight).buffer.dtype == "float32"
+        and tensor.state(self.bias).buffer.dtype == "float32"
+        and not capture.current() and not replay.current()
+        and not registry.tracked(input) and not registry.tracked(self.weight)
+        and not registry.tracked(self.bias)
+        and not registry.forward_active() and not registry.higher_order() then
+        local output = registry.call("layer_norm_affine_rows", input, self.weight, self.bias, self._epsilon)
+        return flatten and output:reshape(shape) or output
+    end
     local single_use = recording and tape.graph().single_use
     local select_replay = recording and tape.requires_grad(input) and policy.select
     local output = normalize(input, axis, width, self._epsilon, single_use, select_replay) * self.weight

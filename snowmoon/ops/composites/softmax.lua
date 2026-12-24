@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local cpu = require("snowmoon.backend.cpu.softmax")
+local log_softmax_cpu = require("snowmoon.backend.cpu.log_softmax")
 local cuda = require("snowmoon.backend.cuda.softmax")
 local capture = require("snowmoon.core.capture")
 local dropout_plan = require("snowmoon.ops.dropout_plan")
@@ -25,7 +26,7 @@ local function shape(inputs, axis)
     local strides = layout.contiguous(input.shape)
     return {
         shape = input.shape, groups = groups.shape, group_strides = groups.output_strides,
-        width = groups.reduction_count, input_stride = axis and input.strides[axis] or 0,
+        width = groups.reduction_count, axis = axis, input_stride = axis and input.strides[axis] or 0,
         output_stride = axis and strides[axis] or 1,
     }
 end
@@ -36,9 +37,23 @@ local function reference(input, axis)
     return weights / weights:sum(axis, true)
 end
 
+local function softmax_backward(gradient, node)
+    local axis = node.plan.axis
+    local output = registry.call("softmax", node.arguments[1], axis)
+    local total = (gradient * output):sum(axis, true)
+    return output * (gradient - total)
+end
+
 registry.define{
     name = "softmax", arity = 1, parameters = 1, internal = true,
-    shape = shape, forward = { cpu = cpu, cuda = cuda.forward }, reference = reference,
+    shape = shape, forward = { cpu = cpu, cuda = cuda.forward },
+    save_inputs = { 1 }, higher_order = true,
+    jvp = function(d, output, plan)
+        local tangent = d[1] or tensor.full_like(output, 0)
+        local total = (tangent * output):sum(plan.axis, true)
+        return output * (tangent - total)
+    end,
+    backward = softmax_backward,
 }
 
 registry.define{
@@ -62,6 +77,24 @@ registry.define{
     end,
 }
 
+registry.define{
+    name = "log_softmax_cpu", arity = 1, parameters = 1, internal = true,
+    shape = function(inputs, axis)
+        local shape = inputs[1].shape
+        return { shape = shape, width = shape[axis], axis = axis }
+    end,
+    forward = { cpu = log_softmax_cpu.forward },
+    save_inputs = { 1 },
+    backward = function(gradient, node)
+        local value = gradient
+        if not layout.is_contiguous(tensor.state(value)) then value = value:to(value:device()) end
+        local result = tensor.empty(node.plan.shape, "cpu", "float32")
+        log_softmax_cpu.backward(tensor.state(result), node.plan, tensor.state(value),
+            tensor.state(node.arguments[1]))
+        return result
+    end,
+}
+
 local function softmax(input, axis)
     local state = tensor.state(input)
     if state and (state.buffer.dtype == "float64" or state.buffer.device == "metal" or state.buffer.device == "rocm") then
@@ -75,10 +108,30 @@ local function softmax(input, axis)
             return registry.call("softmax_rows", input)
         end
     end
+    if state and state.buffer.device == "cpu" and state.buffer.dtype == "float32"
+        and registry.tracked(input) then
+        local resolved = default_axis(#state.shape, axis)
+        local width = resolved and state.shape[resolved] or 0
+        if width < 8 then return reference(input, axis) end
+    end
     return registry.call("softmax", input, axis)
 end
 
 local function log_softmax(input, axis)
+    local state = tensor.state(input)
+    if state and state.buffer.device == "cpu" and state.buffer.dtype == "float32"
+        and state.count > 0 and layout.is_contiguous(state) then
+        local rank = #state.shape
+        local resolved = default_axis(rank, axis)
+        if resolved and resolved == rank then
+            local width = state.shape[rank]
+            if width >= 8 or not registry.tracked(input) then
+                if not capture.current() and not registry.higher_order() then
+                    return registry.call("log_softmax_cpu", input, resolved)
+                end
+            end
+        end
+    end
     axis = default_axis(#input:shape(), axis)
     local shifted = input - input:max(axis, true)
     return shifted - shifted:exp():sum(axis, true):log()

@@ -1,6 +1,7 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local cpu = require("snowmoon.backend.cpu.gelu")
 local cuda = require("snowmoon.backend.cuda.gelu")
 local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
@@ -19,6 +20,40 @@ end
 local function exact(input)
     return input * (0.5 + 0.5 * (input / sqrt_two):erf())
 end
+
+registry.define{
+    name = "gelu_tanh_cpu", arity = 1, internal = true,
+    shape = function(inputs) return { shape = inputs[1].shape } end,
+    forward = { cpu = cpu.forward },
+    save_inputs = { 1 },
+    backward = function(gradient, node)
+        local value = gradient
+        if not layout.is_contiguous(tensor.state(value)) then value = value:to(value:device()) end
+        local result = tensor.empty(node.plan.shape, "cpu", "float32")
+        cpu.backward(tensor.state(result), node.plan, tensor.state(value), tensor.state(node.arguments[1]))
+        return result
+    end,
+}
+
+registry.define{
+    name = "gelu_tanh", arity = 1, internal = true, save_inputs = { 1 },
+    shape = function(inputs) return { shape = inputs[1].shape } end,
+    forward = { cuda = cuda.forward_tanh },
+    backward = function(gradient, node)
+        local input = node.arguments[1]
+        local gradient_state = tensor.state(gradient)
+        if layout.is_contiguous(gradient_state) and layout.is_contiguous(tensor.state(input)) then
+            local result = tensor.empty(node.plan.shape, "cuda", "float32")
+            cuda.backward_tanh(tensor.state(result), tensor.state(input), gradient_state)
+            return result
+        end
+        local inner = scale * input * (1 + 0.044715 * input * input)
+        local tanh = inner:tanh()
+        local slope = 0.5 * (1 + tanh) + 0.5 * input * (1 - tanh * tanh) * scale
+            * (1 + 3 * 0.044715 * input * input)
+        return gradient * slope
+    end,
+}
 
 registry.define{
     name = "gelu_exact", arity = 1, internal = true, save_inputs = { 1 }, bfloat16 = true,
@@ -42,7 +77,20 @@ registry.define{
 }
 
 return function(input, approximation)
-    if approximation == nil or approximation == "tanh" then return approximate(input) end
+    if approximation == nil or approximation == "tanh" then
+        local state = tensor.state(input)
+        if state and state.buffer.device == "cpu" and state.buffer.dtype == "float32"
+            and state.count > 0 and layout.is_contiguous(state)
+            and not capture.current() and not registry.higher_order() then
+            return registry.call("gelu_tanh_cpu", input)
+        end
+        if state and state.buffer.device == "cuda" and state.buffer.dtype == "float32"
+            and state.count > 0 and layout.is_contiguous(state)
+            and not capture.current() and not registry.higher_order() and not registry.forward_active() then
+            return registry.call("gelu_tanh", input)
+        end
+        return approximate(input)
+    end
     assert(approximation == "none", "GELU approximation must be 'tanh' or 'none'")
     local state = tensor.state(input)
     local native_dtype = state and (state.buffer.dtype == "float32"

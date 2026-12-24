@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local batch = require("snowmoon.jit.batch_rules")
+local concatenate = require("snowmoon.ops.primitives.concat")
 local layout = require("snowmoon.core.layout")
 local precision = require("snowmoon.core.precision")
 local replay = require("snowmoon.core.replay")
@@ -101,17 +102,78 @@ return function(fn, options)
     assert(axis_size == nil or (type(axis_size) == "number" and axis_size >= 0 and axis_size < 2^53 and axis_size % 1 == 0),
         "sm.vmap axis_size must be a non-negative integer")
 
+    local function pack(...)
+        return { count = select("#", ...), ... }
+    end
+
+    -- Autograd transforms cannot be traced into the symbolic batch graph (the
+    -- backward pass needs concrete values). Run those callbacks per example so
+    -- vmap(grad)/vmap(value_and_grad) compose semantically; supported tensor
+    -- kernels still use the traced batched path above.
+    local function run_autograd_fallback(args, physical, mapped, slots, size)
+        assert(size > 0, "sm.vmap autograd fallback requires a positive mapped axis")
+        local collected, output_count = {}, nil
+        for example = 1, size do
+            local example_args = {}
+            for index = 1, #args do
+                local slot = slots[index]
+                if slot and mapped[slot] then
+                    example_args[index] = physical[slot]:select(1, example)
+                else
+                    example_args[index] = args[index]
+                end
+            end
+            local results = pack(fn(unpack(example_args, 1, #args)))
+            if output_count == nil then
+                assert(results.count > 0, "sm.vmap functions must return tensors")
+                output_count = results.count
+            else
+                assert(results.count == output_count, "sm.vmap function returned a different number of values")
+            end
+            for output = 1, output_count do
+                local value = results[output]
+                assert(tensor.state(value), "captured functions must return captured tensors")
+                collected[output] = collected[output] or {}
+                collected[output][example] = value
+            end
+        end
+        check_arity(out_axes, output_count, "out_axes")
+        local outputs = {}
+        for output = 1, output_count do
+            local axis = get_axis(out_axes, output)
+            assert(axis ~= false, "sm.vmap out_axes=false requires an unmapped output")
+            local value = concatenate.stack(collected[output], 1)
+            layout.index(axis, #value:shape(), "sm.vmap output axis")
+            outputs[output] = move_axis(value, 1, axis)
+        end
+        return unpack(outputs, 1, output_count)
+    end
+
     return function(...)
         replay.reject("calling sm.vmap")
         assert(precision.get("autocast") == "float32", "BF16 autocast is currently eager-only")
         local count = select("#", ...)
         check_arity(in_axes, count, "in_axes")
         local size, logical, physical, mapped, args, slots = prepare(in_axes, axis_size, count, ...)
-        local graph = trace(function(...)
+        local ok, graph_or_error = pcall(trace, function(...)
             local proxies = { ... }
-            for i, slot in pairs(slots) do args[i] = proxies[slot] end
-            return fn(unpack(args, 1, count))
+            local trace_args = {}
+            for index = 1, count do trace_args[index] = args[index] end
+            for i, slot in pairs(slots) do trace_args[i] = proxies[slot] end
+            return fn(unpack(trace_args, 1, count))
         end, logical, true, "sm.vmap")
+        if not ok then
+            local message = tostring(graph_or_error)
+            local fallback = message:find("changing the autograd scope is unavailable inside sm.vmap", 1, true)
+                or message:find("custom_gradient is unavailable inside sm.vmap", 1, true)
+                or message:find("calling sm.jit is unavailable inside sm.vmap", 1, true)
+                or message:find("is unavailable inside sm.vmap: custom operator", 1, true)
+            if fallback then
+                return run_autograd_fallback(args, physical, mapped, slots, size)
+            end
+            error(graph_or_error, 0)
+        end
+        local graph = graph_or_error
 
         check_arity(out_axes, #graph.outputs, "out_axes")
         lower(graph, physical, mapped, size)

@@ -47,4 +47,50 @@ local wrong_alias = sm.register_op("test::wrong_output_alias", {
     forward = { [device] = function(_, input) return input:detach() end },
 })
 check.fails("undeclared input alias", function() sm.testing.opcheck(wrong_alias, { x }) end)
-print("PASS " .. device .. " public gradient and custom operator checks, diagnostics, and input isolation")
+do
+    local profile_input = sm.tensor({ 0.5, -1, 2, 4 }, { 2, 2 }, options)
+    local report, profiled = sm.testing.profile(function()
+        local first = profile_input * profile_input
+        return first * profile_input
+    end)
+    assert(report.total_calls > 0 and report.total_cpu_ms >= 0)
+    assert((profiled - profile_input * profile_input * profile_input):abs():max():get() == 0)
+    local names = {}
+    for _, operation in ipairs(report.operations) do
+        names[operation.name] = true
+        assert(operation.calls > 0 and operation.inclusive_ms >= operation.exclusive_ms and operation.exclusive_ms >= 0)
+    end
+    assert(names.mul, "profile should report the mul operator")
+    check.fails("nested profiling", function()
+        sm.testing.profile(function()
+            sm.testing.profile(function() return profile_input end)
+        end)
+    end)
+    check.fails("profile boom", function()
+        sm.testing.profile(function() error("profile boom") end)
+    end)
+    local after_error = sm.testing.profile(function() return profile_input * 2 end)
+    assert(after_error.total_calls > 0)
+end
+if device == "cuda" then
+    local left = sm.tensor({ 0.2, -0.4, 0.7, 0.1 }, { 2, 2 }, options)
+    local right = sm.tensor({ 0.3, 0.5, -0.2, 0.8 }, { 2, 2 }, options)
+    local report_cuda, product = sm.testing.profile_cuda(function()
+        return (left * right + left):sum()
+    end)
+    assert(product:numel() == 1)
+    assert(report_cuda.total_calls > 0 and report_cuda.total_cpu_ms >= 0 and report_cuda.total_gpu_ms >= 0)
+    local names_cuda = {}
+    for _, operation in ipairs(report_cuda.operations) do
+        names_cuda[operation.name] = true
+        assert(operation.calls > 0 and operation.gpu_inclusive_ms >= operation.gpu_exclusive_ms
+            and operation.gpu_exclusive_ms >= 0)
+    end
+    assert(names_cuda.mul and names_cuda.add and names_cuda.sum)
+    check.fails("nested profiling", function()
+        sm.testing.profile_cuda(function()
+            sm.testing.profile(function() return left * 2 end)
+        end)
+    end)
+end
+print("PASS " .. device .. " public gradient, custom operator, and profiling checks, diagnostics, and input isolation")

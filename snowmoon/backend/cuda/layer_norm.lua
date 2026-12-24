@@ -18,6 +18,21 @@ local function arguments(output, plan, input, original)
         mean = plan.recompute and plan.statistics or nil,
         deviation = plan.statistics + (plan.recompute and rows or output.count),
         original = original and original.buffer.data + original.offset or nil,
+        weight = nil, bias = nil,
+        rows = rows, width = width,
+        row_stride = rank == 2 and input.strides[1] or 0,
+        column_stride = input.strides[rank], epsilon = plan.epsilon,
+    }})
+end
+
+local function affine_arguments(output, plan, input, weight, bias)
+    local width, rank = plan.width, #input.shape
+    local rows = output.count / width
+    return ffi.new("sm_layer_norm[1]", {{
+        output = output.buffer.data, input = input.buffer.data + input.offset,
+        centered = nil, mean = nil, deviation = nil, original = nil,
+        weight = weight.buffer.data + weight.offset,
+        bias = bias and (bias.buffer.data + bias.offset) or nil,
         rows = rows, width = width,
         row_stride = rank == 2 and input.strides[1] or 0,
         column_stride = input.strides[rank], epsilon = plan.epsilon,
@@ -29,6 +44,13 @@ function layer_norm.forward(output, plan, inputs)
     plan.statistics = memory.allocate((plan.recompute and rows or output.count) + rows, float32, "cuda")
     local kernel = plan.width <= 128 and "sm_layer_norm_forward" or "sm_layer_norm_wide_forward"
     compiler.enqueue(kernel, rows * 32, arguments(output, plan, inputs[1]), output, { inputs, plan })
+end
+
+function layer_norm.forward_affine(output, plan, inputs)
+    local rows = output.count / plan.width
+    local kernel = plan.width <= 128 and "sm_layer_norm_forward" or "sm_layer_norm_wide_forward"
+    compiler.enqueue(kernel, rows * 32,
+        affine_arguments(output, plan, inputs[1], inputs[2], inputs[3]), output, { inputs, plan })
 end
 
 function layer_norm.backward(output, plan, gradient, original)

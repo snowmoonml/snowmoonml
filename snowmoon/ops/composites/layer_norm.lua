@@ -1,6 +1,7 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local cpu = require("snowmoon.backend.cpu.layer_norm")
 local cuda = require("snowmoon.backend.cuda.layer_norm")
 local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
@@ -28,6 +29,39 @@ end
 define_rows("layer_norm_rows", false)
 define_rows("layer_norm_recompute_rows", true)
 
+registry.define{
+    name = "layer_norm_affine_rows", arity = 3, parameters = 1, internal = true,
+    shape = function(inputs, epsilon)
+        local input, weight, bias = inputs[1], inputs[2], inputs[3]
+        local shape = input.shape
+        local width = shape[#shape]
+        assert(#weight.shape == 1 and weight.shape[1] == width,
+            "layer_norm_affine_rows weight shape mismatch")
+        assert(#bias.shape == 1 and bias.shape[1] == width,
+            "layer_norm_affine_rows bias shape mismatch")
+        return { shape = shape, width = width, epsilon = epsilon }
+    end,
+    forward = { cuda = cuda.forward_affine },
+    jvp = false,
+}
+
+registry.define{
+    name = "layer_norm_cpu_rows", arity = 1, parameters = 1, internal = true,
+    shape = function(inputs, epsilon)
+        local shape = inputs[1].shape
+        return { shape = shape, width = shape[#shape], epsilon = epsilon }
+    end,
+    forward = { cpu = cpu.forward },
+    save_inputs = { 1 },
+    backward = function(gradient, node)
+        local value = gradient
+        if not layout.is_contiguous(tensor.state(value)) then value = value:to(value:device()) end
+        local result = tensor.empty(node.plan.shape, "cpu", "float32")
+        cpu.backward(tensor.state(result), node.plan, tensor.state(value), tensor.state(node.arguments[1]))
+        return result
+    end,
+}
+
 return function(input, axis, width, epsilon, single_use, select_replay)
     local state = tensor.state(input)
     if state.buffer.device == "cuda" and state.buffer.dtype == "float32"
@@ -36,6 +70,11 @@ return function(input, axis, width, epsilon, single_use, select_replay)
         local recompute = width > 128 and (single_use or (select_replay and select_replay("layer_norm", state.count * 4)))
         local operation = recompute and "layer_norm_recompute_rows" or "layer_norm_rows"
         return registry.call(operation, input, epsilon)
+    end
+    if state.buffer.device == "cpu" and state.buffer.dtype == "float32"
+        and axis == #state.shape and state.count > 0
+        and not capture.current() and not registry.higher_order() and layout.is_contiguous(state) then
+        return registry.call("layer_norm_cpu_rows", input, epsilon)
     end
     local centered = input - input:sum(axis, true) / width
     local variance = (centered * centered):sum(axis, true) / width

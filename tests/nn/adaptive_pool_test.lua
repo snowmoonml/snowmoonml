@@ -48,4 +48,46 @@ check.fails("positive spatial extents", function() average(tensor({}, { 1, 0, 3,
 check.fails("positive integer", function() sm.nn.AdaptiveAvgPool3d({ 2, 0, 1 }) end)
 check.fails("output axis", function() sm.nn.AdaptiveMaxPool2d({ [3] = 1 }) end)
 
-print("PASS " .. device .. " adaptive pooling, uneven bins, fixed and preserved axes, gradients, and JIT")
+do
+    local function values(shape, offset)
+        local data, count = {}, 1
+        for _ = 1, shape[1] * shape[2] * shape[3] * shape[4] * (shape[5] or 1) do
+            data[count] = ((count * 7 + offset) % 13 - 6) / 17
+            count = count + 1
+        end
+        return tensor(data, shape)
+    end
+    for _, case in ipairs({
+        { layer = sm.nn.AdaptiveAvgPool2d({ 1, 3 }), shape = { 1, 1, 5, 1 } },
+        { layer = sm.nn.AdaptiveAvgPool3d({ 2, 2, 2 }), shape = { 1, 3, 4, 3, 1 } },
+    }) do
+        local point, direction = values(case.shape, 1), values(case.shape, 5)
+        local layer = case.layer
+        local function objective(x)
+            local y = layer(x)
+            return (y * y * y):sum()
+        end
+        local first = sm.grad(objective)
+        local reverse = sm.grad(function(x)
+            return (first(x) * direction):sum()
+        end)(point)
+        local _, mixed = sm.jvp(first, { point }, { direction })
+        assert((reverse - mixed):abs():max():get() <= (device == "cuda" and 1e-4 or 2e-5),
+            "AdaptiveAvgPool jvp(grad) differs from grad(grad)")
+        local step = 1e-2
+        local numeric = (first(point + step * direction) - first(point - step * direction)) / (2 * step)
+        assert((reverse - numeric):abs():max():get() <= (device == "cuda" and 3e-2 or 2e-2),
+            "AdaptiveAvgPool higher-order derivative differs from finite difference")
+    end
+    check.fails("higher-order differentiation is unavailable for max pooling", function()
+        local layer = sm.nn.AdaptiveMaxPool2d({ 1, 3 })
+        local point = values({ 1, 1, 5, 1 }, 1)
+        local direction = values({ 1, 1, 5, 1 }, 5)
+        local first = sm.grad(function(x) return layer(x):sum() end)
+        return sm.grad(function(x)
+            return (first(x) * direction):sum()
+        end)(point)
+    end)
+end
+
+print("PASS " .. device .. " adaptive pooling, uneven bins, fixed and preserved axes, gradients, higher-order, and JIT")

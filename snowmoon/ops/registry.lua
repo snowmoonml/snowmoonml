@@ -19,6 +19,7 @@ local extensions = {}
 local copy = { cpu = cpu.copy, cuda = cuda.copy, metal = metal.copy, rocm = rocm.copy }
 local observer
 local forward_observer
+local profile_hook
 
 local function autocast_arguments(definition, arity, ...)
     local force_float32 = definition.autocast_float32 and precision.get("activations") ~= "float32"
@@ -192,7 +193,16 @@ function registry.define(definition)
             if inplace and observer then
                 observer.before_write(arity, ...)
             end
-            local result, plan = execute(definition, arity, inplace, ...)
+            local result, plan
+            if profile_hook then
+                local token = profile_hook.enter(name)
+                local results = { pcall(execute, definition, arity, inplace, ...) }
+                profile_hook.leave(token)
+                if not results[1] then error(results[2], 0) end
+                result, plan = results[2], results[3]
+            else
+                result, plan = execute(definition, arity, inplace, ...)
+            end
             if not inplace and observer and definition.backward then
                 observer.record(definition, arity, result, plan, ...)
             end
@@ -243,8 +253,19 @@ function registry.replay_extension(name, metadata, ...)
     return extensions[name](metadata, ...)
 end
 
+function registry.observe_profile(hook)
+    assert(hook == nil or (type(hook) == "table" and type(hook.enter) == "function"
+        and type(hook.leave) == "function"), "profile hook must provide enter and leave callbacks")
+    profile_hook = hook
+    return hook
+end
+
 function registry.higher_order()
     return (observer and observer.higher_order()) or registry.forward_active()
+end
+
+function registry.tracked(value)
+    return observer ~= nil and observer.recording() and observer.tracks(value) == true
 end
 
 function registry.forward_active()

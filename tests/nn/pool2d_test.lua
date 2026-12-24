@@ -55,5 +55,46 @@ return function(device)
     check.tensor(sm.jit(function(x) return rectangular(x) end)(strided):to("cpu"), { 1, 1, 1, 2 }, { 10, 12 })
     check.fails("padding exceeds", function() sm.nn.MaxPool2d(2, { padding = 2 }) end)
     check.fails("invalid AvgPool2d option", function() sm.nn.AvgPool2d(2, { count_include_pad = 1 }) end)
-    print("PASS " .. device .. " pooling ties, overlaps, padding, strided inputs, and numerical gradients")
+    do
+        local function values(shape, offset)
+            local data, count = {}, 1
+            for _ = 1, shape[1] * shape[2] * shape[3] * shape[4] do
+                data[count] = ((count * 7 + offset) % 13 - 6) / 17
+                count = count + 1
+            end
+            return tensor(data, shape)
+        end
+        local point = values({ 1, 3, 4, 1 }, 1)
+        local direction = values({ 1, 3, 4, 1 }, 5)
+        local layers = {
+            sm.nn.AvgPool2d(2, { stride = 1 }),
+            sm.nn.AvgPool2d({ 2, 3 }, { stride = { 1, 2 }, padding = { 1, 1 } }),
+            sm.nn.AvgPool2d({ 2, 3 }, { stride = { 1, 2 }, padding = { 1, 1 }, count_include_pad = false }),
+        }
+        for _, layer in ipairs(layers) do
+            local function objective(x)
+                local y = layer(x)
+                return (y * y * y):sum()
+            end
+            local first = sm.grad(objective)
+            local reverse = sm.grad(function(x)
+                return (first(x) * direction):sum()
+            end)(point)
+            local _, mixed = sm.jvp(first, { point }, { direction })
+            assert((reverse - mixed):abs():max():get() <= 2e-5,
+                "AvgPool2d jvp(grad) differs from grad(grad)")
+            local step = 1e-2
+            local numeric = (first(point + step * direction) - first(point - step * direction)) / (2 * step)
+            assert((reverse - numeric):abs():max():get() <= 2e-2,
+                "AvgPool2d higher-order derivative differs from finite difference")
+        end
+        check.fails("higher-order differentiation is unavailable for max pooling", function()
+            local layer = sm.nn.MaxPool2d(2, { stride = 1 })
+            local first = sm.grad(function(x) return layer(x):sum() end)
+            return sm.grad(function(x)
+                return (first(x) * direction):sum()
+            end)(point)
+        end)
+    end
+    print("PASS " .. device .. " pooling ties, overlaps, padding, strided inputs, higher-order, and numerical gradients")
 end

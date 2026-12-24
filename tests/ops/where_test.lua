@@ -49,5 +49,10 @@ check.tensor(jit_where(int32_mask, int32_values), { 4 }, { 0, 2, 3, 0 })
 local int64_mask = tensor({ 0, 2 }, { 2, 1 }, { dtype = "int64" })
 local frames = tensor({ 1, 2, 3, 4 }, { 2, 2 })
 check.tensor(sm.where(int64_mask, frames, -1), { 2, 2 }, { -1, -1, 3, 4 })
+local leading_mask = tensor({ 1, 0, 0, 1, 1, 0 }, { 1, 1, 2, 3 })
+local wide_frames = tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }, { 1, 2, 2, 3 })
+check.tensor(sm.where(leading_mask, wide_frames, -7), { 1, 2, 2, 3 }, {
+    1, -7, -7, 4, 5, -7, 7, -7, -7, 10, 11, -7,
+})
 
 if arg and arg[1] then print("PASS " .. device .. " where boolean/integer/float masks, gradients, and JIT") end

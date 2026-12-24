@@ -15,7 +15,7 @@ return function(scores, divisor, causal, probability, seed)
     -- Every square attention matrix uses the same lower-triangular mask.
     if state.buffer.device == "cuda" and state.buffer.dtype == "float32" and not capture.current()
         and not registry.higher_order()
-        and time > 128 and time <= 1024 and state.shape[3] == time and state.count > 0 and layout.is_contiguous(state) then
+        and time > 0 and time <= 1024 and state.shape[3] == time and state.count > 0 and layout.is_contiguous(state) then
         return registry.call("softmax_rows", scores, divisor, probability, seed)
     end
     local mask = causal or causal_mask(scores, time, time, 0)

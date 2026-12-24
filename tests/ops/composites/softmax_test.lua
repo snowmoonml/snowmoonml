@@ -86,6 +86,41 @@ return function(device)
     end
 
     check.gradient(sm.nn.softmax, { input })
+    do
+        local point = tensor({ 0.2, -0.4, 0.7, 0.1, -0.3, 0.5, 0.2, -0.1,
+            -0.2, 0.6, -0.5, 0.3, 0.4, -0.1, 0.2, 0.8 }, { 2, 8 })
+        local direction = tensor({ 0.1, 0.2, -0.1, 0.3, 0.2, -0.1, 0.3, 0.1,
+            -0.2, 0.1, 0.3, -0.1, 0.2, 0.4, -0.3, 0.1 }, { 2, 8 })
+        local function objective(value)
+            local output = sm.nn.softmax(value, 2)
+            return (output * output * output):sum()
+        end
+        local first = sm.grad(objective)
+        local reverse = sm.grad(function(value)
+            return (first(value) * direction):sum()
+        end)(point)
+        local _, mixed = sm.jvp(first, { point }, { direction })
+        assert((reverse - mixed):abs():max():get() <= 1e-4,
+            "softmax jvp(grad) differs from grad(grad)")
+        local function log_objective(value)
+            local output = sm.nn.log_softmax(value, 2)
+            return (output * output * output):sum()
+        end
+        local log_first = sm.grad(log_objective)
+        local log_reverse = sm.grad(function(value)
+            return (log_first(value) * direction):sum()
+        end)(point)
+        local _, log_mixed = sm.jvp(log_first, { point }, { direction })
+        assert((log_reverse - log_mixed):abs():max():get() <= 1e-4,
+            "log_softmax jvp(grad) differs from grad(grad)")
+        if device == "cpu" then
+            local stale = tensor({ 0.2, -0.4, 0.7, 0.1, -0.3, 0.5, 0.2, -0.1,
+                -0.2, 0.6, -0.5, 0.3, 0.4, -0.1, 0.2, 0.8 }, { 2, 8 }, true)
+            local output = sm.nn.log_softmax(stale, 2)
+            sm.no_grad(function() stale:set_(9, 1, 1) end)
+            check.fails("saved input 1 was modified in place", function() output:sum():backward() end)
+        end
+    end
     local captured = sm.jit(function(x) return sm.nn.softmax(x, 1) end)
     check.gradient(captured, { input:transpose(1, 2) })
 
