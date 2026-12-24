@@ -92,4 +92,97 @@ local hot = layer(indices(hot_ids), indices(hot_offsets))
 hot:sum():backward()
 check.tensor(weight.grad, { 4, 2 }, { 16, 16, 17, 17, 0, 0, 0, 0 })
 
-print("PASS " .. device .. " EmbeddingBag sum/mean, weighted gradients, empty and padded bags, offset validation, and JIT")
+do
+    -- Forward-mode over unweighted mean bags, weighted sum bags, and compiled replay.
+    local primal = weight:detach()
+    local direction = floats({ 0.5, -1, 2, 0, -3, 4, 1, 2 }, { 4, 2 })
+    local value, tangent = sm.jvp(function(w)
+        return sm.nn.embedding_bag(w, ids, offsets, { padding_index = 0 })
+    end, { primal }, { direction })
+    check.tensor(value, { 5, 2 }, mean)
+    check.tensor(tangent, { 5, 2 }, { 1.25, -0.5, 0, 0, 0.5, -1, 0, 0, -3, 4 })
+    local compiled_value, compiled_tangent = sm.jvp(function(w)
+        return compiled(w, ids, offsets)
+    end, { primal }, { direction })
+    check.tensor(compiled_value, { 5, 2 }, mean)
+    check.tensor(compiled_tangent, { 5, 2 }, { 1.25, -0.5, 0, 0, 0.5, -1, 0, 0, -3, 4 })
+
+    local w = floats({ 1, 2, 3, 4 }, { 2, 2 }):detach()
+    local w_direction = floats({ 1, 0, 0, 1 }, { 2, 2 })
+    local w_ids = indices({ 1, 2, 1, 0 })
+    local w_offsets = indices({ 0, 3, 4 })
+    local s = floats({ 2, -1, 0.5, 0 }):detach()
+    local s_direction = floats({ 0.5, 1, -0.5, 0 })
+    local weighted_value, weighted_tangent = sm.jvp(function(weight_arg, sample_arg)
+        return sm.nn.embedding_bag(weight_arg, w_ids, w_offsets, {
+            mode = "sum", padding_index = 0, per_sample_weights = sample_arg,
+        })
+    end, { w, s }, { w_direction, s_direction })
+    check.tensor(weighted_value, { 2, 2 }, { -0.5, 1, 0, 0 }, 1e-6)
+    check.tensor(weighted_tangent, { 2, 2 }, { 5.5, 3, 0, 0 }, 1e-6)
+end
+
+
+do
+    -- Higher-order reverse through differentiable pooling rules, including
+    -- strided ids/offsets, empty bags, padding, and per-sample weights.
+    local ids_base = indices({ 1, 99, 2, 99, 0, 99, 3, 99, 1, 99, 2, 99, 1, 99 }, { 7, 2 }):select(2, 1)
+    local offsets_base = indices({ 0, 99, 3, 99, 3, 99, 5, 99, 7, 99 }, { 5, 2 }):select(2, 1)
+    local higher_weight = floats({ 0.5, -1, 2, 0.25, -0.75, 1.5, 0.3, -0.2 }, { 4, 2 }):detach()
+    local weight_direction = floats({ 0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8 }, { 4, 2 })
+    local function pooled_mean(w)
+        return sm.nn.embedding_bag(w, ids_base, offsets_base, { mode = "mean", padding_index = 0 })
+    end
+    local function mean_objective(w)
+        local value = pooled_mean(w)
+        return (value * value):sum()
+    end
+    local gradient, hvp = sm.jvp(sm.grad(mean_objective), { higher_weight }, { weight_direction })
+    local step = 1e-3
+    local plus = sm.grad(mean_objective)(higher_weight + step * weight_direction)
+    local minus = sm.grad(mean_objective)(higher_weight - step * weight_direction)
+    local finite = (plus - minus) / (2 * step)
+    assert((hvp - finite):abs():max():get() < 2e-3, "EmbeddingBag mean HVP mismatch")
+    local nested = sm.grad(function(w)
+        local first = sm.grad(mean_objective)(w)
+        return (first * weight_direction):sum()
+    end)(higher_weight)
+    assert((nested - hvp):abs():max():get() < 2e-5, "EmbeddingBag nested HVP mismatch")
+
+    local samples_higher = floats({ 0.5, -0.2, 0.7, 1.0, -0.4, 0.3, 0.8 }):detach()
+    local sample_direction = floats({ 0.2, -0.1, 0.4, -0.3, 0.5, -0.2, 0.6 })
+    local function weighted_objective(w, s)
+        local value = sm.nn.embedding_bag(w, ids_base, offsets_base, {
+            mode = "sum", padding_index = 0, per_sample_weights = s,
+        })
+        return (value * value):sum()
+    end
+    local function weight_scope(w)
+        return sm.grad(function(w2) return weighted_objective(w2, samples_higher) end)(w)
+    end
+    local _, weighted_hvp = sm.jvp(weight_scope, { higher_weight }, { weight_direction })
+    local weighted_finite = (weight_scope(higher_weight + step * weight_direction)
+        - weight_scope(higher_weight - step * weight_direction)) / (2 * step)
+    assert((weighted_hvp - weighted_finite):abs():max():get() < 2e-3, "EmbeddingBag weighted weight HVP mismatch")
+
+    local function sample_scope(s)
+        return sm.grad(function(s2) return weighted_objective(higher_weight, s2) end)(s)
+    end
+    local _, sample_hvp = sm.jvp(sample_scope, { samples_higher }, { sample_direction })
+    local sample_finite = (sample_scope(samples_higher + step * sample_direction)
+        - sample_scope(samples_higher - step * sample_direction)) / (2 * step)
+    assert((sample_hvp - sample_finite):abs():max():get() < 2e-3, "EmbeddingBag sample HVP mismatch")
+
+    local function mixed_objective(w)
+        local first = sm.grad(function(s) return weighted_objective(w, s) end)(samples_higher)
+        return (first * sample_direction):sum()
+    end
+    local mixed_value, mixed_tangent = sm.jvp(mixed_objective, { higher_weight }, { weight_direction })
+    local mixed_finite = (mixed_objective(higher_weight + step * weight_direction):get()
+        - mixed_objective(higher_weight - step * weight_direction):get()) / (2 * step)
+    assert(mixed_value:get() == mixed_objective(higher_weight):get())
+    assert(math.abs(mixed_tangent:get() - mixed_finite) < 3e-3, "EmbeddingBag mixed HVP mismatch")
+    assert(mixed_tangent:get() == mixed_tangent:get())
+end
+
+print("PASS " .. device .. " EmbeddingBag sum/mean, weighted gradients, empty and padded bags, offset validation, forward-mode, higher-order, and JIT")

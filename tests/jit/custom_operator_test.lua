@@ -126,3 +126,37 @@ end)
 assert(executed == 5)
 
 print("PASS " .. device .. " compiled custom operators, mutation order, alias identity, and metadata guards")
+
+do
+    -- Inference edge cases: sliced symbolic views, nonzero metadata offset/strides,
+    -- and replay dtype validation.
+    local source = tensor({ 0, 1, 2, 3, 4, 5 }, { 3, 2 })
+    local sliced = source:slice(1, 2, 3)
+    local view_op = sm.register_op("jit_test::infer_sliced_view", {
+        aliases = { input = 1, kind = "view" },
+        infer = function(x) return x:transpose(1, 2):slice(2, 1, 1) end,
+        forward = { [device] = function(_, x) return x:transpose(1, 2):slice(2, 1, 1) end },
+    })
+    local compiled_view = sm.jit(function(value) return view_op(value) end)
+    check.tensor(compiled_view(sliced), { 2, 1 }, { 2, 3 })
+    sm.no_grad(function() source:set_(70, 2, 1) end)
+    check.tensor(compiled_view(sliced), { 2, 1 }, { 70, 3 })
+
+    local metadata_op = sm.register_op("jit_test::infer_metadata_offset", {
+        infer = function() return { shape = { 2 }, strides = { 2 }, offset = 1 } end,
+        forward = { [device] = function(ctx, x)
+            local scratch = ctx:empty({ 4 }, "float32")
+            return scratch:slice(1, 2, 4, 2)
+        end },
+    })
+    local metadata_compiled = sm.jit(function(x) return metadata_op(x) end)
+    local viewed = metadata_compiled(tensor({ 1, 2 }))
+    assert(viewed:shape()[1] == 2 and viewed:strides()[1] == 2)
+
+    local wrong_dtype = sm.register_op("jit_test::infer_wrong_dtype", {
+        infer = function(x) return { shape = x:shape(), dtype = "float64" } end,
+        forward = { [device] = function(_, x) return x * 2 end },
+    })
+    local dtype_compiled = sm.jit(function(x) return wrong_dtype(x) end)
+    check.fails("dtype mismatch with infer", function() dtype_compiled(tensor({ 1, 2 })) end)
+end

@@ -303,7 +303,7 @@ typedef struct {
     int *invalid;
     sm_index bags, tokens, width, classes, id_stride, offset_stride, sample_stride;
     sm_index weight_row_stride, weight_column_stride, grad_row_stride, grad_column_stride;
-    int id64, offset64, mean, zero_padding;
+    int id64, offset64, mean, zero_padding, one_based;
 } sm_embedding_bag;
 typedef struct {
     void *output;

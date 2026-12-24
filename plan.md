@@ -1811,10 +1811,44 @@ above and wait for user selection before implementing an item.
   rules are validated/protected and compose with JIT custom-operator replay and
   declared view aliases while mutating operators reject `jvp`; added CPU/Modal
   forward tests and retained explicit missing-rule, bad-tangent, and
-  mutation-guard errors. Remaining C4: higher-order coverage for remaining
-  custom/internal ops, custom backward-rule higher-order support, remat/replay
-  interactions, custom-op inference edge cases, and saved-tensor version
-  stress/control-flow edge cases.
+  mutation-guard errors. Added forward-mode rules for `embedding_bag` /
+  `weighted_embedding_bag` (weight and per-sample-weight tangents, compiled
+  replay) and for the CUDA fused `cross_entropy_rows` op, plus a differentiable
+  `higher_order` rule using composition (`softmax - one_hot` scaled by
+  upstream) so JVP/HVP through compiled CUDA cross-entropy matches the eager
+  composition; added CPU/Modal tests. Added reverse higher-order rules for
+  `embedding_bag` / `weighted_embedding_bag` using differentiable
+  `embedding_lookup` / `embedding_lookup_transpose` paths and internal
+  non-differentiable token-bag/token-scale layout ops (CPU and CUDA reuse the
+  existing embedding-bag preparation kernel with one-based token mapping),
+  covering mean/sum modes, padding, empty bags, strided ids/offsets, and mixed
+  per-sample HVP cases; added CPU/Modal tests. Added implicit-reparameterized
+  CTC forward-mode JVP using the exact logit derivative from the CTC
+  forward/backward trellis (CPU/CUDA backend reuse; derivative cache populated
+  on demand) and finite-difference/reverse-gradient parity tests in
+  `tests/asr.lua`. Audited nesting and confirmed reverse differentiation of
+  the CTC JVP silently produced zero because the native gradient tensor had no
+  autograd dependency; JVP now obtains its gradient through an internal
+  `ctc_logit_gradient` op whose reverse/higher-order rules raise explicit
+  unavailable errors, with regression checks for both `grad(jvp(...))` and
+  `backward()` on tracked JVP output. Expanded C4 edge coverage: custom
+  operator JIT inference symbolic sliced views, metadata-only nonzero
+  offset/strides, replay dtype mismatch; saved-version stress for failed
+  in-place shape rejection atomicity, optimizer-step invalidation, and compiled
+  module live-buffer mutation invalidation, with CPU/CUDA focused checks.
+  Remaining C4: higher-order coverage for remaining custom/internal ops,
+  custom backward-rule higher-order support, broader remat/replay/control-flow
+  interactions, and broader saved-tensor version stress cases. Fixed an observed
+  custom-JVP mutation bug: both `sm.custom_gradient` and `sm.register_op` JVP
+  callbacks could modify input tangent tensors in place because tangent buffers
+  were omitted from callback write-protection; tangent buffers are now
+  protected, with CPU/CUDA regression tests and documentation updates. JVP
+  rules also receive a shallow copy of the saved table so table-key writes
+  cannot corrupt backward snapshots or caller-held tables. Found and fixed a
+  flaky DLPack GC-ownership test: LuaJIT traces could retain temporary view
+  arguments from `check.tensor`/`check.fails`, pinning the imported view and
+  delaying the producer release; the test now flushes JIT traces before the
+  final collection (400 consecutive isolated runs passed with JIT on).
 - [~] **C5 Interop completeness.** Safetensors sharding/loading edge cases,
   DLPack revisions/devices, ONNX export coverage and validation, checkpoint
   resharding, dtype preservation. Progress: added sharded Safetensors writing

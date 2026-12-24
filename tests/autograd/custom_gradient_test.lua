@@ -184,6 +184,34 @@ do
     check.fails("jvp for custom_gradient requires matching primal and tangent shapes", function()
         sm.jvp(bad_shape, { point }, { direction })
     end)
+    local mutate_tangent = sm.custom_gradient(function(x) return x * x end, function(_, dy) return dy end,
+        function(_, _, tangent)
+            tangent:set_(99, 1)
+            return tangent
+        end)
+    local tangent_before = direction:get(1)
+    check.fails("cannot modify", function() sm.jvp(mutate_tangent, { point }, { direction }) end)
+    assert(direction:get(1) == tangent_before, "failed custom_gradient jvp modified the tangent input")
+    local exposed_saved
+    local saved_isolated = sm.custom_gradient(function(x)
+        local saved = { input = x, scale = 2 }
+        exposed_saved = saved
+        return x * x, saved
+    end, function(saved, dy)
+        return 2 * saved.scale * saved.input * dy
+    end, function(saved, _, tangent)
+        local scale = saved.scale
+        saved.scale = 999
+        return 2 * scale * saved.input * tangent
+    end)
+    local isolated_value, isolated_tangent = sm.jvp(saved_isolated, { point }, { direction })
+    check.tensor(isolated_value, { 3 }, { 1, 4, 9 })
+    check.tensor(isolated_tangent, { 3 }, { 16, 40, 72 })
+    assert(exposed_saved.scale == 2, "custom_gradient jvp mutated the saved table keys")
+    local isolated_grad = sm.grad(function(x)
+        return (saved_isolated(x) * direction):sum()
+    end)(point)
+    check.tensor(isolated_grad, { 3 }, { 16, 40, 72 })
     local mutate_saved = sm.custom_gradient(function(x)
         return x * x, { input = x }
     end, function(saved, dy)

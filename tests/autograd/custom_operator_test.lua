@@ -215,6 +215,38 @@ do
     check.fails("jvp for test::bad_jvp requires matching primal and tangent shapes", function()
         sm.jvp(bad_jvp, { input }, { direction })
     end)
+    local tangent_mutator = sm.register_op("test::tangent_mutator", {
+        forward = { [device] = function(_, v) return v * 2 end },
+        jvp = function(_, _, tangent)
+            tangent:set_(99, 1)
+            return tangent
+        end,
+    })
+    local tangent_before = direction:get(1)
+    check.fails("cannot modify", function() sm.jvp(tangent_mutator, { input }, { direction }) end)
+    assert(direction:get(1) == tangent_before, "failed custom operator jvp modified the tangent input")
+    local operator_saved
+    local saved_isolated = sm.register_op("test::saved_isolated", {
+        forward = { [device] = function(_, v)
+            local saved = { factor = 4 }
+            operator_saved = saved
+            return v * 2, saved
+        end },
+        backward = function(saved, dy) return saved.factor * dy end,
+        jvp = function(saved, _, tangent)
+            local factor = saved.factor
+            saved.factor = 123
+            return factor * tangent
+        end,
+    })
+    local isolated_value, isolated_tangent = sm.jvp(saved_isolated, { input }, { direction })
+    check.tensor(isolated_value, { 4 }, { 4, 8, 12, 16 })
+    check.tensor(isolated_tangent, { 4 }, { 4, 8, 12, 16 })
+    assert(operator_saved.factor == 4, "custom operator jvp mutated the saved table keys")
+    local isolated_grad = sm.grad(function(v)
+        return (saved_isolated(v) * direction):sum()
+    end)(input)
+    check.tensor(isolated_grad, { 4 }, { 4, 8, 12, 16 })
     local recovered_value, recovered_tangent = sm.jvp(function(v) return v * 3 end, { input }, { direction })
     check.tensor(recovered_value, { 4 }, { 6, 12, 18, 24 })
     check.tensor(recovered_tangent, { 4 }, { 3, 6, 9, 12 })

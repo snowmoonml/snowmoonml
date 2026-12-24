@@ -59,4 +59,33 @@ function backend.backward(weight_grad, sample_grad, plan, inputs, gradient)
     if weight_grad then indexed.backward(weight_grad, plan, indices, gradient, bags, scales) end
 end
 
+
+local function layout_arguments(plan, ids, offsets, token_bags, token_scales, one_based)
+    return ffi.new("sm_embedding_bag[1]", {{
+        token_bags = token_bags and ffi.cast("sm_index *", token_bags.buffer.data) or nil,
+        token_scales = token_scales and token_scales.buffer.data or nil,
+        ids = pointer(ids), offsets = pointer(offsets),
+        bags = plan.bags, tokens = ids.count,
+        id_stride = ids.strides[1], offset_stride = offsets.strides[1],
+        id64 = ids.buffer.dtype == "int64" and 1 or 0,
+        offset64 = offsets.buffer.dtype == "int64" and 1 or 0,
+        mean = plan.mean and 1 or 0, zero_padding = plan.zero_padding and 1 or 0,
+        one_based = one_based and 1 or 0,
+    }})
+end
+
+function backend.layout_tokens(output, plan, inputs)
+    local ids, offsets = inputs[1], inputs[2]
+    if output.count == 0 then return end
+    local args = layout_arguments(plan, ids, offsets, output, nil, true)
+    compiler.enqueue("sm_embedding_bag_backward_prepare", plan.bags, args, output, { ids, offsets })
+end
+
+function backend.layout_scales(output, plan, inputs)
+    local ids, offsets = inputs[1], inputs[2]
+    if output.count == 0 then return end
+    local args = layout_arguments(plan, ids, offsets, nil, output, false)
+    compiler.enqueue("sm_embedding_bag_backward_prepare", plan.bags, args, output, { ids, offsets })
+end
+
 return backend

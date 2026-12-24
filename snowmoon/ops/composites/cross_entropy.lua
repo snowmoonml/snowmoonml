@@ -53,6 +53,26 @@ registry.define{
         cuda.backward(tensor.state(result), node.plan, scores, labels, tensor.state(gradient))
         return result
     end,
+    jvp = function(d, output, plan, logits, labels)
+        local tangent = d[1] or tensor.full_like(logits, 0, "float32")
+        local shifted = logits - logits:max(2, true)
+        local log_norm = shifted_log_sum(shifted, 2)
+        local probabilities = (shifted - log_norm):exp()
+        local selected = op("select_class", tangent, labels)
+        return (probabilities * tangent):sum(2) - selected
+    end,
+    higher_order = function(gradient, node)
+        local logits, labels = unpack(node.arguments)
+        local rows, classes = logits:shape()[1], logits:shape()[2]
+        local shifted = logits - logits:max(2, true)
+        local log_norm = shifted_log_sum(shifted, 2)
+        local probabilities = (shifted - log_norm):exp()
+        local labels_2d = labels:contiguous():reshape({ rows, 1 })
+        local ones = tensor.full_like(labels, 1, "float32"):reshape({ rows, 1 })
+        local one_hot = op("scatter", tensor.full_like(logits, 0, "float32"), labels_2d, ones, 2)
+        local scale = gradient:contiguous():reshape({ rows, 1 })
+        return scale * (probabilities - one_hot), nil
+    end,
 }
 
 local function row_losses(logits, targets, scores, labels)

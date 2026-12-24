@@ -81,4 +81,39 @@ function backend.backward(weight_grad, sample_grad, plan, inputs, gradient)
     end)
 end
 
+
+local function layout_ranges(plan, ids, offsets, visit)
+    for bag = 0, plan.bags - 1 do
+        local first = tonumber(read(offsets, bag))
+        local last = tonumber(read(offsets, bag + 1))
+        visit(bag, first, last)
+    end
+end
+
+function backend.layout_tokens(output, plan, inputs)
+    local ids, offsets = inputs[1], inputs[2]
+    local result = output.buffer.data
+    layout_ranges(plan, ids, offsets, function(bag, first, last)
+        for item = first, last - 1 do result[item] = bag + 1 end
+    end)
+end
+
+function backend.layout_scales(output, plan, inputs)
+    local ids, offsets = inputs[1], inputs[2]
+    local result = output.buffer.data
+    layout_ranges(plan, ids, offsets, function(_, first, last)
+        local count = last - first
+        if plan.mean and plan.zero_padding then
+            for item = first, last - 1 do
+                if tonumber(read(ids, item)) == 0 then count = count - 1 end
+            end
+        end
+        local scale = plan.mean and (count > 0 and 1 / count or 0) or 1
+        for item = first, last - 1 do
+            local id = tonumber(read(ids, item))
+            result[item] = (plan.zero_padding and id == 0) and 0 or scale
+        end
+    end)
+end
+
 return backend

@@ -63,6 +63,8 @@ sm.memory.scope(function() end)
 assert(calls() == 0, "DLPack owner died while a view was still live")
 check.tensor(retained, { 2, 2 }, { 1, 2, 4, 5 })
 retained = nil
+-- LuaJIT traces may retain temporary view roots captured while checking the alias.
+jit.flush()
 for _ = 1, 3 do collectgarbage("collect") end
 assert(calls() == 1, "DLPack owner must release exactly once")
 callback:free()

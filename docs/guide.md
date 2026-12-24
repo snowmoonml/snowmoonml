@@ -722,7 +722,16 @@ involved provide the required derivative rules. `sm.no_grad` controls
 reverse-mode recording. Use `:detach()` to stop the forward tangent too.
 JIT functions use registry replay so their operators can propagate tangents.
 Dropout applies the primal mask to the tangent and advances its generator
-once. Operators without a forward rule report an error when given a
+once. Fused CUDA cross-entropy rows propagate forward tangents and support
+higher-order reverse differentiation through their composition rule.
+EmbeddingBag sum/mean and per-sample weighted pooling support forward-mode
+and higher-order reverse differentiation (including Hessian-vector products);
+pooling layout helpers are non-differentiable integer-index mappings. CTC
+loss supports forward-mode through its exact logit derivative (the scalar
+directional derivative is the gradient/logit dot product); reverse-differentiating
+that first-order JVP explicitly raises because the CTC posterior Hessian is not
+yet implemented.
+Operators without a forward rule report an error when given a
 tangent-bearing input.
 
 The current scope supports one forward transform at a time. Use functional
@@ -870,8 +879,11 @@ The optional `jvp(saved, output, tangent1, ..., tangentN)` receives the
 saved table, the primal output, and one tangent or `nil` per forward argument,
 in argument order. Return one tangent tensor matching the output's shape,
 dtype, and device. The forward callback runs without recording tangents;
-`saved` and the output must be treated as read-only. Custom backward
-callbacks remain opaque to higher-order reverse differentiation.
+`saved`, the output, and input tangents must be treated as read-only and are
+write-protected. The rule receives a shallow copy of the saved table, so
+table-key writes do not change the backward snapshot or the caller's table.
+Custom backward callbacks remain opaque to higher-order reverse
+differentiation.
 
 ### Register a named operator
 
@@ -881,8 +893,10 @@ Snowmoon picks the implementation from the device of the tensor arguments.
 An optional `backward(saved, dy)` uses the same saved-table and gradient
 rules as `sm.custom_gradient`. An optional `jvp(saved, output, tangent1, ...,
 tangentN)` uses the same forward-mode callback contract as `sm.custom_gradient`
-and is required when an active tangent reaches the operator. Mutating
-operators are rejected inside `sm.jvp`.
+and is required when an active tangent reaches the operator. Inputs, saved
+values, the output, and input tangents are write-protected during the rule;
+the rule receives a shallow copy of the saved table, and mutating operators
+are rejected inside `sm.jvp`.
 
 ```lua
 local twice = sm.register_op("example::twice", {
@@ -1105,7 +1119,9 @@ is a flat FP32 tensor with one weight per ID. Backward computes dense
 gradients for the embedding table and gradients for the per-sample weights.
 Use `sm.nn.embedding_bag(weight, ids, offsets, options)` with a caller-owned
 table and `options.per_sample_weights`. Pooling supports strided inputs,
-CPU, CUDA, and JIT, and writes pooled rows directly.
+CPU, CUDA, and JIT, and writes pooled rows directly. Forward-mode and
+higher-order reverse differentiation cover both the table and per-sample
+weights, including padded and empty bags.
 
 ### Initialize weights
 

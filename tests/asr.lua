@@ -113,6 +113,46 @@ return function(device)
     end)(logits)
     check.tensor(snapshot, { 1, 2, 3 }, { 0, -1 / 3, 1 / 3, 0, -1 / 3, 1 / 3 }, 1e-6)
 
+    -- Forward-mode derivative of the scalar CTC objective and finite-difference parity.
+    local jvp_values, jvp_direction = {}, {}
+    for i = 1, 18 do
+        jvp_values[i] = math.sin(i * 0.37)
+        jvp_direction[i] = math.cos(i * 0.21)
+    end
+    local jvp_input = tensor(jvp_values, { 1, 3, 6 })
+    local jvp_tangent = tensor(jvp_direction, { 1, 3, 6 })
+    local jvp_targets = { { 2, 4 } }
+    local value, directional = sm.jvp(function(value)
+        return sm.nn.ctc_loss(value, jvp_targets)
+    end, { jvp_input }, { jvp_tangent })
+    local reference_grad = sm.grad(function(value)
+        return sm.nn.ctc_loss(value, jvp_targets)
+    end)(jvp_input)
+    assert((directional - (reference_grad * jvp_tangent):sum()):abs():max():get() <= 2e-6,
+        "CTC forward-mode derivative disagrees with reverse gradient")
+    local step = 1e-3
+    local high = sm.nn.ctc_loss(jvp_input + step * jvp_tangent, jvp_targets)
+    local low = sm.nn.ctc_loss(jvp_input - step * jvp_tangent, jvp_targets)
+    assert(math.abs(directional:get() - (high:get() - low:get()) / (2 * step)) <= 2e-4,
+        "CTC forward-mode derivative disagrees with finite difference")
+    assert(value:get() == sm.nn.ctc_loss(jvp_input, jvp_targets):get())
+    check.fails("reverse-mode differentiation of ctc_loss forward-mode JVP is unavailable", function()
+        sm.grad(function(input_value)
+            local _, derivative = sm.jvp(function(inner)
+                return sm.nn.ctc_loss(inner, jvp_targets)
+            end, { input_value }, { jvp_tangent })
+            return derivative
+        end)(jvp_input)
+    end)
+    local tracked_input = sm.tensor(jvp_values, { 1, 3, 6 }, { device = device, requires_grad = true })
+    local tracked_value, tracked_direction = sm.jvp(function(inner)
+        return sm.nn.ctc_loss(inner, jvp_targets)
+    end, { tracked_input }, { jvp_tangent })
+    assert(tracked_value:get() == value:get())
+    check.fails("reverse-mode differentiation of ctc_loss forward-mode JVP is unavailable", function()
+        tracked_direction:backward()
+    end)
+
     local decoded = tensor({ 0, 3, 0, 0, 2, 0, 3, 0, 0, 0, 3, 0, 0, 0, 3, 0, 3, 0 }, { 1, 6, 3 })
     assert(table.concat(sm.nn.ctc_decode(decoded, { 5 })[1], ",") == "2,2,3")
     local tokens, blanks = sm.nn.ctc_decode(decoded, { 5 }, 2, true)

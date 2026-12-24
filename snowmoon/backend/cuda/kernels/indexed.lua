@@ -229,12 +229,14 @@ extern "C" __global__ void sm_embedding_bag_backward_prepare(const __grid_consta
         }
         const float mean_scale = count > 0 ? (float)(1.0 / count) : 0;
         for (sm_index item = first; item < last; ++item) {
-            if (args.token_bags) args.token_bags[item] = bag;
+            const long long id = bag_id(args, item);
+            if (args.token_bags) args.token_bags[item] = bag + (args.one_based ? 1 : 0);
             if (args.token_scales) {
-                args.token_scales[item] = args.samples ? args.samples[item * args.sample_stride] : mean_scale;
+                args.token_scales[item] = args.zero_padding && id == 0 ? 0.0f
+                    : (args.samples ? args.samples[item * args.sample_stride]
+                        : (args.mean ? mean_scale : 1.0f));
             }
             if (args.sample_gradient) {
-                const long long id = bag_id(args, item);
                 double total = 0;
                 if (id != 0) {
                     const float *row = args.weight + (id - 1) * args.weight_row_stride;

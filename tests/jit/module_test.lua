@@ -107,4 +107,14 @@ check.fails("compiled module", function()
 end)
 assert(counter.count:get() == 6)
 
+
+do
+    local live = sm.nn.Module(function(self, x) return self.scale * x end)
+        :register_buffer("scale", tensor({ 2 }, {}))
+    local compiled_live = sm.jit(live)
+    local input = sm.tensor({ 3 }, {}, { device = device, requires_grad = true })
+    local output = compiled_live(input)
+    sm.no_grad(function() live.scale:set_(9) end)
+    check.fails("mul saved input 1 was modified in place", function() output:sum():backward() end)
+end
 print("PASS " .. device .. " mode-aware module JIT, live buffers, state updates, and gradients")

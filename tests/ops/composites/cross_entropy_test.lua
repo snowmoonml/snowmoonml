@@ -188,6 +188,26 @@ if large:device() == "cuda" then
         local expected_grad = gradient(compiled, scores, labels)
         assert((actual_grad - expected_grad):abs():max():get() <= 2e-7,
             "cross_entropy gradient disagreement at " .. classes .. " classes")
+        if classes <= 1024 then
+            local direction_values = {}
+            for i = 1, 5 * classes do direction_values[i] = ((i * 7) % 11 - 5) / 4 end
+            local direction = sm.tensor(direction_values, { 5, classes })
+            local value, tangent = sm.jvp(compiled, { scores, labels }, { direction, false })
+            local reference_value, reference_tangent =
+                sm.jvp(sm.nn.cross_entropy, { scores, labels }, { direction, false })
+            check.tensor(value, {}, { reference_value:get() }, 1e-6)
+            assert(math.abs(tangent:get() - reference_tangent:get()) <= 2e-5,
+                "cross_entropy JVP disagreement at " .. classes .. " classes")
+            local function objective(x) return compiled(x, labels) end
+            local function reference_objective(x) return sm.nn.cross_entropy(x, labels) end
+            local gradient_value, hvp = sm.jvp(sm.grad(objective), { scores }, { direction })
+            local reference_gradient, reference_hvp =
+                sm.jvp(sm.grad(reference_objective), { scores }, { direction })
+            assert((gradient_value - reference_gradient):abs():max():get() <= 2e-7,
+                "cross_entropy gradient JVP mismatch at " .. classes .. " classes")
+            assert((hvp - reference_hvp):abs():max():get() <= 2e-6,
+                "cross_entropy higher-order mismatch at " .. classes .. " classes")
+        end
         labels:set_(classes + 1, 5)
         check.fails("class out of range", function() sm.nn.cross_entropy(scores, labels) end)
     end

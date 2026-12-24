@@ -183,9 +183,17 @@ local function register(name, specification)
                 if value_state then rule_buffers[value_state.buffer] = true end
             end
             protect(output)
-            for _, value in pairs(results[2] or {}) do protect(value) end
+            local saved_copy
+            if results[2] then
+                saved_copy = {}
+                for key, value in pairs(results[2]) do
+                    saved_copy[key] = value
+                    protect(value)
+                end
+            end
+            for index = 1, arguments.count do protect(tangents[index]) end
             forward_ad.rule(name, output, tape.custom_callback, rule_buffers, forward_rule,
-                results[2], output, unpack(tangents, 1, arguments.count))
+                saved_copy, output, unpack(tangents, 1, arguments.count))
         end
         return output
     end

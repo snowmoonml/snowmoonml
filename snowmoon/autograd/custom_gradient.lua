@@ -133,9 +133,15 @@ function custom.wrap(forward, backward, jvp)
             for buffer in pairs(buffers) do rule_buffers[buffer] = true end
             protect(rule_buffers, output)
             local saved = results[2]
-            for _, value in pairs(saved or {}) do protect(rule_buffers, value) end
+            local saved_copy
+            if saved then
+                saved_copy = {}
+                for key, value in pairs(saved) do saved_copy[key] = value end
+                for _, value in pairs(saved) do protect(rule_buffers, value) end
+            end
+            for index = 1, arity do protect(rule_buffers, tangents[index]) end
             forward_ad.rule("custom_gradient", output, tape.custom_callback, rule_buffers, jvp,
-                saved, output, unpack(tangents, 1, arity))
+                saved_copy, output, unpack(tangents, 1, arity))
         end
         return output
     end
