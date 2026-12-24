@@ -42,6 +42,14 @@ function tape.custom_callback(buffers, fn, ...)
     return with_scope({}, false, { buffers = buffers, parent = current().protection }, nil, fn, ...)
 end
 
+-- Preserve the active graph/recording mode while protecting callback buffers.
+-- Used by custom forward-mode rules whose operations may need outer reverse tracing.
+function tape.protected_callback(buffers, fn, ...)
+    local scope = current()
+    return with_scope(scope.graph, scope.recording,
+        { buffers = buffers, parent = scope.protection }, scope.parent, fn, ...)
+end
+
 function tape.functional_scope(graph, fn, ...)
     local outer = current()
     local parent = outer.recording and outer.graph.functional and outer or nil

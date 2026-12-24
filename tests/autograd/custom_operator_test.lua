@@ -247,6 +247,17 @@ do
         return (saved_isolated(v) * direction):sum()
     end)(input)
     check.tensor(isolated_grad, { 4 }, { 4, 8, 12, 16 })
+    local square_operator = sm.register_op("test::square_operator", {
+        forward = { [device] = function(_, v) return v * v, { input = v } end },
+        backward = function(saved, dy) return 2 * saved.input * dy end,
+        jvp = function(saved, _, tangent) return 2 * saved.input * tangent end,
+    })
+    local tangent_grad = sm.grad(function(v)
+        local _, derivative = sm.jvp(function(x) return square_operator(x) end, { v }, { direction })
+        return derivative:sum()
+    end)(input)
+    check.tensor(tangent_grad, { 4 }, { 2 * direction:get(1), 2 * direction:get(2),
+        2 * direction:get(3), 2 * direction:get(4) })
     local recovered_value, recovered_tangent = sm.jvp(function(v) return v * 3 end, { input }, { direction })
     check.tensor(recovered_value, { 4 }, { 6, 12, 18, 24 })
     check.tensor(recovered_tangent, { 4 }, { 3, 6, 9, 12 })

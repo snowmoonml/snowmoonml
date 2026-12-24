@@ -795,6 +795,27 @@ behavior alone does not prove native mixed-precision acceleration.
   gradient scaling, and CPU reference behavior.
 - Every optimization records before/after benchmark numbers, preserves
   correctness tolerances, and updates regression thresholds/backend matrix.
+- Measured CPU matmul optimization: hoisted `plan.inner` and matrix inner
+  strides out of `backend/cpu/matmul.lua` dot-product calls and selected the
+  dot kernel outside the output loops; 64x64 float32 CPU microbenchmark median
+  moved from ~0.415–0.421 ms to ~0.394–0.402 ms (~4–6%) with exact summation
+  order preserved. Focused matmul/float64/float16/decompositions/layers and
+  full `make test-ml` pass; accepted 0B thresholds unchanged. Full CPU 0B
+  candidate (second run) passed regression checks with `sum_axis2_ms`
+  0.0138 vs accepted 0.0333 and training/inference parity intact; one earlier
+  run was rejected on optimizer timing noise (range 2.3–5.4 ms), recorded as
+  benchmark variability rather than adjusting thresholds. CPU profiling showed
+  `memory.lua` allocation/finalization was hot (~49% samples); a bounded 16 MiB
+  CPU block-reuse prototype reduced samples to ~31% and modestly improved a
+  training run, but stress testing (`module_lifetime`, repeated tensors) exposed
+  address reuse while an allocation was still active, so the prototype was
+  reverted and not retained. Future allocator work must preserve opaque
+  ownership/generation checks and pass the lifetime stress tests. Added a
+  pointwise `broadcast.shape` fast path for equal, non-unit-shape binary inputs
+  that reuses their stride arrays (no plan-table mutation): 64x64 float32 CPU
+  add microbenchmark median ~0.0109–0.0136 ms vs ~0.012–0.015 ms before, with
+  focused add/where/movement and full CPU suite checks; training timing remains
+  noisy and is not claimed as a regression improvement.
 
 #### Stage 4 — Scale and refine end-to-end training and pretrained inference workloads
 - Scale/refine the 0B minimal benchmarks into real transformer workloads:
@@ -1836,9 +1857,22 @@ above and wait for user selection before implementing an item.
   offset/strides, replay dtype mismatch; saved-version stress for failed
   in-place shape rejection atomicity, optimizer-step invalidation, and compiled
   module live-buffer mutation invalidation, with CPU/CUDA focused checks.
-  Remaining C4: higher-order coverage for remaining custom/internal ops,
-  custom backward-rule higher-order support, broader remat/replay/control-flow
-  interactions, and broader saved-tensor version stress cases. Fixed an observed
+  Audited custom JVP nesting and found reverse-of-forward silently produced
+  zero because JVP callbacks ran under reverse recording disabled; added
+  `tape.protected_callback` preserving the active graph/recording while
+  protecting callback buffers, switched custom gradient/operator JVP rules to
+  it, and added `sm.grad(jvp(...))` parity tests for both APIs. Audited nested
+  remat transforms and found reverse-of-forward through remat silently returned
+  zero because forward-mode remat isolated tangents in a local tape; when an
+  outer reverse pass tracks a primal or tangent, remat now falls back to the
+  ordinary differentiable graph, with reverse-of-forward primal/tangent parity
+  tests added. Added remat interaction regression coverage for JIT/custom
+  operator/custom gradient/grad-state rejections, JIT/vmap rejection of remat,
+  multi-output and non-floating result errors, zero-tangent forward mode, and
+  forward-mode JVP inside remat value/gradient parity. Remaining C4:
+  higher-order coverage for remaining custom/internal ops, custom backward-rule
+  higher-order support, broader control-flow interactions, and broader
+  saved-tensor version stress cases. Fixed an observed
   custom-JVP mutation bug: both `sm.custom_gradient` and `sm.register_op` JVP
   callbacks could modify input tangent tensors in place because tangent buffers
   were omitted from callback write-protection; tangent buffers are now

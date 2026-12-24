@@ -797,7 +797,9 @@ memory than its inputs. Nested reverse-mode differentiation through `remat`
 falls back to recording the ordinary differentiable graph (preserving values
 and derivatives; rematerialization remains a memory optimization). Forward-mode
 `jvp` propagates tangents through explicit remat regions and composes with
-`sm.grad` in either order through the same replay guards.
+`sm.grad` in either order through the same replay guards; when an outer
+reverse pass tracks a primal or tangent, forward-mode remat falls back to the
+ordinary differentiable graph so outer derivatives remain exact.
 
 ```lua
 local projection = sm.remat(function(x, weight, seed)
@@ -882,8 +884,9 @@ dtype, and device. The forward callback runs without recording tangents;
 `saved`, the output, and input tangents must be treated as read-only and are
 write-protected. The rule receives a shallow copy of the saved table, so
 table-key writes do not change the backward snapshot or the caller's table.
-Custom backward callbacks remain opaque to higher-order reverse
-differentiation.
+JVP rules written with Snowmoon operations preserve the active reverse tape,
+so their tangent output can itself be differentiated by `sm.grad`. Custom
+backward callbacks remain opaque to higher-order reverse differentiation.
 
 ### Register a named operator
 
@@ -896,7 +899,9 @@ tangentN)` uses the same forward-mode callback contract as `sm.custom_gradient`
 and is required when an active tangent reaches the operator. Inputs, saved
 values, the output, and input tangents are write-protected during the rule;
 the rule receives a shallow copy of the saved table, and mutating operators
-are rejected inside `sm.jvp`.
+are rejected inside `sm.jvp`. JVP rules written with Snowmoon operations keep
+the active reverse tape, so `sm.grad` over a forward-mode result differentiates
+the rule itself.
 
 ```lua
 local twice = sm.register_op("example::twice", {

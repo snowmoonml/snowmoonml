@@ -212,6 +212,11 @@ do
         return (saved_isolated(x) * direction):sum()
     end)(point)
     check.tensor(isolated_grad, { 3 }, { 16, 40, 72 })
+    local tangent_grad = sm.grad(function(z)
+        local _, tangent = sm.jvp(square, { z }, { direction })
+        return tangent:sum()
+    end)(point)
+    check.tensor(tangent_grad, { 3 }, { 8, 10, 12 })
     local mutate_saved = sm.custom_gradient(function(x)
         return x * x, { input = x }
     end, function(saved, dy)

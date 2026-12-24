@@ -192,7 +192,7 @@ local function register(name, specification)
                 end
             end
             for index = 1, arguments.count do protect(tangents[index]) end
-            forward_ad.rule(name, output, tape.custom_callback, rule_buffers, forward_rule,
+            forward_ad.rule(name, output, tape.protected_callback, rule_buffers, forward_rule,
                 saved_copy, output, unpack(tangents, 1, arguments.count))
         end
         return output

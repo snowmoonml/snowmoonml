@@ -204,6 +204,22 @@ do
     local gradient_expected, hv_expected = sm.jvp(sm.grad(scalar_normal), { point }, { direction })
     forward_close(gradient, gradient_expected, 0, "remat grad value")
     forward_close(hv, hv_expected, 0, "remat grad tangent")
+    local function reverse_of_forward(fn, direction_value)
+        return sm.grad(function(a)
+            local _, derivative = sm.jvp(fn, { a }, { direction_value })
+            return derivative:sum()
+        end)(point)
+    end
+    forward_close(reverse_of_forward(remat_region, direction),
+        reverse_of_forward(region_fn, direction), 0, "remat reverse-of-forward primal")
+    local function reverse_direction(fn, direction_value)
+        return sm.grad(function(a_direction)
+            local _, derivative = sm.jvp(fn, { point }, { a_direction })
+            return derivative:sum()
+        end)(direction_value)
+    end
+    forward_close(reverse_direction(remat_region, direction),
+        reverse_direction(region_fn, direction), 0, "remat reverse-of-forward tangent")
 
     -- Guards remain consistent in forward mode.
     local tracked = sm.tensor({ 1, 2 }, { 2 }, { device = device }):requires_grad_()
@@ -221,3 +237,51 @@ do
 end
 
 print("PASS " .. device .. " explicit remat, backward replay guards, higher-order fallback, forward-mode composition, selective GELU, and automatic region selection")
+
+do
+    -- Replay and nested-transform interactions raise explicit errors.
+    local input = sm.tensor({ 1, 2 }, { 2 }, { device = device })
+    local compiled = sm.jit(function(x) return x * 2 end)
+    check.fails("calling sm.jit is unavailable in a remat region", function()
+        sm.remat(function(x) return compiled(x) end)(input)
+    end)
+    local custom_op = sm.register_op("remat_test::double", {
+        forward = { [device] = function(_, x) return x * 2 end },
+    })
+    check.fails("custom operator callbacks is unavailable in a remat region", function()
+        sm.remat(function(x) return custom_op(x) end)(input)
+    end)
+    local custom = sm.custom_gradient(function(x) return x * x end, function(_, dy) return dy end)
+    check.fails("custom_gradient callbacks is unavailable in a remat region", function()
+        sm.remat(function(x) return custom(x) end)(input)
+    end)
+    check.fails("changing tensor gradient state is unavailable in a remat region", function()
+        sm.remat(function(x)
+            local y = x:requires_grad_()
+            return y * y
+        end)(input)
+    end)
+    check.fails("remat is unavailable inside sm.jit", function()
+        sm.jit(function(x) return sm.remat(function(y) return y * 2 end)(x) end)(input)
+    end)
+    check.fails("remat is unavailable inside sm.vmap", function()
+        sm.vmap(function(x) return sm.remat(function(y) return y * 2 end)(x) end)(input)
+    end)
+    check.fails("remat expects one floating-point tensor result", function()
+        sm.remat(function(x) return x, x end)(input)
+    end)
+    check.fails("remat expects one floating-point tensor result", function()
+        sm.remat(function() return sm.indices({ 1, 2 }, { 2 }, { device = device }) end)()
+    end)
+    local direction = sm.tensor({ 0.5, -0.5 }, { 2 }, { device = device })
+    local plain = sm.remat(function(x) return (x * x * x):sum() end)
+    local value, zero_tangent = sm.jvp(plain, { input }, { false })
+    assert(value:get() == 9 and zero_tangent:get() == 0)
+    local function jvp_inside(x)
+        local _, derivative = sm.jvp(function(y) return (y * y * y):sum() end, { x }, { direction })
+        return derivative
+    end
+    local wrapped = sm.remat(jvp_inside)
+    close(wrapped(input), jvp_inside(input), 0)
+    close(sm.grad(wrapped)(input), sm.grad(jvp_inside)(input), 0)
+end

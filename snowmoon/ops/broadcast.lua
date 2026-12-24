@@ -11,6 +11,18 @@ function broadcast.extent(left, right, axis)
 end
 
 function broadcast.shape(inputs)
+    if #inputs == 2 then
+        local left, right = inputs[1], inputs[2]
+        if #left.shape == #right.shape and layout.same_shape(left.shape, right.shape) then
+            local simple = true
+            for axis = 1, #left.shape do
+                if left.shape[axis] <= 1 then simple = false; break end
+            end
+            if simple then
+                return { shape = layout.copy(left.shape), input_strides = { left.strides, right.strides } }
+            end
+        end
+    end
     local rank = 0
     for _, input in ipairs(inputs) do
         rank = math.max(rank, #input.shape)

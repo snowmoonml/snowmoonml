@@ -86,6 +86,18 @@ function remat.wrap(fn)
         -- optimization and must not change derivative semantics.
         if tape.higher_order() or not tape.recording() then return fn(...) end
         local outer = tape.graph()
+        if forward_ad.active() then
+            -- If an outer reverse pass tracks a primal or its tangent, record
+            -- the ordinary graph so the tangent computation keeps its reverse
+            -- dependency instead of being isolated in a local remat tape.
+            for index = 1, select("#", ...) do
+                local value = select(index, ...)
+                local tangent = forward_ad.tangent(value)
+                if tape.tracked_in(outer, value) or (tangent and tape.tracked_in(outer, tangent)) then
+                    return fn(...)
+                end
+            end
+        end
         local arity, inputs, saved, tracked = select("#", ...), {}, {}, {}
         for i = 1, arity do
             local value = select(i, ...)
