@@ -2,6 +2,12 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local Module = require("snowmoon.nn.module")
+local capture = require("snowmoon.core.capture")
+local layout = require("snowmoon.core.layout")
+local precision = require("snowmoon.core.precision")
+local registry = require("snowmoon.ops.registry")
+local replay = require("snowmoon.core.replay")
+local tensor = require("snowmoon.core.tensor")
 local activations = require("snowmoon.ops.composites.activations")
 local gelu = require("snowmoon.ops.composites.gelu")
 local silu = require("snowmoon.ops.primitives.silu")
@@ -68,6 +74,22 @@ local activation = {
     sigmoid = activations.sigmoid,
     tanh = activations.tanh,
 }
+
+function activation.swiglu(gate, up)
+    local gate_state, up_state = tensor.state(gate), tensor.state(up)
+    local native = gate_state and up_state and gate_state.buffer.device == "cuda"
+        and gate_state.buffer.dtype == up_state.buffer.dtype
+        and (gate_state.buffer.dtype == "float32"
+            or (gate_state.buffer.dtype == "bfloat16" and precision.get("activations") == "bfloat16"))
+    if native and gate_state.buffer.device == up_state.buffer.device
+        and layout.same_shape(gate_state.shape, up_state.shape)
+        and layout.is_contiguous(gate_state) and layout.is_contiguous(up_state)
+        and gate_state.count > 0 and not capture.current() and not replay.current()
+        and not registry.higher_order() and not registry.forward_active() then
+        return registry.call("swiglu", gate, up)
+    end
+    return silu(gate) * up
+end
 
 function activation.ReLU()
     return Module(relu_forward)

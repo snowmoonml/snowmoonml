@@ -101,6 +101,20 @@ local function add(a, b) return a + b end
 local function add_backward(g) return g, g end
 
 binary("add", add, { metamethod = "__add", backward = add_backward })
+registry.define{
+    name = "add3", arity = 3, internal = true,
+    shape = broadcast.shape,
+    forward = { cpu = cpu.add3, cuda = cuda.operation("add3") },
+    backward = function(gradient, node)
+        local partials = {}
+        for slot = 1, 3 do
+            local parent = node.parents[slot]
+            if parent then partials[slot] = gradients.to_shape(gradient, tensor.state(parent).shape) end
+        end
+        return unpack(partials)
+    end,
+    jvp = false,
+}
 register("linear_bias", 2, cpu.binary(add), {
     internal = true, activation_output = true, cuda_operation = "add", backward = add_backward,
     higher_order = true,

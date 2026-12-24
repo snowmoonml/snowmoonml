@@ -135,6 +135,11 @@ return function(device)
     check.tensor(tracked.grad, { 2 }, { -0.5, 0.5 })
 
     if device == "cuda" then
+        local log_input, log_allocations = check.allocations(function()
+            return sm.no_grad(sm.nn.log_softmax, tensor({ 1, 2, 3, -1, 0, 2 }, { 2, 3 }))
+        end)
+        assert(log_allocations == 1, "CUDA log_softmax forward should allocate only its result")
+        assert(log_input:isfinite():all():get(), "CUDA log_softmax produced non-finite values")
         for _, width in ipairs({ 33, 128, 129, 256, 257 }) do row_gradient(width) end
         local mutated = tensor({ 1, 2 }, nil, true)
         local before = sm.nn.softmax(mutated)

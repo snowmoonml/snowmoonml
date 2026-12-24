@@ -37,6 +37,7 @@ registry.define{
 
 registry.define{
     name = "gelu_tanh", arity = 1, internal = true, save_inputs = { 1 },
+    bfloat16 = true,
     shape = function(inputs) return { shape = inputs[1].shape } end,
     forward = { cuda = cuda.forward_tanh },
     backward = function(gradient, node)
@@ -47,6 +48,7 @@ registry.define{
             cuda.backward_tanh(tensor.state(result), tensor.state(input), gradient_state)
             return result
         end
+        if input:dtype() == "bfloat16" then input = input:cast("float32") end
         local inner = scale * input * (1 + 0.044715 * input * input)
         local tanh = inner:tanh()
         local slope = 0.5 * (1 + tanh) + 0.5 * input * (1 - tanh * tanh) * scale
@@ -84,7 +86,9 @@ return function(input, approximation)
             and not capture.current() and not registry.higher_order() then
             return registry.call("gelu_tanh_cpu", input)
         end
-        if state and state.buffer.device == "cuda" and state.buffer.dtype == "float32"
+        local native_dtype = state and (state.buffer.dtype == "float32"
+            or (state.buffer.dtype == "bfloat16" and precision.get("activations") == "bfloat16"))
+        if native_dtype and state.buffer.device == "cuda"
             and state.count > 0 and layout.is_contiguous(state)
             and not capture.current() and not registry.higher_order() and not registry.forward_active() then
             return registry.call("gelu_tanh", input)

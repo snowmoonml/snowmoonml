@@ -195,7 +195,7 @@ function registry.define(definition)
             end
             local result, plan
             if profile_hook then
-                local token = profile_hook.enter(name)
+                local token = profile_hook.enter(name, definition.view == true)
                 local results = { pcall(execute, definition, arity, inplace, ...) }
                 profile_hook.leave(token)
                 if not results[1] then error(results[2], 0) end

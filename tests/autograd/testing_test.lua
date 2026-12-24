@@ -54,11 +54,13 @@ do
         return first * profile_input
     end)
     assert(report.total_calls > 0 and report.total_cpu_ms >= 0)
+    assert(report.total_allocations > 0 and report.total_allocated_bytes > 0)
     assert((profiled - profile_input * profile_input * profile_input):abs():max():get() == 0)
     local names = {}
     for _, operation in ipairs(report.operations) do
         names[operation.name] = true
         assert(operation.calls > 0 and operation.inclusive_ms >= operation.exclusive_ms and operation.exclusive_ms >= 0)
+        assert(operation.allocations >= 0 and operation.allocated_bytes >= 0)
     end
     assert(names.mul, "profile should report the mul operator")
     check.fails("nested profiling", function()
@@ -80,13 +82,28 @@ if device == "cuda" then
     end)
     assert(product:numel() == 1)
     assert(report_cuda.total_calls > 0 and report_cuda.total_cpu_ms >= 0 and report_cuda.total_gpu_ms >= 0)
+    assert(report_cuda.total_allocations > 0 and report_cuda.total_allocated_bytes > 0)
     local names_cuda = {}
     for _, operation in ipairs(report_cuda.operations) do
         names_cuda[operation.name] = true
         assert(operation.calls > 0 and operation.gpu_inclusive_ms >= operation.gpu_exclusive_ms
             and operation.gpu_exclusive_ms >= 0)
+        assert(operation.allocations >= 0 and operation.allocated_bytes >= 0)
     end
     assert(names_cuda.mul and names_cuda.add and names_cuda.sum)
+    local view_report = sm.testing.profile_cuda(function()
+        local flat = left:reshape({ 4 })
+        return flat * 2
+    end)
+    local saw_reshape = false
+    for _, operation in ipairs(view_report.operations) do
+        if operation.name == "reshape" then
+            saw_reshape = true
+            assert(operation.calls > 0 and operation.gpu_inclusive_ms == 0 and operation.gpu_exclusive_ms == 0
+                and operation.allocations == 0 and operation.allocated_bytes == 0)
+        end
+    end
+    assert(saw_reshape, "CUDA profile should report zero-time view operations")
     check.fails("nested profiling", function()
         sm.testing.profile_cuda(function()
             sm.testing.profile(function() return left * 2 end)

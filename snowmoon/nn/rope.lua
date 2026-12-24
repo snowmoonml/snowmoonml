@@ -2,12 +2,16 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local capture = require("snowmoon.core.capture")
+local cuda_apply = require("snowmoon.backend.cuda.rope_apply")
 local device = require("snowmoon.core.device")
 local dtype = require("snowmoon.core.dtype")
 local tensor = require("snowmoon.core.tensor")
 local make_tables = require("snowmoon.ops.composites.rope_tables")
 local joining = require("snowmoon.ops.primitives.concat")
-local op = require("snowmoon.ops.registry").call
+local layout_module = require("snowmoon.core.layout")
+local registry = require("snowmoon.ops.registry")
+local replay = require("snowmoon.core.replay")
+local op = registry.call
 
 local rope = {}
 local apply_options = { dims = true, layout = true, base = true, position_offset = true, positions = true, tables = true }
@@ -48,6 +52,34 @@ local function position_shape(positions)
         "rope positions must be an int32 or int64 tensor with shape [time] or [batch, time]")
     return state, state.shape[#state.shape]
 end
+
+registry.define{
+    name = "rope_apply_cuda", arity = 2, parameters = 2, internal = true, mixed_dtypes = true, bfloat16 = true,
+    shape = function(inputs, width, mode)
+        local input, tables = inputs[1], inputs[2]
+        local shape = input.shape
+        local table_shape = tables.shape
+        assert((#table_shape == 2 and table_shape[1] == shape[3] and table_shape[2] == width)
+            or (#table_shape == 3 and table_shape[1] == shape[1] and table_shape[2] == shape[3]
+                and table_shape[3] == width),
+            "rope tables must match the batch, time and rotary dimensions")
+        return { shape = shape, width = width, half = width / 2, mode = mode,
+            batch = shape[1], heads = shape[2], time = shape[3],
+            explicit = #table_shape == 3 }
+    end,
+    forward = { cuda = cuda_apply.forward },
+    save_inputs = { 1, 2 },
+    backward = function(gradient, node)
+        local input, tables = node.arguments[1], node.arguments[2]
+        local gradient_state = tensor.state(gradient)
+        if not layout_module.is_contiguous(gradient_state) then gradient = gradient:to(gradient:device()) end
+        local result = tensor.empty(node.plan.shape, "cuda", "float32")
+        cuda_apply.backward(tensor.state(result), node.plan, tensor.state(gradient),
+            tensor.state(input), tensor.state(tables))
+        return result
+    end,
+    jvp = false,
+}
 
 function rope.tables(length_or_positions, options)
     local config = options_for(options, table_options, "rope_tables")
@@ -108,6 +140,16 @@ function rope.apply(input, options)
     width = rotary_width(width)
     assert(width <= depth, "rope dims must fit the input head width")
     local coefficients = factors(input, config, state, width, batch, time)
+    if config.tables ~= nil and state.buffer.device == "cuda"
+        and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
+        and width == depth and state.count > 0
+        and tensor.state(config.tables).buffer.device == state.buffer.device
+        and layout_module.is_contiguous(tensor.state(config.tables))
+        and not capture.current() and not replay.current()
+        and not registry.higher_order() and not registry.forward_active() then
+        local mode = layout == "interleaved" and 1 or 0
+        return registry.call("rope_apply_cuda", input, config.tables, width, mode)
+    end
     if #coefficients:shape() == 2 then coefficients = op("stack_axis", coefficients, 1) end
     coefficients = op("stack_axis", coefficients, 2)
     local half = width / 2

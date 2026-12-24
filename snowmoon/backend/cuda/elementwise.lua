@@ -35,6 +35,30 @@ function cuda.silu_backward_bfloat16(output, input, gradient)
     silu_bfloat16("sm_silu_backward_bfloat16", output, input, gradient)
 end
 
+local function swiglu_arguments(output, gate, up, gradient, up_gradient)
+    return ffi.new("sm_swiglu[1]", {{
+        output = output.buffer.data,
+        up_gradient = up_gradient and up_gradient.buffer.data or nil,
+        gate = gate.buffer.data + gate.offset,
+        up = up.buffer.data + up.offset,
+        gradient = gradient and gradient.buffer.data + gradient.offset or nil,
+        count = output.count,
+        input_bfloat16 = gate.buffer.dtype == "bfloat16" and 1 or 0,
+        output_bfloat16 = output.buffer.dtype == "bfloat16" and 1 or 0,
+    }})
+end
+
+function cuda.swiglu_forward(output, _, inputs)
+    compiler.enqueue("sm_swiglu_forward", output.count,
+        swiglu_arguments(output, inputs[1], inputs[2]), output, { inputs })
+end
+
+function cuda.swiglu_backward(output, up_output, gate, up, gradient)
+    compiler.enqueue("sm_swiglu_backward", output.count,
+        swiglu_arguments(output, gate, up, gradient, up_output), output,
+        { gate, up, gradient, up_output })
+end
+
 function cuda.add_gradient_slice(destination, source)
     if destination.count == 0 then return end
     local args = ffi.new("sm_gradient_slice[1]")

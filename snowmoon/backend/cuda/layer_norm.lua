@@ -19,6 +19,7 @@ local function arguments(output, plan, input, original)
         deviation = plan.statistics + (plan.recompute and rows or output.count),
         original = original and original.buffer.data + original.offset or nil,
         weight = nil, bias = nil,
+        weight = nil, bias = nil, dbias = nil,
         rows = rows, width = width,
         row_stride = rank == 2 and input.strides[1] or 0,
         column_stride = input.strides[rank], epsilon = plan.epsilon,
@@ -51,6 +52,36 @@ function layer_norm.forward_affine(output, plan, inputs)
     local kernel = plan.width <= 128 and "sm_layer_norm_forward" or "sm_layer_norm_wide_forward"
     compiler.enqueue(kernel, rows * 32,
         affine_arguments(output, plan, inputs[1], inputs[2], inputs[3]), output, { inputs, plan })
+end
+
+function layer_norm.forward_affine_training(output, plan, inputs)
+    local rows = output.count / plan.width
+    plan.statistics = memory.allocate(output.count + rows, float32, "cuda")
+    local args = arguments(output, plan, inputs[1])
+    args[0].weight = inputs[2].buffer.data + inputs[2].offset
+    args[0].bias = inputs[3].buffer.data + inputs[3].offset
+    local kernel = plan.width <= 128 and "sm_layer_norm_forward" or "sm_layer_norm_wide_forward"
+    compiler.enqueue(kernel, rows * 32, args, output, { inputs, plan })
+end
+
+function layer_norm.backward_affine_input(output, plan, gradient, weight)
+    local args = arguments(output, plan, gradient)
+    args[0].weight = weight.buffer.data + weight.offset
+    local kernel = plan.width <= 128 and "sm_layer_norm_affine_backward"
+        or "sm_layer_norm_affine_wide_backward"
+    compiler.enqueue(kernel, plan.rows * 32, args, output, { gradient, weight, plan })
+end
+
+function layer_norm.backward_weight(dweight, dbias, plan, gradient)
+    local args = ffi.new("sm_layer_norm[1]", {{
+        output = dweight.buffer.data, input = gradient.buffer.data + gradient.offset,
+        centered = plan.statistics, deviation = plan.statistics + plan.count,
+        dbias = dbias.buffer.data,
+        rows = plan.rows, width = plan.width, row_stride = plan.width, column_stride = 1,
+        epsilon = plan.epsilon,
+    }})
+    compiler.enqueue("sm_layer_norm_weight_backward", plan.width, args, dweight,
+        { dbias, gradient, plan })
 end
 
 function layer_norm.backward(output, plan, gradient, original)

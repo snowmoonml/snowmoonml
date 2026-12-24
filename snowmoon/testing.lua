@@ -239,6 +239,32 @@ end
 
 local profiling_active = false
 
+local function allocation_size(shape, dtype_name)
+    local count = 1
+    for _, extent in ipairs(shape) do count = count * extent end
+    return count * dtype.resolve(dtype_name).bytes
+end
+
+local function observe_allocations(stack)
+    local original_empty = tensor.empty
+    local total_allocations, total_allocated_bytes = 0, 0
+    tensor.empty = function(shape, device, dtype_name, strides)
+        local bytes = allocation_size(shape, dtype_name)
+        local entry = stack[#stack]
+        if entry then
+            entry.allocations = (entry.allocations or 0) + 1
+            entry.allocated_bytes = (entry.allocated_bytes or 0) + bytes
+        end
+        total_allocations = total_allocations + 1
+        total_allocated_bytes = total_allocated_bytes + bytes
+        return original_empty(shape, device, dtype_name, strides)
+    end
+    return function()
+        tensor.empty = original_empty
+        return total_allocations, total_allocated_bytes
+    end
+end
+
 function testing.profile(fn, ...)
     capture.require_eager("profiling")
     replay.reject("profiling")
@@ -249,7 +275,7 @@ function testing.profile(fn, ...)
     local records, stack = {}, {}
     local hook = {}
     function hook.enter(name)
-        local entry = { name = name, started = os.clock(), children = 0 }
+        local entry = { name = name, started = os.clock(), children = 0, allocations = 0, allocated_bytes = 0 }
         stack[#stack + 1] = entry
         return entry
     end
@@ -262,20 +288,25 @@ function testing.profile(fn, ...)
         if parent then parent.children = parent.children + elapsed end
         local record = records[entry.name]
         if not record then
-            record = { name = entry.name, calls = 0, inclusive_ms = 0, exclusive_ms = 0 }
+            record = { name = entry.name, calls = 0, inclusive_ms = 0, exclusive_ms = 0,
+                allocations = 0, allocated_bytes = 0 }
             records[entry.name] = record
         end
         record.calls = record.calls + 1
         record.inclusive_ms = record.inclusive_ms + elapsed
         record.exclusive_ms = record.exclusive_ms + math.max(0, elapsed - entry.children)
+        record.allocations = record.allocations + entry.allocations
+        record.allocated_bytes = record.allocated_bytes + entry.allocated_bytes
     end
     profiling_active = true
     registry.observe_profile(hook)
+    local finish_allocations = observe_allocations(stack)
     local started = os.clock()
     local ok, results = pcall(function() return pack(fn(unpack(args, 1, args.n))) end)
     local elapsed = (os.clock() - started) * 1000
     registry.observe_profile(nil)
     profiling_active = false
+    local total_allocations, total_allocated_bytes = finish_allocations()
     if not ok then error(results, 0) end
     local operations, total_calls = {}, 0
     for _, record in pairs(records) do
@@ -286,7 +317,9 @@ function testing.profile(fn, ...)
         if left.exclusive_ms == right.exclusive_ms then return left.name < right.name end
         return left.exclusive_ms > right.exclusive_ms
     end)
-    local report = { total_cpu_ms = elapsed, total_calls = total_calls, operations = operations }
+    local report = { total_cpu_ms = elapsed, total_calls = total_calls,
+        total_allocations = total_allocations, total_allocated_bytes = total_allocated_bytes,
+        operations = operations }
     return report, unpack(results, 1, results.n)
 end
 
@@ -302,13 +335,23 @@ function testing.profile_cuda(fn, ...)
     local top_end = cuda_stream.event({ timing = true })
     events[#events + 1], events[#events + 2] = top_start, top_end
     top_start:record()
-    local stack, entries = {}, {}
+    local stack, entries, view_calls = {}, {}, {}
     local hook = {}
-    function hook.enter(name)
+    function hook.enter(name, view)
+        if view then
+            local entry = { name = name, view = true, allocations = 0, allocated_bytes = 0 }
+            stack[#stack + 1] = entry
+            return entry
+        end
+        local parent
+        for index = #stack, 1, -1 do
+            if not stack[index].view then parent = stack[index] break end
+        end
         local started = cuda_stream.event({ timing = true })
         started:record()
         events[#events + 1] = started
-        local entry = { name = name, start_event = started, parent = stack[#stack] }
+        local entry = { name = name, start_event = started, parent = parent,
+            allocations = 0, allocated_bytes = 0 }
         stack[#stack + 1] = entry
         entries[#entries + 1] = entry
         return entry
@@ -316,6 +359,17 @@ function testing.profile_cuda(fn, ...)
     function hook.leave(entry)
         assert(stack[#stack] == entry, "profiling stack mismatch")
         stack[#stack] = nil
+        if entry.view then
+            local view = view_calls[entry.name]
+            if not view then
+                view = { calls = 0, allocations = 0, allocated_bytes = 0 }
+                view_calls[entry.name] = view
+            end
+            view.calls = view.calls + 1
+            view.allocations = view.allocations + entry.allocations
+            view.allocated_bytes = view.allocated_bytes + entry.allocated_bytes
+            return
+        end
         local finished = cuda_stream.event({ timing = true })
         finished:record()
         events[#events + 1] = finished
@@ -326,11 +380,13 @@ function testing.profile_cuda(fn, ...)
     end
     profiling_active = true
     registry.observe_profile(hook)
+    local finish_allocations = observe_allocations(stack)
     local started = os.clock()
     local ok, results = pcall(function() return pack(fn(unpack(args, 1, args.n))) end)
     local cpu_elapsed = (os.clock() - started) * 1000
     registry.observe_profile(nil)
     profiling_active = false
+    local total_allocations, total_allocated_bytes = finish_allocations()
     top_end:record()
     local synchronize_ok, synchronize_error = pcall(cuda_stream.synchronize)
     if not ok then
@@ -353,14 +409,28 @@ function testing.profile_cuda(fn, ...)
         if entry.elapsed then
             local record = records[entry.name]
             if not record then
-                record = { name = entry.name, calls = 0, gpu_inclusive_ms = 0, gpu_exclusive_ms = 0 }
+                record = { name = entry.name, calls = 0, gpu_inclusive_ms = 0, gpu_exclusive_ms = 0,
+                    allocations = 0, allocated_bytes = 0 }
                 records[entry.name] = record
             end
             record.calls = record.calls + 1
             record.gpu_inclusive_ms = record.gpu_inclusive_ms + entry.elapsed
             record.gpu_exclusive_ms = record.gpu_exclusive_ms + math.max(0, entry.elapsed - (entry.children or 0))
+            record.allocations = record.allocations + entry.allocations
+            record.allocated_bytes = record.allocated_bytes + entry.allocated_bytes
             total_calls = total_calls + 1
         end
+    end
+    for name, view in pairs(view_calls) do
+        if not records[name] then
+            records[name] = { name = name, calls = 0, gpu_inclusive_ms = 0, gpu_exclusive_ms = 0,
+                allocations = 0, allocated_bytes = 0 }
+        end
+        local record = records[name]
+        record.calls = record.calls + view.calls
+        record.allocations = record.allocations + view.allocations
+        record.allocated_bytes = record.allocated_bytes + view.allocated_bytes
+        total_calls = total_calls + view.calls
     end
     close_events()
     local operations = {}
@@ -370,7 +440,8 @@ function testing.profile_cuda(fn, ...)
         return left.gpu_exclusive_ms > right.gpu_exclusive_ms
     end)
     local report = { total_cpu_ms = cpu_elapsed, total_gpu_ms = total_gpu_ms,
-        total_calls = total_calls, operations = operations }
+        total_calls = total_calls, total_allocations = total_allocations,
+        total_allocated_bytes = total_allocated_bytes, operations = operations }
     return report, unpack(results, 1, results.n)
 end
 

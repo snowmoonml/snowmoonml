@@ -9,6 +9,7 @@ local dropout_plan = require("snowmoon.ops.dropout_plan")
 local layout = require("snowmoon.core.layout")
 local reduction = require("snowmoon.ops.reduction")
 local registry = require("snowmoon.ops.registry")
+local replay = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
 
 local function default_axis(rank, axis)
@@ -117,8 +118,36 @@ local function softmax(input, axis)
     return registry.call("softmax", input, axis)
 end
 
+registry.define{
+    name = "log_softmax_cuda", arity = 1, parameters = 1, internal = true,
+    shape = function(inputs, axis)
+        local shape = inputs[1].shape
+        return { shape = shape, width = shape[axis], axis = axis }
+    end,
+    forward = { cuda = cuda.forward_log },
+    save_output = true,
+    backward = function(gradient, node, output)
+        local value = gradient
+        if not layout.is_contiguous(tensor.state(value)) then value = value:to(value:device()) end
+        local result = tensor.empty(node.plan.shape, "cuda", "float32")
+        cuda.backward_log(tensor.state(result), node.plan, tensor.state(value), tensor.state(output))
+        return result
+    end,
+    jvp = false,
+}
+
 local function log_softmax(input, axis)
     local state = tensor.state(input)
+    if state and state.buffer.device == "cuda" and state.buffer.dtype == "float32"
+        and state.count > 0 and layout.is_contiguous(state)
+        and not capture.current() and not replay.current()
+        and not registry.higher_order() and not registry.forward_active() then
+        local rank = #state.shape
+        local resolved = default_axis(rank, axis)
+        if resolved and resolved == rank and state.shape[rank] <= 1024 then
+            return registry.call("log_softmax_cuda", input, resolved)
+        end
+    end
     if state and state.buffer.device == "cpu" and state.buffer.dtype == "float32"
         and state.count > 0 and layout.is_contiguous(state) then
         local rank = #state.shape

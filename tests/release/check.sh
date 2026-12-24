@@ -81,6 +81,7 @@ export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH="$tree/lib/lua
 "$runner" tests/precision.lua "$device"
 "$runner" tests/core/float16_test.lua "$device"
 "$runner" tests/optim/grad_scaler_test.lua "$device"
+"$runner" tests/optim/master_weights_test.lua "$device"
 "$runner" tests/autograd/value_and_grad_test.lua "$device"
 "$runner" tests/autograd/higher_order_test.lua "$device"
 "$runner" tests/autograd/forward_test.lua "$device"
@@ -96,6 +97,8 @@ export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH="$tree/lib/lua
 "$runner" tests/jit/custom_operator_test.lua "$device"
 "$tree/bin/snowmoon" run tests/data/prefetch_test.lua
 "$tree/bin/snowmoon" run tests/data/jsonl_test.lua
+"$tree/bin/snowmoon" run tests/data/csv_test.lua
+"$tree/bin/snowmoon" run tests/data/shard_test.lua
 "$runner" tests/checkpoint.lua "$device"
 "$runner" tests/checkpoint/safetensors_test.lua "$device"
 "$runner" tests/nn/lora_test.lua "$device"
@@ -105,6 +108,7 @@ export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH="$tree/lib/lua
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.scaled_dot_product_attention_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rope_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rms_norm_test")(os.getenv("TEST_DEVICE"))'
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.swiglu_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.ops.primitives.silu_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.asr")(os.getenv("TEST_DEVICE"))'
 

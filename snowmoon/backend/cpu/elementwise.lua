@@ -151,6 +151,17 @@ function cpu.where(output, plan, inputs)
     end
 end
 
+function cpu.add3(output, plan, inputs)
+    local data = output.buffer.data
+    if output.count == 0 then return end
+    local shape = plan.shape
+    for index = 0, output.count - 1 do
+        data[index] = read(inputs[1], plan.input_strides[1], shape, index)
+            + read(inputs[2], plan.input_strides[2], shape, index)
+            + read(inputs[3], plan.input_strides[3], shape, index)
+    end
+end
+
 function cpu.copy(destination, source)
     local target_data, source_data = destination.buffer.data, source.buffer.data
     for index = 0, source.count - 1 do

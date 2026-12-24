@@ -926,6 +926,16 @@ behavior alone does not prove native mixed-precision acceleration.
   skip atomically without parameter writes, and scale backoff is verified; CPU
   and Modal L4 (`[private Modal run]`) passed. Evidence in
   `/path/to/workspace/projects/snowmoon-stage3-gradscaler-optimizers/`. Added
+  `sm.optim.MasterWeights(parameters)`: dense low-precision/CPU-CUDA source
+  parameters mapped to independent FP32 master leaves, model/master load and
+  copy-back with dtype rounding, atomic gradient validation/sync, AdamW step
+  parity, and validated checkpoint state/prepare/load; documented in
+  `grad-scaler.md`/guide and tested on CPU and L4 CUDA in
+  `tests/optim/master_weights_test.lua`; evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-master-weights/`. Extended coverage
+  with GradScaler+MasterWeights integration: syncing scaled source gradients,
+  FP32 AdamW step parity, overflow atomic skip/scale backoff, and low-precision
+  copy-back; CPU and L4 CUDA (`[private Modal run]`) passed. Added
   `sm.testing.profile(fn, ...)` with a registry profiling hook that reports
   per-operation eager CPU call counts and inclusive/exclusive milliseconds
   (including nested composites and backward operations), rejects nested
@@ -938,6 +948,11 @@ behavior alone does not prove native mixed-precision acceleration.
   `total_gpu_ms`/`total_cpu_ms`; rejects nested profiling/capture/replay,
   cleans up events after errors, and is documented/tested on CPU host and L4
   CUDA (`tests/autograd/testing_test.lua`); evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-cuda-profile/`. Refined
+  `profile_cuda` to pass the registry view flag and skip event creation for
+  metadata/view operations, reporting their calls with zero GPU time and
+  attributing nested GPU work to the nearest timing parent; added CUDA
+  zero-time reshape assertion in `testing_test.lua`; evidence refreshed in
   `/path/to/workspace/projects/snowmoon-stage3-cuda-profile/`. Used the profiler on
   eager CPU TinyStories GPT-Neo forward (`matmul` dominates at 65 calls /
   ~71 ms; attention `where`+`softmax` next) to identify a broadcast-mask
@@ -1029,7 +1044,38 @@ behavior alone does not prove native mixed-precision acceleration.
   and `decode 5.224 -> 4.433 ms`, peak allocation `352,041,472 -> 299,254,272`
   bytes, with fixture errors below tolerance (`prompt 3.76e-5`, `cached 5.33e-5`)
   and all parity flags true. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-gelu-tanh/`.
+  `/path/to/workspace/projects/snowmoon-stage4-cuda-gelu-tanh/`. Extended the fused
+  CUDA tanh GELU op to contiguous BF16 inputs/outputs under explicit
+  `sm.autocast({ activations = "bfloat16" })`, decoding/encoding BF16 and
+  returning FP32 gradients with composition fallback for other policies,
+  strided gradients, transforms, and capture; added BF16 autocast forward/
+  backward/dtype coverage to `gelu_test.lua` and verified L4 CUDA
+  (`[private Modal run]`); evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-cuda-gelu-tanh-bf16/`. Added fused
+  CUDA RMSNorm forward/backward kernels (`sm_rms_norm_forward/backward` plus
+  weight-gradient reduction) and internal `rms_norm_cuda_rows` op for
+  contiguous eager float32 input/weight rows width `<=512`, with CPU/CUDA
+  LibTorch fixture parity and BF16/JVP/JIT composition fallbacks; L4
+  microbenchmark on `{4,24,64}` moved forward `0.260 -> 0.040 ms` (~6.5x) and
+  `sm.grad` gradient `3.720 -> 1.700 ms` (~2.2x); evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-cuda-rmsnorm-fused/`. Added fused
+  CUDA float32 `log_softmax` warp-row forward/backward kernels for contiguous
+  last-axis rows width `<=1024` (`log_softmax_cuda` internal op saving output
+  values, composition fallback for transforms/capture/replay/wide/non-contiguous/
+  other dtypes) with allocation, extreme-logit, gradient, JVP/JIT fallback, and
+  CPU/CUDA parity coverage in `softmax_test.lua`; L4 `{4,24,256}`
+  microbenchmark moved forward `0.660 -> 0.119 ms` and `sm.grad` gradient
+  `1.925 -> 1.260 ms`; evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-cuda-log-softmax/`. Extended CUDA
+  LayerNorm affine fusion to tracked float32 contiguous rows width `<=512` via
+  `layer_norm_affine_cuda_rows` (fused forward normalize+affine with saved
+  statistics, fused weight/bias gradient reduction kernel, existing
+  LayerNorm input-gradient kernel with normalized upstream); added
+  `layer_norm_test` gradient/JVP/JIT/allocation coverage; Stage 4 BF16 mixed
+  training `total_step` median improved `8.101 -> 7.099 ms` (forward
+  `2.736 -> 2.479`, backward `4.996 -> 4.299`) with identical validation
+  trajectory/resume parity; evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-cuda-layernorm-affine-training/`.
 - Resolved the external pretrained-inference blocker with a real pinned
   HuggingFace GPT-Neo checkpoint: added `examples/tinystories/gpt_neo.lua`,
   `benchmarks/stage4/pretrained.lua`, `prepare_tinystories.py`,
@@ -1125,7 +1171,82 @@ behavior alone does not prove native mixed-precision acceleration.
   Makefile CPU gate, and release check; `tests/data/jsonl_test.lua`,
   `make test-ml`, `make test-rock`, layers (314 files), and docs checks (`277`
   pages / `528` API symbols) passed. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-jsonl-source/`.
+  `/path/to/workspace/projects/snowmoon-stage4-jsonl-source/`. Added checkpointable
+  `sm.data.csv(path, options)` source built on `sm.data.lines` with strict
+  single-line RFC 4180 parsing, doubled-quote handling, configurable
+  delimiter/quote, optional header skip/access, derived fingerprint, cursor
+  validation after header, malformed byte-offset errors, idempotent close, and
+  stream/checkpoint restore compatibility; exported `sm.data.csv`, added to
+  rockspec/docs/Makefile/release check, tests in `tests/data/csv_test.lua`;
+  evidence in `/path/to/workspace/projects/snowmoon-stage4-csv-source/`. Added
+  checkpointable `sm.data.shard(source, { index = i, count = n })` wrapper
+  keeping deterministic strided records while preserving wrapped-source
+  cursor validation, derived shard fingerprint, atomic error propagation,
+  idempotent close delegation, and stream/checkpoint restore compatibility;
+  exported through `sm.data.shard`, documented, tested in
+  `tests/data/shard_test.lua` and wired into CPU/release gates; evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-sharded-source/`.
+
+- **CUDA residual/bias fusion (uncommitted):** Added internal ternary `add3`
+  pointwise CUDA/CPU op (broadcast strides, backward unbroadcasting, JIT) and
+  used it in GPT-Neo inference to fuse out_proj bias + residual add and c_proj
+  bias + residual add. Stage 4 L4 pretrained benchmark improved from
+  `prefill 6.303 -> 5.695 ms`, `decode 4.433 -> 3.931 ms`, peak allocation
+  `299,254,272 -> 292,209,152` bytes, parity preserved within `5e-4`; added
+  `tests/ops/add3_test.lua` (CPU/CUDA). Evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-cuda-residual-bias-fusion/`.
+
+- **CUDA fused RoPE apply (uncommitted):** Added `rope_apply_cuda` internal op
+  and strided-table/input CUDA kernel for contiguous eager float32 full-width
+  table-based RoPE (half-split/interleaved, explicit per-batch tables, strided
+  query/key views) with composition fallback for transforms/capture/replay/
+  explicit positions/offsets/BF16/non-contiguous tables/partial widths; added
+  fast-vs-composition forward/gradient parity assertions in `rope_test.lua`;
+  L4 `{2,4,32,16}` microbenchmark moved forward `0.882 -> 0.124 ms` and
+  `sm.grad` gradient `2.539 -> 0.857 ms`; evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-cuda-rope-apply/`. Extended fused RoPE
+  apply to BF16 I/O (with FP32 gradients) under the same full-width table/strided
+  path; added BF16 forward parity validation in `rope_test.lua` and L4 CUDA
+  pass (`[private Modal run]`).
+
+- **Profiler allocation accounting (uncommitted):** Extended both
+  `sm.testing.profile` and `profile_cuda` to count tensor-buffer allocations
+  and bytes during profiling, reporting global totals and direct per-op
+  `allocations`/`allocated_bytes` via a temporary `tensor.empty` observer
+  restored on all paths; added CPU/CUDA assertions in `testing_test.lua` and
+  documentation updates; evidence in
+  `/path/to/workspace/projects/snowmoon-stage3-profile-hook/`.
+
+- **Stage 4 Llama-style workload (uncommitted):** Added
+  `benchmarks/stage4/llama.lua` and `llama_modal.cjs` for a deterministic
+  GQA/RoPE/RMSNorm/SwiGLU decoder with 40-step training, model+optimizer
+  checkpoint/resume parity, and chunked/decode KV-cache parity/timing. Fixed
+  fused CUDA RoPE double-offset bug for nonzero input/table offsets found by
+  chunked cached inference (set pointer offsets once), and added a shifted
+  input/table regression check in `rope_test.lua`. CPU/L4 pass:
+  `checkpoint_parameter_error=0`, `checkpoint_logits_error=0`,
+  `cached_max_error=1.91e-6`, `decode_max_error=8.58e-6`; timing printed
+  (`forward 2.81 ms`, `backward 4.35 ms`, `total_step 7.10 ms` on L4).
+  Evidence in `/path/to/workspace/projects/snowmoon-stage4-llama-workload/`.
+
+- **CUDA SwiGLU fusion (uncommitted):** Added public `sm.nn.swiglu(gate, up)`
+  with fused CUDA float32 forward/backward kernels (one launch computes both
+  gate/up gradients) and composition fallback for other devices/dtypes/layouts/
+  transforms/capture; updated Llama Stage 4 workload to use it and added
+  `tests/nn/swiglu_test.lua`; evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-cuda-swiglu/`. Extended fused swiglu
+  to BF16 I/O under explicit `sm.autocast({ activations = "bfloat16" })` with
+  FP32 gradients and composition fallback; added BF16 dtype/gradient/finite
+  checks in `swiglu_test.lua`; evidence in the same directory.
+
+- **Fused CUDA LayerNorm affine input gradient (uncommitted):** Added
+  `sm_layer_norm_affine_backward` / `_wide_backward` kernels multiplying the
+  upstream gradient by the gain inside the reduction instead of materializing a
+  scaled gradient tensor; wired through
+  `layer_norm.backward_affine_input` and the tracked affine LayerNorm backward
+  rule. Added CPU/CUDA `layer_norm_test` parity/gradient/JVP/JIT coverage; L4
+  focused test passed (`[private Modal run]`); evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-cuda-layernorm-fused-backward/`.
 
 #### Stage 5 — Distributed training and broader ecosystem parity (deferred unless needed)
 - `S2` distributed/FSDP/ZeRO/multi-node, remaining `C5` breadth, `O2`/`O3`
@@ -2225,7 +2346,13 @@ above and wait for user selection before implementing an item.
   `custom_gradient` callbacks (including outer `sm.grad` coverage),
   precompiled `sm.jit` callables, and non-mutating registered custom operators
   (mutating operators remain rejected); evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-vmap-autograd-fallback/`.
+  `/path/to/workspace/projects/snowmoon-stage2-vmap-autograd-fallback/`. Extended
+  `tests/autograd/saved_versions_stress.lua` CUDA coverage for new fused
+  kernels: `gelu_tanh` input, `rms_norm_cuda_rows` input/weight,
+  `layer_norm_affine_cuda_rows` input/weight, and `log_softmax_cuda` saved
+  output mutations all raise and leave leaf gradients atomic (CPU/CUDA gates
+  pass); evidence in
+  `/path/to/workspace/projects/snowmoon-stage2-cuda-fused-saved-stress/`.
   Added `tests/autograd/saved_versions_stress.lua`
   (CPU/CUDA Makefile gates) covering failed-backward leaf-gradient atomicity and
   stale saved values through base views, sibling aliases, JIT replay, custom

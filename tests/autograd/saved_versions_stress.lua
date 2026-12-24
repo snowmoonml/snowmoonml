@@ -162,6 +162,59 @@ if device == "cpu" then
     assert(logits.grad == nil, "failed cross-entropy backward wrote a gradient")
 end
 
+-- CUDA fused kernels preserve saved-input/output versions and leaf-gradient atomicity.
+if device == "cuda" then
+    local function stale_cuda(label, forward, shape)
+        local values = {}
+        for index = 1, shape[1] * shape[2] do values[index] = ((index * 13) % 17 - 8) / 9 end
+        local input = tensor(values, shape):requires_grad_()
+        local output = forward(input)
+        sm.no_grad(function() input:set_(99, 1, 1) end)
+        check.fails(label .. " saved input 1 was modified in place", function() output:sum():backward() end)
+        assert(input.grad == nil, "failed fused CUDA backward wrote a gradient")
+    end
+    stale_cuda("gelu_tanh", function(value) return sm.nn.gelu(value) end, { 2, 8 })
+    stale_cuda("rms_norm_cuda_rows", function(value)
+        local layer = sm.nn.RMSNorm(8, { device = "cuda" })
+        return layer(value)
+    end, { 2, 8 })
+    stale_cuda("layer_norm_affine_cuda_rows", function(value)
+        local layer = sm.nn.LayerNorm(8, 1e-3, "cuda")
+        return layer(value)
+    end, { 2, 8 })
+    do
+        local values = {}
+        for index = 1, 16 do values[index] = ((index * 11) % 19 - 9) / 8 end
+        local input = tensor(values, { 2, 8 }):requires_grad_()
+        local layer = sm.nn.LayerNorm(8, 1e-3, "cuda")
+        local output = layer(input)
+        sm.no_grad(function() layer.weight:set_(77, 1) end)
+        check.fails("layer_norm_affine_cuda_rows saved input 2 was modified in place", function()
+            output:sum():backward()
+        end)
+        assert(input.grad == nil and layer.weight.grad == nil and layer.bias.grad == nil,
+            "failed LayerNorm fused backward wrote a gradient")
+
+        local rms_input = tensor(values, { 2, 8 }):requires_grad_()
+        local rms_layer = sm.nn.RMSNorm(8, { device = "cuda" })
+        local rms_output = rms_layer(rms_input)
+        sm.no_grad(function() rms_layer.weight:set_(77, 1) end)
+        check.fails("rms_norm_cuda_rows saved input 2 was modified in place", function()
+            rms_output:sum():backward()
+        end)
+        assert(rms_input.grad == nil and rms_layer.weight.grad == nil,
+            "failed RMSNorm fused backward wrote a gradient")
+
+        local log_input = tensor(values, { 2, 8 }):requires_grad_()
+        local log_output = sm.nn.log_softmax(log_input, 2)
+        sm.no_grad(function() log_output:set_(99, 1, 1) end)
+        check.fails("log_softmax_cuda saved output was modified in place", function()
+            log_output:sum():backward()
+        end)
+        assert(log_input.grad == nil, "failed log_softmax backward wrote a gradient")
+    end
+end
+
 -- Remat saved input versioning.
 do
     local x = tensor({ 1, 2, 3, 4 }, { 2, 2 }):requires_grad_()

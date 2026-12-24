@@ -38,7 +38,9 @@ extern "C" __global__ void sm_pointwise_kernel(const __grid_constant__ sm_pointw
         const double b = read(args.b, shape, shape + 2 * rank, rank, i);
         const float value = args.operation == op_where
             ? (a != 0 ? b : read(args.c, shape, shape + 3 * rank, rank, i))
-            : calculate(args.operation, a, b);
+            : args.operation == op_add3
+                ? a + b + read(args.c, shape, shape + 3 * rank, rank, i)
+                : calculate(args.operation, a, b);
         if (args.output_bfloat16) ((unsigned short *)args.output)[i] = encode_bfloat16(value);
         else if (args.output_float16) ((unsigned short *)args.output)[i] = encode_float16(value);
         else ((float *)args.output)[i] = value;
@@ -79,6 +81,8 @@ extern "C" __global__ void sm_flat_pointwise_kernel(sm_flat_pointwise args)
         const double a = read_flat(args.a, i);
         if (args.operation == op_where) {
             args.output[i] = a != 0 ? read_flat(args.b, i) : read_flat(args.c, i);
+        } else if (args.operation == op_add3) {
+            args.output[i] = a + read_flat(args.b, i) + read_flat(args.c, i);
         } else {
             args.output[i] = calculate(args.operation, a, read_flat(args.b, i));
         }
@@ -144,6 +148,35 @@ extern "C" __global__ void sm_gelu_backward(sm_activation args)
     }
 }
 
+extern "C" __global__ void sm_swiglu_forward(const __grid_constant__ sm_swiglu args)
+{
+    SM_GRID_LOOP(i, args.count) {
+        const float gate = args.input_bfloat16
+            ? decode_bfloat16(((const unsigned short *)args.gate)[i]) : ((const float *)args.gate)[i];
+        const float up = args.input_bfloat16
+            ? decode_bfloat16(((const unsigned short *)args.up)[i]) : ((const float *)args.up)[i];
+        const float activated = (float)silu(gate);
+        const float value = activated * up;
+        if (args.output_bfloat16) ((unsigned short *)args.output)[i] = encode_bfloat16(value);
+        else ((float *)args.output)[i] = value;
+    }
+}
+
+extern "C" __global__ void sm_swiglu_backward(const __grid_constant__ sm_swiglu args)
+{
+    SM_GRID_LOOP(i, args.count) {
+        const float gate = args.input_bfloat16
+            ? decode_bfloat16(((const unsigned short *)args.gate)[i]) : ((const float *)args.gate)[i];
+        const float up = args.input_bfloat16
+            ? decode_bfloat16(((const unsigned short *)args.up)[i]) : ((const float *)args.up)[i];
+        const float activated = (float)silu(gate);
+        const float upstream = args.gradient[i];
+        const float gate_gradient = upstream * up;
+        ((float *)args.output)[i] = (float)silu_backward(gate_gradient, gate);
+        if (args.up_gradient) args.up_gradient[i] = upstream * activated;
+    }
+}
+
 extern "C" __global__ void sm_silu_bfloat16(sm_activation args)
 {
     SM_GRID_LOOP(i, args.count) {
@@ -166,6 +199,8 @@ extern "C" __global__ void sm_matrix_pointwise_kernel(sm_matrix_pointwise args)
         const double a = read_matrix(args.a, row, column);
         if (args.operation == op_where) {
             args.output[i] = a != 0 ? read_matrix(args.b, row, column) : read_matrix(args.c, row, column);
+        } else if (args.operation == op_add3) {
+            args.output[i] = a + read_matrix(args.b, row, column) + read_matrix(args.c, row, column);
         } else {
             args.output[i] = calculate(args.operation, a, read_matrix(args.b, row, column));
         }
@@ -193,6 +228,8 @@ extern "C" __global__ void sm_tensor_pointwise_kernel(sm_tensor_pointwise args)
         const double x = read_tensor(args.a, a, b, c, d);
         if (args.operation == op_where) {
             args.output[i] = x != 0 ? read_tensor(args.b, a, b, c, d) : read_tensor(args.c, a, b, c, d);
+        } else if (args.operation == op_add3) {
+            args.output[i] = x + read_tensor(args.b, a, b, c, d) + read_tensor(args.c, a, b, c, d);
         } else {
             args.output[i] = calculate(args.operation, x, read_tensor(args.b, a, b, c, d));
         }

@@ -65,6 +65,49 @@ __device__ void softmax_wide_forward(const sm_softmax_rows &args)
     }
 }
 
+extern "C" __global__ void sm_log_softmax_forward(sm_softmax_rows args)
+{
+    const int lane = threadIdx.x % 32;
+    SM_WARP_ROWS(row, args.rows) {
+        const float *input = args.input + row * args.width;
+        float *output = (float *)args.output + row * args.width;
+        float maximum = -1.0f / 0.0f;
+        for (sm_index col = lane; col < args.width; col += 32) {
+            const float value = input[col];
+            maximum = (maximum != maximum || maximum >= value) ? maximum : value;
+        }
+        for (int bit = 16; bit > 0; bit >>= 1) {
+            const float value = __shfl_xor_sync(0xffffffff, maximum, bit);
+            maximum = (maximum != maximum || maximum >= value) ? maximum : value;
+        }
+        double total = 0;
+        for (sm_index col = lane; col < args.width; col += 32) {
+            total += expf(input[col] - maximum);
+        }
+        const float denominator = softmax_warp_sum(total);
+        const float log_denominator = logf(denominator);
+        for (sm_index col = lane; col < args.width; col += 32) {
+            output[col] = input[col] - maximum - log_denominator;
+        }
+    }
+}
+
+extern "C" __global__ void sm_log_softmax_backward(sm_softmax_rows args)
+{
+    const int lane = threadIdx.x % 32;
+    SM_WARP_ROWS(row, args.rows) {
+        const float *output_value = args.input + row * args.width;
+        const float *gradient = args.gradient + row * args.width;
+        float *output = (float *)args.output + row * args.width;
+        double total = 0;
+        for (sm_index col = lane; col < args.width; col += 32) total += gradient[col];
+        const float sum = softmax_warp_sum(total);
+        for (sm_index col = lane; col < args.width; col += 32) {
+            output[col] = gradient[col] - expf(output_value[col]) * sum;
+        }
+    }
+}
+
 extern "C" __global__ void sm_softmax_wide_forward(const __grid_constant__ sm_softmax_rows args)
 {
     softmax_wide_forward<false>(args);

@@ -33,10 +33,10 @@ local function forward(self, input)
         and tensor.state(self.weight).buffer.dtype == "float32"
         and tensor.state(self.bias).buffer.dtype == "float32"
         and not capture.current() and not replay.current()
-        and not registry.tracked(input) and not registry.tracked(self.weight)
-        and not registry.tracked(self.bias)
         and not registry.forward_active() and not registry.higher_order() then
-        local output = registry.call("layer_norm_affine_rows", input, self.weight, self.bias, self._epsilon)
+        local tracked = registry.tracked(input) or registry.tracked(self.weight) or registry.tracked(self.bias)
+        local operation = tracked and "layer_norm_affine_cuda_rows" or "layer_norm_affine_rows"
+        local output = registry.call(operation, input, self.weight, self.bias, self._epsilon)
         return flatten and output:reshape(shape) or output
     end
     local single_use = recording and tape.graph().single_use

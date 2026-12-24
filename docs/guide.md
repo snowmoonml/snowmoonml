@@ -498,11 +498,19 @@ Contiguous eager float32 last-axis CPU normalization in `sm.nn.LayerNorm`,
 `GroupNorm`, and `InstanceNorm` uses a fused row backend with float32-aligned
 intermediate rounding; JIT capture, forward/higher-order transforms,
 noncontiguous inputs, and other dtypes fall back to the differentiable
-composition. On CUDA, untracked eager `sm.nn.LayerNorm` inference with a bias
+composition. Contiguous eager float32 CUDA `RMSNorm` with a contiguous weight of
+width `<=512` uses fused warp-row forward/backward kernels (saving per-row
+inverse RMS and computing input/weight gradients in two kernels); transforms,
+capture, non-contiguous or wider inputs, bias-free/weightless paths, and other
+dtypes retain the composition. On CUDA, untracked eager `sm.nn.LayerNorm` inference with a bias
 and contiguous float32 rows of width `<=512` fuses normalization and the
-gain/bias affine into the existing warp-row kernel (one output allocation);
-tracked training, transforms, capture/replay, wider or non-contiguous inputs,
-and bias-less norms retain the composition.
+gain/bias affine into the existing warp-row kernel (one output allocation).
+Tracked CUDA float32 contiguous affine rows width `<=512` also use a fused
+normalize+affine forward with saved row statistics, a fused weight/bias
+gradient reduction, and a fused input-gradient kernel that multiplies the
+upstream gradient by the gain inside the LayerNorm backward reduction;
+transforms, capture/replay, non-finite/non-contiguous/wide inputs, and bias-less
+norms retain the composition.
 
 `sm.nn.Attention` accepts `causal = false` for bidirectional encoder
 attention. Non-causal layers use the same projections and mask options with
@@ -1074,13 +1082,16 @@ the operator's inference metadata and replay behavior.
 `sm.testing.profile(fn, ...)` runs an eager function and returns a report
 followed by the function's results. The report records CPU-clock call counts
 and inclusive/exclusive milliseconds for registered Snowmoon operations,
-including nested composites and backward passes. Nested profiling and use
-during capture/replay are rejected. Synchronize asynchronous GPU work before
-timing GPU segments. On CUDA, `sm.testing.profile_cuda(fn, ...)` records
-timing events around each registered operation and the whole call, synchronizes
-once, and reports per-operation counts with `gpu_inclusive_ms`/
-`gpu_exclusive_ms` plus `total_gpu_ms` and CPU wall time. Event overhead makes
-very small kernels look larger, so use it for relative GPU shares.
+including nested composites and backward passes, together with tensor-buffer
+allocation counts/bytes (total and direct per operation). Nested profiling and
+use during capture/replay are rejected. Synchronize asynchronous GPU work before
+timing GPU segments. On CUDA, `sm.testing.profile_cuda(fn, ...)` records timing
+events around each registered operation and the whole call, synchronizes once,
+and reports per-operation counts with `gpu_inclusive_ms`/`gpu_exclusive_ms`
+plus `total_gpu_ms`, CPU wall time, and allocation counts/bytes. Metadata/view
+operations report zero GPU time without recording events to keep the timeline
+accurate. Event overhead makes very small kernels look larger, so use it for
+relative GPU shares.
 
 ### Use bfloat16 matrix inputs
 
@@ -1091,6 +1102,17 @@ local weights = sm.tensor({3, 4}, {2, 1}, {requires_grad = true})
 local prediction = x:cast("bfloat16"):matmul(weights:cast("bfloat16"))
 prediction:sum():backward()
 ```
+
+For low-precision model parameters that must remain in `float16` or `bfloat16`
+while optimizer state and updates stay FP32, `sm.optim.MasterWeights(parameters)`
+owns separate FP32 master leaves (`parameters()`), validates and copies source
+gradients (`sync_gradients()`), writes updated masters back with
+`copy_to_model()`, and checkpoints as a component. It composes with
+`sm.optim.GradScaler` by syncing scaled source gradients to master gradients,
+running `scaler:step(optimizer)` on the FP32 optimizer parameters, and copying
+back afterward. Load masters with
+`load_from_model()` initially; `copy_to_model()` after restoring a checkpoint
+when the low-precision model should mirror the FP32 masters.
 
 Bfloat16 tensors use two bytes per element and preserve their dtype across
 views and device transfers. Casts round to nearest with ties to even.
@@ -1292,7 +1314,10 @@ calling the non-JIT-rounded scalar helper per element, preserving bitwise
 outputs/gradients while making the row loop traceable. Contiguous eager float32 CPU
 `log_softmax` on the last axis also uses a fused log-softmax row kernel with
 saved-input version checks (small tracked rows and transforms/capture use the
-composition).
+composition). On CUDA, contiguous eager float32 `log_softmax` on the last axis
+width `<=1024` uses fused warp-row forward/backward kernels saving only output
+values; transforms, capture/replay, wider or non-contiguous inputs, and other
+dtypes use the composition.
 
 ### Two-dimensional convolution
 
@@ -1927,7 +1952,14 @@ while reading. The default fingerprint detects accidental content changes.
 `sm.data.jsonl(path, options)` layers strict one-JSON-value-per-line decoding
 onto that line source, validates `max_depth` (default 64), includes the JSONL
 decoder/depth in its fingerprint, and reports malformed records with their
-byte offset while preserving stream rollback semantics.
+byte offset while preserving stream rollback semantics. `sm.data.csv(path,
+options)` similarly decodes single-line RFC 4180 CSV records with configurable
+single-character delimiter/quote, optional header skipping/access
+(`header = true`), cursor validation after the header, malformed-offset
+errors, and checkpoint-compatible fingerprints. `sm.data.shard(source, {
+index = i, count = n })` deterministically keeps every `n`-th record for one
+shard, wraps the source cursor/fingerprint in checkpoint state, validates
+restores, and composes with `sm.data.stream` or prefetch loaders.
 
 ### Prefetch input batches
 
@@ -2639,6 +2671,13 @@ advances after a successful call. Use `cache:truncate(n)` to keep the first
 Each row of a batch advances by the same number of tokens. Keep the cache with
 the model and sequence that produced its keys and values.
 
+For Llama-style rotary embeddings, contiguous float32 or BF16 CUDA inputs with
+precomputed FP32 rotation tables covering the full head width use a fused RoPE
+apply kernel for both forward and backward (supporting strided query/key views,
+half-split and interleaved layouts, and per-batch tables; BF16 uses BF16 I/O
+with FP32 gradients); transforms, capture/replay, explicit positions/offsets,
+non-contiguous tables, and partial rotary widths use the composition.
+
 For the built-in causal `sm.nn.Attention` layer, call
 `layer(input, { cache = cache })` inside `sm.no_grad`. That shortcut accepts
 dense chunks. Use the projected-tensor API above for explicit masks or RoPE.
@@ -3021,9 +3060,27 @@ derivative backward; JIT capture, forward/higher-order transforms,
 noncontiguous inputs, and other dtypes fall back to the composition. On CUDA,
 contiguous eager float32 tanh-approximation GELU uses fused forward/backward
 kernels (with a composition backward fallback for strided gradients and
-composition fallback for capture/forward/higher-order transforms). Pass
-`"none"` as the second argument for the erf-based form; contiguous float32
-CUDA eager forward and backward can each use a single kernel.
+composition fallback for capture/forward/higher-order transforms). Under
+explicit BF16 activation storage (`sm.autocast({ activations = "bfloat16" })`),
+contiguous BF16 CUDA tanh GELU uses the same fused kernels with FP32 gradients;
+other configurations use the composition. Pass `"none"` as the second argument
+for the erf-based form; contiguous float32 CUDA eager forward and backward can
+each use a single kernel.
+
+`sm.nn.swiglu(gate, up)` computes SwiGLU (`silu(gate) * up`); contiguous eager
+float32 CUDA inputs (and BF16 inputs under explicit BF16 activation storage) use
+fused forward and two-gradient backward kernels with FP32 gradients, with
+composition fallback elsewhere.
+
+CUDA inference for `examples/tinystories/gpt_neo.lua` also fuses the attention
+output projection bias with the residual add, and the MLP output projection bias
+with the next residual add, through internal `add3` pointwise kernels; tracked
+training, non-CUDA paths, and masks/caches retain the ordinary composition.
+
+`benchmarks/stage4/llama.lua` (and `llama_modal.cjs`) runs a deterministic
+Llama-style GQA/RoPE/RMSNorm/SwiGLU decoder workload with training,
+model+optimizer checkpoint/resume parity, and chunked/decode KV-cache parity
+on CPU and CUDA.
 
 ### Train the Shakespeare-char recipe
 

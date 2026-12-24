@@ -3,7 +3,7 @@
 
 local operations = { "identity", "add", "sub", "mul", "div", "pow", "maximum", "minimum",
     "neg", "exp", "log", "sqrt", "abs", "tanh", "eq", "lt", "le", "where", "erf", "silu", "silu_backward",
-    "log1p", "logaddexp", "weighted_log_probability", "expm1", "sigmoid", "sigmoid_backward", "softplus" }
+    "log1p", "logaddexp", "weighted_log_probability", "expm1", "sigmoid", "sigmoid_backward", "softplus", "add3" }
 local codes, names = {}, {}
 for index, name in ipairs(operations) do
     codes[name], names[index] = index - 1, "op_" .. name
@@ -185,11 +185,34 @@ typedef struct {
     sm_index rows, columns, row_tiles, column_tiles, tile_rows;
 } sm_column_sum;
 typedef struct {
-    float *output, *centered, *deviation, *mean;
+    float *output, *centered, *deviation, *mean, *dbias;
     const float *input, *original, *weight, *bias;
     sm_index rows, width, row_stride, column_stride;
     float epsilon;
 } sm_layer_norm;
+typedef struct {
+    float *output, *inv, *dweight;
+    const float *input, *weight, *gradient;
+    sm_index rows, width;
+    float epsilon;
+} sm_rms_norm;
+typedef struct {
+    void *output;
+    const void *input;
+    const float *gradient, *tables;
+    sm_index count, time, width, half, heads, batch;
+    sm_index input_offset, input_batch_stride, input_head_stride, input_time_stride, input_depth_stride;
+    sm_index table_offset, table_batch_stride, table_time_stride;
+    int explicit_table, interleaved, backward, input_bfloat16, output_bfloat16;
+} sm_rope_apply;
+typedef struct {
+    void *output;
+    float *up_gradient;
+    const void *gate, *up;
+    const float *gradient;
+    sm_index count;
+    int input_bfloat16, output_bfloat16;
+} sm_swiglu;
 typedef struct {
     float *output, *stats;
     const float *scores, *upstream;

@@ -126,7 +126,7 @@ return function(device)
         for i = 1, 384 do values[i] = i / 128 end
         local wide_input = sm.tensor(values, { 1, 1, 384 }, { device = device })
         local _, allocations = check.allocations(wide, wide_input)
-        assert(allocations == 3, "tracked/normal LayerNorm should use normalization, gain, and bias tensors")
+        assert(allocations == 1, "fused CUDA LayerNorm forward should allocate one output tensor")
         sm.no_grad(function()
             local affine_input = sm.tensor({ 0.2, -0.4, 1.1, 0.3, -0.8, 0.6 }, { 2, 3 }, { device = device })
             local layer = sm.nn.LayerNorm(3, 1e-3, device)

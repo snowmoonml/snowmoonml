@@ -7,10 +7,13 @@
 -- window_size tokens and support contexts up to max_positions.
 
 local sm = require("snowmoon")
+local capture = require("snowmoon.core.capture")
 local nn = sm.nn
 local Module = nn.Module
 local binding = require("snowmoon.nn.parameter_binding")
 local json = require("snowmoon.core.json")
+local registry = require("snowmoon.ops.registry")
+local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
 local gpt_neo = {}
@@ -32,7 +35,18 @@ local function local_mask(offset, time, window, device)
     return blocked
 end
 
-local function attention_forward(self, hidden, cache, mask)
+local function can_fuse_inference(value, weights)
+    if value:device() ~= "cuda" or capture.current()
+        or registry.forward_active() or registry.higher_order() or tape.tracks(value) then
+        return false
+    end
+    for _, weight in ipairs(weights) do
+        if weight == nil or tape.tracks(weight) then return false end
+    end
+    return true
+end
+
+local function attention_forward(self, hidden, cache, mask, residual)
     local shape = hidden:shape()
     local batch, time = shape[1], shape[2]
     assert(#shape == 3 and batch > 0 and time > 0 and shape[3] == self.width,
@@ -46,11 +60,23 @@ local function attention_forward(self, hidden, cache, mask)
     local query, key, value = heads(self.q_proj(hidden)), heads(self.k_proj(hidden)), heads(self.v_proj(hidden))
     local attended = nn.scaled_dot_product_attention(query, key, value, options)
     attended = attended:transpose(2, 3):contiguous():reshape({ batch, time, self.width })
+    if residual ~= nil and self.out_proj.bias ~= nil then
+        local projected = attended:matmul(self.out_proj.weight:transpose(1, 2))
+        return registry.call("add3", projected, residual, self.out_proj.bias)
+    end
     return self.out_proj(attended)
 end
 
 local function block_forward(self, hidden, cache, mask)
     local residual = hidden
+    local fused = self.attention.out_proj.bias ~= nil and self.c_proj.bias ~= nil
+        and can_fuse_inference(hidden, { self.attention.out_proj.weight, self.attention.out_proj.bias,
+            self.c_proj.weight, self.c_proj.bias })
+    if fused then
+        local attended = self.attention(self.ln_1(hidden), cache, mask, residual)
+        local projected = nn.gelu(self.c_fc(self.ln_2(attended))):matmul(self.c_proj.weight:transpose(1, 2))
+        return registry.call("add3", projected, attended, self.c_proj.bias)
+    end
     hidden = residual + self.attention(self.ln_1(hidden), cache, mask)
     return hidden + self.c_proj(nn.gelu(self.c_fc(self.ln_2(hidden))))
 end

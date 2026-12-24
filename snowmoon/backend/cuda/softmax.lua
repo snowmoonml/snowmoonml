@@ -59,6 +59,26 @@ function softmax.forward_rows(output, plan, inputs)
         output, { inputs, plan })
 end
 
+local function log_arguments(output, plan, input, gradient)
+    return ffi.new("sm_softmax_rows[1]", {{
+        output = output.buffer.data, input = input.buffer.data + input.offset,
+        gradient = gradient and gradient.buffer.data + gradient.offset or nil,
+        rows = output.count / plan.width, width = plan.width,
+    }})
+end
+
+function softmax.forward_log(output, plan, inputs)
+    local rows = output.count / plan.width
+    local arguments = log_arguments(output, plan, inputs[1])
+    compiler.enqueue("sm_log_softmax_forward", rows * 32, arguments, output, { inputs, plan })
+end
+
+function softmax.backward_log(output, plan, gradient, saved)
+    local rows = output.count / plan.width
+    local arguments = log_arguments(output, plan, saved, gradient)
+    compiler.enqueue("sm_log_softmax_backward", rows * 32, arguments, output, { gradient, saved, plan })
+end
+
 function softmax.backward_rows(output, plan, input, gradient)
     local args = row_arguments(output, plan, input)
     local params = args[0]

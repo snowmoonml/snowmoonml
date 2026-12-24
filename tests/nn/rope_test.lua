@@ -74,6 +74,26 @@ return function(device)
         local expected = layout == "half_split" and { 5, 7, -2, -3, 11 } or { 3, -2, 7, -5, 11 }
         check.tensor(grad, shape, expected)
     end
+    do
+        local weighted_sequence = input({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }, { 1, 1, 3, 4 })
+        for _, layout in ipairs({ "half_split", "interleaved" }) do
+            local full_tables = tables(3, { dims = 4, position_offset = 2048, device = device })
+            local fused = rope(sequence, { tables = full_tables, layout = layout })
+            local composed = rope(sequence, { position_offset = 2048, layout = layout })
+            close(fused, composed)
+            local fused_grad = sm.grad(function(x)
+                return (rope(x, { tables = full_tables, layout = layout }) * weighted_sequence):sum()
+            end)(sequence)
+            local composed_grad = sm.grad(function(x)
+                return (rope(x, { position_offset = 2048, layout = layout }) * weighted_sequence):sum()
+            end)(sequence)
+            close(fused_grad, composed_grad)
+            local shifted_input = sequence:slice(3, 2, 3)
+            local shifted_tables = tables(3, { dims = 4, position_offset = 2048, device = device }):slice(1, 2, 3)
+            close(rope(shifted_input, { tables = shifted_tables, layout = layout }),
+                rope(shifted_input, { position_offset = 2049, layout = layout }))
+        end
+    end
     check.tensor(rope(sm.zeros({ 1, 1, 0, 4 }, { device = device })), { 1, 1, 0, 4 }, {})
 
     check.fails("positive even integer", function() rope(head) end)

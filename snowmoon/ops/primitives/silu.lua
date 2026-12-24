@@ -45,6 +45,26 @@ registry.define{
     end,
 }
 
+registry.define{
+    name = "swiglu", arity = 2, internal = true, save_inputs = { 1, 2 }, bfloat16 = true,
+    shape = function(inputs)
+        assert(layout.same_shape(inputs[1].shape, inputs[2].shape), "swiglu inputs must have matching shapes")
+        return { shape = inputs[1].shape }
+    end,
+    forward = { cuda = cuda.swiglu_forward },
+    backward = function(gradient, node)
+        local gate, up = node.arguments[1], node.arguments[2]
+        local gradient_state = tensor.state(gradient)
+        if not layout.is_contiguous(gradient_state) then gradient = gradient:to(gradient:device()) end
+        local gate_gradient = tensor.empty(node.plan.shape, "cuda", "float32")
+        local up_gradient = tensor.empty(node.plan.shape, "cuda", "float32")
+        cuda.swiglu_backward(tensor.state(gate_gradient), tensor.state(up_gradient),
+            tensor.state(gate), tensor.state(up), tensor.state(gradient))
+        return gate_gradient, up_gradient
+    end,
+    jvp = false,
+}
+
 local forward_cuda = cuda.operation("silu")
 registry.define{
     name = "silu", arity = 1, float64 = true, bfloat16 = true, internal = true,

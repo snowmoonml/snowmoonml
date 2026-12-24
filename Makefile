@@ -190,6 +190,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" -e 'require("tests.ops.composites.categorical_targets_test")("cpu")'
 	"$(LUAJIT)" tests/ops/clone_test.lua cpu
 	"$(LUAJIT)" tests/ops/where_test.lua cpu
+	"$(LUAJIT)" tests/ops/add3_test.lua cpu
 	"$(LUAJIT)" tests/ops/movement_test.lua cpu
 	"$(LUAJIT)" tests/autograd.lua
 	"$(LUAJIT)" tests/autograd/value_and_grad_test.lua cpu
@@ -204,6 +205,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/nn/batch_norm_remat_test.lua cpu
 	"$(LUAJIT)" tests/nn/activation_linear_test.lua cpu
 	"$(LUAJIT)" tests/nn/activation_modules_test.lua cpu
+	"$(LUAJIT)" -e 'require("tests.nn.swiglu_test")("cpu")'
 	"$(LUAJIT)" tests/nn/sequential_test.lua cpu
 	"$(LUAJIT)" tests/nn/attention_encoder_test.lua cpu
 	"$(LUAJIT)" tests/nn/quantized_linear_test.lua cpu
@@ -219,6 +221,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/precision.lua cpu
 	"$(LUAJIT)" tests/core/float16_test.lua cpu
 	"$(LUAJIT)" tests/optim/grad_scaler_test.lua cpu
+	"$(LUAJIT)" tests/optim/master_weights_test.lua cpu
 	"$(LUAJIT)" tests/module_lifetime.lua
 	"$(LUAJIT)" -e 'require("tests.nn.conv2d_test")("cpu")'
 	"$(LUAJIT)" tests/nn/conv_transpose_test.lua cpu
@@ -260,6 +263,8 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/data/sentencepiece_test.lua
 	"$(LUAJIT)" tests/data/stream_test.lua
 	"$(LUAJIT)" tests/data/jsonl_test.lua
+	"$(LUAJIT)" tests/data/csv_test.lua
+	"$(LUAJIT)" tests/data/shard_test.lua
 	"$(LUAJIT)" tests/data/prefetch_test.lua
 	sh tests/data/stream_resume.sh "$(LUAJIT)" cpu
 	sh tests/data/stream_resume.sh "$(LUAJIT)" cpu prefetch
@@ -301,6 +306,7 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/core/to_table_test.lua cuda
 	"$(LUAJIT)" tests/ops/clone_test.lua cuda
 	"$(LUAJIT)" tests/ops/where_test.lua cuda
+	"$(LUAJIT)" tests/ops/add3_test.lua cuda
 	"$(LUAJIT)" tests/ops/movement_test.lua cuda
 	"$(LUAJIT)" tests/core/creation_test.lua cuda
 	"$(LUAJIT)" tests/core/range_test.lua cuda
@@ -368,6 +374,7 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/precision.lua cuda
 	"$(LUAJIT)" tests/core/float16_test.lua cuda
 	"$(LUAJIT)" tests/optim/grad_scaler_test.lua cuda
+	"$(LUAJIT)" tests/optim/master_weights_test.lua cuda
 	"$(LUAJIT)" tests/fuzz.lua 4 16 9137 cuda
 	"$(LUAJIT)" tests/cuda_gpt.lua
 	"$(LUAJIT)" tests/gpt_reference.lua cuda
