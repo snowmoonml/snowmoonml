@@ -821,6 +821,41 @@ behavior alone does not prove native mixed-precision acceleration.
 - Scale/refine the 0B minimal benchmarks into real transformer workloads:
   small GPT training from scratch CPU/CUDA; save/interrupt/resume; pretrained
   model with KV-cache inference. Let measured bottlenecks choose subsequent work.
+- Resolved the TinyGPT cache-aware forward blocker in
+  `examples/tiny_gpt/tiny_gpt_model.lua`: optional `{ cache = kv_cache }`
+  offsets position IDs, validates context bounds, and uses cached Attention;
+  `tests/transformer.lua` verifies prefill/decode/full-logit parity, cache reset,
+  and invalid option/overflow rejection on CPU/CUDA. Updated the Phase 0B
+  cached-inference benchmark (`benchmarks/phase0b/workloads.lua`) to call the
+  TinyGPT cache-aware forward API instead of a standalone duplicate helper;
+  fresh CPU and Modal L4 candidate runs pass parity/reference checks and
+  unchanged regression checks against the frozen 0B accepted baseline.
+- Added a larger Stage 4 end-to-end workload in `benchmarks/stage4/workload.lua`
+  (+ `modal.cjs`): context 24/width 32/4 heads/batch 4/16 steps training and
+  3-process resume parity, plus batch-2 context-32 sequence-24 prefill/decode
+  cache parity against full forward and the independent Lua GPT reference,
+  cache reset, timing and KV-cache memory. CPU: validation 3.257483 -> 2.901936,
+  resume max error 0, inference parity 0/reference 2.10e-7, prefill
+  2.665 ms/decode 0.723 ms per token. Modal NVIDIA L4 (`[private Modal run]`,
+  driver 620.70.10): validation 3.257483 -> 2.901937, resume max error 0,
+  inference parity 1.86e-7/reference 2.64e-7/reset 1.80e-7, prefill 1.625 ms/
+  decode 1.437 ms per token, 65.3 MB peak allocated. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-workload/`.
+- Extended cached Attention/TinyGPT with padding and pairwise masks in
+  `snowmoon/nn/attention.lua` and `examples/tiny_gpt/tiny_gpt_model.lua`:
+  cached `padding_mask` uses `{batch, offset + time}` (zero valid, nonzero
+  padded), cached `attention_mask` uses `{time, offset + time}` or
+  `{batch, time, offset + time}` (zero allow, nonzero block), padded query
+  outputs are zeroed after the output projection, and cached masked attention
+  matches uncached masked attention. Added CPU/CUDA parity, extreme padded input,
+  fully blocked row, single-token decode, invalid shape/dropout, and TinyGPT
+  unpadded-prefix tests. Extended Stage 4 workload with batch-2 trailing-padding
+  masked prefill/decode parity and valid-prefix parity against unpadded
+  sequences: CPU parity/prefix 0; Modal L4 (`[private Modal run]`,
+  driver 620.70.10) parity 1.86e-7, prefix 2.16e-7. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-masked-cache/`. Full CPU `make test-ml`,
+  layers, module lifetime, docs checks, and clean Modal L4 transformer +
+  non-causal encoder tests (`[private Modal run]`) passed.
 - **Checkpoint-resume parity:** compare an uninterrupted N-step run against a
   halfway save/restart in a fresh process and continuation. Compare parameters,
   optimizer state, loss, RNG state, data position, and scheduler/scaler state
@@ -1870,9 +1905,22 @@ above and wait for user selection before implementing an item.
   operator/custom gradient/grad-state rejections, JIT/vmap rejection of remat,
   multi-output and non-floating result errors, zero-tangent forward mode, and
   forward-mode JVP inside remat value/gradient parity. Remaining C4:
-  higher-order coverage for remaining custom/internal ops, custom backward-rule
-  higher-order support, broader control-flow interactions, and broader
-  saved-tensor version stress cases. Fixed an observed
+  higher-order coverage for remaining custom/internal ops, broader
+  control-flow interactions, and broader saved-tensor version stress cases.
+  Enabled differentiable higher-order reverse/forward-over-reverse through
+  `custom_gradient`/`register_op` backward callbacks by preserving active tape
+  recording under `tape.protected_callback` and marking custom rules
+  `higher_order = true`; updated parity tests for nested second derivatives. Added `jvp=false` to shape-only
+  `recurrent_zero_state`/`recurrent_zero_states` creation ops so default-state
+  LSTM/GRU sequence and stacked forward-mode differentiation works (explicit
+  zero-state parity and finite-difference tests on CPU/CUDA). Added
+  differentiable JVP/higher-order rules for `binary_cross_entropy_elements`
+  using stable sigmoid/softplus derivatives (logits, targets, weight and
+  pos_weight tangents), with finite-difference, saturated-tail, and HVP tests.
+  Guarded the CUDA `depthwise2d` fast path with `not registry.higher_order()` so
+  depthwise `Conv2d` falls back to the differentiable grouped/unfold
+  composition for JVP/higher-order reverse, with CPU/CUDA JVP finite-difference
+  parity tests. Fixed an observed
   custom-JVP mutation bug: both `sm.custom_gradient` and `sm.register_op` JVP
   callbacks could modify input tangent tensors in place because tangent buffers
   were omitted from callback write-protection; tangent buffers are now

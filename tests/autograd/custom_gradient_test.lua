@@ -217,6 +217,20 @@ do
         return tangent:sum()
     end)(point)
     check.tensor(tangent_grad, { 3 }, { 8, 10, 12 })
+    local function scalar_square(z)
+        return (square(z) * direction):sum()
+    end
+    local reverse_gradient, reverse_hvp = sm.jvp(sm.grad(scalar_square), { point }, { direction })
+    check.tensor(reverse_gradient, { 3 }, { 2 * point:get(1) * direction:get(1),
+        2 * point:get(2) * direction:get(2), 2 * point:get(3) * direction:get(3) })
+    check.tensor(reverse_hvp, { 3 }, { 2 * direction:get(1) * direction:get(1),
+        2 * direction:get(2) * direction:get(2), 2 * direction:get(3) * direction:get(3) })
+    local nested_reverse = sm.grad(function(z)
+        local gradient = sm.grad(scalar_square)(z)
+        return (gradient * direction):sum()
+    end)(point)
+    check.tensor(nested_reverse, { 3 }, { 2 * direction:get(1) * direction:get(1),
+        2 * direction:get(2) * direction:get(2), 2 * direction:get(3) * direction:get(3) })
     local mutate_saved = sm.custom_gradient(function(x)
         return x * x, { input = x }
     end, function(saved, dy)

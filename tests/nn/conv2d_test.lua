@@ -79,6 +79,22 @@ return function(device)
     check.fails("invalid Conv2d dilation", function() sm.nn.Conv2d(1, 1, 2, { dilation = { 2, 0 } }) end)
     check.fails("Conv2d expects", function() bare(weight) end)
 
+    do
+        local depth = sm.nn.Conv2d(2, 2, 3, { groups = 2, padding = 1, bias = false, seed = 19, device = device })
+        local base = sm.tensor(sample(1 * 2 * 3 * 2, 1 / 8), { 1, 2, 3, 2 }, { device = device })
+        local direction = sm.tensor(sample(1 * 2 * 3 * 2, 1 / 16), { 1, 2, 3, 2 }, { device = device })
+        local function objective(x)
+            return depth(x):sum()
+        end
+        local value, tangent = sm.jvp(objective, { base }, { direction })
+        local step = 1e-3
+        local high = objective(base + step * direction)
+        local low = objective(base - step * direction)
+        assert(math.abs(tangent:get() - (high:get() - low:get()) / (2 * step)) <= 2e-4,
+            "depthwise Conv2d JVP mismatch")
+        check.tensor(value, {}, { objective(base):get() })
+    end
+
     local pointwise = sm.nn.Conv2d(2, 2, 1, { bias = false, device = device })
     local matrix = sm.tensor({ 2, 3, -1, 4 }, { 2, 1, 1, 2 }, { device = device })
     sm.no_grad(pointwise.weight.copy_, pointwise.weight, matrix)

@@ -79,7 +79,7 @@ for i = 1, #logits do close(curvature:get(1, i), math.exp(logits[i]) / mass * (v
 local opaque = sm.custom_gradient(function(a) return a * a, { input = a } end,
     function(saved, g) return 2 * g * saved.input end)
 assert(grad(opaque)(x):get() == 4)
-check.fails("higher-order differentiation is unavailable for custom_gradient", function() grad(grad(opaque))(x) end)
+close(grad(grad(opaque))(x):get(), 2)
 local function mutate(a)
     local saved = a * a
     sm.no_grad(function() a:add_(1) end)

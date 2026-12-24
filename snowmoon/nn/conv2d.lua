@@ -38,7 +38,8 @@ local function forward(self, input)
     if self.groups == self.in_channels and self.groups == self.out_channels and self.groups > 1
         and self.kernel_h == 3 and self.kernel_w == 3 and self.stride_h == 1 and self.stride_w == 1
         and self.dilation_h == 1 and self.dilation_w == 1
-        and self.pad_h == 1 and self.pad_w == 1 and depthwise.eligible(input, self.weight) then
+        and self.pad_h == 1 and self.pad_w == 1 and not registry.higher_order()
+        and depthwise.eligible(input, self.weight) then
         local output = registry.call("depthwise2d", input, self.weight)
         return self.bias and output + self.bias or output
     end

@@ -115,4 +115,65 @@ local saved = loss(matrix, same_shape, { weight = captured_weight })
 captured_weight:set_(2, 1, 1)
 check.fails("modified in place", function() saved:backward() end)
 
-print("PASS " .. device .. " weighted binary cross-entropy, saturated tails, gradients, and reduction")
+do
+    local x = tensor({ 0.4, -0.8, 1.2 }, { 3 })
+    local y = tensor({ 1, 0, 0.35 }, { 3 })
+    local dx = tensor({ 0.2, -0.5, 0.75 }, { 3 })
+    local dy = tensor({ -0.3, 0.6, 0.1 }, { 3 })
+    local w = tensor({ 1.5, 0.5, 2 }, { 3 })
+    local p = tensor({ 2, 3, 1.5 }, { 3 })
+    local seed = tensor({ 0.7, -1.2, 0.4 }, { 3 })
+    local function objective(a, b, weight_arg, pos_arg)
+        return loss(a, b, { weight = weight_arg, pos_weight = pos_arg, reduction = "none" })
+    end
+    local value, tangent = sm.jvp(function(a, b)
+        return objective(a, b, w, p)
+    end, { x, y }, { dx, dy })
+    local expected_value = objective(x, y, w, p)
+    check.tensor(value, { 3 }, expected_value:to_table({ flat = true }))
+    local gx, gy = sm.grad(function(a, b)
+        return (objective(a, b, w, p) * seed):sum()
+    end)(x, y)
+    local expected_tangent = (gx * dx + gy * dy):sum()
+    assert(math.abs((tangent * seed):sum():get() - expected_tangent:get()) <= 3e-5)
+
+    local dw = tensor({ 0.1, -0.2, 0.3 }, { 3 })
+    local dp = tensor({ -0.4, 0.5, 0.2 }, { 3 })
+    local weighted_value, weighted_tangent = sm.jvp(function(a, b, c, d)
+        return objective(a, b, c, d)
+    end, { x, y, w, p }, { dx, dy, dw, dp })
+    local step = 1e-3
+    local high = objective(x + step * dx, y + step * dy, w + step * dw, p + step * dp)
+    local low = objective(x - step * dx, y - step * dy, w - step * dw, p - step * dp)
+    local finite = (high - low) / (2 * step)
+    assert((weighted_tangent - finite):abs():max():get() <= 3e-4,
+        "binary cross-entropy JVP mismatched finite differences")
+    check.tensor(weighted_value, { 3 }, expected_value:to_table({ flat = true }))
+
+    local function scalar_objective(a)
+        return (objective(a, y, w, p) * seed):sum()
+    end
+    local gradient_direction, hvp = sm.jvp(sm.grad(scalar_objective), { x }, { dx })
+    assert(gradient_direction:shape()[1] == 3)
+    local plus = sm.grad(scalar_objective)(x + step * dx)
+    local minus = sm.grad(scalar_objective)(x - step * dx)
+    local finite_hvp = (plus - minus) / (2 * step)
+    assert((hvp - finite_hvp):abs():max():get() <= 1e-3,
+        "binary cross-entropy higher-order JVP mismatch")
+
+    local tail_x = tensor({ -20, 20, -100, 100 })
+    local tail_y = tensor({ 0, 1, 0, 1 })
+    local tail_dx = tensor({ 0.5, -0.25, 1, -2 })
+    local _, tail_tangent = sm.jvp(function(a)
+        return loss(a, tail_y, { weight = tensor({ 1, 1, 1e20, 1e20 }), reduction = "none" })
+    end, { tail_x }, { tail_dx })
+    local tail_plus = loss(tail_x + step * tail_dx, tail_y,
+        { weight = tensor({ 1, 1, 1e20, 1e20 }), reduction = "none" })
+    local tail_minus = loss(tail_x - step * tail_dx, tail_y,
+        { weight = tensor({ 1, 1, 1e20, 1e20 }), reduction = "none" })
+    local tail_finite = (tail_plus - tail_minus) / (2 * step)
+    assert((tail_tangent - tail_finite):abs():max():get() <= 2e-5,
+        "binary cross-entropy saturated JVP mismatch")
+end
+
+print("PASS " .. device .. " weighted binary cross-entropy, saturated tails, gradients, JVP, higher-order, and reduction")

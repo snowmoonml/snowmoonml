@@ -258,6 +258,19 @@ do
     end)(input)
     check.tensor(tangent_grad, { 4 }, { 2 * direction:get(1), 2 * direction:get(2),
         2 * direction:get(3), 2 * direction:get(4) })
+    local function scalar_square(v) return (square_operator(v) * direction):sum() end
+    local reverse_gradient, reverse_hvp = sm.jvp(sm.grad(scalar_square), { input }, { direction })
+    for index = 1, 4 do
+        assert(reverse_gradient:get(index) == 2 * input:get(index) * direction:get(index))
+        assert(reverse_hvp:get(index) == 2 * direction:get(index) * direction:get(index))
+    end
+    local nested_reverse = sm.grad(function(v)
+        local gradient = sm.grad(scalar_square)(v)
+        return (gradient * direction):sum()
+    end)(input)
+    for index = 1, 4 do
+        assert(nested_reverse:get(index) == 2 * direction:get(index) * direction:get(index))
+    end
     local recovered_value, recovered_tangent = sm.jvp(function(v) return v * 3 end, { input }, { direction })
     check.tensor(recovered_value, { 4 }, { 6, 12, 18, 24 })
     check.tensor(recovered_tangent, { 4 }, { 3, 6, 9, 12 })

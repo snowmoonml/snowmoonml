@@ -25,13 +25,13 @@ local function zero(output)
 end
 
 registry.define{
-    name = "recurrent_zero_state", arity = 1, parameters = 1, internal = true,
+    name = "recurrent_zero_state", arity = 1, parameters = 1, internal = true, jvp = false,
     shape = function(inputs, hidden) return { shape = { inputs[1].shape[1], hidden } } end,
     forward = { cpu = zero, cuda = zero },
 }
 
 registry.define{
-    name = "recurrent_zero_states", arity = 1, parameters = 2, internal = true,
+    name = "recurrent_zero_states", arity = 1, parameters = 2, internal = true, jvp = false,
     shape = function(inputs, count, hidden)
         return { shape = { count, inputs[1].shape[1], hidden } }
     end,

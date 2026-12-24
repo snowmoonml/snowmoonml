@@ -122,6 +122,19 @@ for _, kind in ipairs({ "LSTM", "GRU" }) do
         local second = model(input:detach(), zeros, lstm and zeros:clone() or nil)
         close(first, second, kind .. " default states")
     end)
+    do
+        local direction = sm.randn(input:shape(), sm.random.generator(19), options)
+        local function objective(value)
+            return model(value):sum()
+        end
+        local value, tangent = sm.jvp(objective, { input:detach() }, { direction })
+        local zeros = sm.zeros(state_shape, options)
+        local expected_value, expected_tangent = sm.jvp(function(value)
+            return model(value, zeros, lstm and zeros:clone() or nil):sum()
+        end, { input:detach() }, { direction })
+        close(value, expected_value, kind .. " default-state JVP value")
+        close(tangent, expected_tangent, kind .. " default-state JVP tangent")
+    end
 
     -- The public outputs support empty time slices and preserve the initial hidden state shape.
     sm.no_grad(function()

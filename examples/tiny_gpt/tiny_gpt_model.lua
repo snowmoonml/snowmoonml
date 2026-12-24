@@ -4,15 +4,38 @@
 local sm = require("snowmoon")
 local nn = sm.nn
 
-local function forward(self, input)
+local function forward(self, input, options)
     local shape = input:shape()
     local batch, time = shape[1], shape[2]
     local context, width = self.context, self.width
     assert(#shape == 2 and batch > 0 and time > 0 and time <= context,
         "tiny GPT expects token IDs shaped [batch, time] within its context")
-    local ids = time == context and self.position_ids or self.position_ids:slice(1, 1, time)
+    local cache, padding_mask, attention_mask
+    if options ~= nil then
+        assert(type(options) == "table", "tiny GPT options must be a table")
+        for key in pairs(options) do
+            assert(key == "cache" or key == "padding_mask" or key == "attention_mask",
+                "unknown tiny GPT option: " .. tostring(key))
+        end
+        cache, padding_mask, attention_mask = options.cache, options.padding_mask, options.attention_mask
+        if cache ~= nil then
+            assert(type(cache) == "table", "tiny GPT cache must be a KV cache")
+        end
+    end
+    local offset = cache and cache:length() or 0
+    assert(offset + time <= context, "tiny GPT cache sequence exceeds its context")
+    local ids
+    if offset == 0 and time == context then
+        ids = self.position_ids
+    else
+        ids = self.position_ids:slice(1, offset + 1, offset + time)
+    end
     local hidden = self.tokens(input) + self.positions(ids)
-    hidden = hidden + self.attention(self.attention_norm(hidden))
+    local attention_options
+    if cache ~= nil or padding_mask ~= nil or attention_mask ~= nil then
+        attention_options = { cache = cache, padding_mask = padding_mask, attention_mask = attention_mask }
+    end
+    hidden = hidden + self.attention(self.attention_norm(hidden), attention_options)
     local flat = self.feed_norm(hidden):reshape({ batch * time, width })
     local residual = self.contract(nn.gelu(self.expand(flat))):reshape({ batch, time, width })
     local output = self.final_norm(hidden + residual):reshape({ batch * time, width })

@@ -66,7 +66,7 @@ end
 
 local function forward(self, input, dropout, seed)
     local shape = input:shape()
-    local batch, time = shape[1], shape[2]
+    local batch, time, device = shape[1], shape[2], input:device()
     local width, heads, depth, context = self._width, self._heads, self._depth, self._context
     assert(#shape == 3 and batch > 0 and time > 0 and time <= context and shape[3] == width,
         "Attention expects [batch, time, width] within its context")
@@ -74,17 +74,51 @@ local function forward(self, input, dropout, seed)
     if type(dropout) == "table" and getmetatable(dropout) == nil then
         dropout, seed, padding_mask, attention_mask, cache = forward_options(dropout, seed)
     end
+    local offset = 0
     if cache ~= nil then
         assert(self._causal_flag, "cached Attention requires causal attention")
-        assert((dropout == nil or dropout == 0) and seed == nil and padding_mask == nil and attention_mask == nil,
-            "cached Attention supports dense causal chunks; use scaled_dot_product_attention for explicit masks")
-        assert(cache:length() + time <= context, "KV cache sequence exceeds Attention context")
+        assert((dropout == nil or dropout == 0) and seed == nil,
+            "cached Attention requires zero dropout and no seed")
+        offset = cache:length()
+        assert(offset + time <= context, "KV cache sequence exceeds Attention context")
     end
     local allowed, active, valid
+    local cached_mask, cached_active, valid_current
     if padding_mask ~= nil or attention_mask ~= nil then
-        allowed, active, valid = visibility(input, self._causal, padding_mask, attention_mask, batch, time)
-        -- Remove padded values before projection, including NaN or infinity in unused input slots.
-        if valid then input = op("where", valid:reshape({ batch, time, 1 }), input, 0) end
+        if cache ~= nil then
+            local total = offset + time
+            local region = self._causal:slice(1, offset + 1, offset + time):slice(2, 1, total)
+            cached_mask = region
+            if padding_mask ~= nil then
+                local mask_shape = mask_state(padding_mask, device, "padding_mask").shape
+                assert(#mask_shape == 2 and mask_shape[1] == batch and mask_shape[2] == total,
+                    "Attention cached padding_mask expects [batch, total_length]")
+                local valid_all = padding_mask:eq(0):contiguous()
+                valid_current = valid_all:slice(2, offset + 1, total):contiguous()
+                cached_mask = cached_mask * valid_all:reshape({ batch, 1, total })
+                -- Remove padded values from the current chunk before projection.
+                input = op("where", valid_current:reshape({ batch, time, 1 }), input, 0)
+            end
+            if attention_mask ~= nil then
+                local mask_shape = mask_state(attention_mask, device, "attention_mask").shape
+                local shared = #mask_shape == 2 and mask_shape[1] == time and mask_shape[2] == total
+                assert(shared or (#mask_shape == 3 and mask_shape[1] == batch
+                    and mask_shape[2] == time and mask_shape[3] == total),
+                    "Attention cached attention_mask expects [time, total_length] or [batch, time, total_length]")
+                local pairwise = attention_mask:eq(0):contiguous():reshape({ shared and 1 or batch, time, total })
+                cached_mask = cached_mask * pairwise
+            end
+            cached_active = op("lt", 0, cached_mask:sum(3, true))
+            if valid_current then
+                cached_active = cached_active * valid_current:reshape({ batch, time, 1 })
+            end
+            -- scaled_dot_product_attention masks use zero for masked positions.
+            cached_mask = 1 - cached_mask
+        else
+            allowed, active, valid = visibility(input, self._causal, padding_mask, attention_mask, batch, time)
+            -- Remove padded values before projection, including NaN or infinity in unused input slots.
+            if valid then input = op("where", valid:reshape({ batch, time, 1 }), input, 0) end
+        end
     elseif not self._causal_flag then
         allowed = self._causal:shape()[1] == time and self._causal
             or self._causal:slice(1, 1, time):slice(2, 1, time)
@@ -93,6 +127,13 @@ local function forward(self, input, dropout, seed)
     local components = self._qkv(packed(input, { batch * time, width })):reshape({ batch, time, 3, heads, depth })
     local query, key, value = head(components, 1), head(components, 2), head(components, 3)
     if cache ~= nil then
+        if cached_mask ~= nil then
+            local attended = attention.run(query, key, value, {
+                causal = true, cache = cache, attention_mask = cached_mask,
+            })
+            local output = project(self, attended, batch, time, width, shape)
+            return op("where", cached_active, output, 0)
+        end
         return attention.cached(query, key, value, cache, function(attended)
             return project(self, attended, batch, time, width, shape)
         end)

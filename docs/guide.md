@@ -481,7 +481,14 @@ attention. Non-causal layers use the same projections and mask options with
 masked softmax over the whole visible context; `padding_mask` and
 `attention_mask` still zero blocked rows and propagate gradients correctly.
 KV-cache decoding and the tiled-attention path require causal attention.
-`layer.causal` records the selected mode.
+`layer.causal` records the selected mode. Cached causal chunks accept masks
+with zero-dropout, no seed: `padding_mask` has shape `{batch, offset + time}`
+(the prefix mask through the current chunk, zero valid/nonzero padded) and
+`attention_mask` has shape `{time, offset + time}` or
+`{batch, time, offset + time}` for the current query rows against all cached
+keys, using zero = allow and nonzero = block. Padded keys remain blocked in
+later decode chunks, padded current queries still zero their projected output,
+and cached masked chunks match uncached masked attention.
 
 ### Reduce over one or more axes
 
@@ -730,7 +737,13 @@ pooling layout helpers are non-differentiable integer-index mappings. CTC
 loss supports forward-mode through its exact logit derivative (the scalar
 directional derivative is the gradient/logit dot product); reverse-differentiating
 that first-order JVP explicitly raises because the CTC posterior Hessian is not
-yet implemented.
+yet implemented. Recurrent sequence and cell layers support forward-mode with
+both explicit initial states and default zero-initialized states. Weighted
+binary cross-entropy with logits supports forward-mode and higher-order reverse
+through its differentiable elementwise derivative rules. Depthwise `Conv2d`
+transparently uses the differentiable grouped composition path under forward
+mode and higher-order transforms instead of the inference-oriented CUDA fast
+path.
 Operators without a forward rule report an error when given a
 tangent-bearing input.
 
@@ -885,8 +898,10 @@ dtype, and device. The forward callback runs without recording tangents;
 write-protected. The rule receives a shallow copy of the saved table, so
 table-key writes do not change the backward snapshot or the caller's table.
 JVP rules written with Snowmoon operations preserve the active reverse tape,
-so their tangent output can itself be differentiated by `sm.grad`. Custom
-backward callbacks remain opaque to higher-order reverse differentiation.
+so their tangent output can itself be differentiated by `sm.grad`. Backward
+callbacks written with Snowmoon operations likewise compose with higher-order
+reverse and forward-over-reverse differentiation; opaque Lua-only computations
+inside callbacks behave as constants.
 
 ### Register a named operator
 
@@ -2823,7 +2838,25 @@ The example uses `sm.nn.Embedding`, `LayerNorm`, causal `Attention`, `gelu`,
 and AdamW. Set `causal = false` on `sm.nn.Attention` for a bidirectional
 encoder; `tests/nn/attention_encoder_test.lua` covers masked non-causal
 attention, gradients, JIT, and an encoder classification task. Set `GPT_STEPS`
-for a shorter check. The Modal launcher accepts
+for a shorter check.
+
+Pass an optional options table with a `KVCache` to run cached causal chunks in
+`sm.no_grad`, for example `model(input, { cache = cache })`. The model offsets
+position IDs from the cache length, rejects sequences beyond its context, and
+matches full-sequence logits across prefill and decode chunks. Reset or truncate
+the cache to reuse it. Tiny GPT forwards also accept `padding_mask` and
+`attention_mask`, forwarding them to its causal `Attention` layer: uncached
+masks use `{batch, time}`/`{batch, time, time}`, while cached calls use the
+growing prefix shapes described for `sm.nn.Attention`. Trailing-padded valid
+prefix logits match unpadded sequences, and masked cached chunks match full
+masked forward.
+
+The larger Stage 4 workload at `benchmarks/stage4/workload.lua` exercises
+context 24 training and three-process checkpoint resume parity, plus batch-2
+context-32 prefill decode with cache parity against both full forward and the
+independent Lua GPT reference, trailing-padding mask parity, and valid-prefix
+parity against unpadded sequences. Run `luajit benchmarks/stage4/workload.lua all cpu`
+or `MODAL_PROFILE=default node benchmarks/stage4/modal.cjs`. The Modal launcher accepts
 `--plan-gpt`, `--prepare-gpt`, and `--run-gpt`. Its CPU image downloads and
 verifies the corpus before the GPU sandbox starts. Set
 `SNOWMOON_GPT_VERIFY_STEPS` with `--verify-gpt IMAGE_ID` to run a longer

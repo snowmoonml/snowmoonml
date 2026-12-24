@@ -268,15 +268,7 @@ local function inference_reference_weights(model)
 end
 
 local function cached_forward(model, ids, cache)
-    local batch, time = unpack(ids:shape())
-    local offset = cache:length()
-    local position_ids = model.position_ids:slice(1, offset + 1, offset + time)
-    local hidden = model.tokens(ids) + model.positions(position_ids)
-    hidden = hidden + model.attention(model.attention_norm(hidden), { cache = cache })
-    local flat = model.feed_norm(hidden):reshape({ batch * time, model.width })
-    local residual = model.contract(sm.nn.gelu(model.expand(flat))):reshape({ batch, time, model.width })
-    local output = model.final_norm(hidden + residual):reshape({ batch * time, model.width })
-    return model.head(output):reshape({ batch, time, model.vocabulary })
+    return model(ids, { cache = cache })
 end
 
 local function run_inference()

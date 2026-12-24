@@ -192,6 +192,127 @@ local function attention_masks(device)
     print("PASS " .. device .. " attention padding, pairwise blocks, dropout, and masked gradients")
 end
 
+local function cached_masks(device)
+    do
+        local function input(values, shape)
+            return sm.tensor(values, shape, { device = device })
+        end
+        local function compare(actual, expected, message)
+            local tolerance = device == "cuda" and 1e-4 or 1e-5
+            assert((actual - expected):abs():max():get() <= tolerance, message)
+        end
+        local attention = sm.nn.Attention(4, { heads = 2, context = 6, seed = 1731, device = device })
+        sm.no_grad(function()
+            for index = 1, 12 do attention.qkv.bias:set_(0.07 * index, index) end
+            for index = 1, 4 do attention.project.bias:set_(0.31 * index - 0.4, index) end
+        end)
+        local function deterministic_values(batch, time, width, offset)
+            local values = {}
+            for index = 1, batch * time * width do
+                values[index] = (((index + offset) * 13) % 29 - 14) / 7
+            end
+            return values
+        end
+        local values = deterministic_values(2, 6, 4, 0)
+        -- Put extreme values in padded positions to prove they are never read.
+        values[21], values[22], values[23], values[24] = 0 / 0, math.huge, -math.huge, 0 / 0
+        values[37], values[41], values[45] = math.huge, 0 / 0, -math.huge
+        local full_input = input(values, { 2, 6, 4 })
+        local full_mask = input({ 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1 }, { 2, 6 })
+        local full = attention(full_input, { padding_mask = full_mask })
+        compare(full:slice(1, 1, 1):slice(2, 1, 5),
+            attention(full_input:slice(1, 1, 1):slice(2, 1, 5)), "masked padding leaked into valid attention prefix")
+        compare(full:slice(1, 2, 2):slice(2, 1, 3),
+            attention(full_input:slice(1, 2, 2):slice(2, 1, 3)), "masked row 2 padding leaked into valid prefix")
+        assert(full:isfinite():all():get(), "padded extreme values leaked into masked attention")
+
+        local function cached_chunks(mask, pairwise)
+            local cache = sm.nn.KVCache({ batch = 2, heads = 2, capacity = 6,
+                key_depth = 2, value_depth = 2, device = device })
+            local chunks, starts = {}, { 1, 3, 4 }
+            local ends = { 2, 3, 6 }
+            for index = 1, 3 do
+                local first, last = starts[index], ends[index]
+                local options = { cache = cache, padding_mask = mask:slice(2, 1, last) }
+                if pairwise then
+                    options.attention_mask = pairwise:slice(1, first, last):slice(2, 1, last)
+                end
+                chunks[index] = sm.no_grad(function()
+                    return attention(full_input:slice(2, first, last), options)
+                end)
+            end
+            assert(cache:length() == 6, "masked cached attention length mismatch")
+            return sm.concat(chunks, 2), cache
+        end
+        local cached = cached_chunks(full_mask)
+        compare(cached, full, "cached padded attention differs from uncached attention")
+
+        local pair_values = {}
+        for row = 1, 6 do
+            for column = 1, 6 do
+                local allowed = column <= row and not (row == 4) and (row ~= 5 or column == 1 or column == 5)
+                pair_values[#pair_values + 1] = allowed and 0 or 1
+            end
+        end
+        local pair = input(pair_values, { 6, 6 })
+        local full_pair = attention(full_input, { padding_mask = full_mask, attention_mask = pair })
+        check.tensor(full_pair:select(1, 1):select(1, 4), { 4 }, { 0, 0, 0, 0 })
+        compare(full_pair:select(1, 2):select(1, 1), full:select(1, 2):select(1, 1),
+            "pairwise attention mask changed an allowed row")
+        local cached_pair, cache = cached_chunks(full_mask, pair)
+        compare(cached_pair, full_pair, "cached pairwise masked attention differs from uncached")
+        check.tensor(cached_pair:select(1, 1):select(1, 4), { 4 }, { 0, 0, 0, 0 })
+
+        -- Shared [time, total] attention masks and single-token cached decode.
+        cache:reset()
+        local prefill = sm.no_grad(function()
+            return attention(full_input:slice(2, 1, 2), {
+                cache = cache, padding_mask = full_mask:slice(2, 1, 2),
+                attention_mask = pair:slice(1, 1, 2):slice(2, 1, 2),
+            })
+        end)
+        compare(prefill, full_pair:slice(2, 1, 2), "cached prefill with shared pairwise mask mismatch")
+        for position = 3, 5 do
+            local decoded = sm.no_grad(function()
+                return attention(full_input:slice(2, position, position), {
+                    cache = cache, padding_mask = full_mask:slice(2, 1, position),
+                    attention_mask = pair:slice(1, position, position):slice(2, 1, position),
+                })
+            end)
+            compare(decoded, full_pair:slice(2, position, position),
+                "single-token masked decode mismatch at position " .. position)
+        end
+
+        check.fails("cached padding_mask expects [batch, total_length]", function()
+            sm.no_grad(function()
+                attention(full_input:slice(2, 2, 3), {
+                    cache = sm.nn.KVCache({ batch = 2, heads = 2, capacity = 6,
+                        key_depth = 2, value_depth = 2, device = device }),
+                    padding_mask = full_mask:slice(2, 1, 1),
+                })
+            end)
+        end)
+        local decode_cache = sm.nn.KVCache({ batch = 2, heads = 2, capacity = 6,
+            key_depth = 2, value_depth = 2, device = device })
+        sm.no_grad(function()
+            attention(full_input:slice(2, 1, 2), { cache = decode_cache,
+                padding_mask = full_mask:slice(2, 1, 2) })
+        end)
+        check.fails("cached attention_mask expects [time, total_length]", function()
+            sm.no_grad(function()
+                attention(full_input:slice(2, 3, 3), { cache = decode_cache,
+                    padding_mask = full_mask:slice(2, 1, 3), attention_mask = pair })
+            end)
+        end)
+        check.fails("cached Attention requires zero dropout", function()
+            sm.no_grad(function()
+                attention(full_input:slice(2, 3, 3), { cache = decode_cache,
+                    padding_mask = full_mask:slice(2, 1, 3), dropout = 0.2 })
+            end)
+        end)
+    end
+end
+
 return function(device)
     check.fails("Attention causal must be a boolean", function()
         sm.nn.Attention(4, { heads = 2, context = 3, device = device, causal = "no" })
@@ -227,6 +348,7 @@ return function(device)
     check.gradient(function(x) return attention(x) end,
         { input({ 0.5, -0.3, 0.2, 0.1, -0.2, 0.7, 0.3, 0.4 }, { 1, 2, 4 }) })
     attention_masks(device)
+    cached_masks(device)
     if device == "cuda" then
         for _, time in ipairs({ 129, 257, 512, 1024 }) do wide_causal_softmax(time) end
         print("PASS CUDA causal softmax at widths 129, 257, 512 and 1024 with mask, dropout, offsets and strided gradients")

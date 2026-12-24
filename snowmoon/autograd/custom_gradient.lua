@@ -59,7 +59,7 @@ local function run_backward(name, callback, gradient, node, output)
         saved[key] = value
     end
 
-    local results = pack(tape.custom_callback(buffers, callback, saved, gradient))
+    local results = pack(tape.protected_callback(buffers, callback, saved, gradient))
     assert(results.count == node.arity, name .. " backward must return one result per forward argument")
     for index = 1, node.arity do
         local partial = results[index]
@@ -77,7 +77,7 @@ local function run_backward(name, callback, gradient, node, output)
 end
 
 function custom.rule(name, backward)
-    return { name = name, allow_nil_gradient = true,
+    return { name = name, allow_nil_gradient = true, higher_order = true,
         backward = function(gradient, node, output) return run_backward(name, backward, gradient, node, output) end }
 end
 

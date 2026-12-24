@@ -95,6 +95,25 @@ for _, name in ipairs({ "LSTM", "GRU" }) do
 
     local without_bias = sm.nn[name](1, 1, { device = device, bias = false })
     assert(#without_bias:parameters() == 2 and without_bias.bias_ih == nil and without_bias.bias_hh == nil)
+
+    -- Default zero states support forward-mode differentiation.
+    local direction = patterned({ 2, 3, 2 }, 9)
+    local plain = input:detach()
+    local function objective(x)
+        return layer(x):sum()
+    end
+    local value, tangent = sm.jvp(objective, { plain }, { direction })
+    local zeros = sm.zeros({ 2, 2 }, { device = device })
+    local expected_value, expected_tangent = sm.jvp(function(x)
+        return layer(x, zeros, lstm and zeros or nil):sum()
+    end, { plain }, { direction })
+    matches(value, expected_value)
+    matches(tangent, expected_tangent)
+    local step = 1e-3
+    local high = objective(plain + step * direction)
+    local low = objective(plain - step * direction)
+    assert(math.abs(tangent:get() - (high:get() - low:get()) / (2 * step)) <= 2e-3,
+        name .. " default-state JVP mismatch")
 end
 
 -- Exercise multiple output chunks and the zero-state path on a longer CPU sequence.

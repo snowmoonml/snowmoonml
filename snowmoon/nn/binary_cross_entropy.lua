@@ -28,9 +28,71 @@ local function backward(gradient, node)
     return logits, targets
 end
 
+local function elementwise_derivatives(logits, targets, weight, positive)
+    local x, y = logits, targets
+    local neg_x = registry.call("neg", x)
+    local sigmoid_x = registry.call("sigmoid", x)
+    local sigmoid_neg = registry.call("sigmoid", neg_x)
+    local softplus_x = registry.call("softplus", x)
+    local softplus_neg = registry.call("softplus", neg_x)
+    local one_minus_y = registry.call("sub", 1, y)
+    local weighted_y = registry.call("mul", positive, y)
+    local logit_coefficient = registry.call("mul", weight,
+        registry.call("sub", registry.call("mul", one_minus_y, sigmoid_x),
+            registry.call("mul", weighted_y, sigmoid_neg)))
+    local target_coefficient = registry.call("mul", weight,
+        registry.call("sub", registry.call("mul", positive, softplus_neg), softplus_x))
+    return logit_coefficient, target_coefficient
+end
+
+local function jvp(tangents, output, _, logits, targets, weight, positive)
+    local dx, dy, dw, dp = tangents[1], tangents[2], tangents[3], tangents[4]
+    if not (dx or dy or dw or dp) then
+        return tensor.full_like(output, 0, "float32")
+    end
+    local result
+    local function add(value)
+        result = result and registry.call("add", result, value) or value
+    end
+    if dx or dy then
+        local logit_coefficient, target_coefficient =
+            elementwise_derivatives(logits, targets, weight, positive)
+        if dx then add(registry.call("mul", dx, logit_coefficient)) end
+        if dy then add(registry.call("mul", dy, target_coefficient)) end
+    end
+    if dw or dp then
+        local neg_x = registry.call("neg", logits)
+        local softplus_x = registry.call("softplus", logits)
+        local softplus_neg = registry.call("softplus", neg_x)
+        local one_minus_y = registry.call("sub", 1, targets)
+        if dw then
+            local base = registry.call("add",
+                registry.call("mul", one_minus_y, softplus_x),
+                registry.call("mul", registry.call("mul", positive, targets), softplus_neg))
+            add(registry.call("mul", dw, base))
+        end
+        if dp then
+            local derivative = registry.call("mul", weight,
+                registry.call("mul", targets, softplus_neg))
+            add(registry.call("mul", dp, derivative))
+        end
+    end
+    return result
+end
+
+local function higher_order(gradient, node)
+    local logits, targets, weight, positive = unpack(node.arguments)
+    local logit_coefficient, target_coefficient =
+        elementwise_derivatives(logits, targets, weight, positive)
+    return registry.call("mul", gradient, logit_coefficient),
+        node.parents[2] and registry.call("mul", gradient, target_coefficient) or nil,
+        nil, nil
+end
+
 registry.define{
     name = "binary_cross_entropy_elements", arity = 4, internal = true, scalars = true,
     shape = shape, forward = { cpu = cpu.forward, cuda = cuda.forward }, backward = backward,
+    jvp = jvp, higher_order = higher_order,
     save_inputs = function(parents)
         -- Also enforce this when sm.jit replays with a tracked weight input.
         assert(not parents[3] and not parents[4], "binary cross-entropy weights must not require gradients")

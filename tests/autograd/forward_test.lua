@@ -168,8 +168,8 @@ end, function(saved, _, tangent)
 end)
 local square_value, square_tangent = sm.jvp(square, { x }, { v })
 assert(square_value:get() == 4 and square_tangent:get() == 12)
-fails("higher-order differentiation is unavailable for custom_gradient",
-    sm.jvp, sm.grad(square), { x }, { v })
+local square_gradient, square_hvp = sm.jvp(sm.grad(square), { x }, { v })
+assert(square_gradient:get() == 4 and square_hvp:get() == 6)
 local remat_value, remat_direction = sm.jvp(sm.remat(cubic), { x }, { v })
 assert(remat_value:get() == 8 and remat_direction:get() == 36)
 fails("unavailable inside jvp; use sm.grad", sm.jvp, function(z) return cubic(z:requires_grad_()):backward() end,
