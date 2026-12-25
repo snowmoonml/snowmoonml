@@ -4,6 +4,22 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
 
+local device = arg and arg[1]
+if device ~= nil then
+    assert(device == "cpu" or device == "cuda", "expected cpu or cuda device")
+    if device == "cuda" then
+        local original = sm.tensor
+        local function default_cuda(create)
+            return function(values, shape, options)
+                local settings = { device = "cuda" }
+                for key, value in pairs(options or {}) do settings[key] = value end
+                return create(values, shape, settings)
+            end
+        end
+        sm.tensor, sm.indices = default_cuda(original), default_cuda(sm.indices)
+    end
+end
+
 local targets = sm.indices({ 2, 1, 1, 2 }, { 2, 2 }):select(2, 2)
 local logits = sm.tensor({ 0, 0, 0, 0 }, { 2, 2 }):requires_grad_()
 local loss = sm.nn.cross_entropy(logits, targets)
@@ -161,6 +177,24 @@ local saved_scores = sm.nn.cross_entropy(offset_logits, dense_labels)
 sm.no_grad(function() offset_logits:set_(0, 1, 1) end)
 check.fails("saved input 1 was modified in place", function() saved_scores:backward() end)
 
+do
+    local values = {}
+    for i = 1, 4 * 20 do values[i] = (i * 7 % 19 - 9) / 3 end
+    local raw = sm.tensor(values, { 4, 20 }, { device = "cpu" })
+    local wide = raw:cast("bfloat16"):cast("float32"):requires_grad_()
+    local bf = raw:cast("bfloat16"):requires_grad_()
+    local labels = sm.indices({ 1, 7, 20, 3 }, nil, { device = "cpu" })
+    local bf_loss = sm.nn.cross_entropy(bf, labels)
+    local wide_loss = sm.nn.cross_entropy(wide, labels)
+    assert(bf_loss:dtype() == "float32")
+    check.tensor(bf_loss, {}, { wide_loss:get() }, 1e-6)
+    bf_loss:backward()
+    wide_loss:backward()
+    assert(bf.grad and bf.grad:dtype() == "float32")
+    assert((bf.grad - wide.grad):abs():max():get() <= 1e-5,
+        "CPU BF16 cross_entropy gradient differs from widened FP32 path")
+end
+
 if large:device() == "cuda" then
     local compiler = require("snowmoon.backend.cuda.compiler")
     for _, classes in ipairs({ 33, 65, 128, 129, 1025 }) do
@@ -208,6 +242,17 @@ if large:device() == "cuda" then
             assert((hvp - reference_hvp):abs():max():get() <= 2e-6,
                 "cross_entropy higher-order mismatch at " .. classes .. " classes")
         end
+        local bf_scores = scores:cast("bfloat16"):requires_grad_()
+        local bf_loss = sm.nn.cross_entropy(bf_scores, labels)
+        assert(bf_loss:dtype() == "float32")
+        local wide_scores = scores:cast("bfloat16"):cast("float32"):requires_grad_()
+        local wide_loss = sm.nn.cross_entropy(wide_scores, labels)
+        check.tensor(bf_loss, {}, { wide_loss:get() }, 1e-6)
+        bf_loss:backward()
+        wide_loss:backward()
+        assert(bf_scores.grad and bf_scores.grad:dtype() == "float32")
+        assert((bf_scores.grad - wide_scores.grad):abs():max():get() <= 2e-6,
+            "BF16 cross_entropy gradient disagreement at " .. classes .. " classes")
         labels:set_(classes + 1, 5)
         check.fails("class out of range", function() sm.nn.cross_entropy(scores, labels) end)
     end

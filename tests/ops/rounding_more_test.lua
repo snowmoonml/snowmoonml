@@ -1,0 +1,83 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local dividend = sm.tensor({ 5.5, -5.5, 4, -4, 1.2 }, { 5 }, { requires_grad = true })
+local divisor = sm.tensor({ 2, 2, 2, 2, -1 }, { 5 }, { requires_grad = true })
+check.tensor(sm.fmod(dividend, divisor), { 5 }, { 1.5, -1.5, 0, 0, 0.2 }, 1e-6)
+check.tensor(dividend:fmod(divisor), { 5 }, { 1.5, -1.5, 0, 0, 0.2 }, 1e-6)
+check.tensor(sm.fmod(dividend, 2), { 5 }, { 1.5, -1.5, 0, 0, 1.2 }, 1e-6)
+local bf_dividend = sm.cast(sm.tensor({ 5.5, 1.2 }, { 2 }), "bfloat16")
+assert(sm.fmod(bf_dividend, 2):dtype() == "bfloat16")
+local grad_a, grad_b = sm.grad(function(a, b) return sm.sum(sm.fmod(a, b)) end,
+    { argnums = { 1, 2 } })(dividend, divisor)
+check.tensor(grad_a, { 5 }, { 1, 1, 1, 1, 1 }, 0)
+check.tensor(grad_b, { 5 }, { -2, 2, -2, 2, 1 }, 0)
+check.fails("share dtype and device", function() sm.fmod(dividend, sm.cast(divisor, "bfloat16")) end)
+
+local frac_input = sm.tensor({ 5.5, -5.5, 1.2 }, { 3 }, { requires_grad = true })
+check.tensor(sm.frac(frac_input), { 3 }, { 0.5, -0.5, 0.2 }, 1e-6)
+check.tensor(frac_input:frac(), { 3 }, { 0.5, -0.5, 0.2 }, 1e-6)
+local bf_frac = sm.frac(sm.cast(frac_input, "bfloat16"))
+assert(bf_frac:dtype() == "bfloat16")
+check.fails("expects a floating-point tensor", function()
+    sm.frac(sm.tensor({ 1, 2 }, { 2 }, { dtype = "int64" }))
+end)
+
+local matrix = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 })
+check.tensor(sm.rot90(matrix), { 2, 2 }, { 2, 4, 1, 3 }, 0)
+check.tensor(matrix:rot90(2), { 2, 2 }, { 4, 3, 2, 1 }, 0)
+check.tensor(sm.rot90(matrix, 3), { 2, 2 }, { 3, 1, 4, 2 }, 0)
+check.tensor(sm.rot90(matrix, -1), { 2, 2 }, { 3, 1, 4, 2 }, 0)
+check.tensor(sm.rot90(matrix, 4), { 2, 2 }, { 1, 2, 3, 4 }, 0)
+local cube = sm.indices({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 2, 2, 2 })
+local rotated_cube = sm.rot90(cube, 1, { 1, 3 })
+assert(rotated_cube:shape()[1] == 2 and rotated_cube:shape()[2] == 2 and rotated_cube:shape()[3] == 2)
+check.fails("distinct axes", function() sm.rot90(matrix, 1, { 1, 1 }) end)
+check.fails("axis out of range", function() sm.rot90(matrix, 1, { 1, 3 }) end)
+
+local lower = sm.tril_indices(3, 3)
+assert(lower:shape()[1] == 2 and lower:shape()[2] == 6 and lower:dtype() == "int64")
+check.tensor(lower:cast("float32"), { 2, 6 }, { 1, 2, 2, 3, 3, 3, 1, 1, 2, 1, 2, 3 }, 0)
+check.tensor(sm.tril_indices(3, 3, { offset = -1 }):cast("float32"), { 2, 3 },
+    { 2, 3, 3, 1, 1, 2 }, 0)
+local upper = sm.triu_indices(3, 3)
+assert(upper:shape()[1] == 2 and upper:shape()[2] == 6)
+check.tensor(upper:cast("float32"), { 2, 6 }, { 1, 1, 1, 2, 2, 3, 1, 2, 3, 2, 3, 3 }, 0)
+check.tensor(sm.triu_indices(3, 3, { offset = 1 }):cast("float32"), { 2, 3 },
+    { 1, 1, 2, 2, 3, 3 }, 0)
+local empty_upper = sm.triu_indices(2, 2, { offset = 5 })
+assert(empty_upper:shape()[1] == 2 and empty_upper:shape()[2] == 0)
+assert(sm.tril_indices(2, 2, { dtype = "int32" }):dtype() == "int32")
+check.fails("rows must be a non-negative exact integer", function() sm.tril_indices(-1, 2) end)
+check.fails("unknown tril_indices option", function() sm.tril_indices(2, 2, { bogus = true }) end)
+
+local product = sm.cartesian_prod(sm.tensor({ 1, 2 }, { 2 }), sm.tensor({ 3, 4 }, { 2 }))
+check.tensor(product, { 4, 2 }, { 1, 3, 1, 4, 2, 3, 2, 4 }, 0)
+local single = sm.cartesian_prod(sm.tensor({ 1, 2 }, { 2 }))
+check.tensor(single, { 2, 1 }, { 1, 2 }, 0)
+local triple = sm.cartesian_prod(sm.tensor({ 1, 2 }, { 2 }), sm.tensor({ 3 }, { 1 }),
+    sm.tensor({ 4, 5 }, { 2 }))
+check.tensor(triple, { 4, 3 }, { 1, 3, 4, 1, 3, 5, 2, 3, 4, 2, 3, 5 }, 0)
+check.fails("1D tensors", function() sm.cartesian_prod(matrix) end)
+check.fails("share dtype and device", function()
+    sm.cartesian_prod(sm.tensor({ 1 }, { 1 }, { dtype = "float32" }),
+        sm.tensor({ 2 }, { 1 }, { dtype = "float64" }))
+end)
+
+local a = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { requires_grad = true })
+local b = sm.tensor({ 5, 6 }, { 1, 2 }, { requires_grad = true })
+local diagonal = sm.block_diag({ a, b })
+check.tensor(diagonal, { 3, 4 }, { 1, 2, 0, 0, 3, 4, 0, 0, 0, 0, 5, 6 }, 0)
+local grad_diag = sm.grad(function(x, y) return sm.sum(sm.block_diag({ x, y })) end,
+    { argnums = { 1, 2 } })(a, b)
+check.tensor(grad_diag, { 2, 2 }, { 1, 1, 1, 1 }, 0)
+assert(diagonal:dtype() == "float32")
+check.fails("requires a non-empty dense array", function() sm.block_diag({}) end)
+check.fails("rank-2 tensors", function() sm.block_diag({ sm.tensor({ 1, 2 }, { 2 }) }) end)
+check.fails("share dtype and device", function()
+    sm.block_diag({ a, sm.cast(b, "bfloat16") })
+end)
+print("PASS fmod/frac, rot90, tril/triu_indices, cartesian_prod, block_diag, BF16, gradients, validation")

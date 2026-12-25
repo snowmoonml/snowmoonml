@@ -29,6 +29,7 @@ local function row_arguments(output, plan, input)
         rows = output.count / plan.width, width = plan.width, divisor = plan.divisor or 1,
         dropout_seed = plan.seed or 0, dropout_threshold = plan.threshold or 0, dropout_scale = plan.scale or 1,
         output_bfloat16 = output.buffer.dtype == "bfloat16" and 1 or 0,
+        input_bfloat16 = input.buffer.dtype == "bfloat16" and 1 or 0,
     }})
 end
 

@@ -1,0 +1,37 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local predictions = sm.tensor({ 2, -1, 0.5, 0 }, { 4 })
+local targets = sm.tensor({ 0, 0, 0, 0 }, { 4 })
+local expected = sm.tensor({ 1.5, 0.5, 0.125, 0 }, { 4 })
+local loss = sm.nn.smooth_l1_loss(predictions, targets, { reduction = "none" })
+check.tensor(loss, { 4 }, { 1.5, 0.5, 0.125, 0 }, 1e-6)
+local sum = sm.nn.smooth_l1_loss(predictions, targets, { reduction = "sum" })
+assert(math.abs(sum:get() - 2.125) < 1e-6)
+local mean = sm.nn.smooth_l1_loss(predictions, targets, { reduction = "mean" })
+assert(math.abs(mean:get() - 0.53125) < 1e-6)
+local beta2 = sm.nn.smooth_l1_loss(predictions, targets, { reduction = "none", beta = 2 })
+-- |2| < 2 false -> 0.5*4/2=1? formula linear = |e| - 0.5*beta for |e|>=beta => 2 - 1 = 1
+-- Actually PyTorch smooth_l1 with beta=2 for |e|=2 is 0.5*4/2=1, same.
+check.tensor(beta2, { 4 }, { 1, 0.25, 0.0625, 0 }, 1e-6)
+local predicted_grad = sm.grad(function(value)
+    return sm.nn.smooth_l1_loss(value, targets, { reduction = "sum" })
+end)(predictions)
+assert(predicted_grad:isfinite():all():get())
+local criterion = sm.nn.SmoothL1Loss({ reduction = "mean", beta = 1 })
+assert(math.abs(criterion(predictions, targets):get() - mean:get()) < 1e-6)
+local bf = sm.nn.smooth_l1_loss(predictions:cast("bfloat16"), targets:cast("bfloat16"))
+assert(bf:isfinite():all():get())
+check.fails("unknown smooth L1 loss option", function()
+    sm.nn.smooth_l1_loss(predictions, targets, { extra = 1 })
+end)
+check.fails("beta must be a positive", function()
+    sm.nn.smooth_l1_loss(predictions, targets, { beta = 0 })
+end)
+check.fails("requires matching shapes", function()
+    sm.nn.smooth_l1_loss(predictions, sm.tensor({ 0, 0 }, { 2 }))
+end)
+print("PASS smooth_l1_loss functional and SmoothL1Loss module")

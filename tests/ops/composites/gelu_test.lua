@@ -21,6 +21,25 @@ return function(device)
     b:requires_grad_()
     local seed = sm.tensor({ 0.4, 0.7, 1.2, -1.5, -0.3, 0.2 }, { 2, 3 }, { device = device })
     local actual, allocations = check.allocations(exact, a)
+    do
+        local values_bf = { 0.2, -0.4, 0.7, 1.1, -1.3, 0.5, 2.0, -0.8 }
+        local probe = sm.tensor({ 0.3, -0.5, 0.8, 0.2, -0.1, 0.6, 0.4, -0.7 }, { 2, 4 }, { device = device })
+        for _, approximation in ipairs({ "tanh", "none" }) do
+            local bf_raw = sm.tensor(values_bf, { 2, 4 }, { device = device }):cast("bfloat16")
+            local bf_input = bf_raw:requires_grad_()
+            local ref_input = bf_raw:detach():cast("float32"):requires_grad_()
+            local output = sm.nn.gelu(bf_input, approximation)
+            assert(output:dtype() == "bfloat16")
+            local ref_output = sm.nn.gelu(ref_input, approximation):cast("bfloat16")
+            assert((output:cast("float32") - ref_output:cast("float32")):abs():max():get() == 0)
+            local loss = (output:cast("float32") * probe):sum()
+            loss:backward()
+            local ref_loss = (ref_output:cast("float32") * probe):sum()
+            ref_loss:backward()
+            assert(bf_input.grad and bf_input.grad:dtype() == "float32" and bf_input.grad:isfinite():all():get())
+            assert((bf_input.grad - ref_input.grad):abs():max():get() <= 1e-5)
+        end
+    end
     if device == "cuda" then assert(allocations == 1, "GELU forward should allocate only its result") end
     local expected = reference(b)
     assert((actual - expected):abs():max():get() <= 2e-6, "exact GELU forward differs from the composition")

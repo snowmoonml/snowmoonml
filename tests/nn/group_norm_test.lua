@@ -83,12 +83,44 @@ for _, groups in ipairs({ 1, 2, channels }) do
     close(db, { channels }, expected_db)
     close(normalize(input:permute({1, 4, 2, 3}), weight, bias, 2):permute({1, 3, 4, 2}), shape, expected)
     close(normalize(input:permute({1, 2, 4, 3}), weight, bias, 3):permute({1, 2, 4, 3}), shape, expected)
+    local channels_first = input:permute({1, 4, 2, 3}):contiguous()
+    close(normalize(channels_first, weight, bias, 2):permute({1, 3, 4, 2}), shape, expected)
+    local probe_first = probe:permute({1, 4, 2, 3}):contiguous()
+    local dx_first, dw_first, db_first = sm.grad(function(x, w, b)
+        return (normalize(x, w, b, 2) * probe_first):sum()
+    end)(channels_first, weight, bias)
+    close(dx_first:permute({1, 3, 4, 2}), shape, expected_dx)
+    close(dw_first, { channels }, expected_dw)
+    close(db_first, { channels }, expected_db)
+    do
+        local ones = tensor({ 1, 1, 1, 1 }, { channels })
+        local zeros = tensor({ 0, 0, 0, 0 }, { channels })
+        local function plain_norm(x, axis)
+            return sm.nn.group_norm(x, { groups = groups, epsilon = epsilon, axis = axis })
+        end
+        local function affine_norm(x, axis)
+            return sm.nn.group_norm(x, { groups = groups, epsilon = epsilon, axis = axis,
+                weight = ones, bias = zeros })
+        end
+        close(plain_norm(input), shape, affine_norm(input):to_table({ flat = true }))
+        local plain_dx = sm.grad(function(x) return (plain_norm(x) * probe):sum() end)(input)
+        local affine_dx = sm.grad(function(x) return (affine_norm(x) * probe):sum() end)(input)
+        close(plain_dx, shape, affine_dx:to_table({ flat = true }))
+        local first_axis = input:permute({ 1, 4, 2, 3 }):contiguous()
+        local plain_first = plain_norm(first_axis, 2)
+        local affine_first = affine_norm(first_axis, 2)
+        close(plain_first, { batches, channels, 2, 3 }, affine_first:to_table({ flat = true }))
+    end
     local compiled = sm.jit(function(x, w, b) return normalize(x, w, b) end)
     close(compiled(input, weight, bias), shape, expected)
     local bf = input:cast("bfloat16")
     local bf_output = normalize(bf, weight, bias)
     assert(bf_output:dtype() == "bfloat16")
     close(bf_output, shape, normalize(bf:cast("float32"), weight, bias):cast("bfloat16"):to_table({ flat = true }), 0)
+    local bf_grad_input = input:cast("bfloat16"):requires_grad_()
+    normalize(bf_grad_input, weight, bias):cast("float32"):sum():backward()
+    assert(bf_grad_input.grad and bf_grad_input.grad:dtype() == "float32"
+        and bf_grad_input.grad:isfinite():all():get())
 end
 
 local plain = sm.nn.InstanceNorm(channels, { device = device })
@@ -126,4 +158,29 @@ check.fails("unknown InstanceNorm option", function() sm.nn.InstanceNorm(channel
 check.fails("per-channel", function() sm.nn.group_norm(input, { groups = 2, weight = tensor({ 1 }) }) end)
 check.fails("positive and finite", function() sm.nn.group_norm(input, { groups = 2, epsilon = 1e-100 }) end)
 
+do
+    local generator = sm.random.generator(37)
+    local x = sm.randn({ 2, 2, 3, 4 }, generator, { device = device })
+    local direction = sm.randn({ 2, 2, 3, 4 }, generator, { device = device })
+    local w = sm.randn({ 4 }, generator, { device = device })
+    local b = sm.randn({ 4 }, generator, { device = device })
+    local weights = sm.randn({ 2, 2, 3, 4 }, generator, { device = device })
+    local function output(value)
+        return sm.nn.group_norm(value, { groups = 2, weight = w, bias = b, epsilon = 1e-3 })
+    end
+    local function loss(value) return (output(value) * weights):sum() end
+    local _, tangent = sm.jvp(loss, { x }, { direction })
+    local eps = 1e-3
+    local plus = sm.no_grad(function() return loss(x + direction * eps):get() end)
+    local minus = sm.no_grad(function() return loss(x - direction * eps):get() end)
+    local numeric = (plus - minus) / (2 * eps)
+    assert(math.abs(tangent:get() - numeric) <= 2e-3 * math.max(1, math.abs(numeric)))
+    local first = sm.grad(loss)
+    local reverse = sm.grad(function(value)
+        return (first(value) * direction):sum()
+    end)(x)
+    local _, mixed = sm.jvp(first, { x }, { direction })
+    local tolerance = device == "cuda" and 1e-4 or 1e-5
+    assert((reverse - mixed):abs():max():get() <= tolerance)
+end
 print("PASS " .. device .. " GroupNorm and InstanceNorm values, gradients, layouts, BF16, JIT, and module state")

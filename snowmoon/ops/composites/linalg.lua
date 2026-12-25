@@ -19,7 +19,20 @@ local order = require("snowmoon.ops.primitives.order")
 local replay = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
 
+local linalg_vectors = require("snowmoon.ops.composites.linalg_vectors")
+
 local linalg = {}
+linalg.diag_embed = linalg_vectors.diag_embed
+linalg.cross = linalg_vectors.cross
+linalg.diagonal = linalg_vectors.diagonal
+linalg.vector_norm = linalg_vectors.vector_norm
+linalg.cg = linalg_vectors.cg
+linalg.matrix_norm = linalg_vectors.matrix_norm
+linalg.polar = linalg_vectors.polar
+linalg.vander = linalg_vectors.vander
+linalg.matrix_exp = linalg_vectors.matrix_exp
+linalg.tensorinv = linalg_vectors.tensorinv
+linalg.multi_dot = linalg_vectors.multi_dot
 
 local function require_float_tensor(value, name)
     local state = assert(tensor.state(value), name .. " expects a tensor")
@@ -520,6 +533,9 @@ function linalg.eigh(input, options)
     local ids = order.argsort(diagonal, batch_rank + 1)
     local values = reorder_values(diagonal, ids, iota, batch_rank, format)
     vectors = reorder_columns(vectors, ids, iota, batch_rank, format)
+    local row_weights = row_iota:unsqueeze(rank)
+    local orientation = (vectors * row_weights):sum(rank - 1, true):ge(0)
+    vectors = vectors * (orientation:cast(format) * 2 - 1)
     return values, vectors
 end
 
@@ -634,6 +650,276 @@ function linalg.svd(input, options)
         return vectors, values, left:transpose(row_axis, column_axis)
     end
     return left, values, right_transposed
+end
+
+local function svd_threshold_options(input, state, options, name)
+    if options == nil then options = {} end
+    assert(type(options) == "table", "linalg." .. name .. " options must be a table")
+    for key in pairs(options) do
+        assert(key == "rcond" or key == "sweeps" or key == "tol",
+            "unknown linalg." .. name .. " option: " .. tostring(key))
+    end
+    local rcond = options.rcond
+    if rcond == nil then rcond = state.buffer.dtype == "float32" and 1e-6 or 1e-12 end
+    assert(type(rcond) == "number" and rcond > 0 and rcond < math.huge,
+        "linalg." .. name .. " rcond must be positive and finite")
+    local svd_options = {}
+    if options.sweeps ~= nil then svd_options.sweeps = options.sweeps end
+    if options.tol ~= nil then svd_options.tol = options.tol end
+    return rcond, svd_options
+end
+
+local function triangular_arguments(matrix, right_hand_side, name)
+    local matrix_state, n, batch_shape = validate_matrix(matrix, name)
+    local rhs_state = assert(tensor.state(right_hand_side), name .. " expects a tensor right-hand side")
+    assert(rhs_state.buffer.dtype == "float32" or rhs_state.buffer.dtype == "float64",
+        name .. " supports float32 and float64 tensors")
+    assert(rhs_state.buffer.device == matrix_state.buffer.device
+        and rhs_state.buffer.dtype == matrix_state.buffer.dtype,
+        name .. " matrix and right-hand side must share a device and dtype")
+    local rhs_shape = rhs_state.shape
+    local vector = #rhs_shape == #batch_shape + 1
+    assert(vector or #rhs_shape == #batch_shape + 2,
+        name .. " right-hand side must be a vector or matrix matching the matrix batch dimensions")
+    for axis = 1, #batch_shape do
+        assert(rhs_shape[axis] == batch_shape[axis],
+            name .. " right-hand side batch dimensions must match the matrix")
+    end
+    assert(rhs_shape[#rhs_shape - (vector and 0 or 1)] == n,
+        name .. " right-hand side matrix dimension must match the matrix")
+    return matrix_state, rhs_state, n, batch_shape, vector, vector and 1 or rhs_shape[#rhs_shape]
+end
+
+function linalg.cholesky_inverse(factor)
+    local state, _, batch_shape = validate_matrix(factor, "linalg.cholesky_inverse")
+    local format = state.buffer.dtype
+    local rank = #state.shape
+    local batch_rank = #batch_shape
+    local iota = axis_iota(factor, rank, format)
+    local identity = identity_from_iota(iota, batch_rank):cast(format)
+    local inverse_factor = linalg.solve_triangular(factor, identity, { upper = false })
+    return inverse_factor:transpose(rank - 1, rank):matmul(inverse_factor)
+end
+
+function linalg.svdvals(input, options)
+    local _, values = linalg.svd(input, options)
+    return values
+end
+
+function linalg.eigvalsh(input, options)
+    return linalg.eigh(input, options)
+end
+
+function linalg.orth(input)
+    local orthogonal = linalg.qr(input, { mode = "reduced" })
+    return orthogonal
+end
+
+function linalg.diagflat(input, options)
+    local state = require_float_tensor(input, "diagflat")
+    local flat = input:reshape({ state.count })
+    return linalg.diag_embed(flat, options)
+end
+
+function linalg.solve_triangular(matrix, right_hand_side, options)
+    local matrix_state, rhs_state, n, batch_shape, vector, width = triangular_arguments(
+        matrix, right_hand_side, "linalg.solve_triangular")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "linalg.solve_triangular options must be a table")
+    for key in pairs(options) do
+        assert(key == "upper" or key == "unitriangular", "unknown linalg.solve_triangular option: " .. tostring(key))
+    end
+    local upper = options.upper
+    if upper == nil then upper = true end
+    local unit = options.unitriangular
+    if unit == nil then unit = false end
+    assert(type(upper) == "boolean", "linalg.solve_triangular upper must be a boolean")
+    assert(type(unit) == "boolean", "linalg.solve_triangular unitriangular must be a boolean")
+    local format = matrix_state.buffer.dtype
+    if matrix_state.buffer.device == "cpu" and layout.is_contiguous(matrix_state)
+        and layout.is_contiguous(rhs_state)
+        and not capture.current() and not replay.current()
+        and not registry.tracked(matrix) and not registry.tracked(right_hand_side)
+        and not registry.forward_active() and not registry.higher_order() then
+        local batches = 1
+        for index = 1, #batch_shape do batches = batches * batch_shape[index] end
+        local shape = {}
+        for index = 1, #batch_shape do shape[index] = batch_shape[index] end
+        if vector then
+            shape[#shape + 1] = n
+        else
+            shape[#shape + 1], shape[#shape + 2] = n, width
+        end
+        local solution = tensor.empty(shape, "cpu", format)
+        if cpu_solve.triangular(matrix_state, rhs_state, tensor.state(solution), batches, n, width,
+            "linalg.solve_triangular", upper, unit) then
+            return solution
+        end
+    end
+    local adjusted = matrix
+    if unit then
+        local batch_rank = #batch_shape
+        local iota = axis_iota(matrix, #matrix_state.shape, format)
+        local identity = identity_from_iota(iota, batch_rank)
+        adjusted = op("where", identity, 1, matrix)
+    end
+    local rank = #matrix_state.shape
+    local inverse = linalg.inv(adjusted)
+    local right = vector and right_hand_side:unsqueeze(#rhs_state.shape + 1) or right_hand_side
+    local solution = inverse:matmul(right)
+    if vector then solution = solution:squeeze(#batch_shape + 2) end
+    return solution
+end
+
+function linalg.cholesky_solve(matrix, right_hand_side)
+    local matrix_state, _, _, _, _, _ = triangular_arguments(matrix, right_hand_side, "linalg.cholesky_solve")
+    local factor = linalg.cholesky(matrix)
+    local intermediate = linalg.solve_triangular(factor, right_hand_side, { upper = false })
+    local rank = #matrix_state.shape
+    return linalg.solve_triangular(factor:transpose(rank - 1, rank), intermediate, { upper = true })
+end
+
+function linalg.matrix_rank(input, options)
+    local state, _, _, batch_shape = validate_rectangular(input, "linalg.matrix_rank")
+    local rcond, svd_options = svd_threshold_options(input, state, options, "matrix_rank")
+    local _, values = linalg.svd(input, svd_options)
+    local singular_axis = #batch_shape + 1
+    local largest = values:max(singular_axis, true)
+    local keep = values:gt(largest * rcond)
+    local flags = op("where", keep, 1, 0)
+    return flags:sum(singular_axis, false):cast("int64")
+end
+
+function linalg.cond(input, options)
+    local state, _, _, batch_shape = validate_rectangular(input, "linalg.cond")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "linalg.cond options must be a table")
+    for key in pairs(options) do
+        assert(key == "sweeps" or key == "tol", "unknown linalg.cond option: " .. tostring(key))
+    end
+    local svd_options = {}
+    if options.sweeps ~= nil then svd_options.sweeps = options.sweeps end
+    if options.tol ~= nil then svd_options.tol = options.tol end
+    local _, values = linalg.svd(input, svd_options)
+    local singular_axis = #batch_shape + 1
+    local score = values:max(singular_axis, false)
+    local positive = values:gt(0)
+    local flags = op("where", positive, 0, 1)
+    local has_zero = flags:sum(singular_axis, false):gt(0)
+    local safe = op("where", positive, values, 1)
+    local smallest = op("min", safe, singular_axis, false)
+    return op("where", has_zero, math.huge, score / smallest)
+end
+
+function linalg.lstsq(input, right_hand_side, options)
+    local state, rows, columns, batch_shape = validate_rectangular(input, "linalg.lstsq")
+    local rhs_state = require_float_tensor(right_hand_side, "linalg.lstsq right_hand_side")
+    assert(rhs_state.buffer.device == state.buffer.device and rhs_state.buffer.dtype == state.buffer.dtype,
+        "linalg.lstsq matrix and right-hand side must share device and dtype")
+    local batch_rank = #batch_shape
+    for axis = 1, batch_rank do
+        assert(rhs_state.shape[axis] == batch_shape[axis],
+            "linalg.lstsq right-hand side batch dimensions must match the matrix")
+    end
+    local vector = #rhs_state.shape == batch_rank + 1
+    local matrix_rhs = #rhs_state.shape == batch_rank + 2
+    assert(vector or matrix_rhs, "linalg.lstsq right_hand_side must have shape {..., m} or {..., m, k}")
+    assert(rhs_state.shape[batch_rank + 1] == rows,
+        "linalg.lstsq right-hand side leading matrix dimension must match matrix rows")
+    local inverse = linalg.pinv(input, options)
+    local rhs = right_hand_side
+    if vector then
+        local shape = {}
+        for axis = 1, batch_rank do shape[#shape + 1] = batch_shape[axis] end
+        shape[#shape + 1], shape[#shape + 2] = rows, 1
+        rhs = right_hand_side:reshape(shape)
+    end
+    local solution = inverse:matmul(rhs)
+    if vector then
+        local shape = {}
+        for axis = 1, batch_rank do shape[axis] = batch_shape[axis] end
+        shape[batch_rank + 1] = columns
+        return solution:reshape(shape)
+    end
+    return solution
+end
+
+function linalg.matrix_power(input, exponent)
+    local state, n, batch_shape = validate_matrix(input, "linalg.matrix_power")
+    assert(type(exponent) == "number" and exponent == exponent and math.abs(exponent) < 2^53
+        and exponent % 1 == 0, "linalg.matrix_power exponent must be an exact integer")
+    local format = state.buffer.dtype
+    local batch_rank = #batch_shape
+    if exponent == 0 then
+        local iota = axis_iota(input, #state.shape, format)
+        return identity_from_iota(iota, batch_rank):cast(format)
+    end
+    local base = input
+    if exponent < 0 then
+        base = linalg.inv(input)
+        exponent = -exponent
+    end
+    local iota = axis_iota(input, #state.shape, format)
+    local result = identity_from_iota(iota, batch_rank):cast(format)
+    local power = exponent
+    while power > 0 do
+        if power % 2 == 1 then result = result:matmul(base) end
+        power = math.floor(power / 2)
+        if power > 0 then base = base:matmul(base) end
+    end
+    return result
+end
+
+function linalg.slogdet(matrix)
+    local state, n, batch_shape = validate_matrix(matrix, "linalg.slogdet")
+    local format = state.buffer.dtype
+    local shape = {}
+    for index = 1, #batch_shape do shape[index] = batch_shape[index] end
+    if state.buffer.device == "cpu" and layout.is_contiguous(state)
+        and not capture.current() and not replay.current()
+        and not registry.tracked(matrix) and not registry.forward_active() and not registry.higher_order() then
+        local batches = 1
+        for index = 1, #batch_shape do batches = batches * batch_shape[index] end
+        local sign = tensor.empty(shape, "cpu", format)
+        local logabs = tensor.empty(shape, "cpu", format)
+        if cpu_solve.slogdet(state, tensor.state(sign), tensor.state(logabs), batches, n) then
+            return sign, logabs
+        end
+    end
+    local determinant = tensor_eliminate(matrix, nil, "linalg.slogdet", true)
+    local sign = op("where", determinant:gt(0), 1,
+        op("where", determinant:lt(0), -1, op("where", determinant:eq(0), 0, determinant)))
+    local logabs = determinant:abs():log()
+    return sign, logabs
+end
+
+function linalg.pinv(input, options)
+    local state, input_rows, input_columns, batch_shape = validate_rectangular(input, "linalg.pinv")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "linalg.pinv options must be a table")
+    for key in pairs(options) do
+        assert(key == "rcond" or key == "sweeps" or key == "tol",
+            "unknown linalg.pinv option: " .. tostring(key))
+    end
+    local rcond = options.rcond
+    if rcond == nil then rcond = state.buffer.dtype == "float32" and 1e-6 or 1e-12 end
+    assert(type(rcond) == "number" and rcond > 0 and rcond < math.huge,
+        "linalg.pinv rcond must be positive and finite")
+    local svd_options = {}
+    if options.sweeps ~= nil then svd_options.sweeps = options.sweeps end
+    if options.tol ~= nil then svd_options.tol = options.tol end
+    local left, values, right_transposed = linalg.svd(input, svd_options)
+    local rank = #state.shape
+    local batch_rank = #batch_shape
+    local singular_axis = batch_rank + 1
+    local row_axis, column_axis = rank - 1, rank
+    local largest = values:max(singular_axis, true)
+    local keep = values:gt(largest * rcond)
+    local safe = op("where", keep, values, 1)
+    local inverse = op("where", keep, 1 / safe, 0)
+    local scaled_left = left * inverse:unsqueeze(row_axis)
+    local transpose = right_transposed:transpose(row_axis, column_axis)
+    return transpose:matmul(scaled_left:transpose(row_axis, column_axis))
 end
 
 function linalg.qr(input, options)

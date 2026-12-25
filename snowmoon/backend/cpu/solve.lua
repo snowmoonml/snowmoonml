@@ -118,6 +118,102 @@ local function eliminate(matrix, rhs, output, batches, n, width, name, inverse, 
     return true
 end
 
+function cpu.triangular(matrix, rhs, output, batches, n, width, name, upper, unit)
+    local source = matrix.buffer.data
+    local source_offset = matrix.offset
+    local rhs_data = rhs.buffer.data
+    local rhs_offset = rhs.offset
+    local destination = output.buffer.data
+    local output_offset = output.offset
+    for batch = 0, batches - 1 do
+        local matrix_base = source_offset + batch * n * n
+        local rhs_base = rhs_offset + batch * n * width
+        if not finite(source, matrix_base, n * n) then return false end
+        if not finite(rhs_data, rhs_base, n * width) then return false end
+        local a, b = {}, {}
+        for index = 1, n * n do a[index] = source[matrix_base + index - 1] end
+        for index = 1, n * width do b[index] = rhs_data[rhs_base + index - 1] end
+        local x = {}
+        for column = 0, width - 1 do
+            if upper then
+                for row = n - 1, 0, -1 do
+                    local sum = b[row * width + column + 1]
+                    for other = row + 1, n - 1 do
+                        sum = sum - a[row * n + other + 1] * x[other * width + column + 1]
+                    end
+                    local diagonal = unit and 1 or a[row * n + row + 1]
+                    if diagonal == 0 then error(name .. " matrix is singular", 0) end
+                    x[row * width + column + 1] = sum / diagonal
+                end
+            else
+                for row = 0, n - 1 do
+                    local sum = b[row * width + column + 1]
+                    for other = 0, row - 1 do
+                        sum = sum - a[row * n + other + 1] * x[other * width + column + 1]
+                    end
+                    local diagonal = unit and 1 or a[row * n + row + 1]
+                    if diagonal == 0 then error(name .. " matrix is singular", 0) end
+                    x[row * width + column + 1] = sum / diagonal
+                end
+            end
+        end
+        local output_base = output_offset + batch * n * width
+        for index = 1, n * width do destination[output_base + index - 1] = x[index] end
+    end
+    return true
+end
+
+function cpu.slogdet(matrix, sign_output, log_output, batches, n)
+    local source = matrix.buffer.data
+    local source_offset = matrix.offset
+    local signs, logs = sign_output.buffer.data, log_output.buffer.data
+    local sign_offset, log_offset = sign_output.offset, log_output.offset
+    for batch = 0, batches - 1 do
+        local matrix_base = source_offset + batch * n * n
+        if not finite(source, matrix_base, n * n) then return false end
+        local a = {}
+        for index = 1, n * n do a[index] = source[matrix_base + index - 1] end
+        local sign, logabs, singular = 1, 0, false
+        for column = 0, n - 1 do
+            local pivot_row, best = column, math.abs(a[column * n + column + 1])
+            for row = column + 1, n - 1 do
+                local value = math.abs(a[row * n + column + 1])
+                if value > best then best, pivot_row = value, row end
+            end
+            if best == 0 then
+                singular = true
+                break
+            end
+            if pivot_row ~= column then
+                for c = 0, n - 1 do
+                    local left, right = column * n + c + 1, pivot_row * n + c + 1
+                    a[left], a[right] = a[right], a[left]
+                end
+                sign = -sign
+            end
+            local pivot = a[column * n + column + 1]
+            if pivot < 0 then sign = -sign end
+            logabs = logabs + math.log(math.abs(pivot))
+            for row = column + 1, n - 1 do
+                local factor = a[row * n + column + 1] / pivot
+                if factor ~= 0 then
+                    for c = column + 1, n - 1 do
+                        a[row * n + c + 1] = a[row * n + c + 1] - factor * a[column * n + c + 1]
+                    end
+                end
+            end
+        end
+        if singular then
+            signs[sign_offset + batch] = 0
+            logs[log_offset + batch] = -math.huge
+        else
+            signs[sign_offset + batch] = sign
+            logs[log_offset + batch] = logabs
+        end
+    end
+    return true
+end
+
 function cpu.solve(matrix, rhs, output, batches, n, width, name)
     return eliminate(matrix, rhs, output, batches, n, width, name, false, false)
 end

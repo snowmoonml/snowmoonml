@@ -2,11 +2,15 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local broadcast = require("snowmoon.ops.broadcast")
+local capture = require("snowmoon.core.capture")
+local cpu_bf16 = require("snowmoon.backend.cpu.silu")
+local cpu_swiglu = require("snowmoon.backend.cpu.swiglu")
 local cpu = require("snowmoon.backend.cpu.elementwise")
 local cuda = require("snowmoon.backend.cuda.elementwise")
 local layout = require("snowmoon.core.layout")
 local precision = require("snowmoon.core.precision")
 local registry = require("snowmoon.ops.registry")
+local replay = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
 
 local function silu(input)
@@ -51,21 +55,68 @@ registry.define{
         assert(layout.same_shape(inputs[1].shape, inputs[2].shape), "swiglu inputs must have matching shapes")
         return { shape = inputs[1].shape }
     end,
-    forward = { cuda = cuda.swiglu_forward },
+    forward = { cpu = cpu_swiglu.forward, cuda = cuda.swiglu_forward },
     backward = function(gradient, node)
         local gate, up = node.arguments[1], node.arguments[2]
+        local gate_state = tensor.state(gate)
+        local device = gate_state.buffer.device
         local gradient_state = tensor.state(gradient)
-        if not layout.is_contiguous(gradient_state) then gradient = gradient:to(gradient:device()) end
-        local gate_gradient = tensor.empty(node.plan.shape, "cuda", "float32")
-        local up_gradient = tensor.empty(node.plan.shape, "cuda", "float32")
-        cuda.swiglu_backward(tensor.state(gate_gradient), tensor.state(up_gradient),
-            tensor.state(gate), tensor.state(up), tensor.state(gradient))
+        if not layout.is_contiguous(gradient_state) then gradient = gradient:to(device) end
+        local gate_gradient = tensor.empty(node.plan.shape, device, "float32")
+        local up_gradient = tensor.empty(node.plan.shape, device, "float32")
+        if device == "cuda" then
+            cuda.swiglu_backward(tensor.state(gate_gradient), tensor.state(up_gradient),
+                gate_state, tensor.state(up), tensor.state(gradient))
+        else
+            cpu_swiglu.backward(tensor.state(gate_gradient), tensor.state(up_gradient),
+                gate_state, tensor.state(up), tensor.state(gradient))
+        end
         return gate_gradient, up_gradient
+    end,
+    higher_order = function(gradient, node)
+        local gate, up = node.arguments[1], node.arguments[2]
+        local gate_parent, up_parent = node.parents[1], node.parents[2]
+        local gate_gradient, up_gradient
+        if gate_parent then
+            gate_gradient = registry.call("silu_backward", gradient, gate) * up
+        end
+        if up_parent then
+            up_gradient = gradient * registry.call("silu", gate)
+        end
+        return gate_gradient, up_gradient
+    end,
+    jvp = function(tangents, output, _, gate, up)
+        local gate_tangent, up_tangent = tangents[1], tangents[2]
+        local result
+        if gate_tangent then
+            result = registry.call("silu_backward", gate_tangent, gate) * up
+        end
+        if up_tangent then
+            local contribution = registry.call("silu", gate) * up_tangent
+            result = result and result + contribution or contribution
+        end
+        return result or tensor.full_like(output, 0)
+    end,
+}
+
+local forward_cuda = cuda.operation("silu")
+registry.define{
+    name = "silu_bf16_cpu_rows", arity = 1, internal = true, bfloat16 = true, mixed_dtypes = true,
+    shape = function(inputs) return { shape = inputs[1].shape } end,
+    forward = { cpu = cpu_bf16.forward },
+    save_inputs = { 1 },
+    backward = function(gradient, node)
+        local input = node.arguments[1]
+        local gradient_state = tensor.state(gradient)
+        if gradient_state.buffer.dtype ~= "float32" then gradient = gradient:cast("float32") end
+        if not layout.is_contiguous(tensor.state(gradient)) then gradient = gradient:to("cpu") end
+        local result = tensor.empty(node.plan.shape, "cpu", "float32")
+        cpu_bf16.backward(tensor.state(result), node.plan, tensor.state(gradient), tensor.state(input))
+        return result
     end,
     jvp = false,
 }
 
-local forward_cuda = cuda.operation("silu")
 registry.define{
     name = "silu", arity = 1, float64 = true, bfloat16 = true, internal = true,
     shape = function(inputs)
@@ -106,6 +157,11 @@ return function(input)
         if state.buffer.device == "cuda" and precision.get("activations") == "bfloat16"
             and not registry.higher_order() and layout.is_contiguous(state) then
             return registry.call("silu", input)
+        end
+        if state.buffer.device == "cpu" and state.count > 0 and layout.is_contiguous(state)
+            and not registry.higher_order() and not registry.forward_active()
+            and not capture.current() and not replay.current() then
+            return registry.call("silu_bf16_cpu_rows", input)
         end
         local result = registry.call("silu", input:cast("float32"))
         return result:dtype() == "bfloat16" and result or result:cast("bfloat16")

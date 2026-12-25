@@ -347,6 +347,25 @@ return function(device)
     end)
     check.gradient(function(x) return attention(x) end,
         { input({ 0.5, -0.3, 0.2, 0.1, -0.2, 0.7, 0.3, 0.4 }, { 1, 2, 4 }) })
+    do
+        local bf_attention = sm.nn.Attention(4, { heads = 2, context = 3, seed = 1729, device = device })
+        local raw = input({ 1, 2, 3, 4, -1, 1, 0, 0.5, 2, 2, 1, -1 }, { 1, 3, 4 }):cast("bfloat16")
+        local bf_input = raw:requires_grad_()
+        local bf_output = bf_attention(bf_input)
+        assert(bf_output:dtype() == "bfloat16")
+        local ref_attention = sm.nn.Attention(4, { heads = 2, context = 3, seed = 1729, device = device })
+        local ref_input = raw:detach():cast("float32"):requires_grad_()
+        local ref_output = ref_attention(ref_input):cast("bfloat16")
+        assert((bf_output:cast("float32") - ref_output:cast("float32")):abs():max():get() == 0)
+        local probe = sm.ones(bf_output:shape(), { device = device })
+        local bf_loss = (bf_output:cast("float32") * probe):sum()
+        bf_loss:backward()
+        assert(bf_input.grad and bf_input.grad:dtype() == "float32" and bf_input.grad:isfinite():all():get())
+        for _, parameter in ipairs(bf_attention:parameters()) do
+            assert(parameter.grad and parameter.grad:dtype() == "float32"
+                and parameter.grad:isfinite():all():get())
+        end
+    end
     attention_masks(device)
     cached_masks(device)
     if device == "cuda" then

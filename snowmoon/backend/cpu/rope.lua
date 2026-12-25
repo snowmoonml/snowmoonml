@@ -17,8 +17,10 @@ return function(output, plan, inputs)
             local at = source.offset + math.floor(row / time) * plan.batch_stride + row % time * plan.time_stride
             position = tonumber(source.buffer.data[at])
         end
+        local scaling = plan.scaling or 1
+        local effective = scaling == 1 and position or position / scaling
         for pair = 0, half - 1 do
-            local phase = position * frequencies[pair]
+            local phase = effective * frequencies[pair]
             data[row * width + pair] = math.cos(phase)
             data[row * width + pair + half] = math.sin(phase)
         end

@@ -82,4 +82,24 @@ for step = 1, 80 do
 end
 local final = sm.no_grad(function() return nn.cross_entropy(model(X), Y):get() end)
 assert(final < initial * 0.2, "non-causal encoder failed to learn its synthetic task")
+do
+    local bf_layer = nn.TransformerEncoderLayer(2, 1, { seed = 21, device = device, dim_feedforward = 2, dropout = 0 })
+    local ref_layer = nn.TransformerEncoderLayer(2, 1, { seed = 21, device = device, dim_feedforward = 2, dropout = 0 })
+    local raw = input({ 1, 2, 3, 4, 5, 6, -1, 0.5, 2, -2, 1, 0.25 }, { 2, 3, 2 }):cast("bfloat16")
+    local bf_input = raw:requires_grad_()
+    local bf_output = bf_layer(bf_input)
+    assert(bf_output:dtype() == "bfloat16")
+    local ref_output = ref_layer(raw:detach():cast("float32")):cast("bfloat16")
+    assert((bf_output:cast("float32") - ref_output:cast("float32")):abs():max():get() == 0)
+    bf_output:cast("float32"):sum():backward()
+    assert(bf_input.grad and bf_input.grad:dtype() == "float32" and bf_input.grad:isfinite():all():get())
+    local encoder = nn.TransformerEncoder(bf_layer, 2)
+    local encoded = encoder(raw:detach())
+    assert(encoded:dtype() == "bfloat16")
+    local transformer = nn.Transformer(2, 1, { device = device, dim_feedforward = 2, dropout = 0,
+        num_encoder_layers = 1, num_decoder_layers = 1 })
+    local src = input({ 1, 2, 3, 4, 5, 6 }, { 1, 3, 2 }):cast("bfloat16")
+    local tgt = input({ 6, 5, 4, 3, 2, 1 }, { 1, 3, 2 }):cast("bfloat16")
+    assert(transformer(src, tgt):dtype() == "bfloat16")
+end
 print("PASS " .. device .. " non-causal Attention, masks, gradients, JIT, and encoder training")

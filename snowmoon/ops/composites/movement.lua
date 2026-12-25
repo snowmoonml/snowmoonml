@@ -124,6 +124,287 @@ function movement.flip(input, axes)
     return result
 end
 
+function movement.fliplr(input)
+    local state = check_tensor(input, "fliplr")
+    assert(#state.shape >= 1, "fliplr expects a tensor with at least one dimension")
+    return movement.flip(input, #state.shape)
+end
+
+function movement.flipud(input)
+    local state = check_tensor(input, "flipud")
+    assert(#state.shape >= 2, "flipud expects a tensor with at least two dimensions")
+    return movement.flip(input, #state.shape - 1)
+end
+
+function movement.tile(input, repeats)
+    local state = check_tensor(input, "tile")
+    local rank = #state.shape
+    local counts = {}
+    if type(repeats) == "number" then
+        assert(repeats >= 0 and repeats < 2^53 and repeats % 1 == 0,
+            "tile repeats must be a non-negative exact integer")
+        for axis = 1, rank do counts[axis] = repeats end
+    else
+        repeats = dense_integer_array(repeats, "tile repeats")
+        assert(#repeats == rank, "tile repeats length must match input rank")
+        for axis = 1, rank do
+            assert(repeats[axis] >= 0 and repeats[axis] < 2^53, "tile repeats entries must be non-negative exact integers")
+            counts[axis] = repeats[axis]
+        end
+    end
+    local result = input
+    for axis = 1, rank do
+        local count = counts[axis]
+        if count == 0 then return result:slice(axis, 1, 0) end
+        if count > 1 then
+            local parts = {}
+            for index = 1, count do parts[index] = result end
+            result = concat(parts, axis)
+        end
+    end
+    return result
+end
+
+function movement.unbind(input, axis)
+    local state = check_tensor(input, "unbind")
+    local rank = #state.shape
+    if axis == nil then axis = rank end
+    assert(type(axis) == "number" and axis % 1 == 0 and math.abs(axis) < 2^53,
+        "unbind axis must be an exact integer")
+    if axis < 0 then axis = rank + axis + 1 end
+    check_axis(axis, rank, "unbind")
+    local result = {}
+    for index = 1, state.shape[axis] do result[index] = input:select(axis, index) end
+    return result
+end
+
+function movement.cumprod(input, axis)
+    local state = check_tensor(input, "cumprod")
+    local rank = #state.shape
+    if axis == nil then axis = rank end
+    assert(type(axis) == "number" and axis % 1 == 0 and math.abs(axis) < 2^53,
+        "cumprod axis must be an exact integer")
+    if axis < 0 then axis = rank + axis + 1 end
+    check_axis(axis, rank, "cumprod")
+    local extent = state.shape[axis]
+    if extent <= 1 then return input:clone() end
+    local narrow = state.buffer.dtype == "bfloat16"
+    local value = narrow and input:cast("float32") or input
+    local pieces, running = {}, nil
+    for index = 1, extent do
+        local part = value:slice(axis, index, index)
+        running = running == nil and part or running * part
+        pieces[index] = running
+    end
+    local result = concat(pieces, axis)
+    return narrow and result:cast("bfloat16") or result
+end
+
+local function cumulative_extreme(name, input, axis, maximum)
+    local state = check_tensor(input, name)
+    local rank = #state.shape
+    assert(rank >= 1, name .. " expects a tensor with at least one dimension")
+    local kind = state.buffer.dtype
+    assert(dtype.is_floating(kind), name .. " expects a floating-point tensor")
+    if axis == nil then axis = rank end
+    assert(type(axis) == "number" and axis % 1 == 0 and math.abs(axis) < 2^53,
+        name .. " axis must be an exact integer")
+    if axis < 0 then axis = rank + axis + 1 end
+    check_axis(axis, rank, name)
+    local extent = state.shape[axis]
+    local device = state.buffer.device
+    if extent <= 1 then
+        return input:clone(), tensor.full(state.shape, extent == 1 and 1 or 0,
+            { device = device, dtype = "int64" })
+    end
+    local narrow = kind == "bfloat16"
+    local value = narrow and input:cast("float32") or input
+    local value_pieces, index_pieces = {}, {}
+    local running_values, running_indices
+    for index = 1, extent do
+        local part = value:slice(axis, index, index)
+        local index_part = tensor.full(part:shape(), index, { device = device, dtype = "float32" })
+        if running_values == nil then
+            running_values, running_indices = part, index_part
+        else
+            local mask = maximum and part:gt(running_values) or part:lt(running_values)
+            running_values = registry.call("where", mask, part, running_values)
+            running_indices = registry.call("where", mask, index_part, running_indices)
+        end
+        value_pieces[index] = running_values
+        index_pieces[index] = running_indices
+    end
+    local values = concat(value_pieces, axis)
+    if narrow then values = values:cast(kind) end
+    local indices = concat(index_pieces, axis):cast("int64")
+    return values, indices
+end
+
+function movement.cummax(input, axis)
+    return cumulative_extreme("cummax", input, axis, true)
+end
+
+function movement.cummin(input, axis)
+    return cumulative_extreme("cummin", input, axis, false)
+end
+
+function movement.rot90(input, k, dims)
+    local state = check_tensor(input, "rot90")
+    local rank = #state.shape
+    if k == nil then k = 1 end
+    assert(type(k) == "number" and k % 1 == 0 and math.abs(k) < 2^53,
+        "rot90 k must be an exact integer")
+    if dims == nil then
+        assert(rank >= 2, "rot90 expects a tensor with at least two dimensions")
+        dims = { rank - 1, rank }
+    end
+    local axes = dense_integer_array(dims, "rot90 dims")
+    assert(#axes == 2, "rot90 dims must contain two distinct axes")
+    local first, second = axes[1], axes[2]
+    if first < 0 then first = rank + first + 1 end
+    if second < 0 then second = rank + second + 1 end
+    check_axis(first, rank, "rot90")
+    check_axis(second, rank, "rot90")
+    assert(first ~= second, "rot90 dims must contain two distinct axes")
+    local turns = k % 4
+    if turns == 0 then return input:clone() end
+    local result = input
+    for _ = 1, turns do
+        result = movement.flip(result:transpose(first, second), first)
+    end
+    return result
+end
+
+local function triangular_indices(rows, columns, options, lower)
+    local name = lower and "tril_indices" or "triu_indices"
+    assert(type(rows) == "number" and rows >= 0 and rows < 2^53 and rows % 1 == 0,
+        name .. " rows must be a non-negative exact integer")
+    assert(type(columns) == "number" and columns >= 0 and columns < 2^53 and columns % 1 == 0,
+        name .. " columns must be a non-negative exact integer")
+    if options == nil then options = {} end
+    assert(type(options) == "table", name .. " options must be a table")
+    for key in pairs(options) do
+        assert(key == "offset" or key == "device" or key == "dtype", "unknown " .. name .. " option: " .. tostring(key))
+    end
+    local offset = options.offset == nil and 0 or options.offset
+    assert(type(offset) == "number" and offset % 1 == 0 and math.abs(offset) < 2^53,
+        name .. " offset must be an exact integer")
+    local format = options.dtype == nil and "int64" or options.dtype
+    assert(format == "int64" or format == "int32", name .. " dtype must be int32 or int64")
+    local row_values, column_values = {}, {}
+    for row = 1, rows do
+        local first = lower and 1 or math.max(1, row + offset)
+        local last = lower and math.min(columns, row + offset) or columns
+        for column = first, last do
+            row_values[#row_values + 1] = row
+            column_values[#column_values + 1] = column
+        end
+    end
+    local count = #row_values
+    for index = 1, #column_values do row_values[#row_values + 1] = column_values[index] end
+    return tensor.new(row_values, { 2, count }, { device = options.device, dtype = format })
+end
+
+function movement.tril_indices(rows, columns, options)
+    return triangular_indices(rows, columns, options, true)
+end
+
+function movement.triu_indices(rows, columns, options)
+    return triangular_indices(rows, columns, options, false)
+end
+
+function movement.cartesian_prod(...)
+    local count = select("#", ...)
+    assert(count >= 1, "cartesian_prod expects at least one tensor")
+    local inputs, states = {}, {}
+    for index = 1, count do
+        local value = select(index, ...)
+        local state = check_tensor(value, "cartesian_prod")
+        assert(#state.shape == 1, "cartesian_prod inputs must be 1D tensors")
+        if #inputs > 0 then
+            assert(state.buffer.dtype == states[1].buffer.dtype and state.buffer.device == states[1].buffer.device,
+                "cartesian_prod inputs must share dtype and device")
+        end
+        inputs[index], states[index] = value, state
+    end
+    local total = 1
+    for index = 1, count do
+        total = total * states[index].count
+        assert(total < 2^51, "cartesian_prod output exceeds tensor allocation range")
+    end
+    local first = states[1]
+    if total == 0 then
+        return tensor.full({ 0, count }, 0, { device = first.buffer.device, dtype = first.buffer.dtype })
+    end
+    local left = 1
+    local columns = {}
+    for index = 1, count do
+        local size = states[index].count
+        local right = total / (left * size)
+        columns[index] = inputs[index]:reshape({ 1, size, 1 }):expand({ left, size, right })
+            :contiguous():reshape({ total, 1 })
+        left = left * size
+    end
+    return #columns == 1 and columns[1] or concat(columns, 2)
+end
+
+function movement.bucketize(input, boundaries, options)
+    check_tensor(input, "bucketize")
+    check_tensor(boundaries, "bucketize")
+    return movement.searchsorted(boundaries, input, options)
+end
+
+function movement.prod(input, axis, keepdim)
+    local state = check_tensor(input, "prod")
+    local rank = #state.shape
+    if axis == nil then
+        if rank == 0 then return input:clone() end
+        local flat = input:contiguous():reshape({ input:numel() })
+        local extent = flat:shape()[1]
+        local value
+        if extent == 0 then
+            value = tensor.full({}, 1, { device = state.buffer.device, dtype = state.buffer.dtype })
+        else
+            local running = movement.cumprod(flat, 1)
+            value = running:select(1, extent)
+        end
+        if keepdim then
+            local shape = {}
+            for dimension = 1, rank do shape[dimension] = 1 end
+            return value:reshape(shape)
+        end
+        return value
+    end
+    assert(type(axis) == "number" and axis % 1 == 0 and math.abs(axis) < 2^53,
+        "prod axis must be an exact integer")
+    if axis < 0 then axis = rank + axis + 1 end
+    check_axis(axis, rank, "prod")
+    local extent = state.shape[axis]
+    local result
+    if extent == 0 then
+        local shape = layout.copy(state.shape)
+        if not keepdim then table.remove(shape, axis) end
+        if keepdim then shape[axis] = 1 end
+        result = tensor.full(shape, 1, { device = state.buffer.device, dtype = state.buffer.dtype })
+    else
+        local running = movement.cumprod(input, axis)
+        result = keepdim and running:slice(axis, extent, extent) or running:select(axis, extent)
+    end
+    return result
+end
+
+function movement.take(input, indices)
+    local state = check_tensor(input, "take")
+    local index_state = check_tensor(indices, "take")
+    assert(index_state.buffer.dtype == "int32" or index_state.buffer.dtype == "int64",
+        "take indices must be int32 or int64")
+    assert(state.buffer.device == index_state.buffer.device, "take indices must be on the input device")
+    local flat = input:contiguous():reshape({ state.count })
+    local flat_indices = indices:contiguous():reshape({ index_state.count })
+    local selected = indexed.gather(flat, 1, flat_indices)
+    return selected:reshape(index_state.shape)
+end
+
 function movement.index_select(input, axis, indices)
     local state = check_tensor(input, "index_select")
     local index_state = check_tensor(indices, "index_select")
@@ -264,6 +545,62 @@ local function triangular(input, diagonal, upper)
     end
     return concat(row_parts, 2):reshape(state.shape)
 end
+
+local function normalize_movement_axis(axis, rank, name)
+    assert(type(axis) == "number" and axis == axis and axis % 1 == 0 and math.abs(axis) < 2^53,
+        name .. " axes must be exact integers")
+    if axis < 0 then axis = rank + axis + 1 end
+    assert(axis >= 1 and axis <= rank, name .. " axis is out of range")
+    return axis
+end
+
+function movement.movedim(input, source, destination)
+    local state = check_tensor(input, "movedim")
+    local rank = #state.shape
+    local sources, targets = source, destination
+    if type(source) == "number" or type(destination) == "number" then
+        assert(type(source) == "number" and type(destination) == "number",
+            "movedim source and destination must both be axes or both be dense arrays")
+        sources, targets = { source }, { destination }
+    end
+    sources = dense_integer_array(sources, "movedim source")
+    targets = dense_integer_array(targets, "movedim destination")
+    assert(#sources == #targets, "movedim source and destination lengths must match")
+    if #sources == 0 then return input:clone() end
+    local normalized_sources, normalized_targets = {}, {}
+    local source_seen, target_seen = {}, {}
+    for index = 1, #sources do
+        local source_axis = normalize_movement_axis(sources[index], rank, "movedim source")
+        local target_axis = normalize_movement_axis(targets[index], rank, "movedim destination")
+        assert(not source_seen[source_axis], "movedim source axes must be unique")
+        assert(not target_seen[target_axis], "movedim destination axes must be unique")
+        source_seen[source_axis], target_seen[target_axis] = true, true
+        normalized_sources[index], normalized_targets[index] = source_axis, target_axis
+    end
+    local order = {}
+    for index = 1, #sources do order[normalized_targets[index]] = normalized_sources[index] end
+    local remaining = {}
+    for axis = 1, rank do
+        if not source_seen[axis] then remaining[#remaining + 1] = axis end
+    end
+    local cursor = 1
+    for axis = 1, rank do
+        if order[axis] == nil then
+            order[axis] = remaining[cursor]
+            cursor = cursor + 1
+        end
+    end
+    return input:permute(order)
+end
+
+movement.moveaxis = movement.movedim
+
+function movement.swapaxes(input, first, second)
+    check_tensor(input, "swapaxes")
+    return input:transpose(first, second)
+end
+
+movement.swapdims = movement.swapaxes
 
 function movement.tril(input, diagonal)
     if diagonal == nil then diagonal = 0 end

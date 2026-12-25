@@ -82,7 +82,7 @@ local ok, failure = pcall(function()
     os.remove(blank)
 
     check.fails("JSONL source options must be a table", function() sm.data.jsonl(path, "bad") end)
-    check.fails("unknown JSONL source option", function() sm.data.jsonl(path, { skip_blank = true }) end)
+    check.fails("unknown JSONL source option", function() sm.data.jsonl(path, { bogus = true }) end)
     check.fails("max_depth must be a positive", function() sm.data.jsonl(path, { max_depth = 0 }) end)
     check.fails("max_depth must be a positive", function() sm.data.jsonl(path, { max_depth = 1.5 }) end)
 

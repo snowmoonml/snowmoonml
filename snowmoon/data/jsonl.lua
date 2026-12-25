@@ -7,7 +7,8 @@ local lines = require("snowmoon.data.lines")
 local replay = require("snowmoon.core.replay")
 
 local methods = {}
-local fields = { fingerprint = true, max_depth = true }
+local fields = { fingerprint = true, max_depth = true, skip_blank = true, max_line_bytes = true,
+    comment = true }
 local metatable = { __index = methods }
 
 local function assert_open(self)
@@ -59,7 +60,25 @@ return function(path, options)
     local max_depth = options.max_depth == nil and 64 or options.max_depth
     assert(type(max_depth) == "number" and max_depth >= 1 and max_depth < 2^53 and max_depth % 1 == 0,
         "JSONL source max_depth must be a positive exact integer")
-    local source = lines(path, { fingerprint = options.fingerprint })
-    local identity = ("jsonl-v1:max_depth=%d:%s"):format(max_depth, source:fingerprint())
+    assert(options.skip_blank == nil or type(options.skip_blank) == "boolean",
+        "JSONL source skip_blank must be a boolean")
+    local skip_blank = options.skip_blank == true
+    local max_line_bytes = options.max_line_bytes
+    if max_line_bytes ~= nil then
+        assert(type(max_line_bytes) == "number" and max_line_bytes >= 1 and max_line_bytes < 2^53
+            and max_line_bytes % 1 == 0, "JSONL source max_line_bytes must be a positive exact integer")
+    end
+    local comment = options.comment
+    if comment ~= nil then
+        assert(type(comment) == "string" and #comment == 1 and comment ~= "\n" and comment ~= "\r"
+            and comment ~= "\0", "JSONL source comment must be a single non-newline character")
+    end
+    local source = lines(path, { fingerprint = options.fingerprint, skip_blank = skip_blank,
+        max_line_bytes = max_line_bytes, comment = comment })
+    local identity = "jsonl-v1:max_depth=" .. ("%.0f"):format(max_depth)
+        .. (skip_blank and ":skip_blank=1" or "")
+        .. (max_line_bytes and (":max_line_bytes=" .. ("%.0f"):format(max_line_bytes)) or "")
+        .. (comment and (":comment=" .. string.byte(comment)) or "")
+        .. ":" .. source:fingerprint()
     return setmetatable({ _lines = source, _max_depth = max_depth, _identity = identity }, metatable)
 end

@@ -77,6 +77,184 @@ registry.define{
 }
 
 registry.define{
+    name = "layer_norm_affine_cpu_rows", arity = 3, parameters = 1, internal = true,
+    shape = function(inputs, epsilon)
+        local input, weight, bias = inputs[1], inputs[2], inputs[3]
+        local shape = input.shape
+        local width = shape[#shape]
+        assert(#weight.shape == 1 and weight.shape[1] == width,
+            "layer_norm_affine_cpu_rows weight shape mismatch")
+        assert(#bias.shape == 1 and bias.shape[1] == width,
+            "layer_norm_affine_cpu_rows bias shape mismatch")
+        return { shape = shape, width = width, epsilon = epsilon }
+    end,
+    forward = { cpu = cpu.forward_affine },
+    save_inputs = { 1, 2, 3 },
+    backward = function(gradient, node)
+        local weight = node.arguments[2]
+        local gradient_state = tensor.state(gradient)
+        if not layout.is_contiguous(gradient_state) then gradient = gradient:to(gradient:device()) end
+        local input_gradient = tensor.empty(node.plan.shape, "cpu", "float32")
+        cpu.backward_affine_input(tensor.state(input_gradient), node.plan, tensor.state(gradient),
+            tensor.state(node.arguments[1]), tensor.state(weight))
+        local weight_gradient = tensor.empty(tensor.state(weight).shape, "cpu", "float32")
+        local bias_gradient = tensor.empty(tensor.state(weight).shape, "cpu", "float32")
+        cpu.backward_affine_weight(tensor.state(weight_gradient), tensor.state(bias_gradient),
+            node.plan, tensor.state(gradient), tensor.state(node.arguments[1]))
+        return input_gradient, weight_gradient, bias_gradient
+    end,
+    jvp = false,
+}
+
+registry.define{
+    name = "layer_norm_weighted_cuda_rows", arity = 2, parameters = 1, internal = true,
+    shape = function(inputs, epsilon)
+        local input, weight = inputs[1], inputs[2]
+        local shape = input.shape
+        local width = shape[#shape]
+        assert(#weight.shape == 1 and weight.shape[1] == width,
+            "layer_norm_weighted_cuda_rows weight shape mismatch")
+        local rows = input.count / width
+        return { shape = shape, width = width, epsilon = epsilon, rows = rows, count = input.count }
+    end,
+    forward = { cuda = cuda.forward_weighted_training },
+    save_inputs = { 1, 2 },
+    backward = function(gradient, node)
+        local weight = node.arguments[2]
+        local gradient_state = tensor.state(gradient)
+        if not layout.is_contiguous(gradient_state) then gradient = gradient:to(gradient:device()) end
+        local input_gradient = tensor.empty(node.plan.shape, "cuda", "float32")
+        cuda.backward_affine_input(tensor.state(input_gradient), node.plan, tensor.state(gradient),
+            tensor.state(weight))
+        local weight_gradient = tensor.empty(tensor.state(weight).shape, "cuda", "float32")
+        cuda.backward_weight(tensor.state(weight_gradient), nil, node.plan, tensor.state(gradient))
+        return input_gradient, weight_gradient
+    end,
+    jvp = false,
+}
+
+registry.define{
+    name = "layer_norm_weighted_cpu_rows", arity = 2, parameters = 1, internal = true,
+    shape = function(inputs, epsilon)
+        local input, weight = inputs[1], inputs[2]
+        local shape = input.shape
+        local width = shape[#shape]
+        assert(#weight.shape == 1 and weight.shape[1] == width,
+            "layer_norm_weighted_cpu_rows weight shape mismatch")
+        return { shape = shape, width = width, epsilon = epsilon }
+    end,
+    forward = { cpu = cpu.forward_weight },
+    save_inputs = { 1, 2 },
+    backward = function(gradient, node)
+        local weight = node.arguments[2]
+        local gradient_state = tensor.state(gradient)
+        if not layout.is_contiguous(gradient_state) then gradient = gradient:to(gradient:device()) end
+        local input_gradient = tensor.empty(node.plan.shape, "cpu", "float32")
+        cpu.backward_weight_input(tensor.state(input_gradient), node.plan, tensor.state(gradient),
+            tensor.state(node.arguments[1]), tensor.state(weight))
+        local weight_gradient = tensor.empty(tensor.state(weight).shape, "cpu", "float32")
+        cpu.backward_weight_weight(tensor.state(weight_gradient), node.plan, tensor.state(gradient),
+            tensor.state(node.arguments[1]))
+        return input_gradient, weight_gradient
+    end,
+    jvp = false,
+}
+
+registry.define{
+    name = "layer_norm_affine_bf16_rows", arity = 3, parameters = 1, internal = true,
+    mixed_dtypes = true, bfloat16 = true,
+    shape = function(inputs, epsilon)
+        local input, weight, bias = inputs[1], inputs[2], inputs[3]
+        local shape = input.shape
+        local width = shape[#shape]
+        assert(#weight.shape == 1 and weight.shape[1] == width,
+            "layer_norm_affine_bf16_rows weight shape mismatch")
+        assert(#bias.shape == 1 and bias.shape[1] == width,
+            "layer_norm_affine_bf16_rows bias shape mismatch")
+        return { shape = shape, width = width, epsilon = epsilon }
+    end,
+    forward = { cuda = cuda.forward_bf16 },
+    jvp = false,
+}
+
+registry.define{
+    name = "layer_norm_weighted_bf16_rows", arity = 2, parameters = 1, internal = true,
+    mixed_dtypes = true, bfloat16 = true,
+    shape = function(inputs, epsilon)
+        local input, weight = inputs[1], inputs[2]
+        local shape = input.shape
+        local width = shape[#shape]
+        assert(#weight.shape == 1 and weight.shape[1] == width,
+            "layer_norm_weighted_bf16_rows weight shape mismatch")
+        return { shape = shape, width = width, epsilon = epsilon }
+    end,
+    forward = { cuda = cuda.forward_bf16 },
+    jvp = false,
+}
+
+registry.define{
+    name = "layer_norm_weighted_bf16_cuda_rows", arity = 2, parameters = 1, internal = true,
+    mixed_dtypes = true, bfloat16 = true,
+    shape = function(inputs, epsilon)
+        local input, weight = inputs[1], inputs[2]
+        local shape = input.shape
+        local width = shape[#shape]
+        assert(#weight.shape == 1 and weight.shape[1] == width,
+            "layer_norm_weighted_bf16_cuda_rows weight shape mismatch")
+        local rows = input.count / width
+        return { shape = shape, width = width, epsilon = epsilon, rows = rows, count = input.count }
+    end,
+    forward = { cuda = cuda.forward_bf16_training },
+    save_inputs = { 1, 2 },
+    backward = function(gradient, node)
+        local weight = node.arguments[2]
+        local gradient_state = tensor.state(gradient)
+        if gradient_state.buffer.dtype ~= "float32" then gradient = gradient:cast("float32") end
+        if not layout.is_contiguous(tensor.state(gradient)) then gradient = gradient:to(gradient:device()) end
+        local input_gradient = tensor.empty(node.plan.shape, "cuda", "float32")
+        cuda.backward_bf16_input(tensor.state(input_gradient), node.plan, tensor.state(gradient),
+            tensor.state(weight))
+        local weight_gradient = tensor.empty(tensor.state(weight).shape, "cuda", "float32")
+        cuda.backward_bf16_weight(tensor.state(weight_gradient), nil, node.plan, tensor.state(gradient))
+        return input_gradient, weight_gradient
+    end,
+    jvp = false,
+}
+
+registry.define{
+    name = "layer_norm_affine_bf16_cuda_rows", arity = 3, parameters = 1, internal = true,
+    mixed_dtypes = true, bfloat16 = true,
+    shape = function(inputs, epsilon)
+        local input, weight, bias = inputs[1], inputs[2], inputs[3]
+        local shape = input.shape
+        local width = shape[#shape]
+        assert(#weight.shape == 1 and weight.shape[1] == width,
+            "layer_norm_affine_bf16_cuda_rows weight shape mismatch")
+        assert(#bias.shape == 1 and bias.shape[1] == width,
+            "layer_norm_affine_bf16_cuda_rows bias shape mismatch")
+        local rows = input.count / width
+        return { shape = shape, width = width, epsilon = epsilon, rows = rows, count = input.count }
+    end,
+    forward = { cuda = cuda.forward_bf16_training },
+    save_inputs = { 1, 2, 3 },
+    backward = function(gradient, node)
+        local weight, bias = node.arguments[2], node.arguments[3]
+        local gradient_state = tensor.state(gradient)
+        if gradient_state.buffer.dtype ~= "float32" then gradient = gradient:cast("float32") end
+        if not layout.is_contiguous(tensor.state(gradient)) then gradient = gradient:to(gradient:device()) end
+        local input_gradient = tensor.empty(node.plan.shape, "cuda", "float32")
+        cuda.backward_bf16_input(tensor.state(input_gradient), node.plan, tensor.state(gradient),
+            tensor.state(weight))
+        local weight_gradient = tensor.empty(tensor.state(weight).shape, "cuda", "float32")
+        local bias_gradient = tensor.empty(tensor.state(bias).shape, "cuda", "float32")
+        cuda.backward_bf16_weight(tensor.state(weight_gradient), tensor.state(bias_gradient), node.plan,
+            tensor.state(gradient))
+        return input_gradient, weight_gradient, bias_gradient
+    end,
+    jvp = false,
+}
+
+registry.define{
     name = "layer_norm_cpu_rows", arity = 1, parameters = 1, internal = true,
     shape = function(inputs, epsilon)
         local shape = inputs[1].shape

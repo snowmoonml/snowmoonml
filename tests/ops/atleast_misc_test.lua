@@ -1,0 +1,28 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local scalar = sm.sum(sm.tensor({ 5 }, { 1 }))
+local vector = sm.tensor({ 1, 2 }, { 2 })
+local matrix = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 })
+local volume = sm.zeros({ 2, 2, 2 })
+assert(sm.atleast_3d(scalar):shape()[1] == 1 and sm.atleast_3d(scalar):shape()[2] == 1 and sm.atleast_3d(scalar):shape()[3] == 1)
+local v3 = sm.atleast_3d(vector)
+assert(v3:shape()[1] == 1 and v3:shape()[2] == 2 and v3:shape()[3] == 1)
+local m3 = vector:atleast_3d()
+assert(m3:shape()[1] == 1 and m3:shape()[2] == 2 and m3:shape()[3] == 1)
+local matrix3 = sm.atleast_3d(matrix)
+assert(matrix3:shape()[1] == 2 and matrix3:shape()[2] == 2 and matrix3:shape()[3] == 1)
+assert(matrix:atleast_3d():shape()[3] == 1)
+assert(sm.atleast_3d(volume) == volume)
+assert(volume:atleast_3d() == volume)
+assert(sm.itemsize(matrix) == 4 and matrix:itemsize() == 4)
+assert(sm.itemsize(sm.indices({ 1, 2 }, { 2 })) == 8)
+assert(matrix:is_same_size(sm.zeros({ 2, 2 })))
+assert(not matrix:is_same_size(sm.zeros({ 2, 3 })))
+assert(sm.is_same_size(matrix, sm.zeros({ 2, 2 })) == true)
+assert(sm.is_same_size(matrix, vector) == false)
+check.fails("is_same_size expects a tensor", function() sm.is_same_size(matrix, nil) end)
+print("PASS atleast_3d, itemsize, is_same_size methods and validation")

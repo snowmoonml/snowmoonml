@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local indexed = require("snowmoon.ops.primitives.indexed")
+local lookup = require("snowmoon.ops.composites.resize_lookup")
 local registry = require("snowmoon.ops.registry")
 local spatial = require("snowmoon.nn.spatial")
 local tensor = require("snowmoon.core.tensor")
@@ -15,31 +16,13 @@ local function resize_axis(input, axis, size, mode, align_corners)
         return input:expand(shape)
     end
 
-    local index_shape = {}
-    for dimension = 1, #shape do index_shape[dimension] = dimension == axis and size or 1 end
-    local device = input:device()
-    local lower, upper, weights = {}, {}, {}
-    for i = 0, size - 1 do
-        if mode == "nearest" then
-            lower[i + 1] = math.min(extent - 1, math.floor((i + 0.5) * extent / size)) + 1
-        else
-            local coordinate
-            if align_corners then
-                coordinate = size == 1 and 0 or i * (extent - 1) / (size - 1)
-            else
-                coordinate = (i + 0.5) * extent / size - 0.5
-            end
-            coordinate = math.max(0, math.min(extent - 1, coordinate))
-            local first = math.floor(coordinate)
-            lower[i + 1], upper[i + 1], weights[i + 1] = first + 1, math.min(first + 1, extent - 1) + 1, coordinate - first
-        end
+    local function table(kind)
+        return registry.call("resize_axis_lookup", input, axis, size, mode, align_corners == true, kind)
     end
-    local index_dtype = extent < 2^31 and "int32" or "int64"
-    local index_options = { device = device, dtype = index_dtype }
-    local left = indexed.take_along_axis(input, axis, tensor.new_indices(lower, index_shape, index_options))
+    local left = indexed.take_along_axis(input, axis, table(0))
     if mode == "nearest" then return left end
-    local right = indexed.take_along_axis(input, axis, tensor.new_indices(upper, index_shape, index_options))
-    local weight = tensor.new(weights, index_shape, { device = device })
+    local right = indexed.take_along_axis(input, axis, table(1))
+    local weight = table(2)
     local blended = left * (1 - weight) + right * weight
     return registry.call("where", weight, blended, left)
 end

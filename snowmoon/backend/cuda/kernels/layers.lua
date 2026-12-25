@@ -238,15 +238,30 @@ extern "C" __global__ void sm_layer_norm_wide_backward(sm_layer_norm args)
     }
 }
 
+__device__ float rms_norm_input(const sm_rms_norm &args, sm_index index)
+{
+    return args.input_bfloat16
+        ? decode_bfloat16(((const unsigned short *)args.input)[index])
+        : ((const float *)args.input)[index];
+}
+
+__device__ float rms_norm_weight(const sm_rms_norm &args, sm_index index)
+{
+    if (!args.weight) return 1.0f;
+    return args.weight_bfloat16
+        ? decode_bfloat16(((const unsigned short *)args.weight)[index])
+        : ((const float *)args.weight)[index];
+}
+
 extern "C" __global__ void sm_rms_norm_forward(sm_rms_norm args)
 {
     const int lane = threadIdx.x % 32;
     SM_WARP_ROWS(row, args.rows) {
-        const float *input = args.input + row * args.width;
-        float *output = args.output + row * args.width;
+        const sm_index input_base = row * args.width;
+        const sm_index output_base = row * args.width;
         double sum = 0;
         for (sm_index col = lane; col < args.width; col += 32) {
-            const float value = input[col];
+            const float value = rms_norm_input(args, input_base + col);
             sum += (float)(value * value);
         }
         const float mean = warp_row_sum(sum) / (float)args.width;
@@ -254,9 +269,10 @@ extern "C" __global__ void sm_rms_norm_forward(sm_rms_norm args)
         const float inverse = 1.0f / deviation;
         if (lane == 0 && args.inv) args.inv[row] = inverse;
         for (sm_index col = lane; col < args.width; col += 32) {
-            float value = input[col] * inverse;
-            if (args.weight) value *= args.weight[col];
-            output[col] = value;
+            float value = rms_norm_input(args, input_base + col) * inverse;
+            if (args.weight) value *= rms_norm_weight(args, col);
+            if (args.output_bfloat16) ((unsigned short *)args.output)[output_base + col] = encode_bfloat16(value);
+            else ((float *)args.output)[output_base + col] = value;
         }
     }
 }
@@ -265,22 +281,22 @@ extern "C" __global__ void sm_rms_norm_backward(sm_rms_norm args)
 {
     const int lane = threadIdx.x % 32;
     SM_WARP_ROWS(row, args.rows) {
-        const float *input = args.input + row * args.width;
+        const sm_index input_base = row * args.width;
         const float *gradient = args.gradient + row * args.width;
-        float *output = args.output + row * args.width;
+        float *output = (float *)args.output + row * args.width;
         double dot = 0;
         for (sm_index col = lane; col < args.width; col += 32) {
             const float g = gradient[col];
-            const float w = args.weight ? args.weight[col] : 1.0f;
-            dot += (float)((g * w) * input[col]);
+            const float w = rms_norm_weight(args, col);
+            dot += (float)((g * w) * rms_norm_input(args, input_base + col));
         }
         const float value = warp_row_sum(dot);
         const float inverse = args.inv[row];
         const float coefficient = ((value * inverse) * inverse * inverse) / (float)args.width;
         for (sm_index col = lane; col < args.width; col += 32) {
             const float g = gradient[col];
-            const float w = args.weight ? args.weight[col] : 1.0f;
-            output[col] = (g * w) * inverse - input[col] * coefficient;
+            const float w = rms_norm_weight(args, col);
+            output[col] = (g * w) * inverse - rms_norm_input(args, input_base + col) * coefficient;
         }
     }
 }
@@ -291,7 +307,7 @@ extern "C" __global__ void sm_rms_norm_weight_backward(sm_rms_norm args)
         double total = 0;
         for (sm_index row = 0; row < args.rows; ++row) {
             const sm_index index = row * args.width + column;
-            const float normalized = args.input[index] * args.inv[row];
+            const float normalized = rms_norm_input(args, index) * args.inv[row];
             total += (float)(args.gradient[index] * normalized);
         }
         args.dweight[column] = (float)total;
@@ -449,4 +465,286 @@ extern "C" __global__ void sm_layer_norm_backward(sm_layer_norm args)
     }
 }
 
+
+__device__ float layer_norm_bf16_input(const sm_layer_norm_bf16 &args, sm_index index)
+{
+    return decode_bfloat16(((const unsigned short *)args.input)[index]);
+}
+
+extern "C" __global__ void sm_layer_norm_bf16_forward(sm_layer_norm_bf16 args)
+{
+    __shared__ float scratch[4][128];
+    const int lane = threadIdx.x % 32;
+    float *values = scratch[threadIdx.x / 32];
+    SM_WARP_ROWS(row, args.rows) {
+        const sm_index input_base = row * args.row_stride;
+        float *centered = args.centered ? args.centered + row * args.width : nullptr;
+        const sm_index output_base = row * args.width;
+        for (sm_index col = lane; col < args.width; col += 32) {
+            values[col] = layer_norm_bf16_input(args, input_base + col * args.column_stride);
+        }
+        const float mean = ordered_row_sum(values, args.width, lane) / (float)args.width;
+        for (sm_index col = lane; col < args.width; col += 32) {
+            const float value = values[col] - mean;
+            if (centered) centered[col] = value;
+            values[col] = value * value;
+        }
+        const float variance = ordered_row_sum(values, args.width, lane) / (float)args.width;
+        const float deviation = sqrtf(variance + args.epsilon);
+        if (lane == 0 && args.deviation) args.deviation[row] = deviation;
+        for (sm_index col = lane; col < args.width; col += 32) {
+            float value = (centered ? centered[col]
+                : layer_norm_bf16_input(args, input_base + col * args.column_stride) - mean) / deviation;
+            if (args.weight) value *= ((const float *)args.weight)[col];
+            if (args.bias) value += ((const float *)args.bias)[col];
+            ((unsigned short *)args.output)[output_base + col] = encode_bfloat16(value);
+        }
+    }
+}
+
+extern "C" __global__ void sm_layer_norm_bf16_wide_forward(sm_layer_norm_bf16 args)
+{
+    __shared__ float scratch[4][512];
+    const int lane = threadIdx.x % 32;
+    float *values = scratch[threadIdx.x / 32];
+    SM_WARP_ROWS(row, args.rows) {
+        const sm_index input_base = row * args.row_stride;
+        float *centered = args.centered ? args.centered + row * args.width : nullptr;
+        const sm_index output_base = row * args.width;
+        double sum = 0;
+        for (sm_index col = lane; col < args.width; col += 32) {
+            const float value = layer_norm_bf16_input(args, input_base + col * args.column_stride);
+            values[col] = value;
+            sum += value;
+        }
+        const float mean = warp_row_sum(sum) / (float)args.width;
+        double squares = 0;
+        for (sm_index col = lane; col < args.width; col += 32) {
+            const float value = values[col] - mean;
+            values[col] = value;
+            if (centered) centered[col] = value;
+            squares += (float)(value * value);
+        }
+        const float variance = warp_row_sum(squares) / (float)args.width;
+        const float deviation = sqrtf(variance + args.epsilon);
+        if (lane == 0 && args.deviation) args.deviation[row] = deviation;
+        for (sm_index col = lane; col < args.width; col += 32) {
+            float value = values[col] / deviation;
+            if (args.weight) value *= ((const float *)args.weight)[col];
+            if (args.bias) value += ((const float *)args.bias)[col];
+            ((unsigned short *)args.output)[output_base + col] = encode_bfloat16(value);
+        }
+    }
+}
+
+extern "C" __global__ void sm_layer_norm_bf16_affine_backward(sm_layer_norm_bf16 args)
+{
+    __shared__ float scratch[4][128];
+    const int lane = threadIdx.x % 32;
+    float *values = scratch[threadIdx.x / 32];
+    SM_WARP_ROWS(row, args.rows) {
+        const float *gradient = args.gradient + row * args.width;
+        const float *centered = args.centered + row * args.width;
+        float *output = (float *)args.output + row * args.width;
+        const float deviation = args.deviation[row];
+        for (sm_index col = lane; col < args.width; col += 32) {
+            const float direct = (gradient[col] * ((const float *)args.weight)[col]) / deviation;
+            output[col] = direct;
+            values[col] = -direct * (centered[col] / deviation);
+        }
+        const float divisor_grad = ordered_row_sum(values, args.width, lane);
+        const float square_grad = (divisor_grad / (2 * deviation)) / (float)args.width;
+        for (sm_index col = lane; col < args.width; col += 32) {
+            const float term = square_grad * centered[col];
+            values[col] = output[col] + (term + term);
+        }
+        const float mean_grad = ordered_row_sum(values, args.width, lane) / (float)args.width;
+        for (sm_index col = lane; col < args.width; col += 32) output[col] = values[col] - mean_grad;
+    }
+}
+
+extern "C" __global__ void sm_layer_norm_bf16_affine_wide_backward(sm_layer_norm_bf16 args)
+{
+    __shared__ float scratch[4][512];
+    const int lane = threadIdx.x % 32;
+    float *values = scratch[threadIdx.x / 32];
+    SM_WARP_ROWS(row, args.rows) {
+        const float *gradient = args.gradient + row * args.width;
+        const float *centered = args.centered + row * args.width;
+        float *output = (float *)args.output + row * args.width;
+        const float deviation = args.deviation[row];
+        double divisor_sum = 0;
+        for (sm_index col = lane; col < args.width; col += 32) {
+            const float direct = (gradient[col] * ((const float *)args.weight)[col]) / deviation;
+            values[col] = direct;
+            divisor_sum += (float)(-direct * (centered[col] / deviation));
+        }
+        const float divisor_grad = warp_row_sum(divisor_sum);
+        const float square_grad = (divisor_grad / (2 * deviation)) / (float)args.width;
+        double correction_sum = 0;
+        for (sm_index col = lane; col < args.width; col += 32) {
+            const float term = square_grad * centered[col];
+            const float corrected = values[col] + (term + term);
+            values[col] = corrected;
+            correction_sum += corrected;
+        }
+        const float mean_grad = warp_row_sum(correction_sum) / (float)args.width;
+        for (sm_index col = lane; col < args.width; col += 32) output[col] = values[col] - mean_grad;
+    }
+}
+
+extern "C" __global__ void sm_layer_norm_bf16_weight_backward(sm_layer_norm_bf16 args)
+{
+    SM_GRID_LOOP(column, args.width) {
+        double weight_total = 0, bias_total = 0;
+        for (sm_index row = 0; row < args.rows; ++row) {
+            const sm_index index = row * args.width + column;
+            const float g = args.gradient[index];
+            const float centered = args.centered[index];
+            bias_total += g;
+            weight_total += g * (centered / args.deviation[row]);
+        }
+        args.dweight[column] = (float)weight_total;
+        if (args.dbias) args.dbias[column] = (float)bias_total;
+    }
+}
+
+__device__ float batch_norm_eval_input(const sm_batch_norm_eval &args, sm_index index)
+{
+    return args.input_bfloat16
+        ? decode_bfloat16(((const unsigned short *)args.input)[index])
+        : ((const float *)args.input)[index];
+}
+
+extern "C" __global__ void sm_batch_norm_eval_forward(sm_batch_norm_eval args)
+{
+    SM_GRID_LOOP(i, args.rows * args.width) {
+        const sm_index column = i % args.width;
+        const float divisor = sqrtf(args.variance[column] + args.epsilon);
+        const float centered = batch_norm_eval_input(args, i) - args.mean[column];
+        float value = centered / divisor;
+        if (args.weight) value *= ((const float *)args.weight)[column];
+        if (args.bias) value += ((const float *)args.bias)[column];
+        if (args.output_bfloat16) ((unsigned short *)args.output)[i] = encode_bfloat16(value);
+        else ((float *)args.output)[i] = value;
+    }
+}
+
+extern "C" __global__ void sm_batch_norm_eval_backward_input(sm_batch_norm_eval args)
+{
+    SM_GRID_LOOP(i, args.rows * args.width) {
+        const sm_index column = i % args.width;
+        const float divisor = sqrtf(args.variance[column] + args.epsilon);
+        float effective = args.gradient[i];
+        if (args.weight) effective *= ((const float *)args.weight)[column];
+        args.input_gradient[i] = effective / divisor;
+    }
+}
+
+extern "C" __global__ void sm_batch_norm_eval_backward_weight(sm_batch_norm_eval args)
+{
+    SM_GRID_LOOP(column, args.width) {
+        double weight_total = 0, bias_total = 0;
+        const float divisor = sqrtf(args.variance[column] + args.epsilon);
+        for (sm_index row = 0; row < args.rows; ++row) {
+            const sm_index index = row * args.width + column;
+            const float centered = batch_norm_eval_input(args, index) - args.mean[column];
+            const float normalized = centered / divisor;
+            const float g = args.gradient[index];
+            weight_total += g * normalized;
+            bias_total += g;
+        }
+        args.weight_gradient[column] = (float)weight_total;
+        args.bias_gradient[column] = (float)bias_total;
+    }
+}
+
+__device__ float batch_norm_train_input(const sm_batch_norm_train &args, sm_index index)
+{
+    return args.input_bfloat16
+        ? decode_bfloat16(((const unsigned short *)args.input)[index])
+        : ((const float *)args.input)[index];
+}
+
+extern "C" __global__ void sm_batch_norm_train_stats(sm_batch_norm_train args)
+{
+    SM_GRID_LOOP(column, args.width) {
+        double sum = 0;
+        for (sm_index row = 0; row < args.rows; ++row) {
+            sum += batch_norm_train_input(args, row * args.width + column);
+        }
+        const float mean = (float)(sum / args.rows);
+        args.mean_output[column] = mean;
+        double squares = 0;
+        for (sm_index row = 0; row < args.rows; ++row) {
+            const float centered = batch_norm_train_input(args, row * args.width + column) - mean;
+            const float square = centered * centered;
+            squares += square;
+        }
+        args.variance_output[column] = (float)(squares / args.rows);
+    }
+}
+
+extern "C" __global__ void sm_batch_norm_train_output(sm_batch_norm_train args)
+{
+    SM_GRID_LOOP(i, args.rows * args.width) {
+        const sm_index column = i % args.width;
+        const float divisor = sqrtf(args.variance[column] + args.epsilon);
+        const float centered = batch_norm_train_input(args, i) - args.mean[column];
+        float value = centered / divisor;
+        if (args.weight) value *= ((const float *)args.weight)[column];
+        if (args.bias) value += ((const float *)args.bias)[column];
+        if (args.output_bfloat16) ((unsigned short *)args.output)[i] = encode_bfloat16(value);
+        else ((float *)args.output)[i] = value;
+    }
+}
+
+extern "C" __global__ void sm_batch_norm_train_backward_input(sm_batch_norm_train args)
+{
+    SM_GRID_LOOP(column, args.width) {
+        const float divisor = sqrtf(args.variance[column] + args.epsilon);
+        const float mean = args.mean[column];
+        const float scale = args.weight ? ((const float *)args.weight)[column] : 1.0f;
+        double sum_dy = 0, sum_dyn = 0;
+        for (sm_index row = 0; row < args.rows; ++row) {
+            const sm_index index = row * args.width + column;
+            const float centered = batch_norm_train_input(args, index) - mean;
+            const float normalized = centered / divisor;
+            const float dy = args.gradient[index] * scale;
+            sum_dy += dy;
+            const float product = dy * normalized;
+            sum_dyn += product;
+        }
+        const float mean_dy = (float)(sum_dy / args.rows);
+        const float mean_dyn = (float)(sum_dyn / args.rows);
+        for (sm_index row = 0; row < args.rows; ++row) {
+            const sm_index index = row * args.width + column;
+            const float centered = batch_norm_train_input(args, index) - mean;
+            const float normalized = centered / divisor;
+            const float dy = args.gradient[index] * scale;
+            const float value = dy - mean_dy - normalized * mean_dyn;
+            args.input_gradient[index] = value / divisor;
+        }
+    }
+}
+
+extern "C" __global__ void sm_batch_norm_train_backward_weight(sm_batch_norm_train args)
+{
+    SM_GRID_LOOP(column, args.width) {
+        const float divisor = sqrtf(args.variance[column] + args.epsilon);
+        const float mean = args.mean[column];
+        double weight_total = 0, bias_total = 0;
+        for (sm_index row = 0; row < args.rows; ++row) {
+            const sm_index index = row * args.width + column;
+            const float centered = batch_norm_train_input(args, index) - mean;
+            const float normalized = centered / divisor;
+            const float g = args.gradient[index];
+            const float product = g * normalized;
+            weight_total += product;
+            bias_total += g;
+        }
+        args.weight_gradient[column] = (float)weight_total;
+        args.bias_gradient[column] = (float)bias_total;
+    }
+}
 ]==]

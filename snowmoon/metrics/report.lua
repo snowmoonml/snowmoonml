@@ -141,4 +141,56 @@ function report.classification_report(options)
     return new(options)
 end
 
+local support_methods = {}
+
+local function support_new(options)
+    assert(options == nil or type(options) == "table", "expected metric options table")
+    options = options or {}
+    local average = options.average
+    if average == nil then average = "none" end
+    assert(average == "none" or average == "micro" or average == "macro" or average == "weighted",
+        "precision_recall_fscore_support average must be none, micro, macro, or weighted")
+    local forwarded = {}
+    for key, value in pairs(options) do
+        assert(key == "num_classes" or key == "axis" or key == "ignore_index" or key == "labels"
+            or key == "average", "unknown metric option: " .. tostring(key))
+        if key ~= "average" then forwarded[key] = value end
+    end
+    local base = new(forwarded)
+    return setmetatable({ _report = base, _average = average }, { __index = support_methods })
+end
+
+function support_methods:update(predictions, targets, options)
+    self._report:update(predictions, targets, options)
+    return self
+end
+
+function support_methods:compute()
+    local data = self._report:compute()
+    if self._average == "micro" then
+        return data.micro.precision, data.micro.recall, data.micro.f1, nil
+    end
+    if self._average == "macro" then
+        return data.macro.precision, data.macro.recall, data.macro.f1, nil
+    end
+    if self._average == "weighted" then
+        return data.weighted.precision, data.weighted.recall, data.weighted.f1, nil
+    end
+    local precision, recall, f1, support = {}, {}, {}, {}
+    for index, entry in ipairs(data.classes) do
+        precision[index], recall[index], f1[index], support[index] =
+            entry.precision, entry.recall, entry.f1, entry.support
+    end
+    return precision, recall, f1, support
+end
+
+function support_methods:reset()
+    self._report:reset()
+    return self
+end
+
+function report.precision_recall_fscore_support(options)
+    return support_new(options)
+end
+
 return report

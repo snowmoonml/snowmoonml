@@ -1,0 +1,35 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local input1 = sm.tensor({ 2, 1, -1, 3 }, { 4 })
+local input2 = sm.tensor({ 1, 2, 0, 3 }, { 4 })
+local target = sm.tensor({ 1, 1, -1, 1 }, { 4 })
+local loss = sm.nn.margin_ranking_loss(input1, input2, target, { reduction = "none" })
+-- values: margin 0: -1*(2-1)=-1 -> 0; -1*(1-2)=1 -> 1; -(-1)*(-1-0)=-1 ->0; -1*0=0 ->0
+check.tensor(loss, { 4 }, { 0, 1, 0, 0 }, 1e-6)
+local margin = sm.nn.margin_ranking_loss(input1, input2, target, { reduction = "none", margin = 0.5 })
+-- 0.5 - (-1*(2-1))= 0.5 -1 = -0.5 -> 0; 0.5 - (1*(1-2))=1.5; 0.5 - (1*(-1-0))=1.5; 0.5
+check.tensor(margin, { 4 }, { 0, 1.5, 0, 0.5 }, 1e-6)
+assert(math.abs(sm.nn.margin_ranking_loss(input1, input2, target, { reduction = "mean" }):get() - 0.25) < 1e-6)
+assert(math.abs(sm.nn.margin_ranking_loss(input1, input2, target, { reduction = "sum" }):get() - 1) < 1e-6)
+local module = sm.nn.MarginRankingLoss({ margin = 0.5, reduction = "sum" })
+assert(math.abs(module(input1, input2, target):get() - 2) < 1e-6)
+local g = sm.grad(function(value)
+    return sm.nn.margin_ranking_loss(value, input2, target, { reduction = "sum" })
+end)(input1)
+assert(g:shape()[1] == 4 and g:isfinite():all():get())
+local bf = sm.nn.margin_ranking_loss(input1:cast("bfloat16"), input2:cast("bfloat16"), target:cast("bfloat16"))
+assert(bf:isfinite():all():get())
+check.fails("unknown margin ranking loss option", function()
+    sm.nn.margin_ranking_loss(input1, input2, target, { extra = 1 })
+end)
+check.fails("margin must be a non-negative", function()
+    sm.nn.margin_ranking_loss(input1, input2, target, { margin = -1 })
+end)
+check.fails("requires matching shapes", function()
+    sm.nn.margin_ranking_loss(input1, input2, sm.tensor({ 1, 1 }, { 2 }))
+end)
+print("PASS margin_ranking_loss and MarginRankingLoss")

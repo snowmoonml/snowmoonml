@@ -1,0 +1,32 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local sequence = sm.tensor({ 1, 2, 3, 4 }, { 4 })
+check.tensor(sm.cumprod(sequence), { 4 }, { 1, 2, 6, 24 }, 0)
+check.tensor(sequence:cumprod(), { 4 }, { 1, 2, 6, 24 }, 0)
+local matrix = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 })
+check.tensor(sm.cumprod(matrix), { 2, 3 }, { 1, 2, 6, 4, 20, 120 }, 0)
+check.tensor(sm.cumprod(matrix, 1), { 2, 3 }, { 1, 2, 3, 4, 10, 18 }, 0)
+check.tensor(sm.cumprod(matrix, -1), { 2, 3 }, { 1, 2, 6, 4, 20, 120 }, 0)
+assert(sm.cumprod(sequence:cast("bfloat16")):dtype() == "bfloat16")
+local gradient = sm.grad(function(value) return sm.cumprod(value):sum() end)(sequence)
+assert(gradient:shape()[1] == 4 and gradient:isfinite():all():get())
+check.fails("cumprod axis out of range", function() sm.cumprod(sequence, 2) end)
+check.fails("cumprod expects a tensor", function() sm.cumprod({}) end)
+
+local a = sm.tensor({ 1, 2 }, { 2 })
+local b = sm.tensor({ 3, 4 }, { 2 })
+check.tensor(sm.cat({ a, b }, 1), { 4 }, { 1, 2, 3, 4 }, 0)
+assert((sm.cat({ matrix, matrix }, 1) - sm.concat({ matrix, matrix }, 1)):abs():max():get() == 0)
+assert(sm.size(matrix)[1] == 2 and sm.size(matrix)[2] == 3)
+assert(sm.stride(matrix, 1) == 3 and sm.stride(matrix, 2) == 1 and sm.stride(matrix, -1) == 1)
+assert(sm.stride(matrix)[1] == 3 and sm.stride(matrix)[2] == 1)
+local transposed = matrix:transpose(1, 2)
+assert(sm.stride(transposed, 1) == 1 and sm.stride(transposed, 2) == 3)
+check.fails("stride axis is out of range", function() sm.stride(matrix, 3) end)
+check.fails("size expects a tensor", function() sm.size({}) end)
+check.fails("stride expects a tensor", function() sm.stride(1) end)
+print("PASS cumprod, cat alias, size, and stride queries")

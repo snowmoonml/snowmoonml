@@ -1,0 +1,40 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local rnn = sm.nn.RNN(2, 2, { seed = 11 })
+local input = sm.tensor({ 1, 2, 3, 4 }, { 1, 2, 2 })
+local output, hidden = rnn(input)
+assert(output:shape()[1] == 1 and output:shape()[2] == 2 and output:shape()[3] == 2)
+assert(hidden:shape()[1] == 1 and hidden:shape()[2] == 2)
+-- Verify first step and recurrence manually from layer weights.
+local h0 = sm.zeros({ 1, 2 })
+local x1 = input:select(2, 1)
+local expected1 = (x1:matmul(rnn.weight_ih:transpose(1, 2)) + rnn.bias_ih
+    + h0:matmul(rnn.weight_hh:transpose(1, 2)) + rnn.bias_hh):tanh()
+assert((output:select(2, 1) - expected1):abs():max():get() < 1e-5)
+local x2 = input:select(2, 2)
+local expected2 = (x2:matmul(rnn.weight_ih:transpose(1, 2)) + rnn.bias_ih
+    + expected1:matmul(rnn.weight_hh:transpose(1, 2)) + rnn.bias_hh):tanh()
+assert((hidden - expected2):abs():max():get() < 1e-5)
+local cell = sm.nn.RNNCell(2, 2, { seed = 12 })
+local c_output = cell(x1)
+assert(c_output:shape()[1] == 1 and c_output:shape()[2] == 2)
+assert((cell(x1, h0) - c_output):abs():max():get() < 1e-5)
+local grad = sm.grad(function(value)
+    return sm.nn.RNN(2, 2, { seed = 11 })(value):sum()
+end)(input)
+assert(grad:shape()[1] == 1 and grad:isfinite():all():get())
+assert(rnn(input:cast("bfloat16")):dtype() == "bfloat16")
+local stacked = sm.nn.RNN(2, 2, { seed = 13, num_layers = 2, bidirectional = true })
+local multi_out, multi_hidden = stacked(input)
+assert(multi_out:shape()[1] == 1 and multi_out:shape()[2] == 2 and multi_out:shape()[3] == 4)
+assert(multi_hidden:shape()[1] == 4 and multi_hidden:shape()[2] == 1 and multi_hidden:shape()[3] == 2)
+local custom = sm.nn.RNN(2, 2, { seed = 14, bias = false })
+assert(custom.bias_ih == nil and custom.bias_hh == nil)
+check.fails("input_features must be a positive integer", function() sm.nn.RNN(0, 2) end)
+check.fails("unknown RNN option", function() sm.nn.RNN(2, 2, { extra = 1 }) end)
+check.fails("input shape must be", function() rnn(sm.ones({ 1, 3 })) end)
+print("PASS RNN and RNNCell forward, recurrence, gradients, BF16, stacked/bidirectional, validation")

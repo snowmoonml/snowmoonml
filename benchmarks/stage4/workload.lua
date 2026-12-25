@@ -72,8 +72,8 @@ end
 local function normalize_precision(precision)
     if precision == true then return "bfloat16" end
     if precision == false or precision == nil then return "float32" end
-    assert(precision == "float32" or precision == "bfloat16" or precision == "float16",
-        "unknown Stage 4 precision: " .. tostring(precision))
+    assert(precision == "float32" or precision == "bfloat16" or precision == "float16"
+        or precision == "bfloat16_activations", "unknown Stage 4 precision: " .. tostring(precision))
     return precision
 end
 
@@ -87,10 +87,26 @@ local function loss_for(model, data, inputs, targets, precision)
         return sm.matmul_precision("bfloat16", function()
             return sm.autocast("bfloat16", compute)
         end)
+    elseif precision == "bfloat16_activations" then
+        return sm.matmul_precision("bfloat16", function()
+            return sm.autocast({ activations = "bfloat16" }, compute)
+        end)
     elseif precision == "float16" then
         return sm.autocast("float16", compute)
     end
     return compute()
+end
+
+local function backward_with_precision(objective, precision)
+    if precision == "bfloat16" then
+        sm.matmul_precision("bfloat16", function() objective:backward() end)
+    elseif precision == "bfloat16_activations" then
+        sm.matmul_precision("bfloat16", function()
+            sm.autocast({ activations = "bfloat16" }, function() objective:backward() end)
+        end)
+    else
+        objective:backward()
+    end
 end
 
 local function validation_loss(model, data, precision)
@@ -112,10 +128,8 @@ local function optimizer_update(objective, optimizer, precision, scaler)
         local applied = scaler:step(optimizer)
         assert(applied, "float16 optimizer step was skipped due to non-finite gradients")
         return objective
-    elseif precision == "bfloat16" then
-        sm.matmul_precision("bfloat16", function() objective:backward() end)
     else
-        objective:backward()
+        backward_with_precision(objective, precision)
     end
     optimizer:step()
     return objective
@@ -142,10 +156,8 @@ local function train_step(model, data, optimizer, batch, precision, scaler)
         assert(applied, "float16 optimizer step was skipped due to non-finite gradients")
         synchronize()
         return value, forward, backward, now() - start
-    elseif precision == "bfloat16" then
-        sm.matmul_precision("bfloat16", function() objective:backward() end)
     else
-        objective:backward()
+        backward_with_precision(objective, precision)
     end
     synchronize()
     local backward = now() - start
@@ -364,14 +376,24 @@ local function run_precision_training(precision, label, resume_label, tone_toler
             return sm.nn.gelu(sm.ones({ 2, 2 }, { device = device }), "none")
         end)
         assert(probe:dtype() == "bfloat16", "bfloat16 autocast probe did not produce bfloat16")
+    elseif precision == "bfloat16_activations" then
+        probe = sm.autocast({ activations = "bfloat16" }, function()
+            return sm.nn.Linear(2, 2, 41, device)(sm.ones({ 2, 2 }, { device = device }))
+        end)
+        assert(probe:dtype() == "bfloat16", "bfloat16 activation probe did not produce bfloat16")
     else
         probe = sm.autocast("float16", function()
             return sm.nn.Linear(2, 2, 41, device)(sm.ones({ 2, 2 }, { device = device }))
         end)
         assert(probe:dtype() == "float16", "float16 autocast probe did not produce float16")
     end
-    print(("STAGE4 %s device=%s autocast=%s matmul_precision=%s master_dtype=float32 gradient_scaling=%s config=context:%d,width:%d,heads:%d,batch:%d,steps:%d,lr:%g,seed:%d probe_dtype=%s")
-        :format(label, device, precision, precision, scaler and "GradScaler" or "none", TRAIN_CONTEXT, TRAIN_WIDTH,
+    local autocast_label = precision == "bfloat16_activations" and "bfloat16" or precision
+    local matmul_label = (precision == "bfloat16" or precision == "bfloat16_activations") and "bfloat16" or precision
+    local activation_label = precision == "bfloat16_activations" and "bfloat16"
+        or (precision == "float16" and "float16" or "float32")
+    print(("STAGE4 %s device=%s autocast=%s matmul_precision=%s activation_storage=%s master_dtype=float32 gradient_scaling=%s config=context:%d,width:%d,heads:%d,batch:%d,steps:%d,lr:%g,seed:%d probe_dtype=%s")
+        :format(label, device, autocast_label, matmul_label, activation_label,
+            scaler and "GradScaler" or "none", TRAIN_CONTEXT, TRAIN_WIDTH,
             TRAIN_HEADS, TRAIN_BATCH, TRAIN_STEPS, TRAIN_LR, TRAIN_DATA_SEED, probe:dtype()))
     print(("STAGE4 %s_result passed_loss_decrease=%s validation_initial=%.6f validation_final=%.6f train_initial_avg=%.6f train_final_avg=%.6f")
         :format(label, tostring(passed), initial_loss, final_loss, initial_train_avg, final_train_avg))
@@ -518,6 +540,15 @@ if mode == "resume" then run_resume("float32", "resume_result") return end
 if mode == "inference" then run_inference() return end
 if mode == "mixed" then run_mixed() return end
 if mode == "fp16" then run_fp16() return end
+if mode == "bfloat16_activations" then
+    if device ~= "cuda" then
+        print("STAGE4 bfloat16_activations_skipped reason=bfloat16_activation_storage_requires_cuda")
+        return
+    end
+    run_precision_training("bfloat16_activations", "bfloat16_activations_train",
+        "bfloat16_activations_resume_result", 5e-4)
+    return
+end
 assert(mode == "all", "unknown Stage 4 mode: " .. tostring(mode))
 run_train()
 run_resume("float32", "resume_result")

@@ -12,7 +12,9 @@ local tensor = require("snowmoon.core.tensor")
 local trace = require("snowmoon.jit.trace")
 
 local unary = { neg = "Neg", abs = "Abs", exp = "Exp", log = "Log", sqrt = "Sqrt", tanh = "Tanh",
-    sigmoid = "Sigmoid", softplus = "Softplus", erf = "Erf" }
+    sigmoid = "Sigmoid", softplus = "Softplus", erf = "Erf",
+    sin = "Sin", cos = "Cos", tan = "Tan", asin = "Asin", acos = "Acos", atan = "Atan",
+    sinh = "Sinh", cosh = "Cosh", asinh = "Asinh", acosh = "Acosh", atanh = "Atanh" }
 local binary = { add = "Add", sub = "Sub", mul = "Mul", div = "Div", pow = "Pow", matmul = "MatMul",
     minimum = "Min", maximum = "Max" }
 local comparison = { eq = "Equal", lt = "Less", le = "LessOrEqual" }
@@ -103,6 +105,26 @@ local function lower(graph, examples, options)
             emit(unary[kind], { math_arg(1, output.dtype) }, output)
         elseif binary[kind] then
             emit(binary[kind], { math_arg(1, output.dtype), math_arg(2, output.dtype) }, output)
+        elseif kind == "erfc" then
+            local source = math_arg(1, output.dtype)
+            local error_value = { name = output.name .. "_erf" }
+            emit("Erf", { source }, error_value)
+            local one = scalar(1, output.dtype)
+            emit("Sub", { one, error_value }, output)
+        elseif kind == "exp2" then
+            local source = math_arg(1, output.dtype)
+            local base = scalar(2, output.dtype)
+            emit("Pow", { base, source }, output)
+        elseif kind == "fmax" or kind == "fmin" then
+            local left, right = math_arg(1, output.dtype), math_arg(2, output.dtype)
+            local left_nan, right_nan = { name = output.name .. "_left_nan" }, { name = output.name .. "_right_nan" }
+            emit("IsNaN", { left }, left_nan)
+            emit("IsNaN", { right }, right_nan)
+            local full = { name = output.name .. "_full" }
+            emit(kind == "fmax" and "Max" or "Min", { left, right }, full)
+            local pick_right = { name = output.name .. "_pick_right" }
+            emit("Where", { left_nan, right, full }, pick_right)
+            emit("Where", { right_nan, left, pick_right }, output)
         elseif kind == "silu" then
             local source = math_arg(1, output.dtype)
             local sigmoid = { name = output.name .. "_sigmoid" }

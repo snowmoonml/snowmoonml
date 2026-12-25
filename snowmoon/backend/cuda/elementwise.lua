@@ -187,4 +187,28 @@ function cuda.operation(name)
     end
 end
 
+
+local function fused_activation_arguments(output, plan, input, gradient, input_gradient)
+    return ffi.new("sm_fused_activation[1]", {{
+        output = output.buffer.data,
+        input = input.buffer.data + input.offset,
+        gradient = gradient and gradient.buffer.data + gradient.offset or nil,
+        input_gradient = input_gradient and input_gradient.buffer.data or nil,
+        count = output.count, alpha = plan.alpha, kind = plan.kind,
+        input_bfloat16 = input.buffer.dtype == "bfloat16" and 1 or 0,
+        output_bfloat16 = output.buffer.dtype == "bfloat16" and 1 or 0,
+    }})
+end
+
+function cuda.fused_activation_forward(output, plan, inputs)
+    compiler.enqueue("sm_fused_activation_forward", output.count,
+        fused_activation_arguments(output, plan, inputs[1]), output, { inputs, plan })
+end
+
+function cuda.fused_activation_backward(output, plan, input, gradient)
+    compiler.enqueue("sm_fused_activation_backward", output.count,
+        fused_activation_arguments(output, plan, input, gradient, output), output,
+        { input, gradient, plan })
+end
+
 return cuda

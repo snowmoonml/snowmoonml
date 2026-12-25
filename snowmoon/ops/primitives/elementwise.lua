@@ -17,6 +17,13 @@ ffi.cdef "double erf(double x);"
 ffi.cdef[[
 double log1p(double x);
 double expm1(double x);
+double asinh(double x);
+double acosh(double x);
+double erfc(double x);
+double cbrt(double x);
+double exp2(double x);
+double atan2(double y, double x);
+double atanh(double x);
 ]]
 
 -- These rules multiply by an elementwise partial before reverse-mode unbroadcasting.
@@ -113,7 +120,20 @@ registry.define{
         end
         return unpack(partials)
     end,
-    jvp = false,
+    higher_order = true,
+    jvp = function(tangents, result)
+        local total
+        local shape = result:shape()
+        for slot = 1, 3 do
+            local tangent = tangents[slot]
+            if tangent then
+                local value = layout.same_shape(tangent:shape(), shape) and tangent or tangent:expand(shape)
+                total = total and total + value or value
+            end
+        end
+        if not total then return tensor.full_like(result, 0) end
+        return total
+    end,
 }
 register("linear_bias", 2, cpu.binary(add), {
     internal = true, activation_output = true, cuda_operation = "add", backward = add_backward,
@@ -220,6 +240,129 @@ end), {
     end,
 })
 unary("sqrt", math.sqrt, { save_output = true, backward = function(g, _, output) return g / (2 * output) end })
+unary("sin", math.sin, {
+    save_inputs = { 1 }, backward = function(g, node) return g * op("cos", node.arguments[1]) end,
+})
+unary("cos", math.cos, {
+    save_inputs = { 1 }, backward = function(g, node) return -g * op("sin", node.arguments[1]) end,
+})
+unary("tan", math.tan, {
+    save_output = true, backward = function(g, _, output) return g * (1 + output * output) end,
+})
+unary("asin", math.asin, {
+    save_inputs = { 1 },
+    backward = function(g, node)
+        local value = node.arguments[1]
+        return g / op("sqrt", 1 - value * value)
+    end,
+})
+unary("acos", math.acos, {
+    save_inputs = { 1 },
+    backward = function(g, node)
+        local value = node.arguments[1]
+        return -g / op("sqrt", 1 - value * value)
+    end,
+})
+unary("atanh", ffi.C.atanh, {
+    save_inputs = { 1 },
+    backward = function(g, node)
+        local value = node.arguments[1]
+        return g / (1 - value * value)
+    end,
+})
+unary("atan", math.atan, {
+    save_inputs = { 1 },
+    backward = function(g, node)
+        local value = node.arguments[1]
+        return g / (1 + value * value)
+    end,
+})
+unary("sinh", math.sinh, {
+    save_inputs = { 1 }, backward = function(g, node) return g * op("cosh", node.arguments[1]) end,
+})
+unary("cosh", math.cosh, {
+    save_inputs = { 1 }, backward = function(g, node) return g * op("sinh", node.arguments[1]) end,
+})
+unary("asinh", ffi.C.asinh, {
+    save_inputs = { 1 },
+    backward = function(g, node)
+        local value = node.arguments[1]
+        return g / op("sqrt", 1 + value * value)
+    end,
+})
+unary("acosh", ffi.C.acosh, {
+    save_inputs = { 1 },
+    backward = function(g, node)
+        local value = node.arguments[1]
+        return g / op("sqrt", value * value - 1)
+    end,
+})
+unary("erfc", ffi.C.erfc, {
+    save_inputs = { 1 },
+    backward = function(g, node)
+        local value = node.arguments[1]
+        return g * (-2 / math.sqrt(math.pi)) * op("exp", -(value * value))
+    end,
+})
+unary("cbrt", ffi.C.cbrt, {
+    save_output = true,
+    backward = function(g, _, output) return g / (3 * output * output) end,
+})
+unary("exp2", ffi.C.exp2, {
+    save_output = true,
+    backward = function(g, _, output) return g * math.log(2) * output end,
+})
+local function sinc_forward(value)
+    if value == 0 then return 1 end
+    local angle = math.pi * value
+    return math.sin(angle) / angle
+end
+unary("sinc", sinc_forward, {
+    save_inputs = { 1 },
+    backward = function(g, node)
+        local value = node.arguments[1]
+        local zero = value:eq(0)
+        local safe = op("where", zero, 1, value)
+        local angle = safe * math.pi
+        local derivative = math.pi * (angle * op("cos", angle) - op("sin", angle)) / (angle * angle)
+        return g * op("where", zero, 0, derivative)
+    end,
+})
+local function nan_extreme_backward(g, node, maximum)
+    local a, b = unpack(node.arguments)
+    local a_nan = 1 - op("eq", a, a)
+    local b_nan = 1 - op("eq", b, b)
+    local less, greater = op("lt", a, b), op("lt", b, a)
+    local tie = 1 - greater - less
+    local a_pref = maximum and greater or less
+    local b_pref = maximum and less or greater
+    local a_weight = (1 - a_nan) * (b_nan + (1 - b_nan) * (a_pref + 0.5 * tie))
+    local b_weight = (1 - b_nan) * (a_nan + (1 - a_nan) * (b_pref + 0.5 * tie))
+    return node.parents[1] and g * a_weight or nil, node.parents[2] and g * b_weight or nil
+end
+binary("fmax", function(a, b)
+    if a ~= a then return b end
+    if b ~= b then return a end
+    return a >= b and a or b
+end, {
+    save_inputs = { 1, 2 }, backward = function(g, node) return nan_extreme_backward(g, node, true) end,
+})
+binary("fmin", function(a, b)
+    if a ~= a then return b end
+    if b ~= b then return a end
+    return a <= b and a or b
+end, {
+    save_inputs = { 1, 2 }, backward = function(g, node) return nan_extreme_backward(g, node, false) end,
+})
+binary("atan2", ffi.C.atan2, {
+    save_inputs = { 1, 2 },
+    backward = function(g, node)
+        local y, x = unpack(node.arguments)
+        local denominator = y * y + x * x
+        return node.parents[1] and g * x / denominator or nil,
+            node.parents[2] and -g * y / denominator or nil
+    end,
+})
 unary("tanh", math.tanh, { save_output = true, backward = function(g, _, output) return g * (1 - output * output) end })
 local function sigmoid_backward(gradient, input)
     local tail = math.exp(-math.abs(input))

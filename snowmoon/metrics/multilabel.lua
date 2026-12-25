@@ -17,7 +17,7 @@ local option_fields = {
 }
 local averages = { micro = true, macro = true, weighted = true, samples = true, none = true }
 local accuracy_averages = { micro = true, macro = true, weighted = true, none = true }
-local modes = { accuracy = true, precision = true, recall = true, f1 = true, iou = true }
+local modes = { accuracy = true, precision = true, recall = true, f1 = true, iou = true, hamming = true }
 
 local function new(options, mode)
     assert(modes[mode], "unknown multilabel metric mode")
@@ -36,7 +36,7 @@ local function new(options, mode)
     assert(from_logits == nil or type(from_logits) == "boolean",
         "multilabel from_logits must be nil or boolean")
     local average = options.average
-    if average == nil then average = "macro" end
+    if average == nil then average = mode == "hamming" and "micro" or "macro" end
     local allowed = mode == "accuracy" and accuracy_averages or averages
     assert(type(average) == "string" and allowed[average],
         mode == "accuracy" and "multilabel_accuracy average must be micro, macro, weighted, or none"
@@ -70,6 +70,7 @@ local function score(mode, tp, fp, tn, fn)
     if mode == "precision" then return ratio(tp, tp + fp) end
     if mode == "recall" then return ratio(tp, tp + fn) end
     if mode == "f1" then return ratio(2 * tp, 2 * tp + fp + fn) end
+    if mode == "hamming" then return ratio(fp + fn, tp + fp + tn + fn) end
     return ratio(tp, tp + fp + fn)
 end
 
@@ -304,5 +305,6 @@ multilabel.multilabel_precision = constructor("precision")
 multilabel.multilabel_recall = constructor("recall")
 multilabel.multilabel_f1 = constructor("f1")
 multilabel.multilabel_iou = constructor("iou")
+multilabel.multilabel_hamming = constructor("hamming")
 
 return multilabel

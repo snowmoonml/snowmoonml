@@ -37,4 +37,21 @@ function clip.scale(input, output, factor)
     end
 end
 
+
+function clip.clamp(input, output, limit)
+    local source, destination = input.buffer.data, output.buffer.data
+    local inplace = input == output
+    for index = 0, input.count - 1 do
+        local in_offset = layout.is_contiguous(input) and (input.offset + index)
+            or layout.offset(index, input.shape, input.strides, input.offset)
+        local out_offset = inplace and in_offset or (layout.is_contiguous(output) and (output.offset + index)
+            or layout.offset(index, output.shape, output.strides, output.offset))
+        local value = source[in_offset]
+        if value == value then
+            if value > limit then value = limit elseif value < -limit then value = -limit end
+        end
+        destination[out_offset] = value
+    end
+end
+
 return clip

@@ -18,6 +18,13 @@ local tensor = require("snowmoon.core.tensor")
 
 local gpt_neo = {}
 
+local function optional_token_id(value, label)
+    if value == nil or value == json.null then return nil end
+    assert(type(value) == "number" and value >= 0 and value < 2^53 and value % 1 == 0,
+        label .. " must be a non-negative exact integer")
+    return value
+end
+
 local function positive_integer(value, label)
     assert(type(value) == "number" and value >= 1 and value < 2^53 and value % 1 == 0,
         label .. " must be a positive exact integer")
@@ -59,6 +66,7 @@ local function attention_forward(self, hidden, cache, mask, residual)
     end
     local query, key, value = heads(self.q_proj(hidden)), heads(self.k_proj(hidden)), heads(self.v_proj(hidden))
     local attended = nn.scaled_dot_product_attention(query, key, value, options)
+    if attended:dtype() ~= hidden:dtype() then attended = attended:cast(hidden:dtype()) end
     attended = attended:transpose(2, 3):contiguous():reshape({ batch, time, self.width })
     if residual ~= nil and self.out_proj.bias ~= nil then
         local projected = attended:matmul(self.out_proj.weight:transpose(1, 2))
@@ -67,18 +75,28 @@ local function attention_forward(self, hidden, cache, mask, residual)
     return self.out_proj(attended)
 end
 
+local function activation(self, value)
+    if self.activation_function == "relu" then return nn.relu(value) end
+    if self.activation_function == "gelu" then return nn.gelu(value, "none") end
+    if self.activation_function == "silu" then return nn.silu(value) end
+    return nn.gelu(value)
+end
+
 local function block_forward(self, hidden, cache, mask)
+    if tensor.state(hidden) and hidden:dtype() == "bfloat16" then
+        return block_forward(self, hidden:cast("float32"), cache, mask):cast("bfloat16")
+    end
     local residual = hidden
     local fused = self.attention.out_proj.bias ~= nil and self.c_proj.bias ~= nil
         and can_fuse_inference(hidden, { self.attention.out_proj.weight, self.attention.out_proj.bias,
             self.c_proj.weight, self.c_proj.bias })
     if fused then
         local attended = self.attention(self.ln_1(hidden), cache, mask, residual)
-        local projected = nn.gelu(self.c_fc(self.ln_2(attended))):matmul(self.c_proj.weight:transpose(1, 2))
+        local projected = activation(self, self.c_fc(self.ln_2(attended))):matmul(self.c_proj.weight:transpose(1, 2))
         return registry.call("add3", projected, attended, self.c_proj.bias)
     end
     hidden = residual + self.attention(self.ln_1(hidden), cache, mask)
-    return hidden + self.c_proj(nn.gelu(self.c_fc(self.ln_2(hidden))))
+    return hidden + self.c_proj(activation(self, self.c_fc(self.ln_2(hidden))))
 end
 
 local function forward(self, input, options)
@@ -128,7 +146,12 @@ local function forward(self, input, options)
             "GPT-Neo position_ids expects [batch, time]")
     end
     local positions = position_ids or self.position_ids:slice(1, offset + 1, offset + time)
-    local hidden = self.wte(input) + self.wpe(positions)
+    local hidden
+    if tensor.state(self.wte.weight).buffer.dtype == "bfloat16" then
+        hidden = self.wte(input):cast("float32") + self.wpe(positions):cast("float32")
+    else
+        hidden = self.wte(input) + self.wpe(positions)
+    end
     local window_mask
     if total > self.window_size then
         for index = 1, #self._blocks do
@@ -165,7 +188,9 @@ function gpt_neo.new(config, device)
     assert(type(config) == "table", "GPT-Neo config must be a table")
     local fields = { vocab_size = true, hidden_size = true, num_heads = true, num_layers = true,
         max_positions = true, window_size = true, context = true, layer_norm_epsilon = true,
-        seed = true, attention_layers = true, tie_word_embeddings = true }
+        seed = true, attention_layers = true, tie_word_embeddings = true, activation_function = true,
+        intermediate_size = true, dtype = true, bos_token_id = true, eos_token_id = true, pad_token_id = true,
+        architectures = true, initializer_range = true }
     binding.options(config, fields, "GPT-Neo")
     local vocab_size = positive_integer(config.vocab_size, "GPT-Neo vocab_size")
     local hidden_size = positive_integer(config.hidden_size, "GPT-Neo hidden_size")
@@ -194,10 +219,37 @@ function gpt_neo.new(config, device)
     assert(type(epsilon) == "number" and epsilon > 0 and epsilon < math.huge,
         "GPT-Neo layer_norm_epsilon must be positive and finite")
     local tie_word_embeddings = config.tie_word_embeddings == true
+    local format = config.dtype or config.torch_dtype
+    if format == json.null then format = nil end
+    if format == nil then format = "float32" end
+    assert(format == "float32" or format == "bfloat16", "GPT-Neo dtype must be float32 or bfloat16")
+    local activation_function = config.activation_function or "gelu_new"
+    if activation_function == "gelu_pytorch_tanh" then activation_function = "gelu_new" end
+    assert(activation_function == "gelu_new" or activation_function == "gelu"
+        or activation_function == "relu" or activation_function == "silu",
+        "GPT-Neo activation_function must be 'gelu_new', 'gelu', 'gelu_pytorch_tanh', 'relu', or 'silu'")
+    local intermediate_size = config.intermediate_size == nil and 4 * hidden_size
+        or positive_integer(config.intermediate_size, "GPT-Neo intermediate_size")
+    local bos_id = optional_token_id(config.bos_token_id, "GPT-Neo bos_token_id")
+    local eos_id = optional_token_id(config.eos_token_id, "GPT-Neo eos_token_id")
+    local pad_id = optional_token_id(config.pad_token_id, "GPT-Neo pad_token_id")
+    local architectures
+    if config.architectures ~= nil and config.architectures ~= json.null then
+        assert(type(config.architectures) == "table", "GPT-Neo architectures must be a dense array of strings")
+        architectures = {}
+        for index, entry in ipairs(config.architectures) do
+            assert(type(entry) == "string" and entry ~= "", "GPT-Neo architectures entries must be nonempty strings")
+            architectures[index] = entry
+        end
+    end
+    local initializer_range = config.initializer_range
+    if initializer_range == nil or initializer_range == json.null then initializer_range = 0.02 end
+    assert(type(initializer_range) == "number" and initializer_range > 0 and initializer_range < math.huge,
+        "GPT-Neo initializer_range must be positive and finite")
     local seed = config.seed == nil and 1 or positive_integer(config.seed, "GPT-Neo seed")
 
-    local wte = nn.Embedding(vocab_size, hidden_size, { seed = seed + 1, device = device })
-    local wpe = nn.Embedding(max_positions, hidden_size, { seed = seed + 2, device = device })
+    local wte = nn.Embedding(vocab_size, hidden_size, { seed = seed + 1, device = device, dtype = format })
+    local wpe = nn.Embedding(max_positions, hidden_size, { seed = seed + 2, device = device, dtype = format })
     local blocks = {}
     local model = Module(forward)
     model:register_module("wte", wte):register_module("wpe", wpe)
@@ -206,26 +258,27 @@ function gpt_neo.new(config, device)
         local offset = seed + index * 100
         local attention = Module(attention_forward)
         attention:register_module("q_proj", nn.Linear(hidden_size, hidden_size,
-            { seed = offset + 4, device = device, bias = false }))
+            { seed = offset + 4, device = device, bias = false, dtype = format }))
         attention:register_module("k_proj", nn.Linear(hidden_size, hidden_size,
-            { seed = offset + 5, device = device, bias = false }))
+            { seed = offset + 5, device = device, bias = false, dtype = format }))
         attention:register_module("v_proj", nn.Linear(hidden_size, hidden_size,
-            { seed = offset + 6, device = device, bias = false }))
+            { seed = offset + 6, device = device, bias = false, dtype = format }))
         attention:register_module("out_proj", nn.Linear(hidden_size, hidden_size,
-            { seed = offset + 7, device = device, bias = true }))
+            { seed = offset + 7, device = device, bias = true, dtype = format }))
         attention.width, attention.heads, attention.depth = hidden_size, num_heads, hidden_size / num_heads
-        local ln_1 = nn.LayerNorm(hidden_size, { epsilon = epsilon, device = device })
-        local ln_2 = nn.LayerNorm(hidden_size, { epsilon = epsilon, device = device })
-        local c_fc = nn.Linear(hidden_size, 4 * hidden_size, { seed = offset + 2, device = device })
-        local c_proj = nn.Linear(4 * hidden_size, hidden_size, { seed = offset + 3, device = device })
+        local ln_1 = nn.LayerNorm(hidden_size, { epsilon = epsilon, device = device, dtype = format })
+        local ln_2 = nn.LayerNorm(hidden_size, { epsilon = epsilon, device = device, dtype = format })
+        local c_fc = nn.Linear(hidden_size, intermediate_size, { seed = offset + 2, device = device, dtype = format })
+        local c_proj = nn.Linear(intermediate_size, hidden_size, { seed = offset + 3, device = device, dtype = format })
         block:register_module("ln_1", ln_1):register_module("attention", attention)
             :register_module("ln_2", ln_2):register_module("c_fc", c_fc):register_module("c_proj", c_proj)
         rawset(block, "is_local", attention_layers[index] == "local")
+        rawset(block, "activation_function", activation_function)
         model:register_module("block" .. index, block)
         blocks[index] = block
     end
-    local ln_f = nn.LayerNorm(hidden_size, { epsilon = epsilon, device = device })
-    local head_options = { seed = seed + 3, device = device, bias = false }
+    local ln_f = nn.LayerNorm(hidden_size, { epsilon = epsilon, device = device, dtype = format })
+    local head_options = { seed = seed + 3, device = device, bias = false, dtype = format }
     if tie_word_embeddings then head_options.weight = wte.weight end
     local lm_head = nn.Linear(hidden_size, vocab_size, head_options)
     model:register_module("ln_f", ln_f):register_module("lm_head", lm_head)
@@ -238,7 +291,10 @@ function gpt_neo.new(config, device)
         vocab_size = vocab_size, hidden_size = hidden_size, num_heads = num_heads, num_layers = num_layers,
         max_positions = max_positions, window_size = window_size, context = context,
         layer_norm_epsilon = epsilon, attention_layers = attention_layers,
-        tie_word_embeddings = tie_word_embeddings,
+        tie_word_embeddings = tie_word_embeddings, activation_function = activation_function,
+        intermediate_size = intermediate_size, dtype = format,
+        bos_token_id = bos_id, eos_token_id = eos_id, pad_token_id = pad_id,
+        architectures = architectures, initializer_range = initializer_range,
     })
     return model
 end
@@ -247,8 +303,8 @@ local function copy_parameter(target, source, label)
     assert(source ~= nil, "missing checkpoint tensor: " .. label)
     local target_state, source_state = tensor.state(target), tensor.state(source)
     assert(target_state and source_state, "GPT-Neo checkpoint entry is not a tensor: " .. label)
-    assert(source_state.buffer.dtype == "float32",
-        "GPT-Neo checkpoint tensor must be float32: " .. label)
+    assert(source_state.buffer.dtype == "float32" or source_state.buffer.dtype == "bfloat16",
+        "GPT-Neo checkpoint tensor must be float32 or bfloat16: " .. label)
     local same_shape = #target_state.shape == #source_state.shape
     if same_shape then
         for axis = 1, #target_state.shape do
@@ -259,6 +315,7 @@ local function copy_parameter(target, source, label)
     sm.no_grad(function()
         local destination_device = target_state.buffer.device
         local value = source_state.buffer.device == destination_device and source or source:to(destination_device)
+        if value:dtype() ~= target_state.buffer.dtype then value = value:cast(target_state.buffer.dtype) end
         target:copy_(value)
     end)
 end
@@ -318,15 +375,49 @@ function gpt_neo.load_hf_weights(model, path_or_tensors)
     return model
 end
 
+function gpt_neo.hf_tensors(model)
+    local config = assert(rawget(model, "config"), "expected a GPT-Neo model")
+    local tensors = {}
+    local function put(key, value) tensors[key] = value:detach() end
+    put("transformer.wte.weight", model.wte.weight)
+    put("transformer.wpe.weight", model.wpe.weight)
+    for index = 0, config.num_layers - 1 do
+        local block = model._blocks[index + 1]
+        local prefix = "transformer.h." .. index
+        put(prefix .. ".ln_1.weight", block.ln_1.weight)
+        put(prefix .. ".ln_1.bias", block.ln_1.bias)
+        put(prefix .. ".ln_2.weight", block.ln_2.weight)
+        put(prefix .. ".ln_2.bias", block.ln_2.bias)
+        put(prefix .. ".attn.attention.q_proj.weight", block.attention.q_proj.weight)
+        put(prefix .. ".attn.attention.k_proj.weight", block.attention.k_proj.weight)
+        put(prefix .. ".attn.attention.v_proj.weight", block.attention.v_proj.weight)
+        put(prefix .. ".attn.attention.out_proj.weight", block.attention.out_proj.weight)
+        put(prefix .. ".attn.attention.out_proj.bias", block.attention.out_proj.bias)
+        put(prefix .. ".mlp.c_fc.weight", block.c_fc.weight)
+        put(prefix .. ".mlp.c_fc.bias", block.c_fc.bias)
+        put(prefix .. ".mlp.c_proj.weight", block.c_proj.weight)
+        put(prefix .. ".mlp.c_proj.bias", block.c_proj.bias)
+    end
+    put("transformer.ln_f.weight", model.ln_f.weight)
+    put("transformer.ln_f.bias", model.ln_f.bias)
+    if not config.tie_word_embeddings then put("lm_head.weight", model.lm_head.weight) end
+    return tensors
+end
+
 function gpt_neo.config_from_hf(config)
     assert(type(config) == "table", "HF GPT-Neo config must be a table")
     assert(config.model_type == "gpt_neo", "expected a gpt_neo HuggingFace config")
-    assert(config.activation_function == "gelu_new", "expected gelu_new activation")
+    local activation_function = config.activation_function or "gelu_new"
+    if activation_function == "gelu_pytorch_tanh" then activation_function = "gelu_new" end
+    assert(activation_function == "gelu_new" or activation_function == "gelu" or activation_function == "relu"
+        or activation_function == "silu",
+        "expected gelu_new, gelu, gelu_pytorch_tanh, relu, or silu activation")
     assert(config.attention_dropout == 0 and config.resid_dropout == 0 and config.embed_dropout == 0,
         "unsupported GPT-Neo dropout config")
-    assert(config.intermediate_size == nil or type(config.intermediate_size) == "table"
-        or config.intermediate_size == 4 * config.hidden_size,
-        "unsupported GPT-Neo intermediate_size")
+    local intermediate_size = config.intermediate_size
+    if intermediate_size ~= nil then
+        intermediate_size = positive_integer(intermediate_size, "GPT-Neo intermediate_size")
+    end
     local layers
     if config.attention_layers ~= nil then
         layers = {}
@@ -349,13 +440,84 @@ function gpt_neo.config_from_hf(config)
     end
     assert(config.tie_word_embeddings == nil or type(config.tie_word_embeddings) == "boolean",
         "GPT-Neo tie_word_embeddings must be a boolean")
+    local bos_id = optional_token_id(config.bos_token_id, "GPT-Neo bos_token_id")
+    local eos_id = optional_token_id(config.eos_token_id, "GPT-Neo eos_token_id")
+    local pad_id = optional_token_id(config.pad_token_id, "GPT-Neo pad_token_id")
+    local architectures
+    if config.architectures ~= nil and config.architectures ~= json.null then
+        assert(type(config.architectures) == "table", "GPT-Neo architectures must be a dense array of strings")
+        architectures = {}
+        for index, entry in ipairs(config.architectures) do
+            assert(type(entry) == "string" and entry ~= "", "GPT-Neo architectures entries must be nonempty strings")
+            architectures[index] = entry
+        end
+    end
+    local initializer_range = config.initializer_range
+    if initializer_range == nil or initializer_range == json.null then initializer_range = 0.02 end
+    assert(type(initializer_range) == "number" and initializer_range > 0 and initializer_range < math.huge,
+        "GPT-Neo initializer_range must be positive and finite")
+    local format = config.dtype or config.torch_dtype
+    if format == json.null then format = nil end
+    if format == nil then format = "float32" end
+    assert(format == "float32" or format == "bfloat16", "GPT-Neo dtype must be float32 or bfloat16")
     return {
         vocab_size = config.vocab_size, hidden_size = config.hidden_size, num_heads = config.num_heads,
         num_layers = config.num_layers, max_positions = config.max_position_embeddings,
         window_size = config.window_size, context = config.context,
         layer_norm_epsilon = config.layer_norm_epsilon, attention_layers = layers,
         tie_word_embeddings = config.tie_word_embeddings ~= false,
+        activation_function = activation_function,
+        intermediate_size = intermediate_size, dtype = format,
+        bos_token_id = bos_id, eos_token_id = eos_id, pad_token_id = pad_id,
+        architectures = architectures, initializer_range = initializer_range,
     }
+end
+
+function gpt_neo.save_pretrained(model, directory, options)
+    assert(type(directory) == "string" and directory ~= "", "GPT-Neo directory must be a nonempty string")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "GPT-Neo save_pretrained options must be a table")
+    for key in pairs(options) do
+        assert(key == "weights" or key == "max_shard_size" or key == "overwrite",
+            "unknown GPT-Neo save_pretrained option: " .. tostring(key))
+    end
+    local config = assert(rawget(model, "config"), "expected a GPT-Neo model")
+    local tensors = gpt_neo.hf_tensors(model)
+    local cpu_tensors = {}
+    for key, value in pairs(tensors) do
+        cpu_tensors[key] = value:device() == "cpu" and value or value:to("cpu")
+    end
+    local weights = options.weights or (options.max_shard_size ~= nil and "model.safetensors.index.json" or "model.safetensors")
+    local weight_path = directory .. "/" .. weights
+    local write_options = { overwrite = options.overwrite }
+    if options.max_shard_size ~= nil then write_options.max_shard_size = options.max_shard_size end
+    sm.checkpoint.write_tensors(weight_path, cpu_tensors, write_options)
+    local layers = {}
+    for _, kind in ipairs(config.attention_layers) do layers[#layers + 1] = '"' .. kind .. '"' end
+    local tie = config.tie_word_embeddings and "true" or "false"
+    local token_fields = ""
+    for _, field in ipairs({ "bos_token_id", "eos_token_id", "pad_token_id" }) do
+        if config[field] ~= nil then token_fields = token_fields .. string.format('"%s":%d,', field, config[field]) end
+    end
+    local arch_fields = ""
+    if config.architectures ~= nil then
+        local entries = {}
+        for index, entry in ipairs(config.architectures) do
+            assert(type(entry) == "string" and entry:match("^[%w_%.%-]+$"),
+                "GPT-Neo architecture names must be plain identifiers")
+            entries[index] = '"' .. entry .. '"'
+        end
+        arch_fields = '"architectures":[' .. table.concat(entries, ",") .. '],'
+    end
+    local config_file = assert(io.open(directory .. "/config.json", "wb"), "cannot write GPT-Neo config")
+    config_file:write(string.format(
+        '{"model_type":"gpt_neo","vocab_size":%d,"hidden_size":%d,"num_heads":%d,"num_layers":%d,"max_position_embeddings":%d,"window_size":%d,"context":%d,"intermediate_size":%d,"activation_function":"%s","attention_dropout":0,"resid_dropout":0,"embed_dropout":0,"layer_norm_epsilon":%.17g,"attention_layers":[%s],%s"initializer_range":%.17g,%s"tie_word_embeddings":%s,"torch_dtype":"%s"}',
+        config.vocab_size, config.hidden_size, config.num_heads, config.num_layers,
+        config.max_positions, config.window_size, config.context, config.intermediate_size,
+        config.activation_function, config.layer_norm_epsilon, table.concat(layers, ","), token_fields,
+        config.initializer_range or 0.02, arch_fields, tie, config.dtype or "float32"))
+    config_file:close()
+    return weight_path
 end
 
 local function read_file(path)
@@ -370,12 +532,17 @@ function gpt_neo.from_pretrained(directory, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "GPT-Neo from_pretrained options must be a table")
     for key in pairs(options) do
-        assert(key == "device" or key == "context" or key == "seed" or key == "weights",
+        assert(key == "device" or key == "context" or key == "seed" or key == "weights" or key == "dtype",
             "unknown GPT-Neo from_pretrained option: " .. tostring(key))
     end
     local config = gpt_neo.config_from_hf(json.decode(read_file(directory .. "/config.json")))
     if options.context ~= nil then config.context = options.context end
     if options.seed ~= nil then config.seed = options.seed end
+    if options.dtype ~= nil then
+        assert(options.dtype == "float32" or options.dtype == "bfloat16",
+            "GPT-Neo dtype must be float32 or bfloat16")
+        config.dtype = options.dtype
+    end
     local weights = options.weights
     if weights == nil then
         for _, candidate in ipairs({ "model.safetensors", "model.safetensors.index.json",

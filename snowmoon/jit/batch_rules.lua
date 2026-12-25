@@ -186,6 +186,13 @@ function rules.depthwise2d(node, args, mapped, size)
     return reshape(result, prepend(size, node.shape))
 end
 
+function rules.resize_axis_lookup(node, args, mapped, size)
+    if not mapped[1] then return op(node.name, unpack(args, 1, node.count)), false end
+    assert(size > 0, "sm.vmap resize2d requires a positive mapped size")
+    local first = args[1]:select(1, 1)
+    return op(node.name, first, args[2], args[3], args[4], args[5], args[6]), false
+end
+
 function rules.select_class(_, args, mapped, size)
     local values = mapped[1] and args[1] or lift(args[1], size)
     local indices = mapped[2] and args[2] or lift(args[2], size)

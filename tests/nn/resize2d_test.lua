@@ -25,8 +25,53 @@ return function(device)
     check.tensor(narrow:to("cpu"), { 4, 2, 1 }, { 1, 3, 1.25, 3.25, 1.75, 3.75, 2, 4 })
     check.gradient(function(x) return resize(x:transpose(1, 2), { 3, 4 }, { align_corners = true }) end,
         { image:detach() })
+    local compiled_bilinear = sm.jit(function(x) return resize(x, { 3, 4 }, { align_corners = true }) end)
+    local eager_bilinear = resize(image:detach(), { 3, 4 }, { align_corners = true })
+    check.tensor(compiled_bilinear(image:detach()), eager_bilinear:shape(),
+        eager_bilinear:to_table({ flat = true }), 0)
+    local compiled_nearest = sm.jit(function(x) return resize(x, { 3, 4 }, { mode = "nearest" }) end)
+    local eager_nearest = resize(image:detach(), { 3, 4 }, { mode = "nearest" })
+    check.tensor(compiled_nearest(image:detach()), eager_nearest:shape(),
+        eager_nearest:to_table({ flat = true }), 0)
+    check.gradient(compiled_bilinear, { image:detach() })
+    local batch = image:detach():reshape({ 1, 2, 2, 1 }):expand({ 2, 2, 2, 1 })
+    local mapped_bilinear = sm.vmap(function(sample)
+        return resize(sample, { 3, 4 }, { align_corners = true })
+    end)(batch)
+    local expected_bilinear = resize(image:detach(), { 3, 4 }, { align_corners = true }):expand({ 2, 3, 4, 1 })
+    assert((mapped_bilinear - expected_bilinear):abs():max():get() <= 2e-5)
+    local mapped_nearest = sm.vmap(function(sample)
+        return resize(sample, { 3, 4 }, { mode = "nearest" })
+    end)(batch)
+    local expected_nearest = resize(image:detach(), { 3, 4 }, { mode = "nearest" }):expand({ 2, 3, 4, 1 })
+    assert((mapped_nearest - expected_nearest):abs():max():get() == 0)
+    check.gradient(function(sample) return resize(sample, { 3, 4 }, { align_corners = true }) end,
+        { image:detach() })
     check.fails("bilinear resize2d requires", function() resize(mask, { 2, 2 }) end)
     check.fails("invalid resize2d size", function() resize(image, { 2, 0 }) end)
     check.fails("align_corners", function() resize(mask, { 2, 2 }, { mode = "nearest", align_corners = true }) end)
+    do
+        local generator = sm.random.generator(41)
+        local point = sm.randn({ 1, 2, 2, 1 }, generator, options)
+        local direction = sm.randn({ 1, 2, 2, 1 }, generator, options)
+        local weights = sm.randn({ 1, 3, 3, 1 }, generator, options)
+        for _, mode in ipairs({ { mode = "bilinear", align_corners = false }, { mode = "nearest" } }) do
+            local function output(value) return resize(value, { 3, 3 }, mode) end
+            local function loss(value) return (output(value) * weights):sum() end
+            local _, tangent = sm.jvp(loss, { point }, { direction })
+            local eps = 1e-3
+            local plus = sm.no_grad(function() return loss(point + direction * eps):get() end)
+            local minus = sm.no_grad(function() return loss(point - direction * eps):get() end)
+            local numeric = (plus - minus) / (2 * eps)
+            assert(math.abs(tangent:get() - numeric) <= 2e-3 * math.max(1, math.abs(numeric)))
+            local first = sm.grad(loss)
+            local reverse = sm.grad(function(value)
+                return (first(value) * direction):sum()
+            end)(point)
+            local _, mixed = sm.jvp(first, { point }, { direction })
+            local tolerance = device == "cuda" and 2e-4 or 2e-5
+            assert((reverse - mixed):abs():max():get() <= tolerance)
+        end
+    end
     print("PASS " .. device .. " resize2d coordinate conventions, label masks, views, and gradients")
 end

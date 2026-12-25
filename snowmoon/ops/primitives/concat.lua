@@ -133,4 +133,59 @@ local function stack(tensors, axis, options)
     return join(arguments, count, axis, options, "stack")
 end
 
-return { concat = concat, stack = stack }
+local function vstack(tensors, options)
+    local count = layout.dense_length(tensors, "vstack tensors", tensor.state)
+    assert(count > 0, "vstack requires at least one tensor")
+    local first = assert(tensor.state(tensors[1]), "vstack expects tensors")
+    local rank = #first.shape
+    assert(rank >= 1, "vstack expects tensors with at least one dimension")
+    if rank == 1 then
+        local rows = {}
+        for index = 1, count do
+            local state = assert(tensor.state(tensors[index]), "vstack expects tensors")
+            assert(#state.shape == 1, "vstack tensors must share rank")
+            rows[index] = tensors[index]:reshape({ 1, state.shape[1] })
+        end
+        return concat(rows, 1, options)
+    end
+    return concat(tensors, 1, options)
+end
+local function hstack(tensors, options)
+    local count = layout.dense_length(tensors, "hstack tensors", tensor.state)
+    assert(count > 0, "hstack requires at least one tensor")
+    local first = assert(tensor.state(tensors[1]), "hstack expects tensors")
+    local rank = #first.shape
+    assert(rank >= 1, "hstack expects tensors with at least one dimension")
+    for index = 2, count do
+        local state = assert(tensor.state(tensors[index]), "hstack expects tensors")
+        assert(#state.shape == rank, "hstack tensors must share rank")
+    end
+    return concat(tensors, rank == 1 and 1 or 2, options)
+end
+local function row_stack(tensors, options)
+    return vstack(tensors, options)
+end
+
+local function column_stack(tensors, options)
+    local count = layout.dense_length(tensors, "column_stack tensors", tensor.state)
+    assert(count > 0, "column_stack requires at least one tensor")
+    local first = assert(tensor.state(tensors[1]), "column_stack expects tensors")
+    local rank = #first.shape
+    assert(rank >= 1, "column_stack expects tensors with at least one dimension")
+    for index = 2, count do
+        local state = assert(tensor.state(tensors[index]), "column_stack expects tensors")
+        assert(#state.shape == rank, "column_stack tensors must share rank")
+    end
+    if rank == 1 then
+        local columns = {}
+        for index = 1, count do
+            local state = assert(tensor.state(tensors[index]), "column_stack expects tensors")
+            columns[index] = tensors[index]:reshape({ state.shape[1], 1 })
+        end
+        return concat(columns, 2, options)
+    end
+    return concat(tensors, 2, options)
+end
+
+return { concat = concat, stack = stack, vstack = vstack, hstack = hstack,
+    row_stack = row_stack, column_stack = column_stack }

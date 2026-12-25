@@ -1,0 +1,32 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+assert(sm.dropout == sm.nn.dropout)
+assert(sm.channel_shuffle == sm.nn.channel_shuffle)
+assert(sm.pixel_shuffle == sm.nn.pixel_shuffle)
+assert(sm.pixel_unshuffle == sm.nn.pixel_unshuffle)
+assert(sm.cosine_similarity == sm.nn.cosine_similarity)
+assert(sm.cosine_embedding_loss == sm.nn.cosine_embedding_loss)
+assert(sm.triplet_margin_loss == sm.nn.triplet_margin_loss)
+assert(sm.multi_margin_loss == sm.nn.multi_margin_loss)
+assert(sm.scaled_dot_product_attention == sm.nn.scaled_dot_product_attention)
+assert(sm.embedding_bag == sm.nn.embedding_bag)
+
+local a = sm.tensor({ 1, 0, 0, 1 }, { 2, 2 })
+local b = sm.tensor({ 1, 0, 0, 1 }, { 2, 2 })
+assert(math.abs(a:cosine_similarity(b):get(1) - 1) < 1e-6)
+local image = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }, { 1, 2, 2, 4 })
+local shuffled = image:pixel_shuffle(2)
+local restored = shuffled:pixel_unshuffle(2)
+assert(restored:shape()[4] == 4)
+local shuffled_channels = sm.channel_shuffle(sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 1, 1, 1, 6 }), 3)
+local channel_shape = shuffled_channels:shape()
+assert(channel_shape[1] == 1 and channel_shape[2] == 1 and channel_shape[3] == 1 and channel_shape[4] == 6)
+local q = sm.tensor({ 1, 0, 0, 1 }, { 1, 1, 2, 2 })
+local attention = q:scaled_dot_product_attention(q, q)
+assert(attention:shape()[4] == 2)
+check.fails("dropout expects a tensor", function() sm.dropout(nil) end)
+print("PASS top-level dropout/pixel/similarity/loss/attention/embedding_bag exports and Tensor methods")

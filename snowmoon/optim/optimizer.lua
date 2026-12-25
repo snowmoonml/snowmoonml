@@ -90,7 +90,12 @@ function optimizer.new(parameters, kind, settings, update, try_fused, validate, 
     end
     return setmetatable({ _parameters = unique, _kind = kind, _settings = settings, _state = {},
         _groups = groups, _grouped = grouped, _update = update, _try_fused = try_fused,
-        _state_fields = state_fields, _codec = codec }, { __index = methods })
+        _state_fields = state_fields, _codec = codec, _seen = seen, _storage = storage,
+        _validate = validate,
+        _step_pre_hooks = {}, _step_post_hooks = {},
+        _state_dict_pre_hooks = {}, _state_dict_post_hooks = {},
+        _load_state_dict_pre_hooks = {}, _load_state_dict_post_hooks = {},
+        _next_hook_id = 1 }, { __index = methods })
 end
 
 local function copy_moment(value, parameter)
@@ -161,6 +166,60 @@ local function each_parameter(self, names, visit)
     end
 end
 
+local function register_hook(self, field, hook, label)
+    assert(type(hook) == "function", label .. " hook must be a function")
+    capture.require_eager("registering an optimizer hook")
+    replay.reject("registering an optimizer hook")
+    local id = self._next_hook_id
+    self._next_hook_id = id + 1
+    local entry = { hook = hook, active = true }
+    self[field][id] = entry
+    return {
+        id = id,
+        remove = function(handle)
+            entry.active = false
+            self[field][id] = nil
+            return handle
+        end,
+    }
+end
+
+function methods:register_step_pre_hook(hook)
+    return register_hook(self, "_step_pre_hooks", hook, "step pre")
+end
+
+function methods:register_step_post_hook(hook)
+    return register_hook(self, "_step_post_hooks", hook, "step post")
+end
+
+function methods:register_state_dict_pre_hook(hook)
+    return register_hook(self, "_state_dict_pre_hooks", hook, "state_dict pre")
+end
+
+function methods:register_state_dict_post_hook(hook)
+    return register_hook(self, "_state_dict_post_hooks", hook, "state_dict post")
+end
+
+function methods:register_load_state_dict_pre_hook(hook)
+    return register_hook(self, "_load_state_dict_pre_hooks", hook, "load_state_dict pre")
+end
+
+function methods:register_load_state_dict_post_hook(hook)
+    return register_hook(self, "_load_state_dict_post_hooks", hook, "load_state_dict post")
+end
+
+local function run_hooks(hooks, optimizer, context)
+    local ids = {}
+    for id in pairs(hooks) do ids[#ids + 1] = id end
+    table.sort(ids)
+    for _, id in ipairs(ids) do
+        local entry = hooks[id]
+        if entry and entry.active then
+            entry.hook(optimizer, context)
+        end
+    end
+end
+
 local function state_dict(self, names, membership)
     return tape.no_grad(function()
         local settings = self._codec and self._codec.copy(self._settings) or optimizer.options(self._settings)
@@ -179,6 +238,8 @@ local function state_dict(self, names, membership)
                     uses_default_lr = group.uses_default_lr }
             end
         end
+        run_hooks(self._state_dict_pre_hooks, self, result)
+        run_hooks(self._state_dict_post_hooks, self, result)
         return result
     end)
 end
@@ -286,7 +347,9 @@ function methods:_checkpoint_optimizer(names)
 end
 
 function methods:load_state_dict(data)
+    run_hooks(self._load_state_dict_pre_hooks, self, data)
     self:prepare_load_state_dict(data)()
+    run_hooks(self._load_state_dict_post_hooks, self, data)
 end
 
 function methods:zero_grad()
@@ -353,7 +416,45 @@ local function step(self, learning_rate, gradients)
             assert(not written[tensor.state(entry.gradient).buffer], "explicit gradients must not share updated parameter storage")
         end
     end
+    local context = { learning_rate = learning_rate, gradients = gradients, active_count = #active }
+    run_hooks(self._step_pre_hooks, self, context)
     tape.no_grad(apply_updates, self, active)
+    run_hooks(self._step_post_hooks, self, context)
+end
+
+function methods:add_param_group(spec)
+    capture.require_eager("adding an optimizer parameter group")
+    replay.reject("adding an optimizer parameter group")
+    assert(type(spec) == "table" and type(rawget(spec, "params")) == "table",
+        "optimizer groups require a params array")
+    array_size(spec.params, "optimizer expects a dense parameter array")
+    assert(#spec.params > 0, "optimizer param group requires at least one parameter")
+    local overrides = {}
+    for key, value in next, spec do
+        if key ~= "params" then overrides[key] = value end
+    end
+    local options = self._codec and self._codec.parse(self._settings, overrides)
+        or optimizer.options(self._settings, overrides)
+    if self._validate then self._validate(options) end
+    local index = #self._groups + 1
+    local group = { parameters = {}, settings = options, uses_default_lr = overrides.lr == nil }
+    local graph = tape.graph()
+    for _, value in ipairs(spec.params) do
+        local state = tensor.state(value)
+        assert(state and not tape.node(graph, value), "optimizer parameters must be leaf tensors")
+        assert(state.buffer.dtype == "float32" or state.buffer.dtype == "float64",
+            "optimizer parameters must be float32 or float64")
+        assert(not self._seen[value], "optimizer parameter appears more than once")
+        local owner = self._storage[state.buffer]
+        assert(not owner or owner == index, "optimizer parameter groups share storage")
+        self._storage[state.buffer] = index
+        self._seen[value] = true
+        group.parameters[#group.parameters + 1] = value
+        self._parameters[#self._parameters + 1] = value
+    end
+    self._groups[index] = group
+    self._grouped = true
+    return self
 end
 
 function methods:step(learning_rate)

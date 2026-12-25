@@ -14,8 +14,9 @@ local replay = require("snowmoon.core.replay")
 local op = registry.call
 
 local rope = {}
-local apply_options = { dims = true, layout = true, base = true, position_offset = true, positions = true, tables = true }
-local table_options = { dims = true, base = true, position_offset = true, device = true }
+local apply_options = { dims = true, layout = true, base = true, position_offset = true, positions = true,
+    tables = true, scaling_factor = true }
+local table_options = { dims = true, base = true, position_offset = true, device = true, scaling_factor = true }
 
 local function options_for(options, allowed, label)
     assert(options == nil or type(options) == "table", label .. " expects an options table")
@@ -39,6 +40,14 @@ local function base(value)
     return dtype.scalar(value)
 end
 
+local function scaling_factor(value)
+    if value == nil then return 1 end
+    local scaled = dtype.scalar(value)
+    assert(type(value) == "number" and value > 0 and scaled > 0 and scaled < math.huge,
+        "rope scaling_factor must be positive and finite in float32")
+    return scaled
+end
+
 local function offset(value, time)
     if value == nil then return 0 end
     assert(type(value) == "number" and math.abs(value) < 2^53 and value % 1 == 0
@@ -51,6 +60,34 @@ local function position_shape(positions)
     assert(state and dtype.is_integer(state.buffer.dtype) and (#state.shape == 1 or #state.shape == 2),
         "rope positions must be an int32 or int64 tensor with shape [time] or [batch, time]")
     return state, state.shape[#state.shape]
+end
+
+local function rotate_adjoint(gradient, tables, plan)
+    local state = tensor.state(gradient)
+    local table_shape = tensor.state(tables).shape
+    local batch, heads, time = state.shape[1], state.shape[2], state.shape[3]
+    local width = plan.width
+    local coefficients
+    if #table_shape == 2 then
+        coefficients = tables:reshape({ 1, 1, table_shape[1], table_shape[2] })
+    else
+        coefficients = tables:reshape({ table_shape[1], 1, table_shape[2], table_shape[3] })
+    end
+    local half = width / 2
+    local cosine = coefficients:slice(4, 1, half)
+    local sine = coefficients:slice(4, half + 1, width)
+    local interleaved = plan.mode == 1
+    local a = interleaved and gradient:slice(4, 1, width, 2) or gradient:slice(4, 1, half)
+    local b = interleaved and gradient:slice(4, 2, width, 2) or gradient:slice(4, half + 1, width)
+    local left = a * cosine + b * sine
+    local right = b * cosine - a * sine
+    local output
+    if interleaved then
+        output = joining.stack({ left, right }, 5):reshape({ batch, heads, time, width })
+    else
+        output = joining.concat({ left, right }, 4)
+    end
+    return output
 end
 
 registry.define{
@@ -78,30 +115,44 @@ registry.define{
             tensor.state(input), tensor.state(tables))
         return result
     end,
-    jvp = false,
+    higher_order = function(gradient, node)
+        if not layout_module.is_contiguous(tensor.state(gradient)) then
+            gradient = gradient:to(gradient:device())
+        end
+        return rotate_adjoint(gradient, node.arguments[2], node.plan)
+    end,
+    jvp = function(tangents, output, plan, _, tables)
+        local tangent = tangents[1]
+        if not tangent then return tensor.full_like(output, 0) end
+        if not layout_module.is_contiguous(tensor.state(tangent)) then
+            tangent = tangent:to(tangent:device())
+        end
+        return registry.call("rope_apply_cuda", tangent, tables, plan.width, plan.mode)
+    end,
 }
 
 function rope.tables(length_or_positions, options)
     local config = options_for(options, table_options, "rope_tables")
-    local width, theta = rotary_width(config.dims), base(config.base)
+    local width, theta, scaling = rotary_width(config.dims), base(config.base), scaling_factor(config.scaling_factor)
     if type(length_or_positions) == "number" then
         local time = length_or_positions
         assert(time >= 0 and time < 2^53 and time % 1 == 0, "rope_tables length must be a nonnegative integer")
         local start = offset(config.position_offset, time)
         capture.require_eager("rope_tables with a length")
         local anchor = tensor.empty({ 0 }, device.normalize(config.device), "float32")
-        return make_tables(anchor, width, theta, time, start, false)
+        return make_tables(anchor, width, theta, time, start, false, scaling)
     end
     local positions, time = position_shape(length_or_positions)
     assert(config.position_offset == nil, "rope_tables positions and position_offset are mutually exclusive")
     assert(config.device == nil or device.normalize(config.device) == positions.buffer.device,
         "rope_tables positions must be on the requested device")
-    return make_tables(length_or_positions, width, theta, time, 0, true)
+    return make_tables(length_or_positions, width, theta, time, 0, true, scaling)
 end
 
 local function factors(input, config, state, width, batch, time)
     if config.tables ~= nil then
-        assert(config.base == nil and config.positions == nil and config.position_offset == nil,
+        assert(config.base == nil and config.positions == nil and config.position_offset == nil
+            and config.scaling_factor == nil,
             "rope tables already encode base and positions")
         local tables = tensor.state(config.tables)
         assert(tables and tables.buffer.dtype == "float32" and tables.buffer.device == state.buffer.device,
@@ -112,16 +163,16 @@ local function factors(input, config, state, width, batch, time)
             "rope tables must match the batch, time and rotary dimensions")
         return config.tables
     end
-    local theta = base(config.base)
+    local theta, scaling = base(config.base), scaling_factor(config.scaling_factor)
     if config.positions ~= nil then
         assert(config.position_offset == nil, "rope positions and position_offset are mutually exclusive")
         local positions, length = position_shape(config.positions)
         assert(positions.buffer.device == state.buffer.device, "rope positions must be on the input device")
         assert(length == time and (#positions.shape == 1 or positions.shape[1] == batch),
             "rope positions must match the input batch and time dimensions")
-        return make_tables(config.positions, width, theta, time, 0, true)
+        return make_tables(config.positions, width, theta, time, 0, true, scaling)
     end
-    return make_tables(input, width, theta, time, offset(config.position_offset, time), false)
+    return make_tables(input, width, theta, time, offset(config.position_offset, time), false, scaling)
 end
 
 function rope.apply(input, options)

@@ -67,6 +67,44 @@ reentrant = sm.data.stream(source, { collate_id = "reentrant", collate = functio
 check.fails("callback is already running", function() reentrant() end)
 assert(reentrant:state_dict().position == 0)
 
+do
+    local map_options = { batch_size = 2, map_id = "double-v1", map = function(item) return item * 2 end }
+    local mapped = sm.data.stream(source, map_options)
+    local first = mapped()
+    assert(first[1] == 2 and first[2] == 4)
+    local saved_map = mapped:state_dict()
+    assert(saved_map.map_id == "double-v1")
+    local resumed = sm.data.stream(source, map_options):load_state_dict(saved_map)
+    local second = resumed()
+    assert(second[1] == 6 and second[2] == 8)
+    local last = resumed()
+    assert(last[1] == 10 and resumed() == nil)
+    local wrong_map = sm.data.stream(source, {
+        batch_size = 2, map_id = "triple-v1", map = function(item) return item * 3 end })
+    check.fails("stream mapping mismatch", function() wrong_map:load_state_dict(saved_map) end)
+    check.fails("stream map requires", function()
+        sm.data.stream(source, { map = function(item) return item end })
+    end)
+    check.fails("stream map requires", function()
+        sm.data.stream(source, { map_id = "missing-map", map = false })
+    end)
+    local nil_map = sm.data.stream(source, {
+        batch_size = 1, map_id = "nil-v1", map = function() return nil end })
+    check.fails("non-nil", function() nil_map:next() end)
+    assert(nil_map:state_dict().position == 0)
+    local fail_map = true
+    local rollback_map = sm.data.stream(source, {
+        batch_size = 2, map_id = "rollback-v1", map = function(item)
+            if fail_map and item == 2 then error("map failed") end
+            return item + 1
+        end })
+    check.fails("map failed", function() rollback_map:next() end)
+    assert(rollback_map:state_dict().position == 0)
+    fail_map = false
+    local recovered = rollback_map()
+    assert(recovered[1] == 2 and recovered[2] == 3)
+end
+
 local a, b, checkpoint_path = os.tmpname(), os.tmpname(), os.tmpname()
 local function write(path, text)
     local file = assert(io.open(path, "wb"))

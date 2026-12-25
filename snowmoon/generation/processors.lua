@@ -276,6 +276,33 @@ local function apply_sampling_warper(scores, config, min_keep)
             result = op("where", op("le", threshold, result), result, -math.huge)
         end
     end
+    if config.min_p > 0 then
+        local maximum = result:max(2, true)
+        local threshold = maximum + math.log(config.min_p)
+        result = op("where", op("le", threshold, result), result, -math.huge)
+    end
+    if config.typical_p < 1 then
+        local probabilities = softmax.softmax(result, 2)
+        local positive = op("lt", 0, probabilities)
+        local safe = op("where", positive, probabilities, 1)
+        local log_probabilities = op("log", safe)
+        local entropy = -op("where", positive, probabilities * log_probabilities, 0):sum(2, true)
+        local typical_scores = op("abs", log_probabilities + entropy)
+        local _, order_indices = order.sort(typical_scores, 2, { dtype = "int64" })
+        local sorted_probabilities = indexed.gather(probabilities, 2, order_indices)
+        local cumulative = cumsum(sorted_probabilities, 2)
+        local before = cumulative - sorted_probabilities
+        local keep = op("lt", before, config.typical_p)
+        local sorted_scores = indexed.gather(result, 2, order_indices)
+        local filtered = op("where", keep, sorted_scores, -math.huge)
+        if min_keep > 1 and min_keep <= width then
+            local top_values = order.topk(result, min_keep, 2, { dtype = "int64" })
+            local threshold = top_values:slice(2, min_keep, min_keep)
+            local forced = op("le", threshold, sorted_scores)
+            filtered = op("where", forced, sorted_scores, filtered)
+        end
+        result = indexed.scatter(result, 2, order_indices, filtered)
+    end
     if config.top_p < 1 then
         local sorted, indices = order.sort(result, 2, { descending = true, dtype = "int64" })
         local probs = softmax.softmax(sorted, 2)

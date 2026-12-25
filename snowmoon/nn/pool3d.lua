@@ -7,6 +7,11 @@ local registry = require("snowmoon.ops.registry")
 local spatial = require("snowmoon.nn.spatial")
 
 local function forward(self, input)
+    if input:dtype() == "bfloat16" then
+        return registry.call("pool3d", input:cast("float32"), self.kernel, self.stride, self.padding,
+            self.dilation, self.maximum, self.ceil_mode, self.include_padding,
+            self.divisor):cast("bfloat16")
+    end
     return registry.call("pool3d", input, self.kernel, self.stride, self.padding, self.dilation,
         self.maximum, self.ceil_mode, self.include_padding, self.divisor)
 end
@@ -43,6 +48,9 @@ local function constructor(maximum, name)
 end
 
 local function adaptive_forward(self, input)
+    if input:dtype() == "bfloat16" then
+        return adaptive_forward(self, input:cast("float32")):cast("bfloat16")
+    end
     local shape, rank = input:shape(), self.spatial_rank
     assert(#shape == rank + 2, "adaptive pooling expects a batched channels-last tensor")
     local size = {}

@@ -42,7 +42,9 @@ local function log_probabilities(tensor)
     check.tensor(log_softmax(tensor({}, { 0, 2 })), { 0, 2 }, {})
     check.fails("non-empty reduction dimension", function() log_softmax(tensor({}, { 2, 0 })) end)
     check.fails("dimension out of range", function() log_softmax(logits, 3) end)
-    check.fails("requires float32", function() log_softmax(logits:cast("bfloat16")) end)
+    local bf_log = log_softmax(tensor({ 1, 2, 3, 0, 0, 0 }, { 2, 3 }):cast("bfloat16"))
+    assert(bf_log:dtype() == "bfloat16")
+    check.tensor(bf_log:cast("float32"):exp():sum(2), { 2 }, { 1, 1 }, 1e-2)
 
     local masked = tensor({ 0, -math.huge }, { 1, 2 })
     check.tensor(log_softmax(masked), { 1, 2 }, { 0, -math.huge })
@@ -86,6 +88,43 @@ return function(device)
     end
 
     check.gradient(sm.nn.softmax, { input })
+    do
+        local raw = tensor({ -1, 2, 3, -2, 0.5, -0.25, 1.5, 0.75 }, { 2, 4 }):cast("bfloat16")
+        local bf_input = raw:requires_grad_()
+        local bf_output = sm.nn.softmax(bf_input, 2)
+        assert(bf_output:dtype() == "bfloat16")
+        local ref_input = raw:detach():cast("float32"):requires_grad_()
+        local ref_output = sm.nn.softmax(ref_input, 2):cast("bfloat16")
+        assert((bf_output:cast("float32") - ref_output:cast("float32")):abs():max():get() == 0)
+        local bf_loss = bf_output:cast("float32"):sum()
+        bf_loss:backward()
+        local ref_loss = ref_output:cast("float32"):sum()
+        ref_loss:backward()
+        assert(bf_input.grad and bf_input.grad:dtype() == "float32" and bf_input.grad:isfinite():all():get())
+        assert((bf_input.grad - ref_input.grad):abs():max():get() <= 1e-5)
+    end
+    if device == "cpu" then
+        local values = {}
+        for index = 1, 3 * 9 do values[index] = ((index * 7) % 17 - 8) / 5 end
+        local raw = tensor(values, { 3, 9 })
+        local wide = raw:cast("bfloat16"):cast("float32"):requires_grad_()
+        local bf = raw:cast("bfloat16"):requires_grad_()
+        local bf_output = sm.nn.softmax(bf, 2)
+        assert(bf_output:dtype() == "bfloat16")
+        local ref_output = sm.nn.softmax(wide, 2):cast("bfloat16")
+        assert((bf_output:cast("float32") - ref_output:cast("float32")):abs():max():get() == 0,
+            "native CPU BF16 softmax differs from widened reference")
+        local probe = tensor({ 0.3, -0.4, 0.5, -0.2, 0.7, -0.1, 0.4, 0.6, -0.5,
+            -0.3, 0.2, 0.4, -0.6, 0.5, 0.1, -0.2, 0.3, 0.7,
+            0.6, -0.5, 0.2, 0.1, -0.4, 0.3, 0.5, -0.2, 0.4 }, { 3, 9 })
+        local bf_loss = (bf_output:cast("float32") * probe):sum()
+        local ref_loss = (ref_output:cast("float32") * probe):sum()
+        bf_loss:backward()
+        ref_loss:backward()
+        assert(bf.grad and bf.grad:dtype() == "float32")
+        assert((bf.grad - wide.grad):abs():max():get() <= 1e-5,
+            "native CPU BF16 softmax gradient differs from widened reference")
+    end
     do
         local point = tensor({ 0.2, -0.4, 0.7, 0.1, -0.3, 0.5, 0.2, -0.1,
             -0.2, 0.6, -0.5, 0.3, 0.4, -0.1, 0.2, 0.8 }, { 2, 8 })
@@ -146,12 +185,54 @@ return function(device)
         sm.no_grad(function() mutated:set_(9, 1) end)
         check.fails("saved input 1 was modified in place", function() before:sum():backward() end)
 
+        sm.autocast({ activations = "bfloat16" }, function()
+            for _, width in ipairs({ 4, 128, 129 }) do
+                local values = {}
+                for index = 1, 2 * width do values[index] = ((index * 7) % 17 - 8) / 5 end
+                local raw = tensor(values, { 2, width })
+                local wide = raw:cast("bfloat16"):cast("float32"):requires_grad_()
+                local bf = raw:cast("bfloat16"):requires_grad_()
+                local output = sm.nn.softmax(bf, 2)
+                assert(output:dtype() == "bfloat16", "native BF16 softmax returned wrong dtype")
+                local reference = sm.nn.softmax(wide, 2):cast("bfloat16")
+                assert((output:cast("float32") - reference:cast("float32")):abs():max():get() <= 0.02,
+                    "native BF16 softmax differs from composition at width " .. width)
+                output:cast("float32"):sum():backward()
+                local ref_input = wide:detach():requires_grad_()
+                sm.nn.softmax(ref_input, 2):sum():backward()
+                assert(bf.grad and bf.grad:dtype() == "float32")
+                assert((bf.grad - ref_input.grad):abs():max():get() <= 1e-5,
+                    "native BF16 softmax gradient differs at width " .. width)
+            end
+        end)
+
         local masked = tensor({ 0, -inf, -inf, -inf }, { 2, 2 }, true)
         sm.nn.softmax(masked):sum():backward()
         assert(masked.grad:get(1, 1) == 0 and masked.grad:get(1, 2) == 0)
         for col = 1, 2 do
             local value = masked.grad:get(2, col)
             assert(value ~= value, "softmax gradient should propagate an all-masked row's NaNs")
+        end
+        do
+            local registry = require("snowmoon.ops.registry")
+            local point = tensor({ 0.4, -0.7, 1.2, -0.3, 0.8, 0.1, -1.1, 0.5 }, { 2, 4 })
+            local direction = tensor({ 0.2, -0.4, 0.5, 0.1, -0.3, 0.7, -0.2, 0.6 }, { 2, 4 })
+            local weights = tensor({ 0.3, -0.6, 0.8, 0.2, -0.1, 0.5, 0.4, -0.7 }, { 2, 4 })
+            local function direct_loss(value)
+                return (registry.call("log_softmax_cuda", value, 2) * weights):sum()
+            end
+            local _, tangent = sm.jvp(direct_loss, { point }, { direction })
+            local eps = 1e-3
+            local plus = sm.no_grad(function() return direct_loss(point + direction * eps):get() end)
+            local minus = sm.no_grad(function() return direct_loss(point - direction * eps):get() end)
+            local numeric = (plus - minus) / (2 * eps)
+            assert(math.abs(tangent:get() - numeric) <= 2e-3 * math.max(1, math.abs(numeric)))
+            local first = sm.grad(direct_loss)
+            local reverse = sm.grad(function(value)
+                return (first(value) * direction):sum()
+            end)(point)
+            local _, mixed = sm.jvp(first, { point }, { direction })
+            assert((reverse - mixed):abs():max():get() <= 1e-4)
         end
     end
     print("PASS " .. device .. " softmax and log_softmax forward, gradients, and capture")

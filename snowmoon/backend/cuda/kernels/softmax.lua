@@ -8,10 +8,10 @@ return [==[__device__ T softmax_warp_sum(T value)
 }
 
 template <bool causal>
-__device__ float softmax_score(const float *input, int column, int query, float divisor)
+__device__ float softmax_score(const sm_softmax_rows &args, sm_index row, int column, int query, float divisor)
 {
-    if (!causal) return input[column];
-    return column <= query ? input[column] / divisor : -1.0f / 0.0f;
+    if (!causal) return softmax_row_input(args, row, column);
+    return column <= query ? softmax_row_input(args, row, column) / divisor : -1.0f / 0.0f;
 }
 
 template <bool causal, bool dropout = false, int items = 8>
@@ -19,7 +19,6 @@ __device__ void softmax_wide_forward(const sm_softmax_rows &args)
 {
     const int lane = threadIdx.x % 32;
     SM_WARP_ROWS(row, args.rows) {
-        const float *input = args.input + row * args.width;
         float *weights = causal ? nullptr : args.weights + row * args.width;
         const int query = causal ? row % args.width : 0;
         float values[items];
@@ -27,7 +26,8 @@ __device__ void softmax_wide_forward(const sm_softmax_rows &args)
         #pragma unroll
         for (int item = 0; item < items; ++item) {
             const int column = lane + 32 * item;
-            values[item] = column < args.width ? softmax_score<causal>(input, column, query, args.divisor) : -1.0f / 0.0f;
+            values[item] = column < args.width
+                ? softmax_score<causal>(args, row, column, query, args.divisor) : -1.0f / 0.0f;
             const float next = values[item];
             maximum = (maximum != maximum || maximum >= next) ? maximum : next;
         }
@@ -69,7 +69,7 @@ extern "C" __global__ void sm_log_softmax_forward(sm_softmax_rows args)
 {
     const int lane = threadIdx.x % 32;
     SM_WARP_ROWS(row, args.rows) {
-        const float *input = args.input + row * args.width;
+        const float *input = (const float *)args.input + row * args.width;
         float *output = (float *)args.output + row * args.width;
         float maximum = -1.0f / 0.0f;
         for (sm_index col = lane; col < args.width; col += 32) {
@@ -96,7 +96,7 @@ extern "C" __global__ void sm_log_softmax_backward(sm_softmax_rows args)
 {
     const int lane = threadIdx.x % 32;
     SM_WARP_ROWS(row, args.rows) {
-        const float *output_value = args.input + row * args.width;
+        const float *output_value = (const float *)args.input + row * args.width;
         const float *gradient = args.gradient + row * args.width;
         float *output = (float *)args.output + row * args.width;
         double total = 0;
@@ -149,7 +149,6 @@ __device__ void softmax_wide_backward(const sm_softmax_rows &args)
     static_assert(items <= 32, "softmax max tie mask holds at most 32 items per lane");
     const int lane = threadIdx.x % 32;
     SM_WARP_ROWS(row, args.rows) {
-        const float *input = args.input + row * args.width;
         const float *weights = causal ? nullptr : args.weights + row * args.width;
         float *output = (float *)args.output + row * args.width;
         const int query = causal ? row % args.width : 0;
@@ -164,7 +163,7 @@ __device__ void softmax_wide_backward(const sm_softmax_rows &args)
         for (int item = 0; item < items; ++item) {
             const int column = lane + 32 * item;
             if (column < args.width) {
-                const float score = softmax_score<causal>(input, column, query, args.divisor);
+                const float score = softmax_score<causal>(args, row, column, query, args.divisor);
                 float gradient = args.gradient[offset + column * stride];
                 if (dropout) {
                     const sm_index index = row * args.width + column;

@@ -1,0 +1,46 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local magnitude = sm.tensor({ 3, -4, 0 }, { 3 })
+assert(magnitude:copysign_(sm.tensor({ -1, 2, -0.0 }, { 3 })) == magnitude)
+check.tensor(magnitude, { 3 }, { -3, 4, -0 }, 0)
+local magnitude2 = sm.tensor({ 2, 5 }, { 2 })
+assert(sm.copysign_(magnitude2, -1) == magnitude2)
+check.tensor(magnitude2, { 2 }, { -2, -5 }, 0)
+
+local signal = sm.tensor({ -2, 0, 3 }, { 3 })
+assert(signal:heaviside_(sm.tensor({ 0.5, 0.25, 0.5 }, { 3 })) == signal)
+check.tensor(signal, { 3 }, { 0, 0.25, 1 }, 0)
+local signal2 = sm.tensor({ -1, 0, 2 }, { 3 })
+assert(sm.heaviside_(signal2, 0.75) == signal2)
+check.tensor(signal2, { 3 }, { 0, 0.75, 1 }, 0)
+
+local x = sm.tensor({ 0, 1, 2 }, { 3 })
+assert(x:xlogy_(sm.tensor({ 0, math.exp(1), math.exp(2) }, { 3 })) == x)
+check.tensor(x, { 3 }, { 0, 1, 4 }, 1e-6)
+local x2 = sm.tensor({ 0, 2 }, { 2 })
+assert(sm.xlogy_(x2, 1) == x2)
+check.tensor(x2, { 2 }, { 0, 0 }, 1e-6)
+
+local left = sm.tensor({ 1, 1, 0, 0 }, { 4 }, { dtype = "bool" })
+assert(left:logical_and_(sm.tensor({ 1, 0, 1, 0 }, { 4 }, { dtype = "bool" })) == left)
+check.tensor(left:cast("float32"), { 4 }, { 1, 0, 0, 0 }, 0)
+local right = sm.tensor({ 1, 0, 1, 0 }, { 4 }, { dtype = "bool" })
+assert(right:logical_or_(sm.tensor({ 0, 0, 1, 0 }, { 4 }, { dtype = "bool" })) == right)
+check.tensor(right:cast("float32"), { 4 }, { 1, 0, 1, 0 }, 0)
+local left2 = sm.tensor({ 1, 0 }, { 2 }, { dtype = "bool" })
+assert(sm.logical_and_(left2, sm.tensor({ 1, 1 }, { 2 }, { dtype = "bool" })) == left2)
+check.tensor(left2:cast("float32"), { 2 }, { 1, 0 }, 0)
+local right2 = sm.tensor({ 0, 0 }, { 2 }, { dtype = "bool" })
+assert(sm.logical_or_(right2, sm.tensor({ 0, 1 }, { 2 }, { dtype = "bool" })) == right2)
+check.tensor(right2:cast("float32"), { 2 }, { 0, 1 }, 0)
+
+local bf = sm.cast(sm.tensor({ 0.5, -2 }, { 2 }), "bfloat16")
+assert(bf:copysign_(-1):dtype() == "bfloat16")
+check.fails("xlogy expects floating-point tensors", function()
+    sm.xlogy_(sm.tensor({ 1 }, { 1 }, { dtype = "int64" }), 1)
+end)
+print("PASS in-place copysign_/heaviside_/xlogy_/logical_and_/logical_or_")

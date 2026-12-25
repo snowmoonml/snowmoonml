@@ -1,0 +1,32 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+assert(sm.allclose(sm.tensor({ 1, 2 }, { 2 }), sm.tensor({ 1, 2 }, { 2 })) == true)
+assert(sm.allclose(sm.tensor({ 1, 2 }, { 2 }), sm.tensor({ 1, 2.000001 }, { 2 })) == true)
+assert(sm.allclose(sm.tensor({ 1, 2 }, { 2 }), sm.tensor({ 1, 3 }, { 2 })) == false)
+assert(sm.allclose(sm.tensor({ 1, 2 }, { 2 }), sm.tensor({ 1 }, { 1 })) == false)
+assert(sm.allclose(sm.tensor({ 1, 2 }, { 2 }), sm.tensor({ 1, 2 }, { 2 }), { atol = 0, rtol = 0 }) == true)
+assert(sm.allclose(sm.tensor({ 1, 2 }, { 2 }), sm.tensor({ 1, 2.1 }, { 2 }), { atol = 0.2, rtol = 0 }) == true)
+assert(sm.allclose(sm.tensor({ 0 / 0 }, { 1 }), sm.tensor({ 0 / 0 }, { 1 })) == true)
+assert(sm.allclose(sm.tensor({ 0 / 0 }, { 1 }), sm.tensor({ 1 }, { 1 })) == false)
+assert(sm.allclose(sm.tensor({ 1, 2 }, { 2 }, { dtype = "bfloat16" }),
+    sm.tensor({ 1, 2 }, { 2 }, { dtype = "bfloat16" })) == true)
+check.fails("unknown allclose option", function()
+    sm.allclose(sm.ones({ 1 }), sm.ones({ 1 }), { extra = 1 })
+end)
+check.fails("rtol must be finite and non-negative", function()
+    sm.allclose(sm.ones({ 1 }), sm.ones({ 1 }), { rtol = -1 })
+end)
+check.fails("expects two tensors", function() sm.allclose({}, sm.ones({ 1 })) end)
+assert(sm.tensor({ 1, 2 }, { 2 }):allclose(sm.tensor({ 1, 2 }, { 2 })) == true)
+assert(sm.tensor({ 1, 2 }, { 2 }):allclose(sm.tensor({ 1, 3 }, { 2 })) == false)
+assert(sm.negative(sm.tensor({ 1, -2 }, { 2 })):get(1) == -1)
+assert(math.abs(sm.absolute(sm.tensor({ -3 }, { 1 })):get(1) - 3) == 0)
+check.tensor(sm.divide(sm.tensor({ 6, 8 }, { 2 }), sm.tensor({ 2, 4 }, { 2 })), { 2 }, { 3, 2 }, 1e-6)
+check.tensor(sm.true_divide(sm.tensor({ 6, 8 }, { 2 }), sm.tensor({ 2, 4 }, { 2 })), { 2 }, { 3, 2 }, 1e-6)
+check.tensor(sm.power(sm.tensor({ 2, 3 }, { 2 }), 2), { 2 }, { 4, 9 }, 1e-6)
+assert(sm.tensor({ 1, 2 }, { 2 }):allclose(sm.tensor({ 1, 2 }, { 2 })) == true)
+print("PASS sm.allclose, Tensor:allclose, tolerances, shapes, NaN handling, validation, and numeric aliases")

@@ -1,0 +1,30 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local matrix = sm.tensor({ 4, 7, 2, 6 }, { 2, 2 })
+local inverse = sm.linalg.inv(matrix)
+local tensor = matrix:reshape({ 2, 1, 2, 1 })
+local recovered = sm.linalg.tensorinv(tensor)
+assert(recovered:shape()[1] == 2 and recovered:shape()[2] == 1 and recovered:shape()[3] == 2 and recovered:shape()[4] == 1)
+assert((recovered:reshape({ 2, 2 }) - inverse):abs():max():get() < 1e-6)
+local rectangular = sm.linalg.eye(6):reshape({ 2, 3, 6 }) -- shape {2,3,6}, 6x6
+local result = sm.linalg.tensorinv(rectangular)
+assert(result:shape()[1] == 6 and result:shape()[2] == 2 and result:shape()[3] == 3)
+local check_identity = rectangular:reshape({ 6, 6 }):matmul(result:reshape({ 6, 6 }))
+local identity = sm.linalg.eye(6)
+assert((check_identity - identity):abs():max():get() < 1e-5)
+local result64 = sm.linalg.tensorinv(rectangular:cast("float64"), { ind = 2 })
+assert(result64:dtype() == "float64")
+local g = sm.grad(function(value)
+    return sm.linalg.tensorinv(value):sum()
+end)(matrix:reshape({ 2, 1, 2, 1 }))
+assert(g:shape()[1] == 2 and g:isfinite():all():get())
+check.fails("ind must be an exact integer", function() sm.linalg.tensorinv(rectangular, 1) end)
+check.fails("ind must be an exact integer", function() sm.linalg.tensorinv(rectangular, { ind = 5 }) end)
+check.fails("unknown linalg.tensorinv option", function() sm.linalg.tensorinv(rectangular, { extra = 1 }) end)
+check.fails("square matrix", function() sm.linalg.tensorinv(sm.ones({ 2, 3, 4 })) end)
+check.fails("at least two dimensions", function() sm.linalg.tensorinv(sm.ones({ 4 })) end)
+print("PASS linalg.tensorinv inverse and split-shape behavior")

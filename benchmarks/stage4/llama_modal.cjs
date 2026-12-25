@@ -5,10 +5,14 @@
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 const { ModalClient } = require(path.resolve(__dirname, "../../build/modal/node_modules/modal"));
+const precision = process.argv[2] || "float32";
+if (!["float32", "bfloat16", "bfloat16_activations"].includes(precision)) {
+    throw new Error("precision must be float32, bfloat16, or bfloat16_activations");
+}
 const client = new ModalClient();
 const paths = [
     "snowmoon.lua", "snowmoon", "benchmarks/clock.lua", "benchmarks/stage4/llama.lua",
-    "third-party/luajit.commit",
+    "examples/llama/llama_model.lua", "third-party/luajit.commit",
 ];
 const archive = execFileSync("tar", ["--no-xattrs", "-czf", "-", ...paths], { maxBuffer: 32 * 1024 * 1024 });
 let sandbox, stopped;
@@ -34,7 +38,7 @@ async function main() {
             'runner="/opt/snowmoon/build/luajit/$(cat third-party/luajit.commit)/install/bin/luajit"',
             'export NVIDIA_TF32_OVERRIDE=0 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 LUA_PATH="./?.lua;./?/init.lua;;"',
             'nvidia-smi --query-gpu=name,driver_version --format=csv,noheader',
-            '"$runner" benchmarks/stage4/llama.lua cuda',
+            '"$runner" benchmarks/stage4/llama.lua cuda ' + precision + '',
         ].join("\n");
         const run = await sandbox.exec(["timeout", "--kill-after=5s", "200s", "sh", "-eu", "-c", command]);
         const stream = (input, output) => input.pipeTo(new WritableStream({ write: part => output.write(part) }));

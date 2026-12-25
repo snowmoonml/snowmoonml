@@ -1,0 +1,46 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local model = sm.nn.Module(function(self, x) return x end)
+local weight = sm.tensor({ 1, 2 }, { 2 }):requires_grad_()
+local bias = sm.tensor({ 3, 4 }, { 2 }):requires_grad_()
+local scale = sm.ones({ 2 })
+local child = sm.nn.Linear(2, 2, { seed = 1 })
+model:register_parameter("weight", weight)
+model:register_parameter("bias", bias)
+model:register_buffer("scale", scale)
+model:register_module("child", child)
+assert(#model:parameters() == 4 and model:has_parameter("weight") == true)
+assert(model:remove_parameter("weight") == weight)
+assert(model:has_parameter("weight") == false and model:remove_parameter("weight") == nil)
+assert(model:remove_buffer("scale") == scale and model:has_buffer("scale") == false)
+assert(model:remove_module("child") == child)
+check.fails("has no submodule child", function() model:get_submodule("child") end)
+assert(model:has_parameter("bias") == true and #model:parameters() == 1)
+check.fails("nonempty module member name", function() model:remove_parameter("") end)
+check.fails("nonempty module member name", function() model:remove_parameter("a.b") end)
+
+local dictionary = sm.nn.ParameterDict({ a = sm.ones({ 1 }), b = sm.ones({ 2 }) })
+local removed = dictionary:remove("a")
+dictionary:set("c", sm.ones({ 1 }))
+local popped = dictionary:pop("c")
+assert(popped ~= nil and dictionary:has("c") == false and dictionary:pop("missing") == nil)
+assert(removed ~= nil and dictionary:has("a") == false and dictionary:has("b") == true)
+assert(dictionary:remove("missing") == nil)
+local keys = {}
+for name in dictionary:keys() do keys[#keys + 1] = name end
+assert(#keys == 1 and keys[1] == "b")
+check.fails("expects a string name", function() dictionary:remove(1) end)
+
+local parameters = sm.nn.ParameterList({ sm.ones({ 1 }), sm.ones({ 2 }) })
+assert(parameters:clear() == parameters and #parameters:parameters() == 0 and parameters[1] == nil)
+assert(parameters:append(sm.ones({ 3 })) == parameters and parameters[1] ~= nil)
+assert(#parameters:parameters() == 1 and parameters:get_parameter("1") ~= nil)
+local modules = sm.nn.ModuleList({ sm.nn.Linear(2, 2, { seed = 2 }) })
+assert(modules:clear() == modules and #modules:parameters() == 0 and modules[1] == nil)
+assert(modules:append(sm.nn.Linear(2, 1, { seed = 3 })) == modules and modules[1] ~= nil)
+assert(#modules:parameters() == 2)
+print("PASS module member removal, ParameterDict remove, and list clear methods")

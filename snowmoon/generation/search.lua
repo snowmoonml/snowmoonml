@@ -77,7 +77,8 @@ local function run_search(forward, input_ids, prompt_values, config)
         if config.do_sample then
             local options = {
                 source = source_for_step(config.source, step), temperature = config.temperature,
-                top_k = config.top_k, top_p = config.top_p, dtype = token_dtype,
+                top_k = config.top_k, top_p = config.top_p, typical_p = config.typical_p,
+                min_p = config.min_p, dtype = token_dtype,
             }
             selected = token_list(sample_token(processed, options))
         else

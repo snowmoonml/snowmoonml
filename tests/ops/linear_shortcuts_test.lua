@@ -1,0 +1,40 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local a = sm.tensor({ 1, 2, 3 }, { 3 })
+local b = sm.tensor({ 4, 5, 6 }, { 3 })
+assert(sm.inner(a, b):get() == 32)
+assert(a:inner(b):get() == 32)
+local matrix = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 })
+local rows = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 })
+check.tensor(sm.inner(matrix, rows), { 2, 2 }, { 5, 11, 11, 25 }, 0)
+check.tensor(matrix:inner(rows), { 2, 2 }, { 5, 11, 11, 25 }, 0)
+
+local left = sm.tensor({ 1, 2 }, { 2 })
+local right = sm.tensor({ 3, 4, 5 }, { 3 })
+check.tensor(sm.ger(left, right), { 2, 3 }, { 3, 4, 5, 6, 8, 10 }, 0)
+check.tensor(left:ger(right), { 2, 3 }, { 3, 4, 5, 6, 8, 10 }, 0)
+local bf_ger = sm.ger(sm.cast(left, "bfloat16"), sm.cast(right, "bfloat16"))
+assert(bf_ger:dtype() == "bfloat16")
+
+local m1 = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 })
+local m2 = sm.tensor({ 5, 6, 7, 8 }, { 2, 2 })
+check.tensor(sm.mm(m1, m2), { 2, 2 }, { 19, 22, 43, 50 }, 0)
+check.tensor(m1:mm(m2), { 2, 2 }, { 19, 22, 43, 50 }, 0)
+local v = sm.tensor({ 5, 6 }, { 2 })
+check.tensor(sm.mv(m1, v), { 2 }, { 17, 39 }, 0)
+check.tensor(m1:mv(v), { 2 }, { 17, 39 }, 0)
+
+local batch1 = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 2, 2, 2 })
+local batch2 = sm.tensor({ 1, 0, 0, 1, 2, 0, 0, 2 }, { 2, 2, 2 })
+check.tensor(sm.bmm(batch1, batch2), { 2, 2, 2 }, { 1, 2, 3, 4, 10, 12, 14, 16 }, 0)
+check.tensor(batch1:bmm(batch2), { 2, 2, 2 }, { 1, 2, 3, 4, 10, 12, 14, 16 }, 0)
+check.fails("inner final dimensions must match", function() sm.inner(a, matrix) end)
+check.fails("ger vectors must be rank-1 tensors", function() sm.ger(matrix, right) end)
+check.fails("mm expects rank-2 matrices", function() sm.mm(a, b) end)
+check.fails("mv vector must be rank 1", function() sm.mv(m1, m1) end)
+check.fails("bmm batch dimensions must match", function() sm.bmm(batch1, sm.ones({ 1, 2, 2 })) end)
+print("PASS inner/ger/mm/mv/bmm methods, BF16, validation")

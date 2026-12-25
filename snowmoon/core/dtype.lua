@@ -5,13 +5,15 @@ local ffi = require("ffi")
 local bit = require("bit")
 
 local float_bits = ffi.typeof("union { float value; uint32_t bits; }")
+local float_scratch = ffi.new(float_bits)
 
 local function identity(value)
     return value
 end
 
 local function encode_bfloat16(value)
-    local bits = ffi.new(float_bits, { value = value }).bits
+    float_scratch.value = value
+    local bits = float_scratch.bits
     local high = bit.rshift(bits, 16)
     if bit.band(bits, 0x7fffffff) > 0x7f800000 then
         return bit.bor(high, 0x40)
@@ -21,7 +23,8 @@ local function encode_bfloat16(value)
 end
 
 local function decode_bfloat16(bits)
-    return ffi.new(float_bits, { bits = bits * 65536 }).value
+    float_scratch.bits = bits * 65536
+    return float_scratch.value
 end
 
 local function round_even(value)

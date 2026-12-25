@@ -9,8 +9,11 @@ local lora = require("snowmoon.nn.lora")
 local safetensors = require("snowmoon.checkpoint.safetensors")
 local sharded = require("snowmoon.checkpoint.sharded")
 local tape = require("snowmoon.autograd.tape")
+local tensor = require("snowmoon.core.tensor")
 
 local checkpoint = {}
+local json = require("snowmoon.core.json")
+local replay = require("snowmoon.core.replay")
 
 local function weight_path(path)
     assert(type(path) == "string" and not path:find("\0", 1, true), "expected a weight file path")
@@ -109,6 +112,44 @@ function checkpoint.with_tensors(path, operation, options)
     end)
 end
 
+function checkpoint.read_tensor(path, name, options)
+    capture.require_eager("reading Safetensors tensor")
+    assert(type(name) == "string" and name ~= "", "tensor name must be a nonempty string")
+    assert(options == nil or type(options) == "table", "expected Safetensors tensor read options")
+    local path_options, tensor_options = {}, {}
+    for key, value in pairs(options or {}) do
+        if key == "float16" then
+            path_options.float16 = value
+        elseif key == "shape" or key == "source_dtype" or key == "dtype" or key == "device" then
+            tensor_options[key] = value
+        else
+            error("invalid Safetensors read_tensor option: " .. tostring(key), 0)
+        end
+    end
+    return checkpoint.with_tensors(path, function(read)
+        return read(name, tensor_options)
+    end, path_options)
+end
+
+function checkpoint.tensor_shape(path, name, options)
+    return checkpoint.tensor_info(path, name, options).shape
+end
+
+function checkpoint.tensor_info(path, name, options)
+    local value = checkpoint.read_tensor(path, name, options)
+    local shape = {}
+    for axis, extent in ipairs(value:shape()) do shape[axis] = extent end
+    return { shape = shape, dtype = value:dtype(), device = value:device() }
+end
+
+function checkpoint.write_tensor(path, name, value, options)
+    capture.require_eager("writing a Safetensors tensor")
+    assert(type(name) == "string" and name ~= "" and name ~= "__metadata__",
+        "tensor name must be a nonempty non-reserved string")
+    assert(tensor.state(value) ~= nil, "write_tensor value must be a tensor")
+    return checkpoint.write_tensors(path, { [name] = value }, options)
+end
+
 function checkpoint.write_tensors(path, tensors, options)
     capture.require_eager("writing Safetensors")
     assert(options == nil or type(options) == "table", "expected Safetensors write options")
@@ -128,6 +169,88 @@ function checkpoint.write_tensors(path, tensors, options)
     checkpoint_file.atomic_write(destination, function(file)
         tape.no_grad(safetensors.write, file, tensors, options.metadata)
     end, options.overwrite == true, true)
+end
+
+function checkpoint.load_config(path, options)
+    return checkpoint.read_config(path, options)
+end
+
+function checkpoint.read_config(path, options)
+    capture.require_eager("reading JSON configuration")
+    replay.reject("reading JSON configuration")
+    assert(type(path) == "string" and not path:find("\0", 1, true), "expected a JSON config path")
+    assert(options == nil or type(options) == "table", "expected JSON config read options")
+    for key in pairs(options or {}) do
+        assert(key == "max_depth", "invalid JSON config read option: " .. tostring(key))
+    end
+    local content = checkpoint_file.with_file(path, "rb", function(file)
+        local value = file:read("*a")
+        assert(value ~= nil, "cannot read JSON configuration")
+        return value
+    end)
+    return json.decode(content, options)
+end
+
+function checkpoint.save_config(path, config, options)
+    return checkpoint.write_config(path, config, options)
+end
+
+function checkpoint.write_config(path, config, options)
+    capture.require_eager("writing JSON configuration")
+    replay.reject("writing JSON configuration")
+    assert(type(path) == "string" and not path:find("\0", 1, true), "expected a JSON config path")
+    assert(options == nil or type(options) == "table", "expected JSON config write options")
+    options = options or {}
+    for key, value in pairs(options) do
+        assert(key == "overwrite" and type(value) == "boolean",
+            "invalid JSON config write option: " .. tostring(key))
+    end
+    local content = json.encode(config) .. "\n"
+    local destination = checkpoint_file.destination(path)
+    if not options.overwrite then checkpoint_file.require_new(destination) end
+    checkpoint_file.atomic_write(destination, function(file)
+        assert(file:write(content))
+    end, options.overwrite == true, true)
+    return destination
+end
+
+function checkpoint.tensor_names(path, options)
+    capture.require_eager("reading Safetensors")
+    return checkpoint.with_tensors(path, function(_, names)
+        local result = {}
+        for index, name in ipairs(names) do result[index] = name end
+        return result
+    end, options)
+end
+
+function checkpoint.metadata(path, options)
+    capture.require_eager("reading Safetensors metadata")
+    return checkpoint.with_tensors(path, function(_, _, metadata)
+        local result = {}
+        for key, value in pairs(metadata or {}) do
+            assert(type(key) == "string" and (type(value) == "string"
+                or (type(value) == "number" and value == value and value >= 0 and value < 2^53
+                    and value % 1 == 0)), "Safetensors metadata entries must be strings or non-negative integers")
+            result[key] = value
+        end
+        return result
+    end, options)
+end
+
+function checkpoint.has_tensor(path, name, options)
+    capture.require_eager("reading Safetensors")
+    assert(type(name) == "string" and name ~= "", "tensor name must be a nonempty string")
+    local found = false
+    checkpoint.with_tensors(path, function(_, names)
+        for _, entry in ipairs(names) do
+            if entry == name then found = true break end
+        end
+    end, options)
+    return found
+end
+
+function checkpoint.tensor_count(path, options)
+    return #checkpoint.tensor_names(path, options)
 end
 
 function checkpoint.save_adapter(path, model, options)

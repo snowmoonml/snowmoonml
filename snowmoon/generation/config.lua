@@ -9,7 +9,7 @@ local constraints = require("snowmoon.generation.constraints")
 local option_fields = {
     do_sample = true, num_beams = true, num_return_sequences = true,
     num_beam_groups = true, diversity_penalty = true,
-    temperature = true, top_k = true, top_p = true, source = true,
+    temperature = true, top_k = true, top_p = true, typical_p = true, min_p = true, source = true,
     max_new_tokens = true, max_length = true, min_new_tokens = true, min_length = true,
     eos_token_id = true, pad_token_id = true,
     repetition_penalty = true, frequency_penalty = true, presence_penalty = true,
@@ -192,6 +192,10 @@ local function parse_config(options, prompt_length, prompt_rows, device)
     config.top_k = check_integer(default(options.top_k, 0), 0, "generation top_k")
     config.top_p = check_finite(default(options.top_p, 1), "generation top_p")
     assert(config.top_p > 0 and config.top_p <= 1, "generation top_p must be in (0, 1]")
+    config.typical_p = check_finite(default(options.typical_p, 1), "generation typical_p")
+    assert(config.typical_p > 0 and config.typical_p <= 1, "generation typical_p must be in (0, 1]")
+    config.min_p = check_finite(default(options.min_p, 0), "generation min_p")
+    assert(config.min_p >= 0 and config.min_p < 1, "generation min_p must be in [0, 1)")
     config.source = options.source
     assert(config.source == nil or prng.is_key(config.source) or prng.is_generator(config.source),
         "generation source must be a random key or generator")

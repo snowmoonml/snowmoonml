@@ -65,6 +65,9 @@ local function project(self, attended, batch, time, width, shape)
 end
 
 local function forward(self, input, dropout, seed)
+    if tensor.state(input) and input:dtype() == "bfloat16" then
+        return forward(self, input:cast("float32"), dropout, seed):cast("bfloat16")
+    end
     local shape = input:shape()
     local batch, time, device = shape[1], shape[2], input:device()
     local width, heads, depth, context = self._width, self._heads, self._depth, self._context
@@ -164,9 +167,11 @@ return function(width, options)
     assert(type(options) == "table", "Attention expects heads and context options")
     for key in pairs(options) do
         assert(key == "heads" or key == "context" or key == "seed" or key == "device"
-            or key == "bias" or key == "tiled_attention" or key == "causal",
+            or key == "bias" or key == "tiled_attention" or key == "causal" or key == "dtype",
             "unknown Attention option: " .. tostring(key))
     end
+    local format = options.dtype or "float32"
+    assert(format == "float32" or format == "bfloat16", "Attention dtype must be float32 or bfloat16")
     assert(options.bias == nil or type(options.bias) == "boolean", "Attention bias must be a boolean")
     assert(options.tiled_attention == nil or type(options.tiled_attention) == "boolean",
         "Attention tiled_attention must be a boolean")
@@ -184,10 +189,12 @@ return function(width, options)
         assert(options.device == "cuda" and depth == 64, "tiled attention requires CUDA and head width 64")
         assert(tiled_attention.supported(), "tiled attention requires an Ampere or newer CUDA target")
     end
-    local qkv = Linear(width, 3 * width, options.seed, options.device, options.bias)
+    local qkv = Linear(width, 3 * width, { seed = options.seed, device = options.device,
+        bias = options.bias, dtype = format })
     local visibility_mask = causal_mask(qkv.weight, context, context, causal and 0 or context)
     local projection_seed = options.seed and options.seed % 2147483646 + 1
-    local project = Linear(width, width, projection_seed, options.device, options.bias)
+    local project = Linear(width, width, { seed = projection_seed, device = options.device,
+        bias = options.bias, dtype = format })
 
     local layer = Module(forward):register_module("qkv", qkv):register_module("project", project)
         :register_buffer("_causal", visibility_mask, { persistent = false })

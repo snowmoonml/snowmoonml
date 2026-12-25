@@ -9,6 +9,7 @@ local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local prng = require("snowmoon.core.prng")
 local reduction = require("snowmoon.ops.reduction")
+local order = require("snowmoon.ops.primitives.order")
 local registry = require("snowmoon.ops.registry")
 local replay = require("snowmoon.core.replay")
 local storage = require("snowmoon.core.storage")
@@ -144,5 +145,24 @@ registry.register_extension("random_categorical", function(weights, key, axis, s
     return categorical(weights, key, { axis = axis, samples = samples, dtype = format })
 end)
 
+local function randperm(n, source, options)
+    assert(type(n) == "number" and n >= 0 and n < 2^53 and n % 1 == 0,
+        "randperm n must be a non-negative exact integer")
+    assert(source ~= nil, "randperm requires a random generator or key")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "randperm options must be a table")
+    for key in pairs(options) do
+        assert(key == "dtype" or key == "device", "unknown randperm option: " .. tostring(key))
+    end
+    local format = index_dtype(options.dtype)
+    local target = device.normalize(options.device)
+    if n == 0 then
+        return tensor.full({ 0 }, 0, { device = target, dtype = format })
+    end
+    local keys = draw({ n }, source, target, "float32", 4, "uniform", false)
+    return order.argsort(keys, 1, { dtype = format })
+end
+
 return { rand = rand, randn = randn, randint = randint, bernoulli = bernoulli, categorical = categorical,
+    randperm = randperm,
     key = prng.key, generator = prng.generator, fold_in = prng.fold_in }

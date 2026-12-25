@@ -61,6 +61,24 @@ __device__ double calculate(int operation, double a, double b)
     case op_abs: return fabs(a);
     case op_tanh: return tanh(a);
     case op_erf: return erf(a);
+    case op_sin: return sin(a);
+    case op_cos: return cos(a);
+    case op_tan: return tan(a);
+    case op_asin: return asin(a);
+    case op_acos: return acos(a);
+    case op_atan: return atan(a);
+    case op_sinh: return sinh(a);
+    case op_cosh: return cosh(a);
+    case op_asinh: return asinh(a);
+    case op_acosh: return acosh(a);
+    case op_erfc: return erfc(a);
+    case op_cbrt: return cbrt(a);
+    case op_exp2: return exp2(a);
+    case op_sinc: return a == 0.0 ? 1.0 : sin(3.14159265358979323846 * a) / (3.14159265358979323846 * a);
+    case op_atan2: return atan2(a, b);
+    case op_atanh: return atanh(a);
+    case op_fmax: return fmax(a, b);
+    case op_fmin: return fmin(a, b);
     case op_silu: return silu(a);
     case op_silu_backward: return silu_backward(a, b);
     case op_sigmoid: {
@@ -113,6 +131,14 @@ __device__ float decode_float16(unsigned short bits)
 __device__ float decode_bfloat16(unsigned short bits)
 {
     return __uint_as_float((unsigned int)bits << 16);
+}
+
+__device__ float softmax_row_input(const sm_softmax_rows &args, sm_index row, int column)
+{
+    const sm_index index = row * args.width + column;
+    return args.input_bfloat16
+        ? decode_bfloat16(((const unsigned short *)args.input)[index])
+        : ((const float *)args.input)[index];
 }
 
 ]=]

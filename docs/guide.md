@@ -418,31 +418,53 @@ local det = linalg.det(a)                      -- 36
   dimensions. `linalg.diag(x, offset)` embeds a 1D vector (eager,
   differentiable) or extracts a diagonal from a 2D matrix (offset defaults to
   zero and supports rectangular matrices); extraction supports JIT/grad.
+- `linalg.polar(x)`, `linalg.vander(x, options)`, and eager `linalg.matrix_exp(x)`
+  provide polar decomposition, Vandermonde matrices, and matrix exponential;
+  `sm.version` exposes the package version string.
 - `linalg.outer(a, b)` and `linalg.dot(a, b)` operate on 1D tensors and inherit
-  autograd/JIT support from `einsum`.
+  autograd/JIT support from `einsum`. `linalg.diag_embed(x, { offset })` embeds
+  batched vectors into matrices, `linalg.diagonal(x, { offset })` extracts
+  batched diagonals, `linalg.cross(a, b, { dim })` computes cross products,
+  and `linalg.vector_norm(x, { ord, axis, keepdim })` computes 1/2/inf/-inf
+  norms; `linalg.svdvals(x)` returns singular values, `linalg.eigvalsh(x)`
+  returns symmetric eigenvalues, `linalg.orth(x)` returns a reduced QR
+  orthonormal basis, and `linalg.diagflat(x)` flattens then embeds a diagonal.
+  `linalg.matrix_norm(x, { ord })` computes trailing-matrix `'fro'`,
+  `1`, `-1`, `inf`, and `-inf` norms, and `linalg.cholesky_inverse(L)` forms
+  the inverse from a Cholesky factor.
 - `linalg.cholesky(x)` reads the lower triangle, supports leading batch
   dimensions, autograd, and JIT, and checks positive definiteness in eager
   mode. Upper-triangle gradients are zero.
 - On CPU, contiguous eager `float32`/`float64` `eigh`, `svd`, and `qr` on
-  untracked values use direct batched Jacobi/Householder backends;
-  `eigh`/`svd` return sorted eigenvalues/singular values with orthonormal
-  vectors and `qr` returns orthonormal/reduced or complete factors. JIT
-  capture/replay, forward/higher-order transforms, autograd-tracked inputs,
-  non-contiguous inputs, non-finite inputs, and CUDA use the differentiated
-  tensor composition. `options.sweeps`/`tol` (eigh/svd) and `qr` `mode` apply to
-  both paths.
+  untracked values use direct batched backends: `eigh` uses cyclic Jacobi for
+  small matrices and Householder tridiagonalization plus implicit QL for larger
+  symmetric matrices; `svd` uses a Gram eigen solve for large well-conditioned
+  matrices and one-sided cyclic Jacobi for small, rank-deficient, or poorly
+  conditioned matrices; `qr` uses Householder factorization. `eigh`/`svd`
+  return sorted eigenvalues/singular values with orthonormal vectors and `qr`
+  returns orthonormal/reduced or complete factors. JIT capture/replay, forward/
+  higher-order transforms, autograd-tracked inputs, non-contiguous inputs,
+  non-finite inputs, and CUDA use the differentiated tensor composition.
+  `options.sweeps`/`tol` (eigh/svd) and `qr` `mode` apply to both paths.
 - `linalg.eigh(x, options)` computes sorted eigenvalues and an orthonormal
-  eigenvector basis for symmetric matrices using cyclic Jacobi rotations.
-  Leading batch dimensions (including rank-4 batched inputs), autograd, and JIT
-  are supported; optional `options.sweeps` controls the sweep count.
-  Eigenvector signs are arbitrary and repeated eigenvalues have non-unique
-  bases. Jacobi rotations use slice/concat row/column replacement with
-  precomputed index vectors rather than rebuilding masks each rotation.
+  eigenvector basis for symmetric matrices. Its differentiable tensor fallback
+  uses cyclic Jacobi rotations; in the direct CPU large-matrix path an implicit
+  QL iteration follows Householder tridiagonalization, and small CPU matrices
+  retain cyclic Jacobi. Leading batch dimensions (including rank-4 batched
+  inputs), autograd, and JIT are supported; optional `options.sweeps` controls
+  the sweep/iteration budget. Eigenvector signs are canonicalized by a
+  positive row-index-weighted column sum when nonzero; repeated eigenvalues
+  still have non-unique bases. Jacobi rotations use slice/concat row/column
+  replacement with precomputed index vectors rather than rebuilding masks each
+  rotation.
 - `linalg.svd(x, options)` returns the economy decomposition `U, S, Vh` with
-  descending singular values using one-sided Jacobi rotations. Leading batch
-  dimensions (including rank-4 inputs), rank-deficient/zero matrices
-  (orthonormal completion of zero singular columns), autograd, and JIT are
-  supported; `options.sweeps` controls the sweep count.
+  descending singular values. The differentiable composition and direct
+  CPU small/fallback paths use one-sided Jacobi rotations; the direct CPU
+  large well-conditioned path derives right singular vectors from the Gram
+  matrix via the Householder/QL eigen solver. Leading batch dimensions
+  (including rank-4 inputs), rank-deficient/zero matrices (orthonormal
+  completion of zero singular columns), autograd, and JIT are supported;
+  `options.sweeps` controls the sweep/iteration budget.
 - `linalg.qr(x, options)` computes a Householder QR factorization. Default
   `mode = "reduced"` returns `Q, R` with `Q` `{..., m, k}` and `R`
   `{..., k, n}`; `mode = "complete"` returns `Q` `{..., m, m}` and `R`
@@ -468,15 +490,22 @@ iterative tensor decompositions supporting JIT replay and autograd (with
 arbitrary eigenvector/singular-vector signs and an `options.sweeps` knob).
 `eigh` and `svd` also accept an eager-only positive finite `options.tol` that
 stops Jacobi sweeps once the relative off-diagonal residual (or Gram orthogonality
-residual for SVD) reaches the tolerance; specifying `tol` during JIT capture or
-replay raises explicitly because early stopping needs a host value read.
+residual for SVD) reaches the tolerance, or stops the direct large-matrix QL
+eigen iteration when its relative subdiagonal is within the tolerance (the
+direct large SVD Gram path uses tight internal QL convergence); specifying
+`tol` during JIT capture or replay raises explicitly because early stopping
+needs a host value read.
 
 ### Activations, containers, and encoder attention
 
 `sm.nn.relu`, `leaky_relu`, `elu`, `selu`, `sigmoid`, and `tanh` are
-functional activations; `x:relu()`, `x:leaky_relu(...)`, `x:elu(...)`, and
+functional activations (BF16 inputs are promoted to FP32 with BF16 outputs and
+FP32 gradients); `x:relu()`, `x:leaky_relu(...)`, `x:elu(...)`, and
 `x:selu()` are method forms. Parameter-free module wrappers are
 `sm.nn.ReLU`, `LeakyReLU`, `ELU`, `SELU`, `GELU`, `SiLU`, `Sigmoid`, `Tanh`,
+`Softplus`, `LogSigmoid`, `Hardtanh`, `Hardswish`, `Mish`, `PReLU`,
+`Softsign`, `Tanhshrink`, `Hardsigmoid`, `GLU`, `Threshold`, `Softshrink`,
+`CELU`, `Softmin`, `ReLU6`, `Hardshrink`,
 `Softmax`, and `LogSoftmax`. `LeakyReLU` defaults to slope 0.01, `ELU` to
 alpha 1, and `GELU` to the tanh approximation; pass `"none"` to `GELU` for
 the erf form. All are composed from registry operations and support autograd
@@ -494,26 +523,91 @@ indexing, and eager `to(device)` migration of registered parameters/buffers.
 flattens after the batch axis by default using `flatten`; all axes are
 one-based, and negative end axes count from the right.
 
-Contiguous eager float32 last-axis CPU normalization in `sm.nn.LayerNorm`,
+Contiguous eager float32 last-axis CPU normalization in `LayerNorm` accepts `affine = false` to omit weight/bias parameters and apply
+plain normalization. `sm.nn.LayerNorm`,
 `GroupNorm`, and `InstanceNorm` uses a fused row backend with float32-aligned
 intermediate rounding; JIT capture, forward/higher-order transforms,
 noncontiguous inputs, and other dtypes fall back to the differentiable
-composition. Contiguous eager float32 CUDA `RMSNorm` with a contiguous weight of
+composition. Contiguous eager float32 CPU `LayerNorm` with both weight and
+bias uses fused affine rows (forward, input gradient, and weight/bias gradient
+reductions), and bias-less LayerNorm with a contiguous float32 weight uses
+fused weighted rows (forward, input gradient, and weight gradient); contiguous
+CUDA bias-less float32 LayerNorm similarly uses fused weighted kernels.
+CUDA LayerNorm keeps the existing fused affine kernels, and these paths
+preserve the same capture/replay/layout/dtype and higher-order fallbacks.
+BF16 `LayerNorm` inputs are promoted to FP32 for normalization/affine
+computation with BF16 outputs and FP32 gradients across CPU/CUDA eager,
+capture/replay, and transformed paths. Contiguous eager float32 CPU `GroupNorm` and
+`InstanceNorm` use fused affine group rows for all contiguous channel-axis
+layouts (any pre-channel and post-channel extents), with per-channel parameter
+mapping and reductions for float32 or BF16 inputs (BF16 promoted to FP32 with
+BF16 outputs and FP32 gradients). Contiguous eager CUDA `GroupNorm` and
+`InstanceNorm` use fused stats/output and backward-input/weight-bias kernels
+across contiguous channel-axis layouts with FP32 inputs or BF16 promotion and
+cast-back; affine-free `GroupNorm`/`InstanceNorm` also use fused plain
+stats/output and input-gradient kernels on CPU/CUDA (including default
+InstanceNorm). Transforms, capture/replay, non-contiguous inputs, and fallback
+devices retain the existing normalization fusion plus composition. Contiguous eager CPU `BatchNorm` in evaluation mode with affine
+weight/bias and contiguous float32 running statistics uses fused row-inference
+forward/backward kernels for float32 or BF16 inputs (BF16 promoted to FP32 with
+BF16 outputs and FP32 gradients); CUDA BatchNorm eval with contiguous FP32/BF16
+input and FP32 affine or affine-free running statistics uses fused CUDA
+forward/backward kernels (including plain affine-free output/input gradient). Transforms, capture/replay, training mode, and non-contiguous inputs
+retain the existing composition. Contiguous eager float32 CPU `RMSNorm` with a
+contiguous float32 weight uses fused weighted rows (saving input and weight
+for fused input and weight gradients), with the same capture/replay/layout/dtype
+and higher-order fallbacks. CPU `RMSNorm` and grouped `GroupNorm`/`InstanceNorm`
+also support BF16 inputs by promoting to FP32 for fused computation and casting
+outputs back to BF16 with FP32 gradients. Contiguous eager float32/BF16 CPU
+`BatchNorm` training uses fused row kernels (BF16 promoted to FP32 with BF16
+output and FP32 gradients) that write batch statistics and outputs and compute
+input/weight/bias gradients. CUDA BatchNorm training with contiguous FP32/BF16
+inputs and FP32 affine parameters uses fused stats/output and
+backward-input/weight-bias kernels. Affine-free BatchNorm training also uses
+fused plain stats/output and input-gradient kernels on CPU/CUDA (BF16 promoted
+on CPU, native on CUDA). Recompute-policy, transform, capture/replay,
+non-contiguous, and fallback paths retain the existing composition/recompute
+implementations. CPU contiguous casts use a direct
+indexed conversion loop rather than per-element layout offset calculation, and
+BF16 scalar encode/decode reuse a single FFI union scratch cell instead of
+allocating a union per value, and contiguous CPU float32<->bfloat16 casts use
+bit-level FFI loops matching those rounding/NaN rules; contiguous CPU
+same-dtype casts use direct FFI copies, float32<->float64 and
+int32->float32/float64 casts use direct typed FFI loops, and contiguous
+float32<->float16 casts use bit-level FFI loops with fallbacks matching
+float16 rounding/NaN/subnormal rules. CPU `sm.nn.Linear` with
+BF16 input and FP32 weight/bias promotes to FP32 and casts outputs back to BF16
+with FP32 gradients; CUDA BF16 inputs outside an active autocast scope use the
+same promotion fallback, while autocast-scope calls retain the native mixed
+matmul path. `Conv1d`/`Conv2d`/`Conv3d` and `ConvTranspose1d`/`ConvTranspose2d` accept
+BF16 inputs with FP32 weights through the same FP32-promotion/BF16-output
+fallback outside active autocast scopes. `MaxPool*`/`AvgPool*` and adaptive
+pooling modules promote BF16 inputs to FP32 and cast outputs back to BF16 with
+FP32 input gradients. Contiguous eager float32/BF16 CUDA `RMSNorm` with a contiguous weight of
 width `<=512` uses fused warp-row forward/backward kernels (saving per-row
-inverse RMS and computing input/weight gradients in two kernels); transforms,
-capture, non-contiguous or wider inputs, bias-free/weightless paths, and other
-dtypes retain the composition. On CUDA, untracked eager `sm.nn.LayerNorm` inference with a bias
+inverse RMS and computing input/weight gradients in two kernels; BF16 inputs
+use BF16 I/O with FP32 gradients, and FP32/BF16 weight combinations are
+supported); weightless CUDA float32/BF16 rows width `<=512` use a fused weightless
+forward/backward path; transforms, capture, non-contiguous or wider inputs,
+and other dtypes retain the composition. On CUDA, untracked eager `sm.nn.LayerNorm` inference with a bias
 and contiguous float32 rows of width `<=512` fuses normalization and the
 gain/bias affine into the existing warp-row kernel (one output allocation).
 Tracked CUDA float32 contiguous affine rows width `<=512` also use a fused
 normalize+affine forward with saved row statistics, a fused weight/bias
 gradient reduction, and a fused input-gradient kernel that multiplies the
-upstream gradient by the gain inside the LayerNorm backward reduction;
-transforms, capture/replay, non-finite/non-contiguous/wide inputs, and bias-less
-norms retain the composition.
+upstream gradient by the gain inside the LayerNorm backward reduction.
+CUDA BF16 affine LayerNorm with contiguous BF16 input and FP32 weight/bias
+(width `<=512`), including bias-free weighted LayerNorm, uses dedicated BF16
+I/O warp-row kernels (narrow/wide) for untracked inference and tracked
+training, saving FP32 centered/deviation statistics and returning FP32
+gradients. Transforms, capture/replay,
+non-finite/non-contiguous/wide inputs, bias-less norms, and other dtypes
+retain the composition or promotion fallback.
 
-`sm.nn.Attention` accepts `causal = false` for bidirectional encoder
-attention. Non-causal layers use the same projections and mask options with
+`sm.nn.Attention`, `TransformerEncoderLayer`, `TransformerDecoderLayer`,
+`TransformerEncoder`, `TransformerDecoder`, and `Transformer` accept BF16
+inputs via FP32 promotion with BF16 outputs and FP32 gradients, and Attention
+accepts `causal = false` for bidirectional encoder attention. Non-causal layers use the same projections and mask options with
 masked softmax over the whole visible context; `padding_mask` and
 `attention_mask` still zero blocked rows and propagate gradients correctly.
 KV-cache decoding and the tiled-attention path require causal attention.
@@ -854,13 +948,15 @@ The traced function must return tensors. Data reads into Lua, in-place
 writes, and randomness are unsupported. When a mapped operator has no batching
 rule, Snowmoon raises an error naming it. If the mapped function invokes an
 autograd transform (`sm.vmap(sm.grad(fn))`, `sm.value_and_grad`, or an inline
-`sm.grad`), a custom gradient, a non-mutating registered custom operator, or a
-precompiled `sm.jit` callable, Snowmoon runs the callback once per example
-eagerly because symbolic tracing cannot build those graphs; the outputs are
-stacked along `out_axes` and compose with an outer `sm.grad` where supported.
+`sm.grad`), a custom gradient, a non-mutating registered custom operator, an
+precompiled `sm.jit` callable, Snowmoon runs the
+callback once per example eagerly because symbolic tracing cannot build those
+graphs; the outputs are stacked along `out_axes` and compose with an outer
+`sm.grad` where supported.
 Mutating custom operators remain rejected. This fallback requires a positive
-mapped axis and does not support `out_axes = false`; tensor-only mapped
-callbacks continue to use the traced batched path.
+mapped axis; `out_axes = false` is supported when every per-example result
+matches (an unmapped/constant output) and rejects varying results. Tensor-only
+mapped callbacks continue to use the traced batched path.
 Spatial convolution/pooling/unfold/fold primitives (including transposed
 convolutions and 3D pooling) have batching rules that flatten the mapped batch
 axis with their native batch axis, so tracing `Conv1d`/`Conv2d`/`Conv3d`,
@@ -925,7 +1021,10 @@ the threshold or count the regions it selects, pass
 argument. The table receives counts under `gelu`, `relu`, `silu`,
 `layer_norm`, and `batch_norm`.
 The specialized GELU projection uses ordinary eager operations when BF16
-activation storage is enabled.
+activation storage is enabled. Contiguous CPU BF16 tanh-approximation GELU uses
+the fused CPU row kernel directly (BF16 output, FP32 gradients), matching the
+existing CUDA native BF16 GELU path; exact/non-contiguous/transformed calls
+retain the FP32-promotion fallback.
 
 ### Custom backward rules
 
@@ -1141,8 +1240,12 @@ can restore full-precision arithmetic for a block. Scopes restore the
 previous state when they return or raise an error.
 
 Use `sm.autocast` separately to choose which activations use BF16 storage.
-The eager CUDA policy stores contiguous exact GELU, contiguous SiLU, and
-fused causal attention probabilities in BF16. Mean returns FP32 inside the scope
+The eager CUDA policy stores contiguous exact GELU, contiguous SiLU,
+contiguous ReLU/LeakyReLU/ELU/SELU/Sigmoid/Tanh, SwiGLU, and fused causal
+attention probabilities in BF16 using fused CUDA kernels where available.
+On CPU, contiguous BF16 ReLU/LeakyReLU/ELU/SELU/Sigmoid/Tanh similarly use
+native fused BF16 loops with f32-aligned intermediate rounding, BF16 outputs,
+and FP32 gradients. Mean returns FP32 inside the scope
 unless the caller requests another output dtype. BF16 inputs are widened for built-in
 operations that require FP32. In-place operations and custom operator
 dispatch follow their usual dtype contracts. Forward
@@ -1242,6 +1345,9 @@ weights, including padded and empty bags.
 local init = sm.nn.init
 local weight = init.xavier_uniform({ 32, 64 }, { seed = 17, requires_grad = true })
 local layer = sm.nn.Linear(64, 32, { weight = weight })
+-- Linear/Bias parameters may also use dtype = "bfloat16" (or infer it from
+-- supplied weights); BF16 parameters are cast to FP32 for matmul/bias math and
+-- receive FP32 gradients while BF16 activation inputs return BF16 outputs.
 init.kaiming_normal_(layer.weight, { seed = 23, mode = "fan_in" })
 
 local rng = sm.random.generator(41)
@@ -1304,7 +1410,12 @@ tensor argument tracks gradients. Use `sm.no_grad(compiled, ...)` to run
 inference with tracked arguments.
 
 `sm.nn.softmax(x, axis)` also uses a fused CPU or CUDA kernel for inference,
-in both eager and JIT calls. The default axis is the last dimension. Softmax
+in both eager and JIT calls; BF16 inputs are promoted to FP32 and results cast
+back to BF16 with FP32 gradients, except contiguous CPU BF16 last-axis rows
+(width `>=8`) use the fused CPU BF16 row kernel (BF16 output, FP32 gradients),
+and contiguous CUDA BF16 last-axis rows (width `<=256`) under explicit
+`sm.autocast({ activations = "bfloat16" })` decode directly in the fused
+row/wide kernels and write BF16 outputs with FP32 input gradients. The default axis is the last dimension. Softmax
 now has explicit gradient, JVP, and higher-order rules using tail-preserving
 output-dot formulas; tracked CPU calls with row width at least 8 use the fused
 operator path, while smaller CPU rows keep the reference composition to preserve
@@ -1316,8 +1427,9 @@ outputs/gradients while making the row loop traceable. Contiguous eager float32 
 saved-input version checks (small tracked rows and transforms/capture use the
 composition). On CUDA, contiguous eager float32 `log_softmax` on the last axis
 width `<=1024` uses fused warp-row forward/backward kernels saving only output
-values; transforms, capture/replay, wider or non-contiguous inputs, and other
-dtypes use the composition.
+values; the internal CUDA op also has probability-based JVP/higher-order rules.
+Transforms, capture/replay, wider or non-contiguous inputs, and other dtypes
+use the composition.
 
 ### Two-dimensional convolution
 
@@ -1468,7 +1580,9 @@ each state is shaped `{batch, hidden_features}` on the input device. Stacked or
 bidirectional layers use state shape
 `{num_layers * directions, batch, hidden_features}`, ordered forward then
 reverse for each layer. The default state is zero. Pass both states to an LSTM
-to continue from an earlier chunk. A GRU takes only its hidden state. An empty
+to continue from an earlier chunk. A GRU takes only its hidden state. Recurrent
+modules promote BF16 inputs/states to FP32 and cast returned states/outputs back
+to BF16 with FP32 gradients. An empty
 time axis returns an empty sequence and preserves the initial state values.
 Call `:detach()` on state at a chunk boundary to stop gradients from crossing
 it. Unidirectional stacks can be split across time chunks exactly; carrying
@@ -1765,6 +1879,103 @@ separate storage so their values can be restored independently.
 
 `sm.tokenizer` provides eager host-side text tokenizers that return one-based
 token IDs compatible with `sm.nn.Embedding` and `cross_entropy`.
+`Embedding`/`EmbeddingBag` accept `dtype = "bfloat16"` weights (or infer it
+from a supplied BF16 weight); BF16 weights are cast to FP32 for lookup/pooling,
+returned as BF16, and receive FP32 gradients.
+Functional helpers `sm.nn.linear`, `sm.nn.layer_norm`, `sm.nn.conv1d`,
+`sm.nn.conv2d`, `sm.nn.conv3d`, `sm.nn.conv_transpose1d`,
+`sm.nn.conv_transpose2d`, and `sm.nn.embedding` provide module-free forward
+calls over supplied tensors. `sm.nn.smooth_l1_loss` and `sm.nn.SmoothL1Loss`
+provide beta-configured smooth L1 regression loss. `sm.nn.PixelShuffle`,
+`sm.nn.PixelUnshuffle`, `sm.nn.ChannelShuffle`, `sm.nn.Unflatten`,
+`sm.nn.ZeroPad2d`, and `sm.nn.ConstantPad2d` provide channels-last spatial,
+channel-reordering, padding, and reshaped-axis modules. `sm.nn.MaxPool1d`,
+`sm.nn.AvgPool1d`, `sm.nn.AdaptiveMaxPool1d`, and `sm.nn.AdaptiveAvgPool1d`
+provide one-dimensional pooling. `sm.nn.margin_ranking_loss` and
+`sm.nn.MarginRankingLoss` add pairwise margin ranking loss, while
+`sm.linalg.tensorinv` inverts tensors reshaped into square matrices.
+`sm.nn.Bilinear` and `sm.nn.bilinear` implement bilinear feature mixing;
+`sm.nn.Permute` and `sm.nn.Reshape` provide module-level layout transforms.
+`sm.nn.cosine_similarity`, `sm.nn.CosineSimilarity`,
+`sm.nn.cosine_embedding_loss`, and `sm.nn.CosineEmbeddingLoss` provide cosine
+similarity and embedding losses; `sm.nn.soft_margin_loss`,
+`sm.nn.SoftMarginLoss`, `sm.nn.hinge_embedding_loss`, and
+`sm.nn.HingeEmbeddingLoss` add margin-based binary objectives.
+`sm.nn.ZeroPad1d`/`ConstantPad1d`, `ZeroPad2d`/`ConstantPad2d`, and
+`ZeroPad3d`/`ConstantPad3d` provide channels-last padding for sequence, image,
+and volumetric tensors; `sm.nn.Dropout1d`/`Dropout2d`/`Dropout3d` add channel-wise spatial dropout,
+`sm.nn.RNN`/`RNNCell` add vanilla recurrent layers,
+`sm.nn.Upsample` wraps `resize2d`, `sm.nn.LocalResponseNorm`/
+`local_response_norm` provide channel-wise local response normalization,
+`sm.nn.SwiGLU` wraps the two-input SwiGLU activation, `sm.nn.swish`/`Swish` alias SiLU, `sm.addcmul`/`addcdiv`/`lerp`/`hypot`/
+`logaddexp2` add numeric helpers, and `sm.diff`/`sm.tile`/`sm.unbind`/`sm.cumprod`/`sm.logcumsumexp`/`sm.cat`/`sm.sign`/`sm.nan_to_num`/`sm.isposinf`/`sm.isneginf`/`sm.nansum`/`sm.nanmean`/`sm.nanmax`/`sm.nanmin`/`sm.nanvar`/`sm.nanstd`
+add difference, tiling, axis-splitting, cumulative-product, concat-alias, and sign helpers, `sm.nn.normalize`/`Normalize` normalize along an axis,
+`sm.nn.triplet_margin_loss`/`TripletMarginLoss` add triplet ranking loss,
+`sm.nn.multi_margin_loss`/`MultiMarginLoss` add multiclass margin loss,
+`sm.nn.binary_cross_entropy`/`BCELoss` and `hinge_loss`/`HingeLoss` add
+binary objectives, `sm.masked_fill` selects masked replacements, `sm.count_nonzero` counts
+nonzero elements, `sm.nn.max_pool1d`/`avg_pool1d`/`max_pool2d`/`avg_pool2d`/`max_pool3d`/
+`avg_pool3d` and adaptive variants provide functional pooling;
+`sm.nn.interpolate`/`upsample` alias `resize2d`, `sm.fliplr`/`flipud` mirror spatial axes, and `sm.nn.Softmax2d`/`LogSoftmax2d`
+apply channel-axis normalization over spatial tensors. Top-level
+`sm.shape`/`size`, `sm.numel`, `sm.view`/`ravel`, `sm.broadcast_to`, `sm.device`, `sm.dtype`, `sm.item`, `sm.dim`/`ndim`,
+`sm.stride`,
+`sm.contiguous`, `sm.strides`, `sm.offset`, `sm.is_contiguous`, `sm.is_floating_point`,
+`sm.is_integer`, `sm.is_bool`, `sm.is_cpu`, `sm.is_cuda`, `sm.finfo`/`sm.iinfo`, and
+`sm.requires_grad`/`requires_grad_` inspect or manipulate tensor metadata;
+Rank-specific `BatchNorm1d/2d/3d` and `InstanceNorm1d/2d/3d` validate input
+rank before normalization; `sm.nn.ModuleDict` stores named child modules with update/lookup/removal;
+`sm.nn.Parameter` constructs leaf parameters; `sm.nn.ParameterList`/`ParameterDict` hold parameter collections
+(ParameterDict supports `update`/`has`/`set`/`setdefault`/`swap`/`pop`/`clear`/`remove`; ModuleDict mirrors these), Module exposes `cpu`/`cuda`, and
+Sequential/ModuleList/ParameterList support dynamic `append`/`extend`/`insert`/`replace`/`swap`/`remove`/`pop`/`clear` (with
+ParameterDict `keys`/`values`/`items`/`get`); modules expose `num_parameters`,
+`trainable_parameters`, `freeze`/`unfreeze`/`is_training`,
+`has_parameter`/`has_buffer`/`has_submodule`, `buffers`/`num_buffers`/`num_modules`,
+`named_trainable_parameters`/`num_trainable_parameters`, `has_module`,
+`remove_parameter`/`remove_buffer`/`remove_module`,
+and top-level `sm.nn.count_parameters`; containers expose `clear`/`remove`.
+`sm.logspace` constructs logarithmic sequences. Llama and TinyStories
+generation CLIs accept `--top-p`, `--min-p`, `--repetition-penalty`,
+`--frequency-penalty`, `--presence-penalty`, `--eos-token-id`,
+`--no-repeat-ngram-size`, `--stop-token-ids`, and `--min-new-tokens` controls. Module helpers
+`children`/`named_children`/`modules`, `requires_grad_`, `get_parameter`,
+`get_buffer`, and `get_submodule` support traversal and freezing. Movement helpers
+`sm.movedim`/`moveaxis` move dimensions and `sm.swapaxes`/`swapdims` swap axes,
+while `sm.linalg.multi_dot` performs optimal matrix-chain multiplication.
+`sm.data.cycle` repeats a checkpointable source a fixed positive number of
+times, `sm.json` exposes strict `encode`/`decode`; `sm.data.json` opens JSON array files, `sm.data.chain`/`concat` concatenate sources,
+`sm.data.limit` aliases `sm.data.take`, `sm.data.zip` tuples sources,
+`sm.data.interleave` round-robins sources, `sm.data.repeat_each` repeats each record,
+`sm.data.window` yields sliding/stride windows,
+`sm.data.flat_map` expands each record into zero or more outputs, `sm.data.enumerate` wraps records
+with one-based indices,
+`sm.data.take` limits prefixes,
+`sm.data.skip` drops leading records,
+`sm.data.filter_map` combines filtering and mapping, and `sm.data.tsv` opens tab-delimited records; `sm.checkpoint.read_config`,
+`write_config`, `tensor_names`, `tensor_count`, `metadata`, `has_tensor`, `read_tensor`, `tensor_info`, and `write_tensor`
+read/write strict JSON configs and inspect/read Safetensors names/metadata (`snowmoon.core.json.encode`
+handles strict JSON encoding). Numeric helpers `clamp_min`/`clamp_max`,
+`clip_min`/`clip_max`, `reciprocal`/`rcp`, `log2`, and `log10` are also available. `sm.optim.schedules.constant`, `exponential_decay`, `polynomial_decay`,
+`warmup_exponential`, `warmup_step`, `warmup_constant`, `cosine_restarts`,
+`warmup_cosine_restarts`, `warmup_polynomial`, `multistep_decay`,
+`warmup_multistep`, `inverse_sqrt`, and `warmup_inverse_sqrt` add closed-form
+schedules; `sm.optim.zero_grad` clears leaf gradients and
+`sm.optim.grad_norm` reads their total L2 norm; `sm.nn.nll_loss`/`NLLLoss`,
+`poisson_nll_loss`/`PoissonNLLLoss`, and `gaussian_nll_loss`/`GaussianNLLLoss`
+add likelihood losses; `sm.nn.multilabel_soft_margin_loss`/`MultiLabelSoftMarginLoss`
+adds multilabel soft-margin loss; and `sm.eye`/`sm.diag`/`sm.trace`/`sm.outer`/
+`sm.dot`/`sm.cross`/`sm.diag_embed` expose top-level linear-algebra aliases.
+`Linear`, `LayerNorm`, and `BatchNorm` also accept `dtype = "bfloat16"`
+parameters (or infer from supplied weights); BF16 parameters are cast to FP32
+for kernel math and receive FP32 gradients, while BF16 activation storage /
+matmul behavior preserves the module’s existing output dtype rules.
+`BatchNorm` accepts supplied `weight`/`bias` parameters (requiring
+affine=true). `Conv1d`/`Conv2d`/`Conv3d`/`ConvTranspose1d`/`ConvTranspose2d`
+also accept supplied `weight` and tensor `bias` construction options.
+`LSTM`/`GRU`/`LSTMCell`/`GRUCell`, `Attention`, `Transformer`
+layers/wrappers, LoRA adapters, and the convolution modules accept
+`dtype = "bfloat16"` parameters with the same FP32-compute/FP32-gradient
+fallback semantics; LoRA adapter checkpoints preserve BF16 parameter dtype.
 
 ```lua
 local sm = require("snowmoon")
@@ -1933,7 +2144,10 @@ For resume, open the equivalent source, build the loader with matching
 options, and load it alongside the model and optimizer. The next batch
 starts at the saved cursor. `drop_last = true` omits a partial final
 batch. Specify `collate = function(records) ... end` and a stable
-`collate_id` to decode, pad, or place tensors on a device.
+`collate_id` to decode, pad, or place tensors on a device. Specify a pure
+record transform `map = function(record) ... end` and a stable `map_id` to
+transform each record before collation; mapping participates in rollback and
+saved fingerprints, and must return a non-nil item.
 
 A custom sequential source implements `initial_cursor()`, `read(cursor)`,
 and `fingerprint()`. Give each function a `self` argument. `read` returns
@@ -1942,6 +2156,58 @@ checkpoint data. Include any decoder or ordering state needed to reproduce
 the next record. An optional `validate_cursor(cursor)` raises on invalid
 state during restore. The source must be able to read again from a supplied
 cursor, since errors leave the loader at the previous batch boundary.
+
+`sm.data.range(first, stop, step)` yields a checkpointable numeric range with
+exclusive `stop` and optional nonzero `step` (default `1`); bounds/cursors are
+validated and the fingerprint records first/stop/step/count.
+
+`sm.data.map(source, { map_id = "transform-v1", map = function(record) ... end })`
+wraps any checkpointable record source with a pure transform; transforms must
+return non-nil records, errors leave the previous cursor position intact, and
+`map_id` participates in fingerprints.
+`sm.data.filter(source, { filter_id, predicate })` keeps records for which the
+boolean predicate returns true and preserves wrapped cursor/resume semantics.
+`sm.data.array(values, { fingerprint = stable_id })` exposes a copied dense
+in-memory array as a checkpointable source; omitting `fingerprint` derives an
+automatic digest for plain string/number/boolean/table data (pass an explicit
+fingerprint for arbitrary values).
+
+`sm.data.tokenized(source, { tokenizer = tokenizer, max_length = nil, dtype = "int64",
+    bos_id = nil, eos_id = nil, skip_long = false })` wraps a checkpointable
+string-record source and emits 1D token-id tensors from
+`tokenizer:encode(record)` with optional `bos_id`/`eos_id` token insertion,
+int32/int64 dtype, and optional positive `max_length` truncation (applied after
+special tokens); `skip_long = true` requires `max_length` and skips records
+whose token count exceeds it. `truncation_side = "left"` keeps the final
+`max_length` tokens instead of the default right-truncation prefix;
+`skip_empty = true` skips records that encode to zero tokens after special-token
+insertion. Its cursor delegates to
+the wrapped source cursor, and its fingerprint includes the tokenizer state
+digest, dtype, max length, special IDs, and wrapped source fingerprint so
+checkpoints detect tokenizer/data changes.
+
+`sm.data.slice(source, { offset = 0, limit = nil })` wraps any checkpointable
+record source to skip `offset` leading records and emit at most `limit` records
+(`nil` means all remaining). Its cursor tracks the wrapped cursor plus skipped
+and emitted counters, validation rejects inconsistent counters, and its
+fingerprint includes offset/limit so checkpoints resume exactly.
+
+`sm.data.shuffle(source, { capacity = 1024, seed = 1 })` wraps any
+checkpointable record source in a bounded deterministic shuffle buffer. Its
+cursor carries the pending buffered records, source cursor, and PRNG state, so
+streams and checkpoints resume exact ordering; `capacity = 1` preserves source
+order. Buffered records and cursors must be plain checkpoint data, and
+`capacity`/`seed` participate in the derived fingerprint.
+
+`sm.data.lines`, `sm.data.jsonl`, and `sm.data.csv` accept `comment = "#"` to
+skip lines starting with a single non-newline character (CSV only before a
+record starts, preserving quoted multiline fields). They also accept
+`skip_blank = true` to skip empty records/lines (CSV preserves blank lines
+inside multiline quoted fields) and `max_line_bytes` to reject overlong
+physical lines; CSV accepts `max_columns` and `trim_whitespace = true` (trimming
+spaces/tabs around unquoted fields while preserving quoted fields); line
+sources accept `strip_cr = true` to remove trailing carriage returns. Their
+fingerprints include these options.
 
 The local line reader saves a byte offset and reads forward from there.
 By default it fingerprints the entire file with bounded memory when opened,
@@ -1953,13 +2219,26 @@ while reading. The default fingerprint detects accidental content changes.
 onto that line source, validates `max_depth` (default 64), includes the JSONL
 decoder/depth in its fingerprint, and reports malformed records with their
 byte offset while preserving stream rollback semantics. `sm.data.csv(path,
-options)` similarly decodes single-line RFC 4180 CSV records with configurable
-single-character delimiter/quote, optional header skipping/access
-(`header = true`), cursor validation after the header, malformed-offset
-errors, and checkpoint-compatible fingerprints. `sm.data.shard(source, {
+options)` similarly decodes RFC 4180 CSV records (quoted fields may span
+physical lines and preserve CRLF inside quoted fields) with configurable
+single-character delimiter/quote, optional
+header skipping/access
+(`header = true`), quote-aware record-boundary cursor validation (including
+multiline quoted fields, after the header), malformed-offset errors, and
+checkpoint-compatible fingerprints. `sm.data.shard(source, {
 index = i, count = n })` deterministically keeps every `n`-th record for one
 shard, wraps the source cursor/fingerprint in checkpoint state, validates
 restores, and composes with `sm.data.stream` or prefetch loaders.
+`sm.data.pad_sequence(sequences, { padding_value = 0, padding_side = "right",
+return_lengths = false, return_mask = false })` pads a dense array of
+same-rank/device/dtype tensors on their first dimension into a batch-first
+detached tensor (left padding supported) and can return int64 sequence lengths
+and/or a bool valid-token mask.
+`sm.data.pack_sequences(sequences, { length = n, separator = nil,
+padding_value = 0, drop_last = false, return_lengths = false, return_mask = false })`
+concatenates dense 1D tensors into fixed-length packed rows with optional
+separators, final-row padding, dropped partial rows, valid-token counts per
+row, and/or a bool valid-token mask.
 
 ### Prefetch input batches
 
@@ -2212,11 +2491,15 @@ membership before loading.
 
 `sm.nn.cross_entropy(logits, targets, options)` interprets the last axis
 as classes. Set `axis` to a different one-based class axis for a
-channels-first layout. Contiguous eager float32 CPU rows with unsmoothed
+channels-first layout. Contiguous eager float32 and BF16 CPU rows with unsmoothed
 integer IDs and at least 16 classes use a fused forward/backward kernel with
-tail-preserving gradient arithmetic and saved-input version checks; smaller
-class counts, probability targets, smoothing, transforms/JIT, and other
-layouts/dtypes fall back to the differentiable composition. Integer class IDs match the logits shape with that
+tail-preserving gradient arithmetic and saved-input version checks (BF16 scores
+decode directly in-kernel). On CUDA, contiguous eager float32 and BF16 scores
+with unsmoothed integer IDs use fused row/forward/backward kernels up to 1024
+classes (BF16 scores are decoded directly in-kernel, producing FP32 loss and
+FP32 score gradients); smaller class counts, probability targets, smoothing,
+masks/weights, transforms/JIT, and other layouts/dtypes fall back to the
+differentiable composition. Integer class IDs match the logits shape with that
 axis removed. Floating-point probability targets match the full logits
 shape, with a distribution over classes per token or pixel. Gradients flow
 to floating-point targets when they track gradients. Use `targets:detach()`
@@ -2534,6 +2817,10 @@ The in-place form ignores missing gradients and counts repeated parameter
 objects once. It requires separate storage for each active gradient and
 validates all inputs before changing any gradient. `max_norm` is finite
 and non-negative. A non-finite gradient norm raises an error.
+`sm.optim.clip_grad_value_` similarly clips FP32 gradients in place to
+`[-clip_value, clip_value]` (preserving NaN values and supporting FP32/BF16
+leaf parameters); `sm.optim.clip_by_global_value` returns a functional clipped
+array without mutating input gradients.
 
 For explicit gradients, use a dense array in `optimizer:parameters()` order.
 Use `false` to skip a parameter. Both optimizer forms allow an optional
@@ -2644,6 +2931,12 @@ local optimizer = sm.optim.AdamW(model:parameters())
 embedding to the output projection through one tensor object, so the
 optimizer updates it once.
 
+Stage 4 workload logs can be guarded with
+`benchmarks/stage4/regression.lua check ACCEPTED.log CANDIDATE.log ALLOWANCE`
+(correctness fields, error/tolerance checks, and lower-is-better timing /
+higher-is-better throughput comparisons) or accepted into a new baseline path
+only with `accept CANDIDATE.log NEW_ACCEPTED.log --confirm-accepted-change`.
+
 ### Decode with a KV cache
 
 Create one `sm.nn.KVCache` per attention layer and decoding batch. It allocates
@@ -2671,7 +2964,9 @@ advances after a successful call. Use `cache:truncate(n)` to keep the first
 Each row of a batch advances by the same number of tokens. Keep the cache with
 the model and sequence that produced its keys and values.
 
-For Llama-style rotary embeddings, contiguous float32 or BF16 CUDA inputs with
+For Llama-style rotary embeddings, the internal fused CUDA operator provides
+orthogonal tangent/adjoint rules (JVP and higher-order reverse) through the
+same rotation formula. Contiguous float32 or BF16 CUDA inputs with
 precomputed FP32 rotation tables covering the full head width use a fused RoPE
 apply kernel for both forward and backward (supporting strided query/key views,
 half-split and interleaved layouts, and per-batch tables; BF16 uses BF16 I/O
@@ -2906,7 +3201,8 @@ verify it in ONNX Runtime using its C++ SDK.
 ### Fine-tune with LoRA
 
 Load the pretrained weights into the base model, then attach adapters before
-creating an optimizer or compiling the model. `targets` accepts exact module
+creating an optimizer or compiling the model. LoRA-adapted linear layers
+promote BF16 inputs to FP32 and cast outputs back to BF16 with FP32 gradients. `targets` accepts exact module
 paths from `model:named_modules()` or `"all-linear"`, which includes every
 `sm.nn.Linear` in the model. For a single `sm.nn.Linear`, omit `targets`.
 
@@ -2987,7 +3283,10 @@ parity against unpadded sequences. On CUDA it also runs a native BF16
 three-process resume pass with FP32 master weights, plus a native FP16
 `sm.autocast("float16")` pass using `sm.optim.GradScaler` (saving and restoring
 scaler scale/growth-tracker state across fresh-process resume), checks loss
-decrease and dtype invariants, and reports timing and CUDA memory. GradScaler
+decrease and dtype invariants, and reports timing and CUDA memory. A
+`bfloat16_activations` mode runs the same training/resume parity with BF16
+activation storage (exercising BF16 LayerNorm/attention/loss paths) and
+FP32 master weights. GradScaler
 updates match plain optimizer updates, reject non-finite gradients atomically,
 and back off the scale across SGD, Adam, AdamW, Adamax, NAdam, Adadelta,
 Adafactor, Shampoo, Muon, and SOAP on CPU and L4 CUDA. Run
@@ -3000,9 +3299,19 @@ experiment on the prepared image.
 
 A real pretrained GPT-Neo workload uses the pinned HuggingFace
 `roneneldan/TinyStories-1M` checkpoint
+
+GPT-Neo supports `torch_dtype`/`dtype` BF16 parameter storage with config/export/from_pretrained dtype preservation, optional token-ID metadata, `architectures`/`initializer_range`, and `overwrite` saves.
+The GPT-Neo example supports HF `activation_function` values `gelu_new`
+(default tanh GELU), `gelu_pytorch_tanh` (alias of `gelu_new`), `gelu` (exact
+erf GELU), `relu`, and `silu`, plus custom
+`intermediate_size` (default `4 * hidden_size`), while preserving the same HF
+state-dict keys and saving/restoring these config fields.
 (`77f1b168e219585646439073245fe87e56b3023e`) through
-`examples/tinystories/gpt_neo.lua`; `gpt_neo.from_pretrained(directory,
-options)` reads `config.json` and loads `model.safetensors`, a sharded
+`examples/tinystories/gpt_neo.lua`; `gpt_neo.hf_tensors(model)` exports
+HuggingFace-compatible keys (omitting tied `lm_head.weight`),
+`gpt_neo.save_pretrained(model, directory, options)` writes Safetensors or
+sharded Safetensors plus `config.json`, and
+`gpt_neo.from_pretrained(directory, options)` reads `config.json` and loads `model.safetensors`, a sharded
 `model.safetensors.index.json`, `engine.safetensors`, or its sharded index with
 device/context/seed/weights overrides, and the loader also accepts a tied
 HuggingFace Safetensors file that omits `lm_head.weight` by using the token
@@ -3063,24 +3372,74 @@ kernels (with a composition backward fallback for strided gradients and
 composition fallback for capture/forward/higher-order transforms). Under
 explicit BF16 activation storage (`sm.autocast({ activations = "bfloat16" })`),
 contiguous BF16 CUDA tanh GELU uses the same fused kernels with FP32 gradients;
-other configurations use the composition. Pass `"none"` as the second argument
-for the erf-based form; contiguous float32 CUDA eager forward and backward can
-each use a single kernel.
+other BF16 configurations promote to FP32 and cast the result back to BF16
+(e.g. CPU eager BF16 and non-activation-scope CUDA BF16) with FP32 gradients.
+Pass `"none"` as the second argument for the erf-based form; contiguous float32
+CUDA eager forward and backward can each use a single kernel.
 
-`sm.nn.swiglu(gate, up)` computes SwiGLU (`silu(gate) * up`); contiguous eager
-float32 CUDA inputs (and BF16 inputs under explicit BF16 activation storage) use
-fused forward and two-gradient backward kernels with FP32 gradients, with
-composition fallback elsewhere.
+`sm.nn.resize2d` now lowers its coordinate lookup tables through internal
+`resize_axis_lookup` ops so nearest and bilinear resizing work inside
+`sm.jit` capture/replay and `sm.vmap` (lookup tables are shared per batch and
+indexed/spatial rules lift them), while remaining differentiable; eager
+coordinate generation keeps the same index/weight conventions.
+
+`sm.nn.silu(input)` promotes BF16 inputs to FP32 and casts back with FP32
+gradients except contiguous CPU BF16 inputs, which decode directly in the CPU
+BF16 SiLU kernel with BF16 output and FP32 gradients (exhaustive finite BF16
+parity covered by tests); non-contiguous and transformed calls retain the
+promotion fallback. `sm.nn.swiglu(gate, up)` computes SwiGLU (`silu(gate) * up`); contiguous eager
+float32 CPU/CUDA inputs (and CUDA BF16 inputs under explicit BF16 activation
+storage) use fused forward and two-gradient backward kernels with FP32
+gradients, with composition fallback elsewhere. Other BF16 input pairs promote
+to FP32 and cast results back to BF16 while preserving FP32 gradients;
+contiguous CPU BF16 inputs also use the fused CPU BF16 kernel directly with
+BF16 output and FP32 gradients. The internal fused `swiglu`
+operator also provides broadcast-aware JVP tangents and higher-order reverse
+adjoints through the SiLU/SiLU-backward rules.
 
 CUDA inference for `examples/tinystories/gpt_neo.lua` also fuses the attention
 output projection bias with the residual add, and the MLP output projection bias
-with the next residual add, through internal `add3` pointwise kernels; tracked
-training, non-CUDA paths, and masks/caches retain the ordinary composition.
+with the next residual add, through internal `add3` pointwise kernels; internal
+`add3` supports broadcast-aware JVP tangents and higher-order reverse
+differentiation (linear adjoints). Tracked training, non-CUDA paths, and
+masks/caches retain the ordinary composition.
 
-`benchmarks/stage4/llama.lua` (and `llama_modal.cjs`) runs a deterministic
+`examples/llama/generate.lua` provides cached greedy/sampling generation for a
+local Llama directory and tokenizer (`--model`, `--tokenizer-dir`, `--prompt`,
+`--max-new-tokens`, `--temperature`, `--top-k`, `--seed`, `--device`,
+`--precision`). CUDA supports `float32`, `bfloat16` (autocast + matmul
+precision), and `bfloat16_activations` (BF16 activation storage, matmul
+precision, and BF16 KV caches); non-float32 precision with CPU is rejected.
+
+`benchmarks/stage4/llama.lua` (and `llama_modal.cjs [precision]`) runs a deterministic
 Llama-style GQA/RoPE/RMSNorm/SwiGLU decoder workload with training,
 model+optimizer checkpoint/resume parity, and chunked/decode KV-cache parity
-on CPU and CUDA.
+on CPU and CUDA; an optional second argument on CUDA selects `bfloat16`
+(BF16 autocast + matmul precision) or `bfloat16_activations` (BF16 activation
+storage + matmul precision for training and cached/decode inference, exercising
+the fused BF16 RMSNorm/RoPE/SwiGLU kernels) while keeping FP32
+parameters/optimizer state.
+
+`examples/tinystories/generate.lua` provides cached greedy/sampling generation
+for a local TinyStories/HF GPT-Neo directory (`--model`, `--prompt`,
+`--max-new-tokens`, `--temperature`, `--top-k`, `--seed`, `--device`,
+`--precision`, `--tokenizer-dir`), loading tokenizer and weights from the model
+directory. CUDA supports `float32`, `bfloat16`, and
+`bfloat16_activations` (with BF16 KV caches); non-float32 CPU is rejected.
+
+The reusable `examples/llama/llama_model.lua` example builds a Llama-style GQA/RoPE/RMSNorm/SwiGLU decoder from
+HuggingFace Llama configs (`config_from_hf`), supports `torch_dtype`/`dtype`
+BF16 parameter storage and export/from_pretrained dtype overrides, preserves
+optional `bos_token_id`/`eos_token_id`/`pad_token_id`, `architectures`, and
+`initializer_range` metadata plus `save_pretrained { overwrite = true }`, optional
+`attention_bias`/`mlp_bias` parameters and linear RoPE scaling
+(`rope_scaling = { type = "linear", factor = ... }`, exported/restored in
+`save_pretrained`), maps HF state-dict keys via
+`load_hf_weights` (including tied embedding heads), exports matching HF keys
+via `hf_tensors`, supports `save_pretrained(model, directory, options)` and
+`from_pretrained(directory, options)` for final or sharded Safetensors files
+with cached forward parity. The Stage 4 Llama benchmark builds its model
+through this example module.
 
 ### Train the Shakespeare-char recipe
 
@@ -3500,3 +3859,370 @@ Tensor movement composites `sm.roll`, `sm.flip`, `sm.index_select`,
 `sm.repeat_interleave`, and `sm.meshgrid` (plus Tensor methods) are implemented
 over slice/concat/reshape/expand/gather with NumPy-reference fixtures and
 CPU/CUDA/JIT/gradient coverage.
+
+
+`sm.multinomial` aliases categorical sampling, and `sm.allclose`/`sm.testing.allclose`
+compare tensors with `rtol`/`atol` tolerances. Text metrics include `sm.metrics.exact_match`, `word_error_rate`, and
+`character_error_rate` (`wer`/`cer` aliases) streaming accumulators;
+classification metrics include `specificity`, `negative_predictive_value`,
+`false_positive_rate`, `false_negative_rate`, and aliases `top_k_accuracy_score`,
+`accuracy_score`, `precision_score`, `sensitivity`, `tpr`, `specificity_score`,
+`npv`, `fpr`, `fnr`, `ppv`, `tnr`,
+`recall_score`, `f1_score`, `iou_score`, `balanced_accuracy_score`,
+`roc_auc_score`, and `average_precision_score` and
+`sm.nn.LogSumExp` provides an axis-selectable log-sum-exp module. Top-level linear-algebra aliases
+include `sm.qr`, `sm.cholesky`, `sm.solve`, `sm.inv`, `sm.det`, `sm.pinv`,
+`sm.svd`, `sm.eigh`, `sm.lstsq`, `sm.matrix_rank`, `sm.cond`, `sm.svdvals`, `sm.eigvalsh`, `sm.orth`, `sm.matrix_power`, `sm.matrix_exp`,
+`sm.matrix_norm`, `sm.vector_norm`, `sm.cholesky_solve`, `sm.solve_triangular`,
+`sm.cholesky_inverse`, `sm.slogdet`, `sm.vander`, `sm.polar`, `sm.tensorinv`,
+`sm.multi_dot`, `sm.diagonal`, and `sm.diagflat`.
+
+
+Logical helpers `sm.logical_not`, `sm.logical_and`, `sm.logical_or`,
+`sm.logical_xor` return boolean tensors; `sm.isclose` compares tensors with
+tolerances and optional NaN equality. Reduction aliases `sm.amax`/`sm.amin`
+mirror `sm.max`/`sm.min`; text metric aliases include `bleu_score`,
+`rouge_score`, and `perplexity_score`.
+
+
+Reduction helpers include `sm.var_mean`/`sm.std_mean`/`sm.aminmax` and
+comparison aliases `sm.greater`/`sm.greater_equal`/`sm.less`/`sm.less_equal`.
+
+
+Tensor method bindings are available for `masked_fill`, `isclose`, `sign`,
+`nan_to_num`, logical operations, and `isposinf`/`isneginf`.
+
+
+Tensor method bindings also cover `addcmul`/`addcdiv`/`lerp`/`hypot`/
+`logaddexp2`, NaN reductions, `tile`/`unbind`/`movedim`/`swapaxes`/`diff`.
+
+
+Tensor methods mirror algebraic helpers: `diag`, `trace`, `outer`, `dot`,
+`cross`, `diag_embed`, `diagonal`, `diagflat`, `matrix_norm`, `vector_norm`,
+`det`, `inv`, `solve`, `cholesky`, `qr`, `pinv`, `lstsq`, `matrix_rank`, `cond`,
+and `slogdet`.
+
+
+Tensor methods also include `clamp_min`/`clamp_max`/`clip_min`/`clip_max`,
+`reciprocal`, `log2`, `log10`, `count_nonzero`, and `normalize`; `sm.normalize`
+is the top-level normalization alias.
+
+
+Tensor linear-algebra methods also include `tensorinv`, `matrix_power`,
+`matrix_exp`, `polar`, `vander`, `solve_triangular`, `cholesky_solve`,
+`cholesky_inverse`, `svd`, and `eigh`.
+
+
+Additional aliases include `sm.equal`/`sm.not_equal`, `sm.multiply`/`sm.subtract`,
+and Tensor methods `aminmax`/`var_mean`/`std_mean`/`svdvals`/`eigvalsh`/`orth`.
+
+
+Additional aliases: `sm.negative`, `sm.divide`/`true_divide`, `sm.power`,
+`sm.absolute`, `Tensor:allclose`; checkpoint `save_config`/`load_config`/
+`tensor_shape`; `ModuleDict:swap`.
+
+
+Additional aliases: `sm.argwhere`/`Tensor:argwhere` for coordinates, `sm.concatenate`,
+and `_score`/TPR/TNR metric aliases.
+
+
+Metrics include `fbeta`/`fbeta_score`, `false_discovery_rate`/`fdr`/`fdr_score`,
+and `false_omission_rate`/`fom`. `sm.data.pad_sequence` supports
+`pad_to_multiple_of`; `sm.vstack`/`sm.hstack` provide stacking aliases.
+
+
+Added `sm.cummax`/`sm.cummin` (with Tensor methods), `ConvTranspose3d`,
+`sm.nn.conv_transpose3d`, `Unfold2d`/`Fold2d`, and functional
+`sm.nn.unfold2d`/`fold2d`.
+
+
+Added `sm.addmm`/`sm.addmv`/`sm.addbmm`, `sm.cdist`, and `sm.tensordot`
+with matching Tensor methods and BF16 fallback.
+
+
+Added `masked_scatter`, `bucketize`, `addr`, `kron`, and `logit` with
+matching Tensor methods, BF16 handling, and gradients where supported.
+
+
+Added `sm.floor`, `sm.ceil`, `sm.trunc`, `sm.round` (half-to-even), and
+`sm.remainder` with Tensor methods, BF16 fallback, and gradients.
+
+
+Added `fmod`, `frac`, `rot90`, `tril_indices`, `triu_indices`,
+`cartesian_prod`, and `block_diag` with Tensor methods where applicable.
+
+
+Added `deg2rad`, `rad2deg`, `xlogy`, `heaviside`, and `copysign` with
+Tensor methods, BF16 fallback, and gradients.
+
+
+Added `sm.prod`/`Tensor:prod`, `CircularPad1d/2d/3d` and functional
+circular padding, `nn.CTCLoss`, and `sm.randperm`.
+
+
+Added `floor_divide`, `trunc_divide`, `norm`, `nanprod`, and `nanargmax`
+with matching Tensor methods and BF16 fallback.
+
+
+Added `nanargmin`, `narrow`, `view_as`, `reshape_as`, and `expand_as` with
+Tensor method bindings.
+
+
+Added `element_size`, `storage_offset`, `nbytes`, `fill_`, and `zero_` with
+Tensor method bindings.
+
+
+Added in-place `nan_to_num_`, `clamp_`, `remainder_`, and `fmod_` plus
+Tensor methods, and the streaming `metrics.cohen_kappa`/`cohen_kappa_score`
+agreement metric.
+
+
+Added `data.take_while`/`data.drop_while`, `isin`, `row_stack`,
+`column_stack`, `nn.pad`, and `atleast_1d`/`atleast_2d` Tensor helpers.
+
+
+Added Tensor method aliases `isin`, `amin`, `amax`, `absolute`, `multiply`,
+`subtract`, `divide`, `true_divide`, `negative`, and `power`.
+
+
+Added Tensor comparison aliases, `rcp`, `broadcast_to`, and `cat`/
+`concatenate` methods.
+
+
+Added `typical_p` typical sampling to `sm.sample_token`, `sm.generation.generate`,
+and both generation CLIs, plus metadata Tensor predicate methods.
+
+
+Added Tensor metadata/bernoulli methods and in-place `clamp_min_`/`clamp_max_`
+operations; BF16 `clamp` now promotes to FP32 and rounds back.
+
+
+Added in-place `masked_fill_`, `masked_scatter_`, `logical_not_`, `square_`,
+and `rsqrt_` operations and BF16 fallback for `square`/`rsqrt`.
+
+
+Added `sm.sin`, `sm.cos`, `sm.tan`, `sm.asin`, and `sm.acos` with Tensor methods;
+CPU verified, CUDA elementwise code implemented (L4 probe blocked by expired Modal token).
+
+
+Added `sm.atan`, `sm.sinh`, `sm.cosh`, `sm.asinh`, and `sm.acosh` with Tensor
+methods and in-place variants; CPU verified, CUDA probe still blocked by expired Modal auth.
+
+
+Added `atan2`, `erfc`, `cbrt`, `exp2`, and `sinc` with Tensor methods and
+in-place variants; CPU verified, CUDA probe remains blocked by expired Modal auth.
+
+
+Added `median`, `kthvalue`, `trapezoid`, `cumulative_trapezoid` with Tensor
+methods, and `data.collect`/`data.count` sinks.
+
+
+Added `unflatten`, `take`, `atanh`, and `nn.Unfold`/`nn.Fold` plus
+`nn.unfold`/`nn.fold` aliases.
+
+
+Added in-place rounding operations `floor_`, `ceil_`, `trunc_`, `round_`, and
+`frac_` with Tensor methods.
+
+
+Added in-place `log2_`, `log10_`, `reciprocal_`, `deg2rad_`, and `rad2deg_`
+operations with Tensor methods.
+
+
+Added in-place `copysign_`, `heaviside_`, `xlogy_`, `logical_and_`, and
+`logical_or_` operations with Tensor methods.
+
+
+Added in-place `logical_xor_`, `hypot_`, `lerp_`, `addcmul_`, and `addcdiv_`
+operations with Tensor methods; `hypot` gained BF16 fallback.
+
+
+CUDA verification for trig/math ops (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`,
+`sinh`, `cosh`, `asinh`, `acosh`, `atanh`, `atan2`, `erfc`, `cbrt`, `exp2`,
+`sinc`) passed on NVIDIA L4 / driver 620.70.10 after Modal token renewal.
+
+
+Full CPU checkpoint passed (`make test-ml`, `make test-rock`, docs); CUDA math
+ops verified on L4/driver 620.70.10 after Modal token renewal; release suite
+(`make test-release RELEASE_DEVICE=cpu`) passed.
+
+
+Added `index_add`, `index_add_`, `index_copy`, `index_copy_`, and `index_fill`
+operations plus Tensor methods.
+
+
+Added in-place `index_fill_`, `sign_`, `normalize_`, `tril_`, and `triu_`
+operations plus Tensor methods.
+
+
+Added `min_p` minimum relative probability filtering to `sm.sample_token`,
+`sm.generation.generate`, and beam sampling warpers.
+
+
+Added `typical_p` support to stochastic beam sampling (previously rejected).
+
+
+Added streaming `brier_score`/`brier_score_loss` and `log_loss`/`log_loss_score`
+probabilistic metrics.
+
+
+Added `atleast_3d`, `itemsize`, `is_same_size`, and NaN-ignoring `fmax`/`fmin`
+(plus in-place variants) with Tensor methods.
+
+
+Added streaming regression metrics `mean_absolute_error`/`mae`,
+`mean_squared_error`/`mse`, `root_mean_squared_error`/`rmse`, `r2_score`/`r2`,
+and `mean_absolute_percentage_error`/`mape`.
+
+
+Added extended regression metrics `explained_variance_score`/`evs`,
+`median_absolute_error`/`medae`, `mean_squared_log_error`/`msle`,
+`root_mean_squared_log_error`/`rmsle`, and `max_error`/`maxerr`.
+
+
+Added `inner`, `ger`, `mm`, `mv`, and `bmm` operations with Tensor methods.
+
+
+Second full CPU/release checkpoint passed after batches 81–89 (`make test-ml`,
+`make test-rock`, docs checks, `make test-release RELEASE_DEVICE=cpu`).
+
+
+Added transform-composability and saved-version tests for trig/math and
+fmax/fmin operations (JVP, higher-order, JIT replay, vmap).
+
+
+Added top-level activation exports `relu`, `leaky_relu`, `elu`, `selu`,
+`gelu`, `silu`, `swish`, `mish`, `hardswish`, `softsign` and Tensor methods.
+
+
+Added top-level activation exports and Tensor methods for `hardsigmoid`,
+`hardtanh`, `tanhshrink`, `log_sigmoid`, `threshold`, `softshrink`,
+`hardshrink`, `relu6`, `celu`, and `softmin`.
+
+
+Added top-level `softmax`, `log_softmax`, `glu`, `swiglu`, and `prelu`
+exports and Tensor methods, plus BF16 fallback for `log_softmax`.
+
+
+Added top-level `layer_norm`, `group_norm`, `instance_norm`, `rms_norm`, and
+`local_response_norm` exports and Tensor methods.
+
+
+Exposed the PyTorch-style `sm.nn.functional` namespace with all functional
+helpers.
+
+
+Expanded `sm.nn.functional` with loss functions, dropout, softmax/log_softmax,
+and activation helpers in addition to the existing 33 helpers.
+
+
+Added `sm.nn.pairwise_distance`/`Tensor:pairwise_distance` and completed more
+`sm.nn.functional` entries: `embedding_bag`, `cosine_similarity`,
+`cosine_embedding_loss`, `triplet_margin_loss`, `multi_margin_loss`,
+`scaled_dot_product_attention`, `pixel_shuffle`, `pixel_unshuffle`, and
+`pairwise_distance`.
+
+
+Added top-level `dropout`, `channel_shuffle`, `pixel_shuffle`,
+`pixel_unshuffle`, `cosine_similarity`, `cosine_embedding_loss`,
+`triplet_margin_loss`, `multi_margin_loss`, `scaled_dot_product_attention`,
+and `embedding_bag` exports plus Tensor methods.
+
+
+Third full CPU/release checkpoint passed after batches 90–98 (`make test-ml`,
+`make test-rock`, docs checks, `make test-release RELEASE_DEVICE=cpu`).
+
+
+Added classification error-rate aliases `hamming_loss`, `hamming_error`,
+`error_rate`, `misclassification_rate`, and `zero_one_loss`.
+
+
+Extended `hamming_loss` to dispatch to multi-label indicators/probabilities via
+`num_labels`, with `multilabel_hamming` alias.
+
+
+Added `sm.nn.one_hot`/`sm.nn.cdist` and functional `one_hot`/`cdist`, plus
+`dice`/`jaccard` metric aliases.
+
+
+Expanded `sm.nn.functional` with `group_norm`, `instance_norm`, `rms_norm`,
+`channel_shuffle`, and `dropout1d`/`dropout2d`/`dropout3d`.
+
+
+Added `RReLU` module/functional/top-level/Tensor method with deterministic
+seeded training slopes and evaluation averaging.
+
+
+Fourth full CPU/release checkpoint passed after batches 99–103 (`make test-ml`,
+`make test-rock`, docs checks, `make test-release RELEASE_DEVICE=cpu`).
+
+
+Added top-level `dropout1d`/`dropout2d`/`dropout3d`, flattened `sm.nn.*`
+aliases, and Tensor methods.
+
+
+Expanded `sm.nn.functional` with `resize2d`, `rope`, `rope_tables`,
+`gelu_linear`, `relu_linear`, `silu_linear`, `ctc_decode`, `quantize_linear`,
+and `count_parameters`.
+
+
+Added `sm.optim.schedules.warmup_stable_decay` with linear, cosine, and sqrt
+decay phases.
+
+
+Fifth full CPU/release checkpoint passed after batches 104–106.
+
+
+Added top-level `gelu_linear`, `relu_linear`, `silu_linear`, `resize2d`,
+`rope`, `rope_tables`, `ctc_decode`, `quantize_linear`, `count_parameters`,
+and `Tensor:resize2d`.
+
+
+Added `sm.metrics.precision_recall_fscore_support` with per-class arrays,
+micro/macro/weighted summaries, label selection, logits, and masks/weights.
+
+
+Added `sm.linalg.cg`/`sm.cg`/`Tensor:cg` eager symmetric positive-definite
+conjugate gradient solver with iterations/residual reporting.
+
+
+Added optimizer `register_step_pre_hook`/`register_step_post_hook` with
+removable handles and step context.
+
+
+Sixth full CPU/release checkpoint passed after batches 107–110.
+
+
+Added optimizer `state_dict`/`load_state_dict` pre/post hooks with removable
+handles.
+
+
+Added `data.first`, `data.each`, and `data.reduce` streaming sinks.
+
+
+Added `batch_norm` to `sm.nn.functional`/`sm.nn`/top-level with eval/training
+parity, running-stat updates, BF16, and validation.
+
+
+Seventh full CPU/release checkpoint passed after batches 111–113.
+
+
+CUDA L4 probe passed for `linalg.cg`, functional `batch_norm`, `RReLU`, and
+functional `dropout2d` (NVIDIA L4 / driver 620.70.10).
+
+
+Extended ONNX lowering with trig/inverse/hyperbolic ops, erfc (Erf+Sub), and
+exp2 (Pow).
+
+
+Extended ONNX lowerings with NaN-aware `fmax`/`fmin` using `IsNaN`, `Max`/`Min`, and `Where`.
+
+
+Eighth full CPU/release checkpoint passed after batches 111–115.
+
+
+Added optimizer `add_param_group` and `Tensor:batch_norm` method binding.
+
+
+Added repeatable `--stop-string TEXT` to Llama/TinyStories generation CLIs with
+decoded-stop truncation.

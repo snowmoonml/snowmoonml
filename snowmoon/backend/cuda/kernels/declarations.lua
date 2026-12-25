@@ -3,7 +3,9 @@
 
 local operations = { "identity", "add", "sub", "mul", "div", "pow", "maximum", "minimum",
     "neg", "exp", "log", "sqrt", "abs", "tanh", "eq", "lt", "le", "where", "erf", "silu", "silu_backward",
-    "log1p", "logaddexp", "weighted_log_probability", "expm1", "sigmoid", "sigmoid_backward", "softplus", "add3" }
+    "log1p", "logaddexp", "weighted_log_probability", "expm1", "sigmoid", "sigmoid_backward", "softplus", "add3",
+    "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "asinh", "acosh",
+    "erfc", "cbrt", "exp2", "sinc", "atan2", "atanh", "fmax", "fmin" }
 local codes, names = {}, {}
 for index, name in ipairs(operations) do
     codes[name], names[index] = index - 1, "op_" .. name
@@ -191,10 +193,47 @@ typedef struct {
     float epsilon;
 } sm_layer_norm;
 typedef struct {
-    float *output, *inv, *dweight;
-    const float *input, *weight, *gradient;
+    void *output;
+    const void *input, *weight, *bias;
+    const float *gradient;
+    float *centered, *deviation, *dweight, *dbias;
+    sm_index rows, width, row_stride, column_stride;
+    float epsilon;
+} sm_layer_norm_bf16;
+typedef struct {
+    void *output;
+    const void *input, *weight, *bias;
+    const float *mean, *variance, *gradient;
+    float *input_gradient, *weight_gradient, *bias_gradient;
     sm_index rows, width;
     float epsilon;
+    int input_bfloat16, output_bfloat16;
+} sm_batch_norm_eval;
+typedef struct {
+    void *output;
+    const void *input, *weight, *bias;
+    const float *gradient, *mean, *variance;
+    float *mean_output, *variance_output, *input_gradient, *weight_gradient, *bias_gradient;
+    sm_index rows, width;
+    float epsilon;
+    int input_bfloat16, output_bfloat16;
+} sm_batch_norm_train;
+typedef struct {
+    float *output;
+    const float *input, *weight, *bias;
+    const float *gradient;
+    float *input_gradient, *weight_gradient, *bias_gradient;
+    sm_index batch, groups, channels, channels_per_group, before, after;
+    float epsilon;
+} sm_group_norm_affine;
+typedef struct {
+    void *output;
+    float *inv, *dweight;
+    const void *input, *weight;
+    const float *gradient;
+    sm_index rows, width;
+    float epsilon;
+    int input_bfloat16, weight_bfloat16, output_bfloat16;
 } sm_rms_norm;
 typedef struct {
     void *output;
@@ -214,11 +253,21 @@ typedef struct {
     int input_bfloat16, output_bfloat16;
 } sm_swiglu;
 typedef struct {
+    void *output;
+    const void *input;
+    const float *gradient;
+    float *input_gradient;
+    sm_index count;
+    float alpha;
+    int kind, input_bfloat16, output_bfloat16;
+} sm_fused_activation;
+typedef struct {
     float *output, *stats;
-    const float *scores, *upstream;
+    const void *scores;
+    const float *upstream;
     const void *labels;
     sm_index rows, classes, upstream_stride;
-    int index64;
+    int index64, scores_bfloat16;
     int *invalid;
 } sm_cross_entropy;
 typedef struct {
@@ -238,13 +287,14 @@ typedef struct {
 typedef struct {
     void *output;
     float *weights, *stats;
-    const float *input, *gradient;
+    const void *input;
+    const float *gradient;
     sm_index rows, width, rank;
     sm_index shape[4], strides[4];
     float divisor;
     unsigned int dropout_seed, dropout_threshold;
     float dropout_scale;
-    int output_bfloat16;
+    int output_bfloat16, input_bfloat16;
 } sm_softmax_rows;
 typedef struct {
     void *output;
@@ -292,7 +342,7 @@ typedef struct {
     const void *positions;
     sm_index count, width, time, input_offset, batch_stride, time_stride;
     long long position_offset;
-    float base;
+    float base, scaling;
     int index64;
 } sm_rope_tables;
 typedef struct {

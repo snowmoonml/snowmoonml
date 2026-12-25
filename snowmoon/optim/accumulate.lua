@@ -70,8 +70,9 @@ return function(parameters, batches, objective)
     local device, seen = nil, {}
     for _, parameter in ipairs(parameters) do
         local input = tensor.state(parameter)
-        assert(input.buffer.dtype == "float32" and not tape.node(tape.graph(), parameter),
-            "gradient accumulation expects FP32 leaf parameters")
+        assert((input.buffer.dtype == "float32" or input.buffer.dtype == "bfloat16")
+            and not tape.node(tape.graph(), parameter),
+            "gradient accumulation expects float32/bfloat16 leaf parameters")
         assert(not device or input.buffer.device == device, "gradient accumulation requires one parameter device")
         assert(not seen[parameter], "gradient accumulation parameters must be unique")
         device, seen[parameter] = input.buffer.device, true

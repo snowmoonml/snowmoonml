@@ -11,11 +11,17 @@ local memory = require("snowmoon.core.memory")
 local parameter = require("snowmoon.nn.parameter")
 local random = require("snowmoon.core.random")
 local registry = require("snowmoon.ops.registry")
+local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
-local fields = { seed = true, device = true, bias = true }
-local stacked_fields = { seed = true, device = true, bias = true,
+local fields = { seed = true, device = true, bias = true, dtype = true }
+local stacked_fields = { seed = true, device = true, bias = true, dtype = true,
     num_layers = true, bidirectional = true, dropout = true }
+
+local function wide_parameter(value)
+    if value ~= nil and value:dtype() == "bfloat16" then return value:cast("float32") end
+    return value
+end
 
 local function zero(output)
     if output.count > 0 then
@@ -56,6 +62,36 @@ local function input_shape(self, input, rank)
     return shape, source.buffer.device
 end
 
+local bf16_wrappers = {}
+local function wrap_bf16(forward)
+    if bf16_wrappers[forward] then return bf16_wrappers[forward] end
+    local wrapped = function(self, input, ...)
+        if tensor.state(input) and input:dtype() == "bfloat16" then
+            local count = select("#", ...)
+            local args = { ... }
+            for index = 1, count do
+                local value = args[index]
+                if value ~= nil and tensor.state(value) and value:dtype() == "bfloat16" then
+                    args[index] = value:cast("float32")
+                end
+            end
+            local outputs = { n = 0 }
+            local function pack(...) return { n = select("#", ...), ... } end
+            outputs = pack(forward(self, input:cast("float32"), unpack(args, 1, count)))
+            for index = 1, outputs.n do
+                local value = outputs[index]
+                if value ~= nil and tensor.state(value) then
+                    outputs[index] = value:cast("bfloat16")
+                end
+            end
+            return unpack(outputs, 1, outputs.n)
+        end
+        return forward(self, input, ...)
+    end
+    bf16_wrappers[forward] = wrapped
+    return wrapped
+end
+
 local function affine(input, weight, bias)
     local output = input:matmul(weight)
     return bias and output + bias or output
@@ -75,6 +111,10 @@ local function lstm_step(projected, recurrent, width, _, cell)
     return output * cell:tanh(), cell
 end
 
+local function rnn_step(projected, recurrent, width, hidden)
+    return (projected + recurrent):tanh()
+end
+
 local function gru_step(projected, recurrent, width, hidden)
     local reset = (gate(projected, 1, width) + gate(recurrent, 1, width)):sigmoid()
     local update = (gate(projected, 2, width) + gate(recurrent, 2, width)):sigmoid()
@@ -89,8 +129,9 @@ local function one_step(self, input, hidden, cell)
     if self._step == lstm_step then
         cell = state_for(input, cell, shape[1], width, device, self._name .. " cell state")
     end
-    local projected = affine(input, self.weight_ih:transpose(1, 2), self.bias_ih)
-    local recurrent = affine(hidden, self.weight_hh:transpose(1, 2), self.bias_hh)
+    local weight_ih, weight_hh = wide_parameter(self.weight_ih), wide_parameter(self.weight_hh)
+    local projected = affine(input, weight_ih:transpose(1, 2), wide_parameter(self.bias_ih))
+    local recurrent = affine(hidden, weight_hh:transpose(1, 2), wide_parameter(self.bias_hh))
     return self._step(projected, recurrent, width, hidden, cell)
 end
 
@@ -101,17 +142,19 @@ local function sequence(self, input, hidden, cell)
     local lstm = step == lstm_step
     hidden = state_for(input, hidden, shape[1], width, device, self._name .. " hidden state")
     if lstm then cell = state_for(input, cell, shape[1], width, device, self._name .. " cell state") end
-    local projected = affine(input, self.weight_ih:transpose(1, 2), self.bias_ih)
+    local weight_ih, weight_hh = wide_parameter(self.weight_ih), wide_parameter(self.weight_hh)
+    local projected = affine(input, weight_ih:transpose(1, 2), wide_parameter(self.bias_ih))
     if time == 0 then
         local output = projected:slice(3, 1, width)
         if lstm then return output, hidden, cell end
         return output, hidden
     end
 
-    local recurrent_weight = self.weight_hh:transpose(1, 2)
+    local recurrent_weight = weight_hh:transpose(1, 2)
+    local bias_hh = wide_parameter(self.bias_hh)
     local chunks, outputs = {}, {}
     for index = 1, time do
-        local recurrent = affine(hidden, recurrent_weight, self.bias_hh)
+        local recurrent = affine(hidden, recurrent_weight, bias_hh)
         local current = projected:select(2, index)
         hidden, cell = step(current, recurrent, width, hidden, cell)
         outputs[#outputs + 1] = hidden
@@ -131,24 +174,28 @@ local function forward_lstm(self, input, hidden, cell)
     return self._run(self, input, hidden, cell)
 end
 
-local function weights(rows, columns, draw, bound, device)
+local function weights(rows, columns, draw, bound, device, format)
     local values = {}
     for index = 1, rows * columns do values[index] = (2 * draw() - 1) * bound end
+    if format == "bfloat16" then
+        return tape.require_grad(tensor.new(values, { rows, columns },
+            { device = device, dtype = "bfloat16" }), true)
+    end
     return parameter(values, { rows, columns }, device)
 end
 
-local function new_layer(name, run, step, gates, input, hidden, draw, device, use_bias)
+local function new_layer(name, run, step, gates, input, hidden, draw, device, use_bias, format)
     local rows = gates * hidden
-    local layer = Module(step == lstm_step and forward_lstm or run)
+    local layer = Module(wrap_bf16(step == lstm_step and forward_lstm or run))
     layer._input_features, layer._hidden_features, layer._name = input, hidden, name
     layer._step, layer._run = step, run
     layer._is_lstm = step == lstm_step
     layer.num_layers, layer.bidirectional, layer.dropout = 1, false, 0
     local bound = 1 / math.sqrt(hidden)
-    layer:register_parameter("weight_ih", weights(rows, input, draw, bound, device))
-    layer:register_parameter("weight_hh", weights(rows, hidden, draw, bound, device))
+    layer:register_parameter("weight_ih", weights(rows, input, draw, bound, device, format))
+    layer:register_parameter("weight_hh", weights(rows, hidden, draw, bound, device, format))
     if use_bias then
-        local settings = { device = device }
+        local settings = { device = device, dtype = format }
         layer:register_parameter("bias_ih", tensor.full({ rows }, 0, settings):requires_grad_())
         layer:register_parameter("bias_hh", tensor.full({ rows }, 0, settings):requires_grad_())
     end
@@ -258,6 +305,8 @@ local function make(name, run, step, gates, input, hidden, options, allow_stacke
     if options == nil then options = {} end
     binding.options(options, allow_stacked and stacked_fields or fields, name)
     assert(options.bias == nil or type(options.bias) == "boolean", name .. " bias must be a boolean")
+    local format = options.dtype or "float32"
+    assert(format == "float32" or format == "bfloat16", name .. " dtype must be float32 or bfloat16")
     local layers, bidirectional, dropout = 1, false, 0
     if allow_stacked then
         layers = options.num_layers == nil and 1 or options.num_layers
@@ -274,12 +323,12 @@ local function make(name, run, step, gates, input, hidden, options, allow_stacke
     local use_bias = options.bias ~= false
 
     if layers == 1 and not bidirectional then
-        local layer = new_layer(name, run, step, gates, input, hidden, draw, device, use_bias)
+        local layer = new_layer(name, run, step, gates, input, hidden, draw, device, use_bias, format)
         layer.dropout = dropout
         return layer
     end
 
-    local parent = Module(step == lstm_step and stacked_lstm_forward or stacked_gru_forward)
+    local parent = Module(wrap_bf16(step == lstm_step and stacked_lstm_forward or stacked_gru_forward))
     parent._name, parent._input_features, parent._hidden_features = name, input, hidden
     parent._step, parent._run, parent._is_lstm = step, run, step == lstm_step
     parent._layers_count = layers
@@ -289,11 +338,11 @@ local function make(name, run, step, gates, input, hidden, options, allow_stacke
     local forward_layers, reverse_layers = {}, {}
     for layer_index = 1, layers do
         local layer_input = layer_index == 1 and input or (bidirectional and 2 * hidden or hidden)
-        local forward_layer = new_layer(name, run, step, gates, layer_input, hidden, draw, device, use_bias)
+        local forward_layer = new_layer(name, run, step, gates, layer_input, hidden, draw, device, use_bias, format)
         parent:register_module("layer" .. layer_index, forward_layer)
         forward_layers[layer_index] = forward_layer
         if bidirectional then
-            local reverse_layer = new_layer(name, run, step, gates, layer_input, hidden, draw, device, use_bias)
+            local reverse_layer = new_layer(name, run, step, gates, layer_input, hidden, draw, device, use_bias, format)
             parent:register_module("layer" .. layer_index .. "_reverse", reverse_layer)
             reverse_layers[layer_index] = reverse_layer
         end
@@ -327,6 +376,14 @@ end
 
 function recurrent.GRUCell(input, hidden, options)
     return make("GRUCell", one_step, gru_step, 3, input, hidden, options, false)
+end
+
+function recurrent.RNN(input, hidden, options)
+    return make("RNN", sequence, rnn_step, 1, input, hidden, options, true)
+end
+
+function recurrent.RNNCell(input, hidden, options)
+    return make("RNNCell", one_step, rnn_step, 1, input, hidden, options, false)
 end
 
 return recurrent

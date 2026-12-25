@@ -1,0 +1,47 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local image = sm.tensor({ 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 4, 8, 12, 16 }, { 1, 2, 2, 4 })
+local shuffled = sm.nn.pixel_shuffle(image, 2)
+assert(shuffled:shape()[1] == 1 and shuffled:shape()[2] == 4 and shuffled:shape()[3] == 4 and shuffled:shape()[4] == 1)
+check.tensor(shuffled, { 1, 4, 4, 1 },
+    { 1, 5, 2, 6, 9, 13, 10, 14, 3, 7, 4, 8, 11, 15, 12, 16 }, 0)
+check.tensor(sm.nn.pixel_unshuffle(shuffled, 2), { 1, 2, 2, 4 }, {
+    1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 4, 8, 12, 16,
+}, 0)
+local layer_shuffle = sm.nn.PixelShuffle(2)
+local layer_unshuffle = sm.nn.PixelUnshuffle(2)
+assert(layer_shuffle(image):shape()[2] == 4)
+assert(layer_unshuffle(shuffled):shape()[4] == 4)
+local bf = sm.nn.pixel_shuffle(image:cast("bfloat16"), 2)
+assert(bf:dtype() == "bfloat16")
+local bf_back = sm.nn.pixel_unshuffle(bf, 2)
+assert(bf_back:dtype() == "bfloat16" and bf_back:shape()[4] == 4)
+local image_grad = sm.grad(function(value)
+    return sm.nn.pixel_shuffle(value, 2):sum()
+end)(image)
+assert(image_grad:shape()[1] == 1 and image_grad:isfinite():all():get())
+check.fails("positive exact integer", function() sm.nn.pixel_shuffle(image, 0) end)
+check.fails("divisible by upscale_factor^2", function() sm.nn.pixel_shuffle(sm.ones({ 1, 2, 2, 3 }), 2) end)
+check.fails("divisible by downscale_factor", function() sm.nn.pixel_unshuffle(sm.ones({ 1, 3, 2, 1 }), 2) end)
+
+local matrix = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 })
+local unflatten = sm.nn.Unflatten(2, { 3, 1 })
+check.tensor(unflatten(matrix), { 2, 3, 1 }, { 1, 2, 3, 4, 5, 6 }, 0)
+local unflattened = sm.nn.Unflatten(2, { 1, 3 })(matrix)
+assert(unflattened:shape()[1] == 2 and unflattened:shape()[2] == 1 and unflattened:shape()[3] == 3)
+local flat = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 6 })
+assert(sm.nn.Unflatten(1, { 2, 3 })(flat):shape()[2] == 3)
+local ug = sm.grad(function(value)
+    return sm.nn.Unflatten(2, { 3, 1 })(value):sum()
+end)(matrix)
+assert(ug:shape()[1] == 2 and ug:isfinite():all():get())
+check.fails("must be a positive exact integer", function() sm.nn.Unflatten(0, { 2 }) end)
+check.fails("positive exact integers", function() sm.nn.Unflatten(1, { 2, 0 }) end)
+check.fails("must be nonempty", function() sm.nn.Unflatten(1, {}) end)
+check.fails("exceeds input rank", function() sm.nn.Unflatten(3, { 2 })(matrix) end)
+check.fails("product must match", function() sm.nn.Unflatten(2, { 2, 2 })(matrix) end)
+print("PASS pixel shuffle/unshuffle functions and modules, and Unflatten")

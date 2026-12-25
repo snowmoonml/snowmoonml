@@ -34,6 +34,12 @@ return function(device)
     local dx, dw = sm.grad(loss)(x, w)
     check.tensor(dx, shape, expected_x_grad, 5e-7)
     check.tensor(dw, { 3, 2 }, expected_w_grad, 5e-7)
+    local contiguous = input({ 3, 1, 4, 6, 5, 2, -1, 4, 2, -5, -3, 6 }, { 2, 3, 2 })
+    check.tensor(joint(contiguous, w), shape, expected, 5e-7)
+    local contiguous_dx, contiguous_dw = sm.grad(loss)(contiguous, w)
+    check.tensor(contiguous_dx, shape, expected_x_grad, 5e-7)
+    check.tensor(contiguous_dw, { 3, 2 }, expected_w_grad, 5e-7)
+    check.gradient(joint, { contiguous, w })
     check.gradient(joint, { x, w })
     local last_expected = {
         1.341639519, 0.4472131729, 0.7844644189, 1.176696658, 1.313063979, 0.5252255797,
@@ -73,6 +79,14 @@ return function(device)
     local unweighted = RMSNorm(2, { affine = false, device = device })
     assert(#unweighted:parameters() == 0 and next(unweighted:state_dict()) == nil)
     check.tensor(unweighted(x), shape, last_expected, 5e-7)
+    if device == "cuda" then
+        local bf_unweighted = sm.tensor({ 1, 2, 3, 0.5, -2, 7, 0.5, -1 }, { 4, 2 },
+            { device = "cuda" }):cast("bfloat16")
+        local fused_unweighted = unweighted(bf_unweighted)
+        assert(fused_unweighted:dtype() == "bfloat16")
+        local reference_unweighted = sm.nn.rms_norm(bf_unweighted:cast("float32")):cast("bfloat16")
+        check.tensor(fused_unweighted:to("cpu"), { 4, 2 }, reference_unweighted:to("cpu"):to_table({ flat = true }))
+    end
 
     -- Same reference, including values that change if the normalized activation rounds before scaling.
     local bf = input({ 1, 2, 3, 0.5, -2, 7, 3, 4, 5 }, { 3, 3 }):cast("bfloat16")
@@ -90,6 +104,11 @@ return function(device)
     assert(bf_layer.weight:dtype() == "bfloat16")
     bf_layer:load_state_dict({ weight = gain })
     check.tensor(bf_layer(bf), { 3, 3 }, bf_expected)
+    local bf_grad_input = input({ 1, 2, 3, 0.5, -2, 7, 3, 4, 5 }, { 3, 3 }):cast("bfloat16"):requires_grad_()
+    local bf_grad_weight = input({ 0.7, 0.9, 1.7 }):cast("bfloat16"):requires_grad_()
+    norm(bf_grad_input, { weight = bf_grad_weight }):cast("float32"):sum():backward()
+    assert(bf_grad_input.grad:dtype() == "float32" and bf_grad_weight.grad:dtype() == "float32")
+    assert(bf_grad_input.grad:isfinite():all():get() and bf_grad_weight.grad:isfinite():all():get())
 
     local tiny = input({ 1e-4, 2e-4 })
     check.tensor(norm(tiny), { 2 }, { 0.03158332035, 0.0631666407 }, 1e-7)

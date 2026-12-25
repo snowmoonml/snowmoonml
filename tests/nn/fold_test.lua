@@ -1,0 +1,32 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local input = sm.tensor({ 1, 2, 3, 4 }, { 1, 2, 2, 1 })
+local unfold = sm.nn.Unfold2d({ 2, 2 })
+local patches = unfold(input)
+assert(patches:shape()[1] == 1 and patches:shape()[2] == 1 and patches:shape()[3] == 1
+    and patches:shape()[4] == 2 and patches:shape()[5] == 2 and patches:shape()[6] == 1)
+check.tensor(patches, { 1, 1, 1, 2, 2, 1 }, { 1, 2, 3, 4 }, 0)
+local functional = sm.nn.unfold2d(input, { 2, 2 })
+check.tensor(functional, { 1, 1, 1, 2, 2, 1 }, { 1, 2, 3, 4 }, 0)
+local fold = sm.nn.Fold2d({ 2, 2 }, { 2, 2 })
+local rebuilt = fold(patches)
+check.tensor(rebuilt, { 1, 2, 2, 1 }, { 1, 2, 3, 4 }, 0)
+local functional_fold = sm.nn.fold2d(patches, { 2, 2 }, { 2, 2 })
+check.tensor(functional_fold, { 1, 2, 2, 1 }, { 1, 2, 3, 4 }, 0)
+local padded = sm.nn.unfold2d(input, { 2, 2 }, { padding = { 1, 1 } })
+assert(padded:shape()[2] == 3 and padded:shape()[3] == 3)
+local grad = sm.grad(function(x)
+    return sm.sum(sm.nn.fold2d(sm.nn.unfold2d(x, { 2, 2 }), { 2, 2 }, { 2, 2 }))
+end)(input)
+assert(grad:shape()[1] == 1 and grad:shape()[2] == 2 and grad:shape()[3] == 2 and grad:shape()[4] == 1)
+check.fails("rank-4 input", function() unfold(sm.tensor({ 1, 2 })) end)
+check.fails("rank-6 unfolded patches", function() fold(input) end)
+check.fails("unknown Unfold2d option", function() sm.nn.Unfold2d(2, { bogus = 1 }) end)
+check.fails("kernel shape does not match", function()
+    sm.nn.Fold2d({ 2, 2 }, { 3, 3 })(patches)
+end)
+print("PASS Unfold2d/Fold2d modules, functional forms, padding, gradients, and validation")

@@ -117,6 +117,59 @@ end)
 check.fails("unknown linalg.eigh option", function()
     linalg.eigh(eigh32, { pivot = true })
 end)
+if device == "cpu" then
+    local n = 16
+    local data = {}
+    for row = 1, n do
+        for column = 1, n do
+            local value = ((row * 31 + column * 17) % 23 - 11) / 7
+            data[(row - 1) * n + column] = value
+        end
+    end
+    for row = 1, n do
+        for column = row + 1, n do
+            local average = (data[(row - 1) * n + column] + data[(column - 1) * n + row]) / 2
+            data[(row - 1) * n + column], data[(column - 1) * n + row] = average, average
+        end
+    end
+    local large = sm.tensor(data, { n, n }, { device = "cpu", dtype = "float32" })
+    local large_values, large_vectors = linalg.eigh(large)
+    assert_close(large_vectors:matmul(sm.linalg.diag(large_values)):matmul(large_vectors:transpose(1, 2)),
+        large, "large CPU eigh reconstruction", 5e-5)
+    assert_close(large_vectors:transpose(1, 2):matmul(large_vectors),
+        identity({ n, n }, "float32"), "large CPU eigh orthogonality", 5e-5)
+    local sorted_values = large_values:to_table({ flat = true })
+    for index = 2, n do assert(sorted_values[index] >= sorted_values[index - 1]) end
+    local function lcg(m, shape)
+        local values, seed = {}, 29
+        for index = 1, m * shape[2] do
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            values[index] = (seed / 2147483648 - 0.5) * 2
+        end
+        return sm.tensor(values, { m, shape[2] }, { device = "cpu", dtype = "float64" })
+    end
+    for _, shape in ipairs({ { 16, 12 }, { 12, 16 } }) do
+        local matrix = lcg(shape[1], { shape[1], shape[2] })
+        local left, singular, right = linalg.svd(matrix)
+        local k = math.min(shape[1], shape[2])
+        assert_close(left:matmul(sm.linalg.diag(singular)):matmul(right), matrix,
+            "large CPU svd reconstruction " .. shape[1] .. "x" .. shape[2], 1e-9)
+        assert_close(left:transpose(1, 2):matmul(left), identity({ k, k }, "float64"),
+            "large CPU svd left orthogonality " .. shape[1] .. "x" .. shape[2], 1e-9)
+        assert_close(right:matmul(right:transpose(1, 2)), identity({ k, k }, "float64"),
+            "large CPU svd right orthogonality " .. shape[1] .. "x" .. shape[2], 1e-9)
+    end
+    local rank_data = {}
+    for row = 1, n do
+        for column = 1, n do rank_data[(row - 1) * n + column] = row * column end
+    end
+    local rank_one = sm.tensor(rank_data, { n, n }, { device = "cpu", dtype = "float64" })
+    local left_one, singular_one, right_one = linalg.svd(rank_one)
+    assert_close(left_one:matmul(sm.linalg.diag(singular_one)):matmul(right_one), rank_one,
+        "large rank-deficient CPU svd reconstruction", 1e-9)
+    assert_close(left_one:transpose(1, 2):matmul(left_one), identity({ n, n }, "float64"),
+        "large rank-deficient CPU svd orthogonality", 1e-9)
+end
 check.fails("batch dimensions must be positive", function()
     linalg.eigh(sm.zeros({ 0, 2, 2 }, { device = device }))
 end)

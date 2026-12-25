@@ -17,6 +17,7 @@ local kernels = table.concat({
     require("snowmoon.backend.cuda.kernels.pointwise"),
     require("snowmoon.backend.cuda.kernels.reductions"),
     require("snowmoon.backend.cuda.kernels.layers"),
+    require("snowmoon.backend.cuda.kernels.group_norm"),
     require("snowmoon.backend.cuda.kernels.cross_entropy"),
     require("snowmoon.backend.cuda.kernels.softmax"),
 })

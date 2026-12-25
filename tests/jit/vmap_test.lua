@@ -176,6 +176,17 @@ do
     check.tensor(mapped_operator(x), { 2, 3 }, { 1, 4, 9, 16, 25, 36 })
     fails("autograd fallback requires a positive", sm.vmap(sm.grad(function(a) return a:sum() end),
         { in_axes = false, axis_size = 0 }), x)
+    local constant_output = tensor({ 7, 8, 9 }, { 3 })
+    local fallback_unmapped = sm.vmap(function(row)
+        local gradient = sm.grad(function(value) return (value * value):sum() end)(row)
+        return gradient, constant_output
+    end, { out_axes = { 1, false } })
+    local mapped_gradient, unchanged = fallback_unmapped(x)
+    check.tensor(mapped_gradient, { 2, 3 }, { 2, 4, 6, 8, 10, 12 })
+    check.tensor(unchanged, { 3 }, { 7, 8, 9 })
+    fails("unmapped output", sm.vmap(function(row)
+        return sm.grad(function(value) return (value * value):sum() end)(row)
+    end, { out_axes = false }), x)
 end
 check.tensor(trace_total(x), { 2 }, { 14, 77 })
 

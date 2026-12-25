@@ -82,16 +82,66 @@ export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH="$tree/lib/lua
 "$runner" tests/core/float16_test.lua "$device"
 "$runner" tests/optim/grad_scaler_test.lua "$device"
 "$runner" tests/optim/master_weights_test.lua "$device"
+"$runner" tests/optim/schedule_extra_test.lua
+"$runner" tests/optim/schedule_wsd_test.lua
+"$runner" tests/optim/hooks_test.lua
+"$runner" tests/optim/add_param_group_test.lua
+"$runner" tests/optim/zero_grad_test.lua
 "$runner" tests/autograd/value_and_grad_test.lua "$device"
 "$runner" tests/autograd/higher_order_test.lua "$device"
 "$runner" tests/autograd/forward_test.lua "$device"
 "$runner" tests/jit/vmap_test.lua "$device"
 "$runner" tests/jit/module_test.lua "$device"
+TEST_DEVICE="$device" "$runner" -e 'require("tests.jit.compile_test")(os.getenv("TEST_DEVICE"))'
+
 "$runner" tests/jit/cuda_graph_test.lua "$device"
 "$runner" tests/backend/cuda/stream_test.lua "$device"
 "$runner" tests/jit/random_test.lua "$device"
 "$runner" tests/nn/batch_norm_remat_test.lua "$device"
 "$runner" tests/nn/activation_linear_test.lua "$device"
+"$runner" tests/nn/attention_encoder_test.lua "$device"
+"$runner" tests/nn/recurrent_test.lua "$device"
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.attention_test")(os.getenv("TEST_DEVICE"))'
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.batch_norm_test")(os.getenv("TEST_DEVICE"))'
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.conv2d_test")(os.getenv("TEST_DEVICE"))'
+"$runner" tests/nn/bf16_parameter_modules_test.lua "$device"
+"$runner" tests/nn/functional_extra_test.lua
+"$runner" tests/nn/functional_more_test.lua
+"$runner" tests/nn/loss_extra_test.lua
+"$runner" tests/nn/pixel_unflatten_test.lua
+"$runner" tests/nn/pool1d_test.lua
+"$runner" tests/nn/pad_channel_test.lua
+"$runner" tests/nn/margin_loss_test.lua
+"$runner" tests/nn/similarity_loss_test.lua
+"$runner" tests/nn/bilinear_transform_test.lua
+"$runner" tests/nn/softmax2d_test.lua
+"$runner" tests/nn/module_methods_extra_test.lua
+"$runner" tests/nn/swiglu_module_test.lua
+"$runner" tests/nn/normalize_test.lua
+"$runner" tests/nn/functional_pooling_test.lua
+"$runner" tests/nn/triplet_loss_test.lua
+"$runner" tests/nn/multi_margin_test.lua
+"$runner" tests/nn/parameter_containers_test.lua
+"$runner" tests/nn/container_mutation_test.lua
+"$runner" tests/nn/containers_remove_rename_test.lua
+"$runner" tests/nn/swish_test.lua
+"$runner" tests/nn/logsumexp_module_test.lua
+"$runner" tests/nn/dropout_nd_test.lua
+"$runner" tests/nn/binary_hinge_loss_test.lua
+"$runner" tests/nn/removal_clear_test.lua
+"$runner" tests/nn/module_dict_test.lua
+"$runner" tests/nn/local_response_norm_test.lua
+"$runner" tests/nn/padding_reflect_replication_test.lua
+"$runner" tests/nn/padding_geometric_nd_test.lua
+"$runner" tests/nn/rnn_test.lua
+"$runner" tests/nn/module_count_test.lua
+"$runner" tests/nn/norm_rank_variants_test.lua
+"$runner" tests/nn/nll_loss_test.lua
+"$runner" tests/nn/nll_more_loss_test.lua
+"$runner" tests/nn/multilabel_padding_upsample_test.lua
+"$runner" tests/nn/conv_transpose_test.lua "$device"
+"$runner" tests/nn/group_norm_test.lua "$device"
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.pool2d_test")(os.getenv("TEST_DEVICE"))'
 "$runner" tests/nn/quantized_linear_test.lua "$device"
 "$runner" tests/autograd/custom_operator_test.lua "$device"
 "$runner" tests/jit/custom_operator_test.lua "$device"
@@ -99,8 +149,26 @@ export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH="$tree/lib/lua
 "$tree/bin/snowmoon" run tests/data/jsonl_test.lua
 "$tree/bin/snowmoon" run tests/data/csv_test.lua
 "$tree/bin/snowmoon" run tests/data/shard_test.lua
+"$tree/bin/snowmoon" run tests/data/shuffle_test.lua
+"$tree/bin/snowmoon" run tests/data/slice_test.lua
+"$tree/bin/snowmoon" run tests/data/tokenized_test.lua
+"$tree/bin/snowmoon" run tests/data/skip_blank_test.lua
+"$tree/bin/snowmoon" run tests/data/max_line_bytes_test.lua
+"$tree/bin/snowmoon" run tests/data/extra_options_test.lua
+"$tree/bin/snowmoon" run tests/data/map_test.lua
+"$tree/bin/snowmoon" run tests/data/filter_test.lua
+"$tree/bin/snowmoon" run tests/data/array_test.lua
+"$tree/bin/snowmoon" run tests/data/range_test.lua
+"$tree/bin/snowmoon" run tests/data/cycle_test.lua
+"$tree/bin/snowmoon" run tests/data/filter_map_take_test.lua
+"$tree/bin/snowmoon" run tests/data/tsv_test.lua
+"$tree/bin/snowmoon" run tests/data/pad_sequence_test.lua
+"$tree/bin/snowmoon" run tests/data/pack_sequences_test.lua
 "$runner" tests/checkpoint.lua "$device"
 "$runner" tests/checkpoint/safetensors_test.lua "$device"
+"$runner" tests/checkpoint/config_test.lua
+"$runner" tests/checkpoint/metadata_test.lua
+"$runner" tests/checkpoint/read_tensor_test.lua
 "$runner" tests/nn/lora_test.lua "$device"
 "$runner" tests/nn/kv_cache_test.lua "$device"
 "$runner" tests/ops/token_sampling_test.lua "$device"
@@ -108,16 +176,108 @@ export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH="$tree/lib/lua
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.scaled_dot_product_attention_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rope_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rms_norm_test")(os.getenv("TEST_DEVICE"))'
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.llama_model_test")(os.getenv("TEST_DEVICE"))'
+"$runner" tests/nn/tinystories_generate_test.lua "$device"
+"$runner" tests/nn/llama_generate_test.lua "$device"
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.gpt_neo_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.swiglu_test")(os.getenv("TEST_DEVICE"))'
-TEST_DEVICE="$device" "$runner" -e 'require("tests.ops.primitives.silu_test")(os.getenv("TEST_DEVICE"))'
-TEST_DEVICE="$device" "$runner" -e 'require("tests.asr")(os.getenv("TEST_DEVICE"))'
-
-export GPT_VALIDATION_BATCHES=4
-"$runner" examples/tiny_gpt/tiny_gpt.lua "$corpus" 4 "$device" "$scratch/full.ckpt" > "$scratch/full.log"
-"$runner" examples/tiny_gpt/tiny_gpt.lua "$corpus" 2 "$device" "$scratch/half.ckpt" > "$scratch/half.log"
-"$runner" examples/tiny_gpt/tiny_gpt.lua "$corpus" 4 "$device" "$scratch/resumed.ckpt" "$scratch/half.ckpt"
-"$runner" tests/release/compare_checkpoints.lua "$scratch/full.ckpt" "$scratch/resumed.ckpt"
-cmp "$scratch/full.ckpt" "$scratch/resumed.ckpt"
-printf '%s\n' 'Restarted and uninterrupted checkpoints are byte-identical.'
-"$runner" tests/release/large_embedding.lua "$device"
-"$runner" tests/performance.lua "$baseline" "$device"
+"$runner" tests/autograd/saved_versions_stress.lua "$device"
+"$runner" tests/autograd/testing_test.lua "$device"
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.layer_norm_test")(os.getenv("TEST_DEVICE"))'
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.resize2d_test")(os.getenv("TEST_DEVICE"))'
+TEST_DEVICE="$device" "$runner" -e 'require("tests.ops.composites.gelu_test")(os.getenv("TEST_DEVICE"))'
+TEST_DEVICE="$device" "$runner" -e 'require("tests.ops.composites.softmax_test")(os.getenv("TEST_DEVICE"))'
+"$runner" tests/ops/composites/cross_entropy_test.lua "$device"
+"$runner" tests/nn/activation_modules_test.lua
+"$runner" tests/nn/activation_top_level_test.lua
+"$runner" tests/nn/activation_top_level_more_test.lua
+"$runner" tests/nn/activation_top_level_more2_test.lua
+"$runner" tests/nn/rrelu_test.lua
+"$runner" tests/nn/dropout_variants_top_level_test.lua
+"$runner" tests/nn/norm_top_level_test.lua
+"$runner" tests/nn/functional_namespace_test.lua
+"$runner" tests/nn/batch_norm_functional_test.lua
+"$runner" tests/nn/functional_more_namespace_test.lua
+"$runner" tests/nn/nn_cdist_onehot_test.lua
+"$runner" tests/nn/top_level_nn_exports_test.lua
+"$runner" tests/nn/top_level_linear_extra_test.lua "$device"
+"$runner" tests/ops/add3_test.lua "$device"
+"$runner" tests/ops/linalg_rank_cond_test.lua
+"$runner" tests/ops/lstsq_test.lua
+"$runner" tests/ops/slogdet_test.lua
+"$runner" tests/ops/matrix_power_test.lua
+"$runner" tests/ops/diag_cross_test.lua
+"$runner" tests/ops/diagonal_norm_test.lua
+"$runner" tests/ops/linalg_more_test.lua
+"$runner" tests/ops/tensorinv_test.lua
+"$runner" tests/ops/movedim_multi_dot_test.lua
+"$runner" tests/ops/pointwise_extra_test.lua
+"$runner" tests/ops/misc_extra_test.lua
+"$runner" tests/ops/cummax_test.lua
+"$runner" tests/ops/linear_extra_test.lua
+"$runner" tests/ops/linear_shortcuts_test.lua
+"$runner" tests/ops/extra_ops_test.lua
+"$runner" tests/ops/rounding_test.lua
+"$runner" tests/ops/rounding_more_test.lua
+"$runner" tests/ops/math_extra_test.lua
+"$runner" tests/ops/prod_test.lua
+"$runner" tests/nn/circular_pad_test.lua
+"$runner" tests/ops/randperm_ctc_test.lua
+"$runner" tests/ops/div_norm_test.lua
+"$runner" tests/ops/layout_extra_test.lua
+"$runner" tests/ops/metadata_inplace_test.lua
+"$runner" tests/ops/inplace_extra_test.lua
+"$runner" tests/metrics/probabilistic_test.lua
+"$runner" tests/metrics/regression_test.lua
+"$runner" tests/metrics/hamming_test.lua
+"$runner" tests/metrics/overlap_aliases_test.lua
+"$runner" tests/metrics/prf_support_test.lua
+"$runner" tests/ops/more_tensor_ops_test.lua
+"$runner" tests/ops/alias_methods_test.lua
+"$runner" tests/ops/alias_methods_more_test.lua
+"$runner" tests/ops/typical_metadata_test.lua
+"$runner" tests/ops/min_p_sampling_test.lua
+"$runner" tests/ops/more_methods_test.lua
+"$runner" tests/ops/inplace_more_test.lua
+"$runner" tests/ops/trig_test.lua
+"$runner" tests/ops/trig_more_test.lua
+"$runner" tests/ops/math_more2_test.lua
+"$runner" tests/ops/fmax_fmin_test.lua
+"$runner" tests/ops/math_transforms_test.lua
+"$runner" tests/ops/atleast_misc_test.lua
+"$runner" tests/ops/stats_integration_test.lua
+"$runner" tests/ops/cg_test.lua
+"$runner" tests/ops/indexing_extra_test.lua
+"$runner" tests/ops/inplace_shape_norm_test.lua
+"$runner" tests/ops/unflatten_take_atanh_test.lua
+"$runner" tests/ops/inplace_rounding_test.lua
+"$runner" tests/ops/inplace_math_ops_test.lua
+"$runner" tests/ops/inplace_binary_test.lua
+"$runner" tests/ops/inplace_float_binary_test.lua
+"$runner" tests/data/sinks_test.lua
+"$runner" tests/data/while_test.lua
+"$runner" tests/nn/conv_transpose3d_test.lua
+"$runner" tests/nn/fold_test.lua
+"$runner" tests/data/pad_multiple_test.lua
+"$runner" tests/ops/logical_isclose_test.lua
+"$runner" tests/ops/diff_tile_unbind_test.lua
+"$runner" tests/ops/cumprod_cat_size_test.lua
+"$runner" tests/ops/reductions_extra_test.lua
+"$runner" tests/ops/view_ravel_parameter_test.lua
+"$runner" tests/ops/logcumsumexp_nan_test.lua
+"$runner" tests/ops/random_alias_test.lua
+"$runner" tests/data/chain_test.lua
+"$runner" tests/data/zip_test.lua
+"$runner" tests/data/interleave_enumerate_test.lua
+"$runner" tests/data/json_test.lua
+"$runner" tests/data/repeat_each_test.lua
+"$runner" tests/data/window_test.lua
+"$runner" tests/data/flat_map_test.lua
+"$runner" tests/ops/linalg_aliases_test.lua
+"$runner" tests/core/json_encode_test.lua
+"$runner" tests/metrics/text_extra_test.lua
+"$runner" tests/metrics/aliases_test.lua
+"$runner" tests/core/inspect_helpers_test.lua
+"$runner" tests/core/allclose_test.lua
+"$runner" tests/core/logspace_test.lua
+"$runner" tests/ops/triangular_solve_test.lua

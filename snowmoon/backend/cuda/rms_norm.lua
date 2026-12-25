@@ -18,6 +18,9 @@ local function arguments(output, plan, input, weight, gradient, dweight)
         weight = weight and weight.buffer.data + weight.offset or nil,
         gradient = gradient and gradient.buffer.data + gradient.offset or nil,
         rows = plan.rows, width = plan.width, epsilon = plan.epsilon,
+        input_bfloat16 = input.buffer.dtype == "bfloat16" and 1 or 0,
+        weight_bfloat16 = weight and weight.buffer.dtype == "bfloat16" and 1 or 0,
+        output_bfloat16 = output.buffer.dtype == "bfloat16" and 1 or 0,
     }})
 end
 

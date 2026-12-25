@@ -16,7 +16,30 @@ local tensor = require("snowmoon.core.tensor")
 local rms_norm = {}
 
 registry.define{
+    name = "rms_norm_unweighted_cuda_rows", arity = 1, parameters = 2, internal = true,
+    mixed_dtypes = true, bfloat16 = true,
+    shape = function(inputs, epsilon, width)
+        assert(type(width) == "number" and width >= 1 and width < 2^53 and width % 1 == 0,
+            "rms_norm_unweighted_cuda_rows width must be a positive integer")
+        return { shape = inputs[1].shape, width = width, epsilon = epsilon, rows = inputs[1].count / width }
+    end,
+    forward = { cuda = cuda_backend.forward },
+    save_inputs = { 1 },
+    backward = function(gradient, node)
+        local input = node.arguments[1]
+        local gradient_state = tensor.state(gradient)
+        if not layout.is_contiguous(gradient_state) then gradient = gradient:to(gradient:device()) end
+        local input_gradient = tensor.empty(node.plan.shape, "cuda", "float32")
+        cuda_backend.backward_input(tensor.state(input_gradient), node.plan, tensor.state(gradient),
+            tensor.state(input), nil)
+        return input_gradient
+    end,
+    jvp = false,
+}
+
+registry.define{
     name = "rms_norm_cuda_rows", arity = 2, parameters = 2, internal = true,
+    mixed_dtypes = true, bfloat16 = true,
     shape = function(inputs, epsilon, width)
         assert(type(width) == "number" and width >= 1 and width < 2^53 and width % 1 == 0,
             "rms_norm_cuda_rows width must be a positive integer")
@@ -41,6 +64,33 @@ registry.define{
         return input_gradient, weight_gradient
     end,
     jvp = false,
+}
+
+registry.define{
+    name = "rms_norm_weighted_cpu_rows", arity = 2, parameters = 2, internal = true,
+    shape = function(inputs, epsilon, width)
+        assert(type(width) == "number" and width >= 1 and width < 2^53 and width % 1 == 0,
+            "rms_norm_weighted_cpu_rows width must be a positive integer")
+        local input, weight = inputs[1], inputs[2]
+        local count = 1
+        for _, extent in ipairs(weight.shape) do count = count * extent end
+        assert(count == width, "rms_norm_weighted_cpu_rows weight shape mismatch")
+        return { shape = input.shape, width = width, epsilon = epsilon }
+    end,
+    forward = { cpu = cpu_backend.forward_weighted },
+    save_inputs = { 1, 2 },
+    backward = function(gradient, node)
+        local input, weight = node.arguments[1], node.arguments[2]
+        local gradient_state = tensor.state(gradient)
+        if not layout.is_contiguous(gradient_state) then gradient = gradient:to(gradient:device()) end
+        local input_gradient = tensor.empty(node.plan.shape, "cpu", "float32")
+        local weight_gradient = tensor.empty(tensor.state(weight).shape, "cpu", "float32")
+        cpu_backend.backward_weighted_input(tensor.state(input_gradient), node.plan,
+            tensor.state(gradient), tensor.state(input), tensor.state(weight))
+        cpu_backend.backward_weighted_weight(tensor.state(weight_gradient), node.plan,
+            tensor.state(gradient), tensor.state(input), tensor.state(weight))
+        return input_gradient, weight_gradient
+    end,
 }
 
 registry.define{
@@ -123,8 +173,16 @@ local function normalize(input, normalized, width, epsilon, weight)
     end
 
     local weight_state = weight and tensor.state(weight)
+    if state.buffer.device == "cuda" and weight == nil
+        and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
+        and state.count > 0 and width <= cuda_backend.max_width
+        and layout.is_contiguous(state) and not capture.current() and not replay.current()
+        and not registry.higher_order() and not registry.forward_active() then
+        return registry.call("rms_norm_unweighted_cuda_rows", input, epsilon, width)
+    end
     if state.buffer.device == "cuda" and weight_state ~= nil
-        and state.buffer.dtype == "float32" and weight_state.buffer.dtype == "float32"
+        and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
+        and (weight_state.buffer.dtype == "float32" or weight_state.buffer.dtype == "bfloat16")
         and state.count > 0 and width <= cuda_backend.max_width
         and layout.is_contiguous(state) and layout.is_contiguous(weight_state)
         and not capture.current() and not replay.current()
@@ -133,10 +191,22 @@ local function normalize(input, normalized, width, epsilon, weight)
     end
     local wide = in_float32(input)
     local output
-    if state.buffer.device == "cpu" and state.buffer.dtype == "float32"
-        and state.count > 0 and layout.is_contiguous(state)
-        and not capture.current() and not registry.higher_order() then
+    local cpu_fast = state.buffer.device == "cpu"
+        and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
+        and state.count > 0 and width > 0 and layout.is_contiguous(state)
+        and not capture.current() and not replay.current() and not registry.higher_order()
+        and not registry.forward_active()
+    if cpu_fast and weight_state ~= nil
+        and (weight_state.buffer.dtype == "float32" or weight_state.buffer.dtype == "bfloat16")
+        and layout.is_contiguous(weight_state) then
+        local wide_weight = in_float32(weight)
+        output = registry.call("rms_norm_weighted_cpu_rows", wide, wide_weight, epsilon, width)
+        if state.buffer.dtype == "bfloat16" then output = output:cast("bfloat16") end
+        return output
+    elseif cpu_fast and weight == nil then
         output = registry.call("rms_norm_cpu_rows", wide, epsilon, width)
+        if state.buffer.dtype == "bfloat16" then output = output:cast("bfloat16") end
+        return output
     else
         local squares = wide * wide
         local mean

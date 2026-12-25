@@ -1,0 +1,529 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local dtype = require("snowmoon.core.dtype")
+local layout = require("snowmoon.core.layout")
+local normalize = require("snowmoon.ops.composites.layer_norm")
+local tensor = require("snowmoon.core.tensor")
+local op = require("snowmoon.ops.registry").call
+local Conv1d = require("snowmoon.nn.conv1d")
+local Conv2d = require("snowmoon.nn.conv2d")
+local Conv3d = require("snowmoon.nn.conv3d")
+local conv_transpose = require("snowmoon.nn.conv_transpose")
+local Embedding = require("snowmoon.nn.embedding").Embedding
+local pool1d = require("snowmoon.nn.pool1d")
+local pool2d = require("snowmoon.nn.pool2d")
+local pool3d = require("snowmoon.nn.pool3d")
+local resize2d = require("snowmoon.nn.resize2d")
+
+local functional = {}
+
+local function finite(value, label)
+    assert(type(value) == "number" and value == value and math.abs(value) < math.huge,
+        label .. " must be a finite number")
+    return value
+end
+
+local function positive_integer(value, label)
+    assert(type(value) == "number" and value >= 1 and value < 2^53 and value % 1 == 0,
+        label .. " must be a positive exact integer")
+    return value
+end
+
+function functional.linear(input, weight, bias)
+    local input_state, weight_state = tensor.state(input), tensor.state(weight)
+    assert(input_state, "linear expects an input tensor")
+    assert(weight_state, "linear expects a weight tensor")
+    assert(#weight_state.shape == 2, "linear weight must have shape {out_features, in_features}")
+    assert(input_state.shape[#input_state.shape] == weight_state.shape[2],
+        "linear input final dimension must match weight in_features")
+    assert(weight_state.buffer.device == input_state.buffer.device,
+        "linear input and weight must share a device")
+    local bias_state = bias ~= nil and tensor.state(bias) or nil
+    if bias ~= nil then
+        assert(bias_state, "linear bias must be a tensor")
+        assert(#bias_state.shape == 1 and bias_state.shape[1] == weight_state.shape[1],
+            "linear bias shape must match weight out_features")
+        assert(bias_state.buffer.device == input_state.buffer.device,
+            "linear bias must be on the input device")
+    end
+    local input_format, weight_format = input_state.buffer.dtype, weight_state.buffer.dtype
+    assert((input_format == "float32" or input_format == "float64" or input_format == "bfloat16")
+        and (weight_format == "float32" or weight_format == "float64" or weight_format == "bfloat16"),
+        "linear supports float32, float64, and bfloat16 tensors")
+    local input_bf16 = input_format == "bfloat16"
+    local weight_bf16 = weight_format == "bfloat16"
+    if input_format == "float64" or weight_format == "float64" then
+        assert(input_format == "float64" and weight_format == "float64"
+            and (bias == nil or bias_state.buffer.dtype == "float64"),
+            "linear float64 inputs must share dtype")
+    end
+    local wide_input = input
+    local wide_weight = weight
+    local wide_bias = bias
+    if input_bf16 or weight_bf16 or input_format == "bfloat16" then
+        wide_input = input_bf16 and input:cast("float32") or input
+        wide_weight = weight_bf16 and weight:cast("float32") or weight
+        if input_format == "float32" and weight_bf16 then wide_input = input end
+        if wide_bias ~= nil and bias_state.buffer.dtype == "bfloat16" then wide_bias = bias:cast("float32") end
+    end
+    if wide_input:dtype() ~= wide_weight:dtype() then
+        if wide_input:dtype() == "bfloat16" then wide_input = wide_input:cast("float32") end
+        if wide_weight:dtype() == "bfloat16" then wide_weight = wide_weight:cast("float32") end
+    end
+    local output = wide_input:matmul(wide_weight:transpose(1, 2))
+    if wide_bias then output = output + wide_bias end
+    if input_bf16 then output = output:cast("bfloat16") end
+    return output
+end
+
+local function normalize_shape(value)
+    if type(value) == "number" then value = { value } end
+    local label = "layer_norm normalized_shape"
+    assert(type(value) == "table", label .. " must be a positive integer or a dense shape array")
+    local shape, width = {}, 1
+    for key, extent in pairs(value) do
+        assert(type(key) == "number" and key >= 1 and key <= #value and key % 1 == 0,
+            label .. " must be a dense shape array")
+        assert(type(extent) == "number" and extent >= 1 and extent < 2^53 and extent % 1 == 0,
+            label .. " entries must be positive exact integers")
+        shape[key] = extent
+        width = width * extent
+    end
+    assert(#shape > 0 and width < 2^51, label .. " must be nonempty")
+    return shape, width
+end
+
+function functional.layer_norm(input, options)
+    local state = assert(tensor.state(input), "layer_norm expects an input tensor")
+    local rank = #state.shape
+    assert(rank >= 1, "layer_norm expects a tensor with at least one axis")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "layer_norm options must be a table")
+    for key in pairs(options) do
+        assert(key == "normalized_shape" or key == "weight" or key == "bias" or key == "epsilon",
+            "unknown layer_norm option: " .. tostring(key))
+    end
+    local normalized = options.normalized_shape
+    if normalized == nil then normalized = { state.shape[rank] } end
+    local shape, width = normalize_shape(normalized)
+    local first = rank - #shape + 1
+    assert(first >= 1, "layer_norm normalized_shape must match trailing input dimensions")
+    for axis, extent in ipairs(shape) do
+        assert(state.shape[first + axis - 1] == extent,
+            "layer_norm normalized_shape must match trailing input dimensions")
+    end
+    local epsilon = options.epsilon == nil and 1e-5 or finite(options.epsilon, "layer_norm epsilon")
+    assert(epsilon > 0, "layer_norm epsilon must be positive")
+    local format = state.buffer.dtype
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "layer_norm input must be float32, float64, or bfloat16")
+    local narrow = format == "bfloat16"
+    local wide = narrow and input:cast("float32") or input
+    local function parameter(value, label)
+        if value == nil then return nil end
+        local state_value = assert(tensor.state(value), "layer_norm " .. label .. " must be a tensor")
+        assert(layout.same_shape(state_value.shape, shape),
+            "layer_norm " .. label .. " shape must match normalized_shape")
+        assert(state_value.buffer.device == state.buffer.device,
+            "layer_norm " .. label .. " must be on the input device")
+        assert(state_value.buffer.dtype == format or (narrow and state_value.buffer.dtype == "bfloat16"),
+            "layer_norm " .. label .. " dtype must match input dtype")
+        if narrow and state_value.buffer.dtype == "bfloat16" then return value:cast("float32") end
+        return value
+    end
+    local weight, bias = parameter(options.weight, "weight"), parameter(options.bias, "bias")
+    local rows = wide:reshape({ wide:numel() / width, width })
+    local output = normalize(rows, 2, width, epsilon):reshape(state.shape)
+    if weight then output = output * weight end
+    if bias then output = output + bias end
+    return narrow and output:cast("bfloat16") or output
+end
+
+local function convolution(functional_name, Module, rank)
+    return function(input, weight, bias, options)
+        local weight_state = assert(tensor.state(weight), functional_name .. " expects a weight tensor")
+        assert(#weight_state.shape == rank + 2, functional_name .. " weight has invalid rank")
+        local out_channels = positive_integer(weight_state.shape[1], functional_name .. " weight")
+        local kernel = {}
+        local in_channels = 1
+        for axis = 2, #weight_state.shape do
+            local extent = positive_integer(weight_state.shape[axis], functional_name .. " weight")
+            if axis < #weight_state.shape then
+                kernel[#kernel + 1] = extent
+            else
+                in_channels = extent
+            end
+        end
+        assert(in_channels >= 1, functional_name .. " weight in_channels must be positive")
+        if options == nil then options = {} end
+        assert(type(options) == "table", functional_name .. " options must be a table")
+        for key in pairs(options) do
+            assert(key == "stride" or key == "padding" or key == "dilation" or key == "groups",
+                "unknown " .. functional_name .. " option: " .. tostring(key))
+        end
+        local groups = options.groups == nil and 1 or positive_integer(options.groups, functional_name .. " groups")
+        local total_in = in_channels * groups
+        local settings = {
+            stride = options.stride, padding = options.padding, dilation = options.dilation,
+            groups = groups, weight = weight, bias = bias == nil and false or bias,
+        }
+        local layer
+        if rank == 1 then
+            layer = Conv1d(total_in, out_channels, kernel[1], settings)
+        else
+            layer = Module(total_in, out_channels, kernel, settings)
+        end
+        return layer(input)
+    end
+end
+
+functional.conv1d = convolution("conv1d", Conv1d, 1)
+functional.conv2d = convolution("conv2d", Conv2d, 2)
+functional.conv3d = convolution("conv3d", Conv3d, 3)
+
+local function transposed_convolution(functional_name, Module, rank)
+    return function(input, weight, bias, options)
+        local weight_state = assert(tensor.state(weight), functional_name .. " expects a weight tensor")
+        assert(#weight_state.shape == rank + 2, functional_name .. " weight has invalid rank")
+        local in_channels = positive_integer(weight_state.shape[1], functional_name .. " weight")
+        local kernel = {}
+        for axis = 2, #weight_state.shape - 1 do
+            kernel[#kernel + 1] = positive_integer(weight_state.shape[axis], functional_name .. " weight")
+        end
+        local out_group = positive_integer(weight_state.shape[#weight_state.shape], functional_name .. " weight")
+        if options == nil then options = {} end
+        assert(type(options) == "table", functional_name .. " options must be a table")
+        for key in pairs(options) do
+            assert(key == "stride" or key == "padding" or key == "output_padding" or key == "dilation"
+                or key == "groups", "unknown " .. functional_name .. " option: " .. tostring(key))
+        end
+        local groups = options.groups == nil and 1 or positive_integer(options.groups, functional_name .. " groups")
+        local out_channels = out_group * groups
+        local settings = {
+            stride = options.stride, padding = options.padding, output_padding = options.output_padding,
+            dilation = options.dilation, groups = groups, weight = weight,
+            bias = bias == nil and false or bias,
+        }
+        local layer
+        if rank == 1 then
+            layer = Module(in_channels, out_channels, kernel[1], settings)
+        else
+            layer = Module(in_channels, out_channels, kernel, settings)
+        end
+        return layer(input)
+    end
+end
+
+functional.conv_transpose1d = transposed_convolution("conv_transpose1d", conv_transpose.ConvTranspose1d, 1)
+functional.conv_transpose2d = transposed_convolution("conv_transpose2d", conv_transpose.ConvTranspose2d, 2)
+functional.conv_transpose3d = transposed_convolution("conv_transpose3d", conv_transpose.ConvTranspose3d, 3)
+
+local fold_module = require("snowmoon.nn.fold")
+function functional.unfold2d(input, kernel_size, options)
+    return fold_module.Unfold2d(kernel_size, options)(input)
+end
+function functional.fold2d(input, output_size, kernel_size, options)
+    return fold_module.Fold2d(output_size, kernel_size, options)(input)
+end
+functional.unfold = functional.unfold2d
+functional.fold = functional.fold2d
+
+local padding_module = require("snowmoon.nn.padding")
+local padding_primitive = require("snowmoon.ops.primitives.pad")
+function functional.pad(input, padding, options)
+    return padding_primitive(input, padding, options)
+end
+function functional.circular_pad1d(input, padding)
+    return padding_module.CircularPad1d(padding)(input)
+end
+function functional.circular_pad2d(input, padding)
+    return padding_module.CircularPad2d(padding)(input)
+end
+function functional.circular_pad3d(input, padding)
+    return padding_module.CircularPad3d(padding)(input)
+end
+
+function functional.embedding(input, weight, options)
+    local weight_state = assert(tensor.state(weight), "embedding expects a weight tensor")
+    assert(#weight_state.shape == 2, "embedding weight must have shape {num_embeddings, embedding_dim}")
+    local classes = positive_integer(weight_state.shape[1], "embedding weight")
+    local width = positive_integer(weight_state.shape[2], "embedding weight")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "embedding options must be a table")
+    for key in pairs(options) do
+        assert(key == "padding_index", "unknown embedding option: " .. tostring(key))
+    end
+    assert(options.padding_index == nil or options.padding_index == 0,
+        "embedding padding_index must be 0")
+    local layer = Embedding(classes, width, {
+        weight = weight, padding_index = options.padding_index,
+    })
+    return layer(input)
+end
+
+function functional.bilinear(input1, input2, weight, bias)
+    local first_state = assert(tensor.state(input1), "bilinear expects input1 and input2 tensors")
+    local second_state = assert(tensor.state(input2), "bilinear expects input1 and input2 tensors")
+    local weight_state = assert(tensor.state(weight), "bilinear expects a weight tensor")
+    assert(#weight_state.shape == 3, "bilinear weight must have shape {out_features, in1_features, in2_features}")
+    local out_features = positive_integer(weight_state.shape[1], "bilinear weight")
+    local in1 = positive_integer(weight_state.shape[2], "bilinear weight")
+    local in2 = positive_integer(weight_state.shape[3], "bilinear weight")
+    assert(#first_state.shape >= 1 and #second_state.shape >= 1,
+        "bilinear inputs must have at least one dimension")
+    assert(#first_state.shape == #second_state.shape,
+        "bilinear inputs must have matching ranks")
+    assert(first_state.shape[#first_state.shape] == in1 and second_state.shape[#second_state.shape] == in2,
+        "bilinear input final dimensions must match weight in_features")
+    local rank = #first_state.shape
+    local leading = {}
+    local rows = 1
+    for axis = 1, rank - 1 do
+        assert(first_state.shape[axis] == second_state.shape[axis],
+            "bilinear inputs must have matching leading shapes")
+        leading[axis] = first_state.shape[axis]
+        rows = rows * first_state.shape[axis]
+    end
+    assert(first_state.buffer.device == second_state.buffer.device
+        and first_state.buffer.device == weight_state.buffer.device,
+        "bilinear inputs and weight must share a device")
+    local bias_state = bias ~= nil and tensor.state(bias) or nil
+    if bias ~= nil then
+        assert(bias_state, "bilinear bias must be a tensor")
+        assert(#bias_state.shape == 1 and bias_state.shape[1] == out_features,
+            "bilinear bias shape must match weight out_features")
+        assert(bias_state.buffer.device == first_state.buffer.device,
+            "bilinear bias must be on the input device")
+    end
+    local tensors = { first_state, second_state, weight_state }
+    if bias_state then tensors[#tensors + 1] = bias_state end
+    for _, current in ipairs(tensors) do
+        local format = current.buffer.dtype
+        assert(format == "float32" or format == "float64" or format == "bfloat16",
+            "bilinear supports float32, float64, and bfloat16 tensors")
+    end
+    local has_float64 = false
+    for _, current in ipairs(tensors) do
+        if current.buffer.dtype == "float64" then has_float64 = true end
+    end
+    if has_float64 then
+        for _, current in ipairs(tensors) do
+            assert(current.buffer.dtype == "float64", "bilinear float64 operands must share dtype")
+        end
+    end
+    local narrow_output = first_state.buffer.dtype == "bfloat16"
+    local function wide(value, state)
+        if state and state.buffer.dtype == "bfloat16" then return value:cast("float32") end
+        return value
+    end
+    local left = wide(input1, first_state):reshape({ rows, in1 })
+    local right = wide(input2, second_state):reshape({ rows, in2 })
+    local kernel = wide(weight, weight_state)
+    local wide_bias = wide(bias, bias_state)
+    local result = require("snowmoon.ops.composites.einsum")("ri,oij,rj->ro", left, kernel, right)
+    if wide_bias then result = result + wide_bias end
+    local output_shape = {}
+    for axis = 1, #leading do output_shape[axis] = leading[axis] end
+    output_shape[#output_shape + 1] = out_features
+    result = result:reshape(output_shape)
+    if narrow_output then result = result:cast("bfloat16") end
+    return result
+end
+
+function functional.normalize(input, options)
+    local state = assert(tensor.state(input), "normalize expects an input tensor")
+    local rank = #state.shape
+    assert(rank >= 1, "normalize expects a tensor with at least one axis")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "normalize options must be a table")
+    for key in pairs(options) do
+        assert(key == "axis" or key == "p" or key == "epsilon",
+            "unknown normalize option: " .. tostring(key))
+    end
+    local format = state.buffer.dtype
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "normalize supports float32, float64, and bfloat16 tensors")
+    local axis = options.axis == nil and rank or options.axis
+    assert(type(axis) == "number" and axis % 1 == 0 and math.abs(axis) < 2^53,
+        "normalize axis must be an exact integer")
+    if axis < 0 then axis = rank + axis + 1 end
+    assert(axis >= 1 and axis <= rank, "normalize axis is out of range")
+    local p = options.p == nil and 2 or options.p
+    assert(type(p) == "number" and (p == math.huge or (p > 0 and p < math.huge)),
+        "normalize p must be positive or math.huge")
+    local epsilon = options.epsilon == nil and 1e-12 or options.epsilon
+    assert(type(epsilon) == "number" and epsilon >= 0 and epsilon < math.huge,
+        "normalize epsilon must be finite and non-negative")
+    local narrow = format == "bfloat16"
+    local value = narrow and input:cast("float32") or input
+    local norm
+    if p == math.huge then
+        norm = value:abs():max(axis, true)
+    elseif p == 2 then
+        norm = (value * value):sum(axis, true):sqrt()
+    else
+        norm = op("pow", value:abs(), p):sum(axis, true)
+        norm = p == 1 and norm or op("pow", norm, 1 / p)
+    end
+    local safe = op("where", norm:lt(epsilon), epsilon, norm)
+    local output = value / safe
+    return narrow and output:cast("bfloat16") or output
+end
+
+function functional.max_pool1d(input, kernel, options)
+    return pool1d.MaxPool1d(kernel, options)(input)
+end
+
+function functional.avg_pool1d(input, kernel, options)
+    return pool1d.AvgPool1d(kernel, options)(input)
+end
+
+function functional.adaptive_max_pool1d(input, output_size)
+    return pool1d.AdaptiveMaxPool1d(output_size)(input)
+end
+
+function functional.adaptive_avg_pool1d(input, output_size)
+    return pool1d.AdaptiveAvgPool1d(output_size)(input)
+end
+
+function functional.max_pool2d(input, kernel, options)
+    return pool2d.MaxPool2d(kernel, options)(input)
+end
+
+function functional.avg_pool2d(input, kernel, options)
+    return pool2d.AvgPool2d(kernel, options)(input)
+end
+
+function functional.adaptive_max_pool2d(input, output_size)
+    return pool3d.AdaptiveMaxPool2d(output_size)(input)
+end
+
+function functional.adaptive_avg_pool2d(input, output_size)
+    return pool3d.AdaptiveAvgPool2d(output_size)(input)
+end
+
+function functional.max_pool3d(input, kernel, options)
+    return pool3d.MaxPool3d(kernel, options)(input)
+end
+
+function functional.avg_pool3d(input, kernel, options)
+    return pool3d.AvgPool3d(kernel, options)(input)
+end
+
+function functional.adaptive_max_pool3d(input, output_size)
+    return pool3d.AdaptiveMaxPool3d(output_size)(input)
+end
+
+function functional.adaptive_avg_pool3d(input, output_size)
+    return pool3d.AdaptiveAvgPool3d(output_size)(input)
+end
+
+function functional.interpolate(input, size, options)
+    return resize2d(input, size, options)
+end
+
+functional.upsample = functional.interpolate
+
+local activation_module = require("snowmoon.nn.activation")
+for _, name in ipairs({
+    "relu", "leaky_relu", "elu", "selu", "sigmoid", "tanh", "swiglu", "softplus",
+    "log_sigmoid", "hardtanh", "hardswish", "mish", "prelu", "softsign", "tanhshrink",
+    "hardsigmoid", "glu", "threshold", "softshrink", "celu", "relu6", "hardshrink",
+    "softmin", "local_response_norm",
+}) do
+    functional[name] = activation_module[name]
+end
+functional.gelu = require("snowmoon.ops.composites.gelu")
+functional.silu = require("snowmoon.ops.primitives.silu")
+functional.swish = functional.silu
+local softmax_module = require("snowmoon.ops.composites.softmax")
+functional.softmax = softmax_module.softmax
+functional.log_softmax = softmax_module.log_softmax
+local regression_loss = require("snowmoon.nn.regression_loss")
+local loss_functions = {
+    cross_entropy = require("snowmoon.ops.composites.cross_entropy"),
+    binary_cross_entropy_with_logits = require("snowmoon.nn.binary_cross_entropy"),
+    mse_loss = regression_loss.mse_loss, l1_loss = regression_loss.l1_loss,
+    huber_loss = regression_loss.huber_loss, smooth_l1_loss = regression_loss.smooth_l1_loss,
+    margin_ranking_loss = regression_loss.margin_ranking_loss,
+    soft_margin_loss = regression_loss.soft_margin_loss,
+    hinge_embedding_loss = regression_loss.hinge_embedding_loss,
+    poisson_nll_loss = regression_loss.poisson_nll_loss,
+    gaussian_nll_loss = regression_loss.gaussian_nll_loss,
+    multilabel_soft_margin_loss = regression_loss.multilabel_soft_margin_loss,
+    binary_cross_entropy = regression_loss.binary_cross_entropy,
+    hinge_loss = regression_loss.hinge_loss,
+    nll_loss = require("snowmoon.nn.nll_loss").nll_loss,
+    kl_div = require("snowmoon.nn.kl_div"),
+    ctc_loss = require("snowmoon.ops.composites.ctc"),
+    dropout = require("snowmoon.ops.composites.dropout"),
+}
+for name, handler in pairs(loss_functions) do functional[name] = handler end
+
+local embedding_module = require("snowmoon.nn.embedding")
+local movement_module = require("snowmoon.ops.composites.movement")
+local linear_extra_module = require("snowmoon.ops.composites.linear_extra")
+local similarity_module = require("snowmoon.nn.similarity")
+local triplet_module = require("snowmoon.nn.triplet")
+local multi_margin_module = require("snowmoon.nn.multi_margin")
+local pixel_module = require("snowmoon.nn.pixel")
+local attention_module = require("snowmoon.nn.scaled_dot_product_attention")
+function functional.embedding_bag(weight, ids, offsets, options)
+    return embedding_module.apply_bag(weight, ids, offsets, options)
+end
+functional.cosine_similarity = similarity_module.cosine_similarity
+functional.cosine_embedding_loss = similarity_module.cosine_embedding_loss
+functional.pairwise_distance = similarity_module.pairwise_distance
+functional.triplet_margin_loss = triplet_module.triplet_margin_loss
+functional.multi_margin_loss = multi_margin_module.multi_margin_loss
+function functional.scaled_dot_product_attention(query, key, value, options)
+    return attention_module.run(query, key, value, options)
+end
+function functional.pixel_shuffle(input, upscale_factor)
+    return pixel_module.pixel_shuffle(input, upscale_factor)
+end
+function functional.pixel_unshuffle(input, downscale_factor)
+    return pixel_module.pixel_unshuffle(input, downscale_factor)
+end
+functional.one_hot = movement_module.one_hot
+functional.cdist = linear_extra_module.cdist
+functional.batch_norm = require("snowmoon.nn.batch_norm").batch_norm
+local group_norm_module = require("snowmoon.nn.group_norm")
+functional.group_norm = group_norm_module.group_norm
+functional.instance_norm = group_norm_module.instance_norm
+functional.rms_norm = require("snowmoon.nn.rms_norm").apply
+functional.channel_shuffle = pixel_module.channel_shuffle
+local dropout_nd_module = require("snowmoon.nn.dropout_nd")
+local function functional_dropout_nd(name, input, probability, options)
+    local layer = dropout_nd_module[name](probability, options)
+    layer:train()
+    return layer(input)
+end
+function functional.dropout1d(input, probability, options)
+    return functional_dropout_nd("Dropout1d", input, probability, options)
+end
+function functional.dropout2d(input, probability, options)
+    return functional_dropout_nd("Dropout2d", input, probability, options)
+end
+function functional.dropout3d(input, probability, options)
+    return functional_dropout_nd("Dropout3d", input, probability, options)
+end
+functional.rrelu = require("snowmoon.nn.rrelu").rrelu
+functional.resize2d = resize2d
+local rope_module = require("snowmoon.nn.rope")
+functional.rope = rope_module.apply
+functional.rope_tables = rope_module.tables
+local activation_linear = require("snowmoon.nn.activation_linear")
+functional.gelu_linear = activation_linear.gelu
+functional.relu_linear = activation_linear.relu
+functional.silu_linear = activation_linear.silu
+functional.ctc_decode = require("snowmoon.nn.ctc_decode")
+functional.quantize_linear = require("snowmoon.nn.quantized_linear").from_weight
+function functional.count_parameters(model, trainable)
+    assert(type(model) == "table" and type(model.num_parameters) == "function",
+        "count_parameters expects a module")
+    return model:num_parameters(trainable)
+end
+
+return functional

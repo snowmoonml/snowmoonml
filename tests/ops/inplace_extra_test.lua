@@ -1,0 +1,47 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local values = sm.tensor({ -2, 0.5, 3, 0 / 0 }, { 4 })
+assert(values:clamp_(-1, 2) == values)
+check.tensor(values:narrow(1, 1, 3), { 3 }, { -1, 0.5, 2 }, 1e-6)
+assert(values:get(4) ~= values:get(4))
+sm.clamp_(values, 0, 1)
+check.tensor(values:narrow(1, 1, 3), { 3 }, { 0, 0.5, 1 }, 1e-6)
+
+local nan_values = sm.tensor({ 0 / 0, math.huge, -math.huge, 2 }, { 4 })
+assert(sm.nan_to_num_(nan_values, { nan = 5, posinf = 6, neginf = -6 }) == nan_values)
+check.tensor(nan_values, { 4 }, { 5, 6, -6, 2 }, 0)
+local second_nan = sm.tensor({ 0 / 0, math.huge, -math.huge, 2 }, { 4 })
+second_nan:nan_to_num_({ nan = 1, posinf = 2, neginf = -2 })
+check.tensor(second_nan, { 4 }, { 1, 2, -2, 2 }, 0)
+
+local dividend = sm.tensor({ 5.5, -5.5, 4, 1.2 }, { 4 })
+assert(dividend:remainder_(2) == dividend)
+check.tensor(dividend, { 4 }, { 1.5, 0.5, 0, 1.2 }, 1e-6)
+sm.remainder_(dividend, sm.tensor({ -2, -2, -2, -2 }, { 4 }))
+check.tensor(dividend, { 4 }, { -0.5, -1.5, 0, -0.8 }, 1e-6)
+local fmod_values = sm.tensor({ 5.5, -5.5, 4, 1.2 }, { 4 })
+assert(fmod_values:fmod_(-2) == fmod_values)
+check.tensor(fmod_values, { 4 }, { 1.5, -1.5, 0, 1.2 }, 1e-6)
+sm.fmod_(fmod_values, 2)
+check.tensor(fmod_values, { 4 }, { 1.5, -1.5, 0, 1.2 }, 1e-6)
+check.fails("clamp requires a minimum or maximum bound", function() values:clamp_() end)
+check.fails("remainder divisor must be a number or tensor", function() values:remainder_("2") end)
+check.fails("expects a tensor", function() sm.nan_to_num_(nil) end)
+
+local kappa = sm.metrics.cohen_kappa({ num_classes = 2 })
+local predictions = sm.tensor({ 1, 2, 1, 1, 2, 2 }, { 6 }, { dtype = "int64" })
+local targets = sm.tensor({ 1, 2, 2, 1, 2, 1 }, { 6 }, { dtype = "int64" })
+kappa:update(predictions, targets)
+-- counts: [[2,1],[1,2]], total 6, po=4/6, pe=(3/6)^2+(3/6)^2=1/2, kappa=(2/3-1/2)/(1/2)=1/3
+assert(math.abs(kappa:compute() - 1 / 3) < 1e-6)
+local alias = sm.metrics.cohen_kappa_score({ num_classes = 2 })
+alias:update(predictions, targets)
+assert(math.abs(alias:compute() - 1 / 3) < 1e-6)
+assert(sm.metrics.cohen_kappa_score == sm.metrics.cohen_kappa)
+check.fails("num_classes must be a positive exact integer", function() sm.metrics.cohen_kappa({ num_classes = 0 }) end)
+check.fails("unknown metric option", function() sm.metrics.cohen_kappa({ num_classes = 2, bogus = true }) end)
+print("PASS in-place nan_to_num_/clamp_/remainder_/fmod_ methods and cohen_kappa metric validation")

@@ -21,17 +21,24 @@ local function positive(value, name)
     return value
 end
 
-local kinds = { accuracy = true, iou = true, precision = true, recall = true, f1 = true }
+local kinds = { accuracy = true, iou = true, precision = true, recall = true, f1 = true,
+    specificity = true, negative_predictive_value = true, false_positive_rate = true,
+    false_negative_rate = true, fbeta = true, false_discovery_rate = true,
+    false_omission_rate = true, hamming = true }
 
 local function new(options, mode)
     assert(kinds[mode], "unknown classification metric mode")
-    local per_class = mode ~= "accuracy"
+    local per_class = mode ~= "accuracy" and mode ~= "hamming"
     assert(options == nil or type(options) == "table", "expected metric options table")
     options = options or {}
-    local top_k_supported = mode == "accuracy" or mode == "precision" or mode == "recall"
+    local top_k_supported = mode == "accuracy" or mode == "hamming" or mode == "precision" or mode == "recall"
+        or mode == "specificity" or mode == "negative_predictive_value" or mode == "false_positive_rate"
+        or mode == "false_negative_rate" or mode == "fbeta" or mode == "false_discovery_rate"
+        or mode == "false_omission_rate"
     for name in pairs(options) do
         assert(name == "num_classes" or name == "axis" or name == "ignore_index"
-            or (per_class and name == "average") or (top_k_supported and name == "top_k"),
+            or (per_class and name == "average") or (top_k_supported and name == "top_k")
+            or (mode == "fbeta" and name == "beta"),
             "unknown metric option: " .. tostring(name))
     end
     local classes = options.num_classes
@@ -40,6 +47,10 @@ local function new(options, mode)
     if axis ~= nil then axis = positive(axis, "axis") end
     local k = options.top_k == nil and 1 or positive(options.top_k, "top_k")
     assert(not classes or k <= classes, "top_k exceeds num_classes")
+    local beta = options.beta == nil and 1 or options.beta
+    if mode == "fbeta" then
+        assert(type(beta) == "number" and beta > 0 and beta < math.huge, "metric beta must be positive and finite")
+    end
     local average = options.average == nil and "macro" or options.average
     assert(average == "macro" or average == "micro" or average == "none",
         "metric average must be macro, micro, or none")
@@ -47,7 +58,7 @@ local function new(options, mode)
     local ignore_raw = ignore
     if ignore ~= nil then ignore = int64.encode(ignore) end
     return setmetatable({ _mode = mode, _per_class = per_class, _configured_classes = classes, _axis = axis,
-        _k = k, _average = average, _ignore = ignore, _ignore_raw = ignore_raw, _counts = {} },
+        _k = k, _average = average, _ignore = ignore, _ignore_raw = ignore_raw, _beta = beta, _counts = {} },
         { __index = methods })
 end
 
@@ -178,6 +189,7 @@ end
 function methods:compute()
     local counts, total = self._counts, self._counts[2] or 0
     if self._mode == "accuracy" then return total == 0 and 0 or counts[3] / total end
+    if self._mode == "hamming" then return total == 0 and 0 or 1 - counts[3] / total end
 
     local classes = self._configured_classes
     local total_truth, total_predicted, total_matched = 0, 0, 0
@@ -196,6 +208,26 @@ function methods:compute()
             score = predicted > 0 and matched / predicted or 0
         elseif self._mode == "recall" then
             score = truth > 0 and matched / truth or 0
+        elseif self._mode == "specificity" then
+            local negatives = total - truth
+            score = negatives > 0 and (negatives - (predicted - matched)) / negatives or 0
+        elseif self._mode == "negative_predictive_value" then
+            local negative_predictions = total - predicted
+            score = negative_predictions > 0 and (total - truth - predicted + matched) / negative_predictions or 0
+        elseif self._mode == "false_positive_rate" then
+            local negatives = total - truth
+            score = negatives > 0 and (predicted - matched) / negatives or 0
+        elseif self._mode == "false_negative_rate" then
+            score = truth > 0 and (truth - matched) / truth or 0
+        elseif self._mode == "fbeta" then
+            local squared = self._beta * self._beta
+            local denominator = (1 + squared) * matched + squared * (truth - matched) + (predicted - matched)
+            score = denominator > 0 and (1 + squared) * matched / denominator or 0
+        elseif self._mode == "false_discovery_rate" then
+            score = predicted > 0 and (predicted - matched) / predicted or 0
+        elseif self._mode == "false_omission_rate" then
+            local negative_predictions = total - predicted
+            score = negative_predictions > 0 and (truth - matched) / negative_predictions or 0
         else
             local denominator = truth + predicted
             score = denominator > 0 and 2 * matched / denominator or 0
@@ -213,6 +245,30 @@ function methods:compute()
             return total_predicted > 0 and total_matched / total_predicted or 0
         elseif self._mode == "recall" then
             return total_truth > 0 and total_matched / total_truth or 0
+        elseif self._mode == "specificity" then
+            local negatives = classes * total - total_truth
+            local false_positives = total_predicted - total_matched
+            return negatives > 0 and (negatives - false_positives) / negatives or 0
+        elseif self._mode == "negative_predictive_value" then
+            local negative_predictions = classes * total - total_predicted
+            return negative_predictions > 0
+                and (classes * total - total_truth - total_predicted + total_matched) / negative_predictions or 0
+        elseif self._mode == "false_positive_rate" then
+            local negatives = classes * total - total_truth
+            local false_positives = total_predicted - total_matched
+            return negatives > 0 and false_positives / negatives or 0
+        elseif self._mode == "false_negative_rate" then
+            return total_truth > 0 and (total_truth - total_matched) / total_truth or 0
+        elseif self._mode == "fbeta" then
+            local squared = self._beta * self._beta
+            local denominator = (1 + squared) * total_matched + squared * (total_truth - total_matched)
+                + (total_predicted - total_matched)
+            return denominator > 0 and (1 + squared) * total_matched / denominator or 0
+        elseif self._mode == "false_discovery_rate" then
+            return total_predicted > 0 and (total_predicted - total_matched) / total_predicted or 0
+        elseif self._mode == "false_omission_rate" then
+            local negative_predictions = classes * total - total_predicted
+            return negative_predictions > 0 and (total_truth - total_matched) / negative_predictions or 0
         end
         local denominator = total_truth + total_predicted
         return denominator > 0 and 2 * total_matched / denominator or 0
@@ -232,5 +288,14 @@ function classification.iou(options) return new(options, "iou") end
 function classification.precision(options) return new(options, "precision") end
 function classification.recall(options) return new(options, "recall") end
 function classification.f1(options) return new(options, "f1") end
+function classification.specificity(options) return new(options, "specificity") end
+function classification.negative_predictive_value(options) return new(options, "negative_predictive_value") end
+function classification.false_positive_rate(options) return new(options, "false_positive_rate") end
+function classification.false_negative_rate(options) return new(options, "false_negative_rate") end
+function classification.fbeta(options) return new(options, "fbeta") end
+function classification.false_discovery_rate(options) return new(options, "false_discovery_rate") end
+function classification.false_omission_rate(options) return new(options, "false_omission_rate") end
+
+function classification.hamming(options) return new(options, "hamming") end
 
 return classification

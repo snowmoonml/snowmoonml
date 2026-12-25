@@ -236,4 +236,81 @@ extern "C" __global__ void sm_tensor_pointwise_kernel(sm_tensor_pointwise args)
     }
 }
 
+
+__device__ float fused_activation_input(const sm_fused_activation &args, sm_index i)
+{
+    return args.input_bfloat16
+        ? decode_bfloat16(((const unsigned short *)args.input)[i])
+        : ((const float *)args.input)[i];
+}
+
+extern "C" __global__ void sm_fused_activation_forward(const __grid_constant__ sm_fused_activation args)
+{
+    SM_GRID_LOOP(i, args.count) {
+        const float x = fused_activation_input(args, i);
+        float value;
+        if (args.kind == 1) {
+            value = x <= 0.0f ? 0.0f : x;
+        } else if (args.kind == 2) {
+            value = x < 0.0f ? (float)((double)x * (double)args.alpha) : x;
+        } else if (args.kind == 3 || args.kind == 4) {
+            if (x < 0.0f) {
+                const float exponential = (float)exp((double)x);
+                const float difference = (float)((double)exponential - 1.0);
+                const float curve = (float)((double)args.alpha * (double)difference);
+                if (args.kind == 3) value = curve;
+                else value = (float)((double)1.0507009873554805f * (double)curve);
+            } else if (args.kind == 3) {
+                value = x;
+            } else {
+                value = (float)((double)1.0507009873554805f * (double)x);
+            }
+        } else if (args.kind == 5) {
+            const double tail = exp(-fabs((double)x));
+            value = (float)(x >= 0.0f ? 1.0 / (1.0 + tail) : tail / (1.0 + tail));
+        } else if (args.kind == 6) {
+            value = (float)tanh((double)x);
+        } else {
+            value = x;
+        }
+        if (args.output_bfloat16) ((unsigned short *)args.output)[i] = encode_bfloat16(value);
+        else ((float *)args.output)[i] = value;
+    }
+}
+
+extern "C" __global__ void sm_fused_activation_backward(const __grid_constant__ sm_fused_activation args)
+{
+    SM_GRID_LOOP(i, args.count) {
+        const float x = fused_activation_input(args, i);
+        const float g = args.gradient[i];
+        float dx;
+        if (args.kind == 1) {
+            dx = x <= 0.0f ? 0.0f : g;
+        } else if (args.kind == 2) {
+            dx = x < 0.0f ? (float)((double)g * (double)args.alpha) : g;
+        } else if (args.kind == 3 || args.kind == 4) {
+            const float base = args.kind == 3 ? g
+                : (float)((double)g * (double)1.0507009873554805f);
+            if (x < 0.0f) {
+                const float exponential = (float)exp((double)x);
+                const float scaled = (float)((double)base * (double)args.alpha);
+                dx = (float)((double)scaled * (double)exponential);
+            } else {
+                dx = base;
+            }
+        } else if (args.kind == 5) {
+            const double tail = exp(-fabs((double)x));
+            const double denominator = 1.0 + tail;
+            dx = (float)((double)g * (tail / (denominator * denominator)));
+        } else if (args.kind == 6) {
+            const float output = (float)tanh((double)x);
+            const float square = (float)((double)output * (double)output);
+            const float factor = (float)(1.0 - (double)square);
+            dx = (float)((double)g * (double)factor);
+        } else {
+            dx = g;
+        }
+        args.input_gradient[i] = dx;
+    }
+}
 ]==]

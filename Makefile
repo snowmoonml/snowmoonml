@@ -184,6 +184,86 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/ops/einsum_test.lua cpu
 	"$(LUAJIT)" tests/ops/linalg_test.lua cpu
 	"$(LUAJIT)" tests/ops/decompositions_test.lua cpu
+	"$(LUAJIT)" tests/ops/pinv_test.lua
+	"$(LUAJIT)" tests/ops/linalg_rank_cond_test.lua
+	"$(LUAJIT)" tests/ops/lstsq_test.lua
+	"$(LUAJIT)" tests/ops/slogdet_test.lua
+	"$(LUAJIT)" tests/ops/matrix_power_test.lua
+	"$(LUAJIT)" tests/ops/diag_cross_test.lua
+	"$(LUAJIT)" tests/ops/diagonal_norm_test.lua
+	"$(LUAJIT)" tests/ops/linalg_more_test.lua
+	"$(LUAJIT)" tests/ops/tensorinv_test.lua
+	"$(LUAJIT)" tests/ops/movedim_multi_dot_test.lua
+	"$(LUAJIT)" tests/ops/pointwise_extra_test.lua
+	"$(LUAJIT)" tests/ops/misc_extra_test.lua
+	"$(LUAJIT)" tests/ops/cummax_test.lua
+	"$(LUAJIT)" tests/ops/linear_extra_test.lua
+	"$(LUAJIT)" tests/ops/linear_shortcuts_test.lua
+	"$(LUAJIT)" tests/ops/extra_ops_test.lua
+	"$(LUAJIT)" tests/ops/rounding_test.lua
+	"$(LUAJIT)" tests/ops/rounding_more_test.lua
+	"$(LUAJIT)" tests/ops/math_extra_test.lua
+	"$(LUAJIT)" tests/ops/prod_test.lua
+	"$(LUAJIT)" tests/nn/circular_pad_test.lua
+	"$(LUAJIT)" tests/ops/randperm_ctc_test.lua
+	"$(LUAJIT)" tests/ops/div_norm_test.lua
+	"$(LUAJIT)" tests/ops/layout_extra_test.lua
+	"$(LUAJIT)" tests/ops/metadata_inplace_test.lua
+	"$(LUAJIT)" tests/ops/inplace_extra_test.lua
+	"$(LUAJIT)" tests/metrics/probabilistic_test.lua
+	"$(LUAJIT)" tests/metrics/regression_test.lua
+	"$(LUAJIT)" tests/metrics/hamming_test.lua
+	"$(LUAJIT)" tests/metrics/overlap_aliases_test.lua
+	"$(LUAJIT)" tests/metrics/prf_support_test.lua
+	"$(LUAJIT)" tests/ops/more_tensor_ops_test.lua
+	"$(LUAJIT)" tests/ops/alias_methods_test.lua
+	"$(LUAJIT)" tests/ops/alias_methods_more_test.lua
+	"$(LUAJIT)" tests/ops/typical_metadata_test.lua
+	"$(LUAJIT)" tests/ops/min_p_sampling_test.lua
+	"$(LUAJIT)" tests/ops/more_methods_test.lua
+	"$(LUAJIT)" tests/ops/inplace_more_test.lua
+	"$(LUAJIT)" tests/ops/trig_test.lua
+	"$(LUAJIT)" tests/ops/trig_more_test.lua
+	"$(LUAJIT)" tests/ops/math_more2_test.lua
+	"$(LUAJIT)" tests/ops/fmax_fmin_test.lua
+	"$(LUAJIT)" tests/ops/math_transforms_test.lua
+	"$(LUAJIT)" tests/ops/atleast_misc_test.lua
+	"$(LUAJIT)" tests/ops/stats_integration_test.lua
+	"$(LUAJIT)" tests/ops/cg_test.lua
+	"$(LUAJIT)" tests/ops/indexing_extra_test.lua
+	"$(LUAJIT)" tests/ops/inplace_shape_norm_test.lua
+	"$(LUAJIT)" tests/ops/unflatten_take_atanh_test.lua
+	"$(LUAJIT)" tests/ops/inplace_rounding_test.lua
+	"$(LUAJIT)" tests/ops/inplace_math_ops_test.lua
+	"$(LUAJIT)" tests/ops/inplace_binary_test.lua
+	"$(LUAJIT)" tests/ops/inplace_float_binary_test.lua
+	"$(LUAJIT)" tests/data/sinks_test.lua
+	"$(LUAJIT)" tests/data/while_test.lua
+	"$(LUAJIT)" tests/nn/conv_transpose3d_test.lua
+	"$(LUAJIT)" tests/nn/fold_test.lua
+	"$(LUAJIT)" tests/data/pad_multiple_test.lua
+	"$(LUAJIT)" tests/ops/logical_isclose_test.lua
+	"$(LUAJIT)" tests/ops/diff_tile_unbind_test.lua
+	"$(LUAJIT)" tests/ops/cumprod_cat_size_test.lua
+	"$(LUAJIT)" tests/ops/reductions_extra_test.lua
+	"$(LUAJIT)" tests/ops/view_ravel_parameter_test.lua
+	"$(LUAJIT)" tests/ops/logcumsumexp_nan_test.lua
+	"$(LUAJIT)" tests/ops/random_alias_test.lua
+	"$(LUAJIT)" tests/data/chain_test.lua
+	"$(LUAJIT)" tests/data/zip_test.lua
+	"$(LUAJIT)" tests/data/interleave_enumerate_test.lua
+	"$(LUAJIT)" tests/data/json_test.lua
+	"$(LUAJIT)" tests/data/repeat_each_test.lua
+	"$(LUAJIT)" tests/data/window_test.lua
+	"$(LUAJIT)" tests/data/flat_map_test.lua
+	"$(LUAJIT)" tests/ops/linalg_aliases_test.lua
+	"$(LUAJIT)" tests/core/json_encode_test.lua
+	"$(LUAJIT)" tests/metrics/text_extra_test.lua
+	"$(LUAJIT)" tests/metrics/aliases_test.lua
+	"$(LUAJIT)" tests/core/inspect_helpers_test.lua
+	"$(LUAJIT)" tests/core/allclose_test.lua
+	"$(LUAJIT)" tests/core/logspace_test.lua
+	"$(LUAJIT)" tests/ops/triangular_solve_test.lua
 	"$(LUAJIT)" tests/ops/primitives/reduction_axes_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/cumsum_test.lua cpu
 	"$(LUAJIT)" -e 'require("tests.ops.composites.logsumexp_test")("cpu")'
@@ -204,7 +284,19 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/distributed/data_parallel_test.lua cpu
 	"$(LUAJIT)" tests/nn/batch_norm_remat_test.lua cpu
 	"$(LUAJIT)" tests/nn/activation_linear_test.lua cpu
-	"$(LUAJIT)" tests/nn/activation_modules_test.lua cpu
+	"$(LUAJIT)" tests/nn/activation_modules_test.lua
+	"$(LUAJIT)" tests/nn/activation_top_level_test.lua
+	"$(LUAJIT)" tests/nn/activation_top_level_more_test.lua
+	"$(LUAJIT)" tests/nn/activation_top_level_more2_test.lua
+	"$(LUAJIT)" tests/nn/rrelu_test.lua
+	"$(LUAJIT)" tests/nn/dropout_variants_top_level_test.lua
+	"$(LUAJIT)" tests/nn/norm_top_level_test.lua
+	"$(LUAJIT)" tests/nn/functional_namespace_test.lua
+	"$(LUAJIT)" tests/nn/batch_norm_functional_test.lua
+	"$(LUAJIT)" tests/nn/functional_more_namespace_test.lua
+	"$(LUAJIT)" tests/nn/nn_cdist_onehot_test.lua
+	"$(LUAJIT)" tests/nn/top_level_nn_exports_test.lua
+	"$(LUAJIT)" tests/nn/top_level_linear_extra_test.lua cpu
 	"$(LUAJIT)" -e 'require("tests.nn.swiglu_test")("cpu")'
 	"$(LUAJIT)" tests/nn/sequential_test.lua cpu
 	"$(LUAJIT)" tests/nn/attention_encoder_test.lua cpu
@@ -222,7 +314,47 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/core/float16_test.lua cpu
 	"$(LUAJIT)" tests/optim/grad_scaler_test.lua cpu
 	"$(LUAJIT)" tests/optim/master_weights_test.lua cpu
+	"$(LUAJIT)" tests/optim/schedule_extra_test.lua
+	"$(LUAJIT)" tests/optim/schedule_wsd_test.lua
+	"$(LUAJIT)" tests/optim/hooks_test.lua
+	"$(LUAJIT)" tests/optim/add_param_group_test.lua
+	"$(LUAJIT)" tests/optim/zero_grad_test.lua
 	"$(LUAJIT)" tests/module_lifetime.lua
+	"$(LUAJIT)" tests/nn/bf16_parameter_modules_test.lua cpu
+	"$(LUAJIT)" tests/nn/functional_extra_test.lua
+	"$(LUAJIT)" tests/nn/functional_more_test.lua
+	"$(LUAJIT)" tests/nn/loss_extra_test.lua
+	"$(LUAJIT)" tests/nn/pixel_unflatten_test.lua
+	"$(LUAJIT)" tests/nn/pool1d_test.lua
+	"$(LUAJIT)" tests/nn/pad_channel_test.lua
+	"$(LUAJIT)" tests/nn/margin_loss_test.lua
+	"$(LUAJIT)" tests/nn/similarity_loss_test.lua
+	"$(LUAJIT)" tests/nn/bilinear_transform_test.lua
+	"$(LUAJIT)" tests/nn/softmax2d_test.lua
+	"$(LUAJIT)" tests/nn/module_methods_extra_test.lua
+	"$(LUAJIT)" tests/nn/swiglu_module_test.lua
+	"$(LUAJIT)" tests/nn/normalize_test.lua
+	"$(LUAJIT)" tests/nn/functional_pooling_test.lua
+	"$(LUAJIT)" tests/nn/triplet_loss_test.lua
+	"$(LUAJIT)" tests/nn/multi_margin_test.lua
+	"$(LUAJIT)" tests/nn/parameter_containers_test.lua
+	"$(LUAJIT)" tests/nn/container_mutation_test.lua
+	"$(LUAJIT)" tests/nn/containers_remove_rename_test.lua
+	"$(LUAJIT)" tests/nn/swish_test.lua
+	"$(LUAJIT)" tests/nn/logsumexp_module_test.lua
+	"$(LUAJIT)" tests/nn/dropout_nd_test.lua
+	"$(LUAJIT)" tests/nn/binary_hinge_loss_test.lua
+	"$(LUAJIT)" tests/nn/removal_clear_test.lua
+	"$(LUAJIT)" tests/nn/module_dict_test.lua
+	"$(LUAJIT)" tests/nn/local_response_norm_test.lua
+	"$(LUAJIT)" tests/nn/padding_reflect_replication_test.lua
+	"$(LUAJIT)" tests/nn/padding_geometric_nd_test.lua
+	"$(LUAJIT)" tests/nn/rnn_test.lua
+	"$(LUAJIT)" tests/nn/module_count_test.lua
+	"$(LUAJIT)" tests/nn/norm_rank_variants_test.lua
+	"$(LUAJIT)" tests/nn/nll_loss_test.lua
+	"$(LUAJIT)" tests/nn/nll_more_loss_test.lua
+	"$(LUAJIT)" tests/nn/multilabel_padding_upsample_test.lua
 	"$(LUAJIT)" -e 'require("tests.nn.conv2d_test")("cpu")'
 	"$(LUAJIT)" tests/nn/conv_transpose_test.lua cpu
 	"$(LUAJIT)" tests/nn/volume_test.lua cpu
@@ -230,6 +362,11 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/nn/recurrent_test.lua cpu
 	"$(LUAJIT)" tests/nn/recurrent_stacked_test.lua cpu
 	"$(LUAJIT)" tests/nn/transformer_test.lua cpu
+	"$(LUAJIT)" -e 'require("tests.nn.llama_model_test")("cpu")'
+	"$(LUAJIT)" tests/nn/packed_documents_test.lua cpu
+	"$(LUAJIT)" tests/nn/tinystories_generate_test.lua cpu
+	"$(LUAJIT)" tests/nn/llama_generate_test.lua cpu
+	"$(LUAJIT)" -e 'require("tests.nn.gpt_neo_test")("cpu")'
 	"$(LUAJIT)" tests/nn/embedding_bag_test.lua cpu
 	"$(LUAJIT)" tests/nn/init_test.lua cpu
 	"$(LUAJIT)" tests/nn/init_extra_test.lua cpu
@@ -265,6 +402,24 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/data/jsonl_test.lua
 	"$(LUAJIT)" tests/data/csv_test.lua
 	"$(LUAJIT)" tests/data/shard_test.lua
+	"$(LUAJIT)" tests/data/shuffle_test.lua
+	"$(LUAJIT)" tests/data/slice_test.lua
+	"$(LUAJIT)" tests/data/tokenized_test.lua
+	"$(LUAJIT)" tests/data/skip_blank_test.lua
+	"$(LUAJIT)" tests/data/max_line_bytes_test.lua
+	"$(LUAJIT)" tests/data/extra_options_test.lua
+	"$(LUAJIT)" tests/data/map_test.lua
+	"$(LUAJIT)" tests/data/filter_test.lua
+	"$(LUAJIT)" tests/data/array_test.lua
+	"$(LUAJIT)" tests/data/range_test.lua
+	"$(LUAJIT)" tests/data/cycle_test.lua
+	"$(LUAJIT)" tests/data/filter_map_take_test.lua
+	"$(LUAJIT)" tests/data/tsv_test.lua
+	"$(LUAJIT)" tests/data/pad_sequence_test.lua
+	"$(LUAJIT)" tests/data/pack_sequences_test.lua
+	"$(LUAJIT)" tests/data/document_mask_test.lua cpu
+	"$(LUAJIT)" tests/release/rockspec_coverage.lua
+	sh tests/release/stage4_regression_test.sh "$(LUAJIT)"
 	"$(LUAJIT)" tests/data/prefetch_test.lua
 	sh tests/data/stream_resume.sh "$(LUAJIT)" cpu
 	sh tests/data/stream_resume.sh "$(LUAJIT)" cpu prefetch
@@ -285,6 +440,9 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/gpt_reference.lua cpu
 	"$(LUAJIT)" tests/checkpoint.lua cpu
 	"$(LUAJIT)" tests/checkpoint/safetensors_test.lua cpu
+	"$(LUAJIT)" tests/checkpoint/config_test.lua
+	"$(LUAJIT)" tests/checkpoint/metadata_test.lua
+	"$(LUAJIT)" tests/checkpoint/read_tensor_test.lua
 	sh tests/training/shakespeare_char.sh "$(LUAJIT)" cpu
 	sh tests/training/shakespeare_cli.sh "$(LUAJIT)"
 	"$(LUAJIT)" tests/audio.lua
@@ -382,6 +540,8 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/checkpoint/safetensors_test.lua cuda
 	"$(LUAJIT)" tests/nn/lora_test.lua cuda
 	"$(LUAJIT)" tests/nn/kv_cache_test.lua cuda
+	"$(LUAJIT)" tests/nn/packed_documents_test.lua cuda
+	"$(LUAJIT)" tests/data/document_mask_test.lua cuda
 	"$(LUAJIT)" tests/jit/onnx_export_test.lua cuda
 	"$(LUAJIT)" tests/autograd/value_and_grad_test.lua cuda
 	"$(LUAJIT)" tests/autograd/higher_order_test.lua cuda

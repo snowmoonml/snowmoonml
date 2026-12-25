@@ -117,4 +117,50 @@ explicit:step_with_grads({ tensor({ 5 }), false })
 check.tensor(x, { 1 }, { 1.5 })
 check.tensor(y, { 1 }, { 4 })
 
+do
+    local parameter = sm.tensor({ 1, 2 }, { 2 }, { device = device, dtype = "bfloat16" }):requires_grad_()
+    local gradient = sm.tensor({ 3, 4 }, { 2 }, { device = device })
+    parameter.grad = gradient
+    local norm = sm.optim.clip_grad_norm_({ parameter }, 2.5)
+    assert(norm == 5 and gradient:get(1) == 1.5 and gradient:get(2) == 2)
+end
+do
+    local p1 = tensor({ 1, 2, 3 }):requires_grad_()
+    local p2 = tensor({ 4, 5 }):requires_grad_()
+    local g1 = tensor({ -3, 0.25, 4 })
+    local g2 = sm.tensor({ 2, -5 }, { 2 }, { device = device })
+    p1.grad, p2.grad = g1, g2
+    local version_before = g1:version()
+    sm.optim.clip_grad_value_({ p1, p2 }, 1.5)
+    check.tensor(g1, { 3 }, { -1.5, 0.25, 1.5 })
+    check.tensor(g2, { 2 }, { 1.5, -1.5 })
+    assert(g1:version() == version_before + 1 and g2:version() == 1)
+    local base = tensor({ -9, -9, 3, -4 })
+    local view = base:slice(1, 2, 4)
+    p1.grad = view
+    sm.optim.clip_grad_value_({ p1 }, 2)
+    check.tensor(base, { 4 }, { -9, -2, 2, -2 })
+    local padded = sm.zeros({ 3 }, { device = device })
+    local bf = sm.tensor({ 1, 2 }, { 2 }, { device = device, dtype = "bfloat16" }):requires_grad_()
+    local bf_grad = tensor({ 3, -4 })
+    bf.grad = bf_grad
+    sm.optim.clip_grad_value_({ bf }, 2)
+    check.tensor(bf_grad, { 2 }, { 2, -2 })
+    local bad = tensor({ 1 }):requires_grad_()
+    bad.grad = tensor({ 1 })
+    check.fails("separate parameter and gradient storage", function()
+        bad.grad = bad
+        sm.optim.clip_grad_value_({ bad }, 1)
+    end)
+    check.fails("max_norm", function() sm.optim.clip_grad_value_({ p1 }, -1) end)
+    check.fails("parameters must be", function() sm.optim.clip_grad_value_({ sm.indices({ 1 }) }, 1) end)
+    local in_grad = tensor({ -3, 0.25, 4 })
+    local in_grad2 = tensor({ 2, -5 })
+    local clipped_values = sm.optim.clip_by_global_value({ in_grad, false, in_grad2 }, 1.5)
+    check.tensor(clipped_values[1], { 3 }, { -1.5, 0.25, 1.5 })
+    assert(clipped_values[2] == false)
+    check.tensor(clipped_values[3], { 2 }, { 1.5, -1.5 })
+    check.tensor(in_grad, { 3 }, { -3, 0.25, 4 })
+    assert(clipped_values[1] ~= in_grad and in_grad:version() == 0)
+end
 print("PASS " .. device .. " global gradient clipping and explicit optimizer updates")

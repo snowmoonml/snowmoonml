@@ -56,14 +56,44 @@ local function scale(gradient, factor, inplace)
     return output
 end
 
+function clip.grad_norm(parameters)
+    capture.require_eager("computing gradient norm")
+    replay.reject("computing gradient norm")
+    layout.dense_length(parameters, "grad_norm parameters", tensor.state)
+    local targets, seen, gradients = {}, {}, {}
+    for _, parameter in ipairs(parameters) do
+        local state = tensor.state(parameter)
+        assert(state and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
+            and not tape.node(tape.graph(), parameter),
+            "grad_norm parameters must be float32/bfloat16 leaf tensors")
+        targets[state.buffer] = true
+    end
+    for _, parameter in ipairs(parameters) do
+        local gradient = rawget(parameter, "grad")
+        if gradient ~= nil and not seen[parameter] then
+            local target, source = tensor.state(parameter), gradient_state(gradient)
+            assert(layout.same_shape(target.shape, source.shape) and target.buffer.device == source.buffer.device,
+                "gradient shape and device must match its parameter")
+            if source.count > 0 then
+                assert(not targets[source.buffer], "grad_norm requires separate parameter and gradient storage")
+                targets[source.buffer] = true
+                seen[parameter] = true
+                gradients[#gradients + 1] = gradient
+            end
+        end
+    end
+    return total_norm(gradients)
+end
+
 function clip.clip_grad_norm_(parameters, max_norm)
     validate_limit(max_norm)
     layout.dense_length(parameters, "clip_grad_norm_ parameters", tensor.state)
     local targets, seen, gradients = {}, {}, {}
     for _, parameter in ipairs(parameters) do
         local state = tensor.state(parameter)
-        assert(state and state.buffer.dtype == "float32" and not tape.node(tape.graph(), parameter),
-            "clip_grad_norm_ parameters must be float32 leaf tensors")
+        assert(state and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
+            and not tape.node(tape.graph(), parameter),
+            "clip_grad_norm_ parameters must be float32/bfloat16 leaf tensors")
         targets[state.buffer] = true
     end
     for _, parameter in ipairs(parameters) do
@@ -89,6 +119,69 @@ function clip.clip_grad_norm_(parameters, max_norm)
     return norm
 end
 
+function clip.clip_grad_value_(parameters, max_value)
+    validate_limit(max_value)
+    layout.dense_length(parameters, "clip_grad_value_ parameters", tensor.state)
+    local targets, seen, gradients = {}, {}, {}
+    for _, parameter in ipairs(parameters) do
+        local state = tensor.state(parameter)
+        assert(state and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
+            and not tape.node(tape.graph(), parameter),
+            "clip_grad_value_ parameters must be float32/bfloat16 leaf tensors")
+        targets[state.buffer] = true
+    end
+    for _, parameter in ipairs(parameters) do
+        local gradient = rawget(parameter, "grad")
+        if gradient ~= nil and not seen[parameter] then
+            local target, source = tensor.state(parameter), gradient_state(gradient)
+            assert(layout.same_shape(target.shape, source.shape) and target.buffer.device == source.buffer.device,
+                "gradient shape and device must match its parameter")
+            if source.count > 0 then
+                assert(not targets[source.buffer], "gradient clipping requires separate parameter and gradient storage")
+                targets[source.buffer] = true
+                tensor.assert_writable(source)
+                tape.assert_writes_allowed(gradient)
+            end
+            gradients[#gradients + 1], seen[parameter] = gradient, true
+        end
+    end
+    for _, gradient in ipairs(gradients) do
+        local source = tensor.state(gradient)
+        if source.count > 0 then
+            local backend = source.buffer.device == "cuda" and cuda or cpu
+            backend.clamp(source, source, max_value)
+            tensor.bump(source)
+        end
+    end
+end
+
+function clip.clip_by_global_value(gradients, max_value)
+    validate_limit(max_value)
+    layout.dense_length(gradients, "clip_by_global_value gradients", function(value)
+        return value == false or tensor.state(value)
+    end)
+    for _, value in ipairs(gradients) do
+        if value ~= false then gradient_state(value) end
+    end
+    local result = {}
+    for index, value in ipairs(gradients) do
+        if value == false then
+            result[index] = false
+        else
+            local input = tensor.state(value)
+            if input.count == 0 then
+                result[index] = value
+            else
+                local output = tensor.empty(input.shape, input.buffer.device, "float32")
+                local backend = input.buffer.device == "cuda" and cuda or cpu
+                backend.clamp(input, tensor.state(output), max_value)
+                result[index] = output
+            end
+        end
+    end
+    return result
+end
+
 function clip.clip_by_global_norm(gradients, max_norm)
     validate_limit(max_norm)
     layout.dense_length(gradients, "clip_by_global_norm gradients", function(value)
@@ -105,6 +198,19 @@ function clip.clip_by_global_norm(gradients, max_norm)
         result[index] = value ~= false and scale(value, factor, false) or false
     end
     return result, norm
+end
+
+function clip.zero_grad(parameters)
+    capture.require_eager("clearing gradients")
+    replay.reject("clearing gradients")
+    layout.dense_length(parameters, "zero_grad parameters", tensor.state)
+    for _, parameter in ipairs(parameters) do
+        local state = tensor.state(parameter)
+        assert(state and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
+            and not tape.node(tape.graph(), parameter),
+            "zero_grad parameters must be float32/bfloat16 leaf tensors")
+    end
+    for _, parameter in ipairs(parameters) do rawset(parameter, "grad", nil) end
 end
 
 return clip

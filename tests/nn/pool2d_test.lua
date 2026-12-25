@@ -96,5 +96,27 @@ return function(device)
             end)(point)
         end)
     end
+    do
+        local raw = tensor({ 5, 5, 1, 5, 2, 4 }, { 1, 2, 3, 1 }):cast("bfloat16")
+        for _, layer in ipairs({ sm.nn.MaxPool2d(2, { stride = 1 }),
+            sm.nn.AvgPool2d(2, { stride = 1, padding = 1, count_include_pad = false }) }) do
+            local input_bf = raw:requires_grad_()
+            local output = layer(input_bf)
+            assert(output:dtype() == "bfloat16")
+            local ref_input = raw:detach():cast("float32"):requires_grad_()
+            local reference = layer(ref_input):cast("bfloat16")
+            assert((output:cast("float32") - reference:cast("float32")):abs():max():get() == 0)
+            local probe = sm.ones(output:shape(), { device = device })
+            local loss = (output:cast("float32") * probe):sum()
+            loss:backward()
+            assert(input_bf.grad and input_bf.grad:dtype() == "float32" and input_bf.grad:isfinite():all():get())
+        end
+        local volume = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 1, 1, 2, 2, 2 }, { device = device }):cast("bfloat16")
+        local pooled = sm.nn.MaxPool3d({ 1, 2, 2 })(volume)
+        assert(pooled:dtype() == "bfloat16")
+        local adaptive = sm.nn.AdaptiveAvgPool2d({ 1, 1 })(raw)
+        assert(adaptive:dtype() == "bfloat16")
+        assert(sm.nn.AdaptiveAvgPool3d(1)(volume):dtype() == "bfloat16")
+    end
     print("PASS " .. device .. " pooling ties, overlaps, padding, strided inputs, higher-order, and numerical gradients")
 end

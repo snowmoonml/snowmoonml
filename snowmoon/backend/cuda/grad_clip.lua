@@ -57,4 +57,12 @@ function clip.scale(input, output, factor)
     compiler.enqueue("sm_grad_clip_scale", input.count, args, output, { input, metadata })
 end
 
+
+function clip.clamp(input, output, limit)
+    local args, metadata = arguments(input)
+    args[0].output, args[0].factor = output.buffer.data + output.offset, limit
+    args[0].inplace = input == output and 1 or 0
+    compiler.enqueue("sm_grad_clip_value", input.count, args, output, { input, metadata })
+end
+
 return clip

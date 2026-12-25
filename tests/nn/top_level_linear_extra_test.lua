@@ -1,0 +1,27 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+assert(sm.gelu_linear == sm.nn.gelu_linear)
+assert(sm.relu_linear == sm.nn.relu_linear)
+assert(sm.silu_linear == sm.nn.silu_linear)
+assert(sm.resize2d == sm.nn.resize2d)
+assert(sm.rope == sm.nn.rope)
+assert(sm.rope_tables == sm.nn.rope_tables)
+assert(sm.ctc_decode == sm.nn.ctc_decode)
+assert(sm.quantize_linear == sm.nn.quantize_linear)
+local model = sm.nn.Linear(2, 2)
+assert(sm.count_parameters(model) == 6 and sm.count_parameters(model) == sm.nn.count_parameters(model))
+local image = sm.ones({ 1, 2, 2, 1 })
+local resized = sm.resize2d(image, { 4, 4 })
+local method = image:resize2d({ 4, 4 })
+assert(resized:shape()[2] == 4 and resized:shape()[3] == 4)
+check.tensor(method, { 1, 4, 4, 1 }, resized:to_table({ flat = true }), 0)
+local linear_input = sm.tensor({ 1, 2 }, { 1, 2 })
+local w = sm.tensor({ 1, 0, 0, 1 }, { 2, 2 })
+local projected = sm.relu_linear(linear_input, w)
+assert(projected:shape()[1] == 1 and projected:shape()[2] == 2)
+check.fails("count_parameters expects a module", function() sm.count_parameters(nil) end)
+print("PASS top-level gelu/relu/silu_linear, resize2d method, rope, ctc_decode, quantize_linear, count_parameters")

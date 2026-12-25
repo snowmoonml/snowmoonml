@@ -6,10 +6,11 @@ local lines = require("snowmoon.data.lines")
 local replay = require("snowmoon.core.replay")
 
 local methods = {}
-local fields = { fingerprint = true, delimiter = true, quote = true, header = true }
+local fields = { fingerprint = true, delimiter = true, quote = true, header = true, skip_blank = true,
+    max_line_bytes = true, max_columns = true, trim_whitespace = true, comment = true }
 local metatable = { __index = methods }
 
-local function parse_line(line, delimiter, quote, offset)
+local function parse_line(line, delimiter, quote, offset, trim)
     local fields = {}
     local index, length = 1, #line
     while true do
@@ -43,11 +44,43 @@ local function parse_line(line, delimiter, quote, offset)
             if raw:find(quote, 1, true) then
                 error(("quote inside unquoted CSV field at byte %d"):format(offset), 0)
             end
+            if trim then raw = raw:match("^[ \t]*(.-)[ \t]*$") end
             fields[#fields + 1] = raw
             if not delimiter_at then return fields end
             index = delimiter_at + 1
             if index > length then fields[#fields + 1] = "" return fields end
         end
+    end
+end
+
+
+local function read_record(source, cursor, delimiter, quote, skip_blank, max_columns, trim, comment)
+    local raw_line, next_cursor = source:read(cursor)
+    while raw_line ~= nil and ((skip_blank and raw_line == "")
+        or (comment ~= nil and raw_line:sub(1, 1) == comment)) do
+        cursor = next_cursor
+        raw_line, next_cursor = source:read(cursor)
+    end
+    if raw_line == nil then return nil end
+    local parts = {}
+    while true do
+        local carriage = raw_line:sub(-1) == "\r"
+        local line = carriage and raw_line:sub(1, -2) or raw_line
+        parts[#parts + 1] = line
+        local combined = table.concat(parts, "\n")
+        local ok, record = pcall(parse_line, combined, delimiter, quote, cursor, trim)
+        if ok then
+            if max_columns ~= nil and #record > max_columns then
+                error(("CSV record at byte %d exceeds max_columns"):format(cursor), 0)
+            end
+            return record, next_cursor
+        end
+        local message = tostring(record)
+        if not message:find("unterminated quoted CSV field", 1, true) then error(record, 0) end
+        local following, following_cursor = source:read(next_cursor)
+        if following == nil then error(record, 0) end
+        if carriage then parts[#parts] = line .. "\r" end
+        raw_line, next_cursor = following, following_cursor
     end
 end
 
@@ -69,16 +102,22 @@ function methods:validate_cursor(cursor)
     assert_open(self)
     self._lines:validate_cursor(cursor)
     assert(cursor >= self._start, "CSV cursor precedes the header record")
+    local offset = self._start
+    while offset < cursor do
+        local _, next_offset = read_record(self._lines, offset, self._delimiter, self._quote, self._skip_blank, self._max_columns,
+            self._trim_whitespace, self._comment)
+        assert(next_offset ~= nil, "invalid CSV cursor byte offset")
+        assert(next_offset <= cursor, "CSV cursor is not a record boundary")
+        offset = next_offset
+    end
+    assert(offset == cursor, "CSV cursor is not a record boundary")
 end
 
 function methods:read(cursor)
     assert_open(self)
     assert(cursor >= self._start, "CSV cursor precedes the header record")
-    local line, next_cursor = self._lines:read(cursor)
-    if line == nil then return nil end
-    if line:sub(-1) == "\r" then line = line:sub(1, -2) end
-    local record = parse_line(line, self._delimiter, self._quote, cursor)
-    return record, next_cursor
+    return read_record(self._lines, cursor, self._delimiter, self._quote, self._skip_blank, self._max_columns,
+        self._trim_whitespace, self._comment)
 end
 
 function methods:header()
@@ -113,21 +152,45 @@ return function(path, options)
     end
     assert(delimiter ~= quote, "CSV source delimiter and quote must differ")
     assert(options.header == nil or type(options.header) == "boolean", "CSV source header must be a boolean")
-    local header = options.header == true
-    local source = lines(path, { fingerprint = options.fingerprint })
+    assert(options.skip_blank == nil or type(options.skip_blank) == "boolean",
+        "CSV source skip_blank must be a boolean")
+    local header, skip_blank = options.header == true, options.skip_blank == true
+    assert(options.trim_whitespace == nil or type(options.trim_whitespace) == "boolean",
+        "CSV source trim_whitespace must be a boolean")
+    local trim_whitespace = options.trim_whitespace == true
+    local comment = options.comment
+    if comment ~= nil then
+        assert(type(comment) == "string" and #comment == 1 and comment ~= "\n" and comment ~= "\r"
+            and comment ~= "\0", "CSV source comment must be a single non-newline character")
+    end
+    local max_line_bytes = options.max_line_bytes
+    if max_line_bytes ~= nil then
+        assert(type(max_line_bytes) == "number" and max_line_bytes >= 1 and max_line_bytes < 2^53
+            and max_line_bytes % 1 == 0, "CSV source max_line_bytes must be a positive exact integer")
+    end
+    local max_columns = options.max_columns
+    if max_columns ~= nil then
+        assert(type(max_columns) == "number" and max_columns >= 1 and max_columns < 2^53
+            and max_columns % 1 == 0, "CSV source max_columns must be a positive exact integer")
+    end
+    local source = lines(path, { fingerprint = options.fingerprint, max_line_bytes = max_line_bytes })
     local start_offset, header_record = 0, nil
     if header then
-        local ok, line, next_offset = pcall(source.read, source, 0)
-        if not ok then source:close() error(line, 0) end
-        if line == nil then source:close() error("CSV header is missing", 0) end
-        if line:sub(-1) == "\r" then line = line:sub(1, -2) end
-        local parsed
-        ok, parsed = pcall(parse_line, line, delimiter, quote, 0)
-        if not ok then source:close() error(parsed, 0) end
-        header_record, start_offset = parsed, next_offset
+        local ok, record, next_offset = pcall(read_record, source, 0, delimiter, quote, skip_blank, max_columns,
+            trim_whitespace, comment)
+        if not ok then source:close() error(record, 0) end
+        if record == nil then source:close() error("CSV header is missing", 0) end
+        header_record, start_offset = record, next_offset
     end
-    local identity = ("csv-v1:delimiter=%d:quote=%d:header=%d:%s"):format(
+    local prefix = "csv-v1:" .. (skip_blank and "skip_blank=1:" or "")
+        .. (max_line_bytes and ("max_line_bytes=" .. ("%.0f"):format(max_line_bytes) .. ":") or "")
+        .. (max_columns and ("max_columns=" .. ("%.0f"):format(max_columns) .. ":") or "")
+        .. (trim_whitespace and "trim_whitespace=1:" or "")
+        .. (comment and ("comment=" .. string.byte(comment) .. ":") or "")
+    local identity = prefix .. ("delimiter=%d:quote=%d:header=%d:%s"):format(
         string.byte(delimiter), string.byte(quote), header and 1 or 0, source:fingerprint())
     return setmetatable({ _lines = source, _delimiter = delimiter, _quote = quote,
-        _header = header_record, _start = start_offset, _identity = identity }, metatable)
+        _header = header_record, _start = start_offset, _skip_blank = skip_blank,
+        _max_columns = max_columns, _trim_whitespace = trim_whitespace, _comment = comment,
+        _identity = identity }, metatable)
 end

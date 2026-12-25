@@ -112,4 +112,13 @@ check.fails("failed input", function()
 end)
 assert(p.grad == old_grad and p:get() == 2)
 
+do
+    local bf_parameter = sm.tensor({ 1, 2 }, { 2 }, { device = device, dtype = "bfloat16" }):requires_grad_()
+    local mean, grads = sm.optim.accumulate_gradients({ bf_parameter }, iterator({ 1, 2 }), function(n)
+        local wide = bf_parameter:cast("float32")
+        return (wide * n):sum(), 1
+    end)
+    assert(math.abs(mean - 4.5) <= 1e-6 and grads[1]:dtype() == "float32")
+    assert(math.abs(grads[1]:get(1) - 1.5) <= 1e-6 and math.abs(grads[1]:get(2) - 1.5) <= 1e-6)
+end
 print("PASS " .. device .. " uneven, masked, weighted gradient accumulation and AdamW equivalence")

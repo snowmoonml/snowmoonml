@@ -44,6 +44,11 @@ local function functional(instance, name)
 end
 
 local function forward(self, input)
+    if self._expected_ranks ~= nil then
+        local state = tensor.state(input)
+        local rank = state and #state.shape or 0
+        assert(self._expected_ranks[rank], self._rank_name .. " expects " .. self._rank_description)
+    end
     return normalize(input, self._channels, self._groups, self._axis, self._epsilon, self.weight, self.bias, self._name)
 end
 

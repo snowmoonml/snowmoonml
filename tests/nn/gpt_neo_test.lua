@@ -187,6 +187,75 @@ return function(device)
     for key, value in pairs(tensors) do wrong[key] = value end
     wrong["transformer.h.0.mlp.c_proj.bias"] = values({ 3 }, 2)
     check.fails("shape mismatch", function() gpt_neo.load_hf_weights(model, wrong) end)
+    do
+        local exported = gpt_neo.hf_tensors(model)
+        local reloaded = gpt_neo.new(config, device)
+        gpt_neo.load_hf_weights(reloaded, exported)
+        local reloaded_logits = sm.no_grad(function() return reloaded(ids) end)
+        assert((reloaded_logits - full):abs():max():get() <= tolerance)
+    end
+
+    for _, name in ipairs({ "gelu", "relu", "silu" }) do
+        local variant_config = {}
+        for key, value in pairs(config) do variant_config[key] = value end
+        variant_config.activation_function = name
+        local variant = gpt_neo.new(variant_config, device)
+        assert(variant._blocks[1].activation_function == name)
+        gpt_neo.load_hf_weights(variant, tensors)
+        local variant_logits = sm.no_grad(function() return variant(ids) end)
+        assert(variant_logits:isfinite():all():get(), "GPT-Neo " .. name .. " produced non-finite logits")
+        local mapped = gpt_neo.config_from_hf({
+            model_type = "gpt_neo", vocab_size = 7, hidden_size = 4, num_heads = 2, num_layers = 1,
+            max_position_embeddings = 8, activation_function = name,
+            attention_dropout = 0, resid_dropout = 0, embed_dropout = 0,
+        })
+        assert(mapped.activation_function == name)
+    end
+    do
+        local custom_config = {}
+        for key, value in pairs(config) do custom_config[key] = value end
+        custom_config.intermediate_size = 6
+        local custom = gpt_neo.new(custom_config, device)
+        assert(custom.config.intermediate_size == 6)
+        local custom_tensors = gpt_neo.hf_tensors(custom)
+        local custom_loaded = gpt_neo.new(custom_config, device)
+        gpt_neo.load_hf_weights(custom_loaded, custom_tensors)
+        local custom_logits = sm.no_grad(function() return custom_loaded(ids) end)
+        assert(custom_logits:isfinite():all():get())
+        local mapped = gpt_neo.config_from_hf({
+            model_type = "gpt_neo", vocab_size = 7, hidden_size = 4, num_heads = 2, num_layers = 2,
+            max_position_embeddings = 8, intermediate_size = 6, activation_function = "gelu_new",
+            attention_dropout = 0, resid_dropout = 0, embed_dropout = 0,
+        })
+        assert(mapped.intermediate_size == 6)
+        local directory = os.tmpname()
+        os.remove(directory)
+        assert(os.execute("mkdir -p '" .. directory .. "'"))
+        gpt_neo.save_pretrained(custom, directory)
+        local reloaded = gpt_neo.from_pretrained(directory, { device = device, context = 6 })
+        assert(reloaded.config.intermediate_size == 6)
+        assert((sm.no_grad(function() return reloaded(ids) end) - custom_logits):abs():max():get() <= tolerance)
+        assert(os.execute("rm -rf '" .. directory .. "'"))
+        check.fails("GPT-Neo intermediate_size", function()
+            gpt_neo.new({ vocab_size = 7, hidden_size = 4, num_heads = 2, num_layers = 1,
+                max_positions = 8, intermediate_size = 0 }, device)
+        end)
+    end
+    do
+        local alias = gpt_neo.config_from_hf({
+            model_type = "gpt_neo", vocab_size = 7, hidden_size = 4, num_heads = 2, num_layers = 1,
+            max_position_embeddings = 8, activation_function = "gelu_pytorch_tanh",
+            attention_dropout = 0, resid_dropout = 0, embed_dropout = 0,
+        })
+        assert(alias.activation_function == "gelu_new")
+        local alias_model = gpt_neo.new(alias, device)
+        assert(alias_model._blocks[1].activation_function == "gelu_new")
+    end
+    check.fails("expected gelu_new, gelu, gelu_pytorch_tanh, relu, or silu activation", function()
+        gpt_neo.config_from_hf({ model_type = "gpt_neo", vocab_size = 7, hidden_size = 4, num_heads = 2,
+            num_layers = 1, max_position_embeddings = 8, activation_function = "tanh",
+            attention_dropout = 0, resid_dropout = 0, embed_dropout = 0 })
+    end)
     check.fails("expected a gpt_neo HuggingFace config", function()
         gpt_neo.config_from_hf({ model_type = "gpt2" })
     end)
@@ -229,6 +298,26 @@ return function(device)
         end)
         check.fails("cannot read GPT-Neo weights", function()
             gpt_neo.from_pretrained(directory, { device = device, weights = "missing.safetensors" })
+        end)
+        assert(os.execute("rm -rf '" .. directory .. "'"))
+    end
+    do
+        local directory = os.tmpname()
+        os.remove(directory)
+        assert(os.execute("mkdir -p '" .. directory .. "'"))
+        local written = gpt_neo.save_pretrained(model, directory)
+        assert(written == directory .. "/model.safetensors")
+        local loaded = gpt_neo.from_pretrained(directory, { device = device })
+        assert(loaded.config.activation_function == model.config.activation_function)
+        assert(loaded.config.window_size == model.config.window_size)
+        assert((sm.no_grad(function() return loaded(ids) end) - full):abs():max():get() <= tolerance)
+        assert(os.remove(directory .. "/model.safetensors"))
+        local sharded_path = gpt_neo.save_pretrained(model, directory, { max_shard_size = 512 })
+        assert(sharded_path == directory .. "/model.safetensors.index.json")
+        local sharded_loaded = gpt_neo.from_pretrained(directory, { device = device })
+        assert((sm.no_grad(function() return sharded_loaded(ids) end) - full):abs():max():get() <= tolerance)
+        check.fails("unknown GPT-Neo save_pretrained option", function()
+            gpt_neo.save_pretrained(model, directory, { extra = true })
         end)
         assert(os.execute("rm -rf '" .. directory .. "'"))
     end
@@ -290,6 +379,82 @@ return function(device)
         local cached_local = sm.concat({ first_chunk, second_chunk }, 2)
         assert((cached_local - local_full):abs():max():get() <= positional_tolerance,
             "sliding-window local cached chunks differ from full forward")
+    end
+    do
+        local bf_config = {}
+        for key, value in pairs(config) do bf_config[key] = value end
+        bf_config.dtype = "bfloat16"
+        local normalized_bf = gpt_neo.config_from_hf({
+            model_type = "gpt_neo", vocab_size = 7, hidden_size = 4, num_heads = 2, num_layers = 2,
+            max_position_embeddings = 8, activation_function = "gelu_new",
+            attention_dropout = 0, resid_dropout = 0, embed_dropout = 0, torch_dtype = "bfloat16",
+        })
+        assert(normalized_bf.dtype == "bfloat16")
+        local bf_model = gpt_neo.new(bf_config, device)
+        assert(bf_model.wte.weight:dtype() == "bfloat16")
+        assert(bf_model._blocks[1].attention.q_proj.weight:dtype() == "bfloat16")
+        gpt_neo.load_hf_weights(bf_model, tensors)
+        local bf_logits = sm.no_grad(function() return bf_model(ids) end)
+        assert(bf_logits:isfinite():all():get())
+        local directory = os.tmpname()
+        os.remove(directory)
+        assert(os.execute("mkdir -p '" .. directory .. "'"))
+        gpt_neo.save_pretrained(bf_model, directory)
+        local loaded_bf = gpt_neo.from_pretrained(directory, { device = device, context = 6 })
+        assert(loaded_bf.config.dtype == "bfloat16")
+        assert(loaded_bf.wte.weight:dtype() == "bfloat16")
+        assert((sm.no_grad(function() return loaded_bf(ids) end) - bf_logits):abs():max():get() <= tolerance)
+        local override = gpt_neo.from_pretrained(directory, { device = device, context = 6, dtype = "float32" })
+        assert(override.config.dtype == "float32" and override.wte.weight:dtype() == "float32")
+        assert(os.execute("rm -rf '" .. directory .. "'"))
+        check.fails("GPT-Neo dtype", function()
+            local bad = {}
+            for key, value in pairs(bf_config) do bad[key] = value end
+            bad.dtype = "float16"
+            gpt_neo.new(bad, device)
+        end)
+    end
+    do
+        local hf_config = {
+            model_type = "gpt_neo", vocab_size = 7, hidden_size = 4, num_heads = 2, num_layers = 2,
+            max_position_embeddings = 8, activation_function = "gelu_new",
+            attention_dropout = 0, resid_dropout = 0, embed_dropout = 0,
+            bos_token_id = 1, eos_token_id = 2, pad_token_id = 0,
+            architectures = { "GPTNeoForCausalLM" }, initializer_range = 0.03,
+        }
+        local normalized_ids = gpt_neo.config_from_hf(hf_config)
+        assert(normalized_ids.bos_token_id == 1 and normalized_ids.eos_token_id == 2
+            and normalized_ids.pad_token_id == 0 and normalized_ids.initializer_range == 0.03
+            and normalized_ids.architectures[1] == "GPTNeoForCausalLM")
+        local id_config = {}
+        for key, value in pairs(config) do id_config[key] = value end
+        id_config.bos_token_id, id_config.eos_token_id, id_config.pad_token_id = 1, 2, 0
+        id_config.architectures, id_config.initializer_range = { "GPTNeoForCausalLM" }, 0.03
+        local id_model = gpt_neo.new(id_config, device)
+        assert(id_model.config.bos_token_id == 1 and id_model.config.pad_token_id == 0)
+        local directory = os.tmpname()
+        os.remove(directory)
+        assert(os.execute("mkdir -p '" .. directory .. "'"))
+        gpt_neo.save_pretrained(id_model, directory)
+        check.fails("already exists", function() gpt_neo.save_pretrained(id_model, directory) end)
+        gpt_neo.save_pretrained(id_model, directory, { overwrite = true })
+        local restored_ids = gpt_neo.from_pretrained(directory, { device = device, context = 6 })
+        assert(restored_ids.config.bos_token_id == 1 and restored_ids.config.eos_token_id == 2
+            and restored_ids.config.pad_token_id == 0 and restored_ids.config.initializer_range == 0.03
+            and restored_ids.config.architectures[1] == "GPTNeoForCausalLM")
+        assert(os.execute("rm -rf '" .. directory .. "'"))
+        check.fails("eos_token_id must be a non-negative exact integer", function()
+            local bad = {}
+            for key, value in pairs(hf_config) do bad[key] = value end
+            bad.eos_token_id = 1.5
+            gpt_neo.config_from_hf(bad)
+        end)
+        check.fails("initializer_range must be positive", function()
+            local bad = {}
+            for key, value in pairs(hf_config) do bad[key] = value end
+            bad.initializer_range = -1
+            gpt_neo.config_from_hf(bad)
+        end)
     end
     print("PASS " .. device .. " TinyStories GPT-Neo loader, unscaled attention, cached prefill/decode, and validation")
 end

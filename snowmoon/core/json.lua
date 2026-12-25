@@ -222,4 +222,89 @@ function json.decode(source, options)
     return result
 end
 
+local function quote_string(value)
+    assert(validate_utf8(value), "JSON string must be valid UTF-8")
+    return '"' .. value:gsub('[%z\1-\31"\\]', function(character)
+        if character == '"' then return '\\"' end
+        if character == "\\" then return "\\\\" end
+        if character == "\b" then return "\\b" end
+        if character == "\f" then return "\\f" end
+        if character == "\n" then return "\\n" end
+        if character == "\r" then return "\\r" end
+        if character == "\t" then return "\\t" end
+        return ("\\u%04x"):format(character:byte())
+    end) .. '"'
+end
+
+local function encode_number(value)
+    assert(value == value and value ~= math.huge and value ~= -math.huge,
+        "JSON numbers must be finite")
+    return ("%.17g"):format(value)
+end
+
+function json.encode(value, options)
+    if options == nil then options = {} end
+    assert(type(options) == "table", "JSON encode options must be a table")
+    for key in pairs(options) do
+        assert(key == "max_depth", "unknown JSON encode option: " .. tostring(key))
+    end
+    local max_depth = options.max_depth or 64
+    assert(type(max_depth) == "number" and max_depth >= 1 and max_depth < 2^53 and max_depth % 1 == 0,
+        "JSON max_depth must be a positive exact integer")
+    local active = {}
+    local function encode(current, depth)
+        if current == json.null then return "null" end
+        local kind = type(current)
+        if kind == "nil" then error("JSON value cannot be nil; use json.null", 0) end
+        if kind == "boolean" then return current and "true" or "false" end
+        if kind == "number" then return encode_number(current) end
+        if kind == "string" then return quote_string(current) end
+        if kind ~= "table" then error("unsupported JSON value type: " .. kind, 0) end
+        assert(not active[current], "JSON encode cannot serialize cyclic tables")
+        assert(depth < max_depth, "JSON value exceeds max_depth")
+        active[current] = true
+        local meta = getmetatable(current)
+        assert(meta == nil or meta == json.array or meta == json.object,
+            "JSON encode expects plain tables or json.array/json.object")
+        local array = meta == json.array
+        if meta == nil then
+            local count, only_positive = 0, true
+            for key in pairs(current) do
+                count = count + 1
+                if type(key) ~= "number" or key < 1 or key >= 2^53 or key % 1 ~= 0 then
+                    only_positive = false
+                    break
+                end
+            end
+            if only_positive and count > 0 then
+                for index = 1, count do
+                    if current[index] == nil then only_positive = false break end
+                end
+                array = only_positive and count == #current
+            end
+        end
+        local parts = {}
+        if array then
+            for index = 1, #current do
+                assert(current[index] ~= nil, "JSON arrays must not contain nil holes")
+                parts[index] = encode(current[index], depth + 1)
+            end
+            active[current] = nil
+            return "[" .. table.concat(parts, ",") .. "]"
+        end
+        local keys = {}
+        for key in pairs(current) do
+            assert(type(key) == "string", "JSON object keys must be strings")
+            keys[#keys + 1] = key
+        end
+        table.sort(keys)
+        for index, key in ipairs(keys) do
+            parts[index] = quote_string(key) .. ":" .. encode(current[key], depth + 1)
+        end
+        active[current] = nil
+        return "{" .. table.concat(parts, ",") .. "}"
+    end
+    return encode(value, 0)
+end
+
 return json

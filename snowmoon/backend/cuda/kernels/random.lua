@@ -170,7 +170,7 @@ extern "C" __global__ void sm_rope_tables_kernel(const __grid_constant__ sm_rope
         // Match the CPU table generator by rounding only the finished coefficients.
         const double frequency = pow((double)args.base, -(double)pair / (double)half);
         double sine, cosine;
-        sincos((double)token * frequency, &sine, &cosine);
+        sincos(((double)token / (double)args.scaling) * frequency, &sine, &cosine);
         const sm_index output = row * args.width + pair;
         args.output[output] = (float)cosine;
         args.output[output + half] = (float)sine;

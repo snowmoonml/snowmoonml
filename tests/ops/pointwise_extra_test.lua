@@ -1,0 +1,25 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local values = sm.tensor({ -2, 0, 3 }, { 3 })
+check.tensor(sm.clamp_min(values, 0), { 3 }, { 0, 0, 3 }, 0)
+check.tensor(sm.clamp_max(values, 1), { 3 }, { -2, 0, 1 }, 0)
+check.tensor(sm.clip_min(values, 0), { 3 }, { 0, 0, 3 }, 0)
+check.tensor(sm.clip_max(values, 1), { 3 }, { -2, 0, 1 }, 0)
+check.tensor(sm.reciprocal(sm.tensor({ 1, 2, 4 }, { 3 })), { 3 }, { 1, 0.5, 0.25 }, 1e-6)
+check.tensor(sm.log2(sm.tensor({ 1, 2, 8 }, { 3 })), { 3 }, { 0, 1, 3 }, 1e-5)
+check.tensor(sm.log10(sm.tensor({ 1, 10, 100 }, { 3 })), { 3 }, { 0, 1, 2 }, 1e-5)
+local g = sm.grad(function(value)
+    return sm.clamp_min(value, 0):sum() + sm.reciprocal(value + 4):sum()
+        + sm.log2(value + 4):sum() + sm.log10(value + 4):sum()
+end)(values)
+assert(g:isfinite():all():get())
+check.fails("requires a minimum bound", function() sm.clamp_min(values, nil) end)
+check.fails("requires a maximum bound", function() sm.clamp_max(values, nil) end)
+check.fails("expects a tensor", function() sm.reciprocal({ 1, 2 }) end)
+check.fails("expects a tensor", function() sm.log2(2) end)
+check.fails("expects a tensor", function() sm.log10("2") end)
+print("PASS clamp_min/max, clip_min/max, reciprocal, log2, and log10")

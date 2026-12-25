@@ -143,12 +143,39 @@ if device == "cpu" then
         check.fails(label .. " saved input 1 was modified in place", function() output:sum():backward() end)
         assert(input.grad == nil, "failed fused backward wrote a gradient")
     end
-    stale_cpu("layer_norm_cpu_rows", function(value)
+    stale_cpu("layer_norm_affine_cpu_rows", function(value)
         return sm.nn.LayerNorm(8, 1e-3, "cpu")(value)
     end, { 2, 8 })
+    stale_cpu("layer_norm_weighted_cpu_rows", function(value)
+        return sm.nn.LayerNorm(8, 1e-3, "cpu", false)(value)
+    end, { 2, 8 })
+    stale_cpu("layer_norm_cpu_rows", function(value)
+        return require("snowmoon.ops.composites.layer_norm")(value, 2, 8, 1e-3)
+    end, { 2, 8 })
     stale_cpu("rms_norm_cpu_rows", function(value)
+        return sm.nn.rms_norm(value)
+    end, { 2, 8 })
+    stale_cpu("rms_norm_weighted_cpu_rows", function(value)
         return sm.nn.RMSNorm(8, { device = "cpu" })(value)
     end, { 2, 8 })
+    do
+        local values = {}
+        for index = 1, 24 do values[index] = ((index * 13) % 17 - 8) / 9 end
+        local input = tensor(values, { 2, 4, 3 }):requires_grad_()
+        local weight = tensor({ 1, 1, 1, 1 }):requires_grad_()
+        local bias = tensor({ 0, 0, 0, 0 }):requires_grad_()
+        local output = sm.nn.group_norm(input, { groups = 2, axis = 2, weight = weight, bias = bias })
+        sm.no_grad(function() input:set_(99, 1, 1, 1) end)
+        check.fails("group_norm_affine_cpu_rows saved input 1 was modified in place", function()
+            output:sum():backward()
+        end)
+        assert(input.grad == nil and weight.grad == nil and bias.grad == nil,
+            "failed GroupNorm fused backward wrote a gradient")
+    end
+    do
+        local batch_norm = sm.nn.BatchNorm(8, { device = "cpu" }):eval()
+        stale_cpu("batch_norm_eval_cpu_rows", function(value) return batch_norm(value) end, { 2, 8 })
+    end
     stale_cpu("gelu_tanh_cpu", function(value) return sm.nn.gelu(value) end, { 2, 8 })
     stale_cpu("softmax", function(value) return sm.nn.softmax(value, 2) end, { 2, 8 })
     stale_cpu("log_softmax_cpu", function(value) return sm.nn.log_softmax(value, 2) end, { 2, 8 })
@@ -160,6 +187,11 @@ if device == "cpu" then
     sm.no_grad(function() logits:set_(9, 1, 1) end)
     check.fails("cross_entropy_rows saved input 1 was modified in place", function() loss:backward() end)
     assert(logits.grad == nil, "failed cross-entropy backward wrote a gradient")
+    local bf_logits = tensor(logit_values, { 2, 16 }):cast("bfloat16"):requires_grad_()
+    local bf_loss = sm.nn.cross_entropy(bf_logits, labels)
+    sm.no_grad(function() bf_logits:set_(9, 1, 1) end)
+    check.fails("cross_entropy_rows saved input 1 was modified in place", function() bf_loss:backward() end)
+    assert(bf_logits.grad == nil, "failed BF16 CPU cross-entropy backward wrote a gradient")
 end
 
 -- CUDA fused kernels preserve saved-input/output versions and leaf-gradient atomicity.
@@ -212,6 +244,65 @@ if device == "cuda" then
             log_output:sum():backward()
         end)
         assert(log_input.grad == nil, "failed log_softmax backward wrote a gradient")
+
+        local weighted_input = tensor(values, { 2, 8 }):requires_grad_()
+        local weighted = sm.nn.LayerNorm(8, 1e-3, "cuda", false)
+        weighted:load_state_dict({ weight = tensor({ 0.3, 0.7, 1.1, -0.5, 0.2, 0.9, 1.3, -0.8 }, { 8 }) })
+        local weighted_output = weighted(weighted_input)
+        sm.no_grad(function() weighted_input:set_(99, 1, 1) end)
+        check.fails("layer_norm_weighted_cuda_rows saved input 1 was modified in place", function()
+            weighted_output:sum():backward()
+        end)
+        assert(weighted_input.grad == nil and weighted.weight.grad == nil,
+            "failed weighted LayerNorm backwards wrote a gradient")
+
+        local bf_activation = tensor(values, { 2, 8 }):cast("bfloat16"):requires_grad_()
+        local activation_output
+        sm.autocast({ activations = "bfloat16" }, function()
+            activation_output = sm.nn.elu(bf_activation)
+        end)
+        sm.no_grad(function() bf_activation:set_(99, 1, 1) end)
+        check.fails("activation_cuda_rows saved input 1 was modified in place", function()
+            activation_output:cast("float32"):sum():backward()
+        end)
+        assert(bf_activation.grad == nil, "failed activation backward wrote a gradient")
+
+        local group_input = tensor(values, { 2, 8 }):requires_grad_()
+        local group_weight = tensor({ 0.5, 0.7, 0.9, 1.1, -0.3, 0.2, 0.4, 0.6 }, { 8 }):requires_grad_()
+        local group_bias = tensor({ 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8 }, { 8 }):requires_grad_()
+        local group_output = sm.nn.group_norm(group_input, {
+            groups = 2, weight = group_weight, bias = group_bias })
+        sm.no_grad(function() group_input:set_(99, 1, 1) end)
+        check.fails("group_norm_affine_cuda_rows saved input 1 was modified in place", function()
+            group_output:sum():backward()
+        end)
+        assert(group_input.grad == nil and group_weight.grad == nil and group_bias.grad == nil,
+            "failed CUDA GroupNorm backwards wrote a gradient")
+
+        local training_input = tensor(values, { 2, 8 }):requires_grad_()
+        local training = sm.nn.BatchNorm(8, { device = "cuda" }):train()
+        sm.no_grad(function()
+            training.weight:copy_(tensor({ 0.5, 0.7, 0.9, 1.1, -0.3, 0.2, 0.4, 0.6 }, { 8 }))
+            training.bias:copy_(tensor({ 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8 }, { 8 }))
+        end)
+        local training_output = training(training_input)
+        sm.no_grad(function() training_input:set_(99, 1, 1) end)
+        check.fails("batch_norm_train_cuda_rows saved input 1 was modified in place", function()
+            training_output:sum():backward()
+        end)
+        assert(training_input.grad == nil and training.weight.grad == nil and training.bias.grad == nil,
+            "failed CUDA BatchNorm training backwards wrote a gradient")
+
+        local bf_values = {}
+        for index = 1, 32 do bf_values[index] = ((index * 17 + 3) % 19 - 9) / 7 end
+        local bf_logits = tensor(bf_values, { 2, 16 }):cast("bfloat16"):requires_grad_()
+        local bf_labels = sm.indices({ 2, 5 }, { 2 }, { device = "cuda" })
+        local bf_loss = sm.nn.cross_entropy(bf_logits, bf_labels)
+        sm.no_grad(function() bf_logits:set_(9, 1, 1) end)
+        check.fails("cross_entropy_rows saved input 1 was modified in place", function()
+            bf_loss:backward()
+        end)
+        assert(bf_logits.grad == nil, "failed BF16 CUDA cross-entropy backward wrote a gradient")
     end
 end
 

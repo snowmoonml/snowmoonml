@@ -299,4 +299,19 @@ extern "C" __global__ void sm_grad_clip_scale(const __grid_constant__ sm_grad_cl
     }
 }
 
+extern "C" __global__ void sm_grad_clip_value(const __grid_constant__ sm_grad_clip args)
+{
+    const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
+    SM_GRID_LOOP(i, args.count) {
+        const sm_index offset = args.rank == 0 ? i : position(i, shape, shape + args.rank, args.rank);
+        double value = (double)args.input[offset];
+        const double limit = args.factor;
+        if (value == value) {
+            if (value > limit) value = limit;
+            else if (value < -limit) value = -limit;
+        }
+        args.output[args.inplace ? offset : i] = (float)value;
+    }
+}
+
 ]==]

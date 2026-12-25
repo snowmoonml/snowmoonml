@@ -15,14 +15,22 @@ local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
 local lora = {}
-local fields = { targets = true, rank = true, alpha = true, dropout = true, seed = true, generator = true }
+local fields = { targets = true, rank = true, alpha = true, dropout = true, seed = true, generator = true,
+    dtype = true }
 
 local function adapter_forward(self, input)
     if self.dropout then input = self.dropout(input) end
-    return input:matmul(self.a:transpose(1, 2)):matmul(self.b:transpose(1, 2)) * self.scale
+    local a, b = self.a, self.b
+    if a:dtype() == "bfloat16" then a = a:cast("float32") end
+    if b:dtype() == "bfloat16" then b = b:cast("float32") end
+    return input:matmul(a:transpose(1, 2)):matmul(b:transpose(1, 2)) * self.scale
 end
 
 local function adapted_forward(self, input)
+    if tensor.state(input) and input:dtype() == "bfloat16" then
+        local wide = input:cast("float32")
+        return (linear.forward(self, wide) + self.lora(wide)):cast("bfloat16")
+    end
     return linear.forward(self, input) + self.lora(input)
 end
 
@@ -50,7 +58,10 @@ local function config(options)
     local generator = options.generator
     assert(generator == nil or (dropout > 0 and prng.is_generator(generator)),
         "LoRA generator requires dropout and a random generator")
-    return { rank = rank, alpha = alpha, dropout = dropout, seed = options.seed, generator = generator }
+    local format = options.dtype or "float32"
+    assert(format == "float32" or format == "bfloat16", "LoRA dtype must be float32 or bfloat16")
+    return { rank = rank, alpha = alpha, dropout = dropout, seed = options.seed, generator = generator,
+        dtype = format }
 end
 
 local function targets(modules, names, selected)
@@ -115,15 +126,22 @@ local function apply(model, modules, names, settings, saved)
         local a, b
         if saved then
             local key_prefix = prefix(name)
-            a = binding.tensor(saved[key_prefix .. "a"], a_shape, "cpu", "float32", key_prefix .. "a")
-            b = binding.tensor(saved[key_prefix .. "b"], b_shape, "cpu", "float32", key_prefix .. "b")
+            a = binding.tensor(saved[key_prefix .. "a"], a_shape, "cpu", settings.dtype, key_prefix .. "a")
+            b = binding.tensor(saved[key_prefix .. "b"], b_shape, "cpu", settings.dtype, key_prefix .. "b")
             if device ~= "cpu" then a, b = a:to(device), b:to(device) end
             seen[key_prefix .. "a"], seen[key_prefix .. "b"] = true, true
+            a, b = a:requires_grad_(), b:requires_grad_()
+        elseif settings.dtype == "bfloat16" then
+            local raw = init.kaiming_uniform(a_shape, { source = prng.fold_in(key, index),
+                gain = 1 / math.sqrt(3), device = device })
+            a = raw:detach():cast("bfloat16"):requires_grad_()
+            b = tensor.full(b_shape, 0, { device = device, dtype = "bfloat16" }):requires_grad_()
         else
             a = init.kaiming_uniform(a_shape, { source = prng.fold_in(key, index), gain = 1 / math.sqrt(3), device = device })
             b = tensor.full(b_shape, 0, { device = device })
+            a, b = a:requires_grad_(), b:requires_grad_()
         end
-        prepared[index] = adapter(layer, settings, generator, a:requires_grad_(), b:requires_grad_())
+        prepared[index] = adapter(layer, settings, generator, a, b)
     end
     for name in pairs(saved or {}) do assert(seen[name], "unexpected LoRA tensor: " .. name) end
 
@@ -173,6 +191,7 @@ function lora.snapshot(model)
         rank = ("%.0f"):format(settings.rank),
         alpha = ("%.17g"):format(settings.alpha),
         dropout = ("%.17g"):format(settings.probability),
+        dtype = settings.dtype,
     }
 end
 
@@ -180,8 +199,15 @@ function lora.restore(model, saved, metadata)
     capture.require_eager("restoring LoRA adapters")
     replay.reject("restoring LoRA adapters")
     assert(metadata.snowmoon_adapter == "lora-v1", "unsupported Snowmoon LoRA adapter format")
+    local saved_dtype = metadata.dtype
+    if saved_dtype == nil then
+        for _, value in pairs(saved) do
+            local state = tensor.state(value)
+            if state then saved_dtype = state.buffer.dtype break end
+        end
+    end
     local settings = config({ rank = tonumber(metadata.rank), alpha = assert(tonumber(metadata.alpha), "missing LoRA alpha"),
-        dropout = assert(tonumber(metadata.dropout), "missing LoRA dropout") })
+        dropout = assert(tonumber(metadata.dropout), "missing LoRA dropout"), dtype = saved_dtype or "float32" })
     local modules, names = module_list(model)
     local current = existing(modules, names)
     local selected = {}

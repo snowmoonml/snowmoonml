@@ -1,0 +1,26 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+check.tensor(sm.logspace(0, 2, 3), { 3 }, { 1, 10, 100 }, 1e-5)
+local binary = sm.logspace(0, 2, 3, { base = 2 })
+check.tensor(binary, { 3 }, { 1, 2, 4 }, 1e-5)
+local open = sm.logspace(0, 2, 2, { endpoint = false })
+check.tensor(open, { 2 }, { 1, 10 }, 1e-5)
+assert(sm.logspace(1, 1, 0):shape()[1] == 0)
+assert(math.abs(sm.logspace(1, 2, 1):get(1) - 10) < 1e-5)
+local high = sm.logspace(0, 1, 2, { dtype = "float64" })
+assert(high:dtype() == "float64" and math.abs(high:get(2) - 10) < 1e-10)
+local tracked = sm.logspace(0, 1, 2, { requires_grad = true })
+assert(tracked:requires_grad())
+local shorthand = sm.logspace(0, 1, { base = 2 })
+assert(shorthand:shape()[1] == 100 and math.abs(shorthand:get(2) - 2 ^ (1 / 99)) < 1e-5)
+check.fails("start must be a finite number", function() sm.logspace(0 / 0, 1, 2) end)
+check.fails("steps must be a non-negative integer", function() sm.logspace(0, 1, -1) end)
+check.fails("base must be positive and not 1", function() sm.logspace(0, 1, 2, { base = 1 }) end)
+check.fails("base must be positive and not 1", function() sm.logspace(0, 1, 2, { base = -2 }) end)
+check.fails("unknown logspace option", function() sm.logspace(0, 1, 2, { extra = 1 }) end)
+check.fails("endpoint must be a boolean", function() sm.logspace(0, 1, 2, { endpoint = 1 }) end)
+print("PASS top-level logspace values, options, dtype, gradients, and validation")

@@ -2,11 +2,13 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local cpu = require("snowmoon.backend.cpu.softmax")
+local cpu_bf16 = require("snowmoon.backend.cpu.softmax_bf16")
 local log_softmax_cpu = require("snowmoon.backend.cpu.log_softmax")
 local cuda = require("snowmoon.backend.cuda.softmax")
 local capture = require("snowmoon.core.capture")
 local dropout_plan = require("snowmoon.ops.dropout_plan")
 local layout = require("snowmoon.core.layout")
+local precision = require("snowmoon.core.precision")
 local reduction = require("snowmoon.ops.reduction")
 local registry = require("snowmoon.ops.registry")
 local replay = require("snowmoon.core.replay")
@@ -58,7 +60,31 @@ registry.define{
 }
 
 registry.define{
+    name = "softmax_bf16_cpu_rows", arity = 1, parameters = 1, internal = true,
+    bfloat16 = true, mixed_dtypes = true,
+    shape = function(inputs, axis)
+        local shape = inputs[1].shape
+        local rank = #shape
+        assert(rank >= 1 and axis == rank, "softmax_bf16_cpu_rows expects the last axis")
+        return { shape = shape, width = shape[rank], axis = rank, rows = inputs[1].count / shape[rank] }
+    end,
+    forward = { cpu = cpu_bf16.forward },
+    save_inputs = { 1 },
+    backward = function(gradient, node)
+        local input = node.arguments[1]
+        local gradient_state = tensor.state(gradient)
+        if gradient_state.buffer.dtype ~= "float32" then gradient = gradient:cast("float32") end
+        if not layout.is_contiguous(tensor.state(gradient)) then gradient = gradient:to("cpu") end
+        local result = tensor.empty(node.plan.shape, "cpu", "float32")
+        cpu_bf16.backward(tensor.state(result), node.plan, tensor.state(input), tensor.state(gradient))
+        return result
+    end,
+    jvp = false,
+}
+
+registry.define{
     name = "softmax_rows", arity = 1, parameters = 3, internal = true, save_inputs = { 1 },
+    bfloat16 = true, mixed_dtypes = true,
     autocast_output = function(plan) return plan.divisor ~= nil end,
     shape = function(inputs, divisor, probability, seed)
         local dims = inputs[1].shape
@@ -98,6 +124,30 @@ registry.define{
 
 local function softmax(input, axis)
     local state = tensor.state(input)
+    if state and state.buffer.dtype == "bfloat16" then
+        if state.buffer.device == "cpu"
+            and not capture.current() and not replay.current()
+            and not registry.higher_order() and not registry.forward_active()
+            and state.count > 0 and layout.is_contiguous(state) then
+            local rank = #state.shape
+            local resolved = default_axis(rank, axis)
+            if resolved and resolved == rank and state.shape[rank] >= 8 then
+                return registry.call("softmax_bf16_cpu_rows", input, resolved)
+            end
+        end
+        if state.buffer.device == "cuda" and precision.get("activations") == "bfloat16"
+            and not capture.current() and not replay.current()
+            and not registry.higher_order() and not registry.forward_active()
+            and state.count > 0 and layout.is_contiguous(state) then
+            local rank = #state.shape
+            local resolved = default_axis(rank, axis)
+            if rank >= 1 and rank <= 4 and resolved and resolved == rank
+                and state.shape[rank] <= 256 then
+                return registry.call("softmax_rows", input)
+            end
+        end
+        return softmax(input:cast("float32"), axis):cast("bfloat16")
+    end
     if state and (state.buffer.dtype == "float64" or state.buffer.device == "metal" or state.buffer.device == "rocm") then
         return reference(input, axis)
     end
@@ -133,11 +183,25 @@ registry.define{
         cuda.backward_log(tensor.state(result), node.plan, tensor.state(value), tensor.state(output))
         return result
     end,
-    jvp = false,
+    higher_order = function(gradient, node)
+        local logits = node.arguments[1]
+        local axis = node.plan.axis
+        local probabilities = registry.call("softmax", logits, axis)
+        return gradient - probabilities * gradient:sum(axis, true)
+    end,
+    jvp = function(d, output, plan)
+        local tangent = d[1] or tensor.full_like(output, 0)
+        local probabilities = output:exp()
+        local total = (tangent * probabilities):sum(plan.axis, true)
+        return tangent - total
+    end,
 }
 
 local function log_softmax(input, axis)
     local state = tensor.state(input)
+    if state and state.buffer.dtype == "bfloat16" then
+        return log_softmax(input:cast("float32"), axis):cast("bfloat16")
+    end
     if state and state.buffer.device == "cuda" and state.buffer.dtype == "float32"
         and state.count > 0 and layout.is_contiguous(state)
         and not capture.current() and not replay.current()

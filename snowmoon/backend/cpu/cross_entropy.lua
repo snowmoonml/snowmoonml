@@ -2,20 +2,27 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local ffi = require("ffi")
+local dtype = require("snowmoon.core.dtype")
 ffi.cdef[[double log1p(double x);]]
 local float32 = ffi.typeof("float[1]")
+local bfloat16 = dtype.resolve("bfloat16")
+
+local function score_at(data, bits, index)
+    if bits then return bfloat16.decode(bits[index]) end
+    return data[index]
+end
 
 local cpu = {}
 
-local function row_log_norm(scores, base, classes, scratch)
-    local maximum = scores[base]
+local function row_log_norm(scores, bits, base, classes, scratch)
+    local maximum = score_at(scores, bits, base)
     for column = 1, classes - 1 do
-        local value = scores[base + column]
+        local value = score_at(scores, bits, base + column)
         if value > maximum then maximum = value end
     end
     local count, tail = 0, 0
     for column = 0, classes - 1 do
-        scratch[0] = scores[base + column] - maximum
+        scratch[0] = score_at(scores, bits, base + column) - maximum
         local shifted = scratch[0]
         if shifted == 0 then
             count = count + 1
@@ -50,14 +57,16 @@ function cpu.forward(output, plan, inputs)
     local classes = scores.count / rows
     assert(classes >= 1 and classes % 1 == 0, "cross_entropy logits must have a positive class count")
     local scratch = ffi.new(float32)
+    local bits = scores.buffer.dtype == "bfloat16"
+        and ffi.cast("uint16_t *", scores.buffer.data) or nil
     for row = 0, rows - 1 do
         local label = label_at(labels, row)
         if label < 1 or label > classes or label % 1 ~= 0 then
             error("cross_entropy target class out of range", 0)
         end
         local base = scores.offset + row * scores.strides[1]
-        local log_norm, maximum = row_log_norm(scores.buffer.data, base, classes, scratch)
-        scratch[0] = scores.buffer.data[base + label - 1] - maximum
+        local log_norm, maximum = row_log_norm(scores.buffer.data, bits, base, classes, scratch)
+        scratch[0] = score_at(scores.buffer.data, bits, base + label - 1) - maximum
         output.buffer.data[output.offset + row] = log_norm - scratch[0]
     end
 end
@@ -68,18 +77,21 @@ function cpu.backward(output, plan, gradient, original, labels)
     local classes = original.count / rows
     assert(classes >= 1 and classes % 1 == 0, "cross_entropy logits must have a positive class count")
     local scratch = ffi.new(float32)
+    local original_bits = original.buffer.dtype == "bfloat16"
+        and ffi.cast("uint16_t *", original.buffer.data) or nil
     for row = 0, rows - 1 do
         local label = label_at(labels, row)
         if label < 1 or label > classes or label % 1 ~= 0 then
             error("cross_entropy target class out of range", 0)
         end
         local base = original.offset + row * original.strides[1]
-        local _, maximum, count32, tail32 = row_log_norm(original.buffer.data, base, classes, scratch)
+        local _, maximum, count32, tail32 = row_log_norm(original.buffer.data, original_bits,
+            base, classes, scratch)
         local total = count32 + tail32
         local upstream = gradient.buffer.data[gradient.offset + row * gradient.strides[1]]
         local target = output.offset + row * output.strides[1]
         for column = 0, classes - 1 do
-            local raw = original.buffer.data[base + column]
+            local raw = score_at(original.buffer.data, original_bits, base + column)
             local is_max = raw == maximum
             local scaled = 1
             if not is_max then

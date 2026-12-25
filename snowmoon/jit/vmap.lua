@@ -6,6 +6,7 @@ local concatenate = require("snowmoon.ops.primitives.concat")
 local layout = require("snowmoon.core.layout")
 local precision = require("snowmoon.core.precision")
 local replay = require("snowmoon.core.replay")
+local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 local trace = require("snowmoon.jit.trace")
 
@@ -141,10 +142,27 @@ return function(fn, options)
         local outputs = {}
         for output = 1, output_count do
             local axis = get_axis(out_axes, output)
-            assert(axis ~= false, "sm.vmap out_axes=false requires an unmapped output")
-            local value = concatenate.stack(collected[output], 1)
-            layout.index(axis, #value:shape(), "sm.vmap output axis")
-            outputs[output] = move_axis(value, 1, axis)
+            if axis == false then
+                local first = collected[output][1]
+                for example = 2, size do
+                    local value = collected[output][example]
+                    local first_state, value_state = tensor.state(first), tensor.state(value)
+                    local same = layout.same_shape(first_state.shape, value_state.shape)
+                        and first_state.buffer.dtype == value_state.buffer.dtype
+                        and first_state.buffer.device == value_state.buffer.device
+                    if same and first_state.count > 0 then
+                        same = tape.no_grad(function()
+                            return first:eq(value):all():get()
+                        end)
+                    end
+                    assert(same, "sm.vmap out_axes=false requires an unmapped output")
+                end
+                outputs[output] = first
+            else
+                local value = concatenate.stack(collected[output], 1)
+                layout.index(axis, #value:shape(), "sm.vmap output axis")
+                outputs[output] = move_axis(value, 1, axis)
+            end
         end
         return unpack(outputs, 1, output_count)
     end

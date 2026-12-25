@@ -487,4 +487,34 @@ function testing.opcheck(operation, inputs, options)
     end)
 end
 
+function testing.allclose(actual, expected, options)
+    if options == nil then options = {} end
+    for key in pairs(options) do
+        assert(key == "rtol" or key == "atol", "unknown allclose option: " .. tostring(key))
+    end
+    local rtol = options.rtol == nil and 1e-5 or options.rtol
+    local atol = options.atol == nil and 1e-8 or options.atol
+    assert(type(rtol) == "number" and rtol >= 0 and rtol < math.huge, "allclose rtol must be finite and non-negative")
+    assert(type(atol) == "number" and atol >= 0 and atol < math.huge, "allclose atol must be finite and non-negative")
+    local actual_state = assert(tensor.state(actual), "allclose expects two tensors")
+    local expected_state = assert(tensor.state(expected), "allclose expects two tensors")
+    if not layout.same_shape(actual_state.shape, expected_state.shape)
+        or actual_state.count ~= expected_state.count then return false end
+    local left = actual:to("cpu"):to_table({ flat = true })
+    local right = expected:to("cpu"):to_table({ flat = true })
+    for index = 1, math.max(#left, #right) do
+        local a, b = left[index], right[index]
+        if type(a) == "number" and type(b) == "number" then
+            if a ~= a or b ~= b then
+                if a == a or b == b then return false end
+            elseif math.abs(a - b) > atol + rtol * math.abs(b) then
+                return false
+            end
+        elseif a ~= b then
+            return false
+        end
+    end
+    return true
+end
+
 return testing

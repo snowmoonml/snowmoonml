@@ -36,6 +36,7 @@ local function arguments(output, plan, scores, labels)
         labels = labels.buffer.data + labels.offset,
         rows = scores.shape[1], classes = scores.shape[2],
         index64 = labels.buffer.dtype == "int64" and 1 or 0,
+        scores_bfloat16 = scores.buffer.dtype == "bfloat16" and 1 or 0,
     }})
 end
 

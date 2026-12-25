@@ -14,7 +14,7 @@ return function(output, plan, inputs)
         position_offset = plan.offset, input_offset = source and source.offset or 0,
         batch_stride = plan.batch_stride, time_stride = plan.time_stride,
         index64 = source and source.buffer.dtype == "int64" and 1 or 0,
-        base = plan.base,
+        base = plan.base, scaling = plan.scaling or 1,
     }})
     compiler.enqueue("sm_rope_tables_kernel", output.count / 2, args, output, inputs)
 end

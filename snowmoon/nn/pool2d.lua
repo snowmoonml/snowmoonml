@@ -6,6 +6,11 @@ local spatial = require("snowmoon.nn.spatial")
 local registry = require("snowmoon.ops.registry")
 
 local function forward(self, input)
+    if input:dtype() == "bfloat16" then
+        return registry.call("pool2d", input:cast("float32"), self.kernel_h, self.kernel_w,
+            self.stride_h, self.stride_w, self.pad_h, self.pad_w, self.maximum,
+            self.include_padding):cast("bfloat16")
+    end
     return registry.call("pool2d", input, self.kernel_h, self.kernel_w, self.stride_h, self.stride_w,
         self.pad_h, self.pad_w, self.maximum, self.include_padding)
 end

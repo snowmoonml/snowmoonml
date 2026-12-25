@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local cpu = {}
+local cpu_eigh = require("snowmoon.backend.cpu.eigh")
 
 local function rotation(alpha, beta, gamma)
     if gamma == 0 then return 1, 0 end
@@ -16,7 +17,7 @@ end
 -- One-sided cyclic Jacobi SVD for contiguous batched CPU matrices.
 -- The input is provided as original [..., M, N]; internal Jacobi runs on the
 -- wider [max(M,N) x min(M,N)] orientation, matching the tensor composition.
-function cpu.run(input, left, singular, right_transposed, batches, input_rows, input_columns, sweeps, tolerance)
+local function jacobi_run(input, left, singular, right_transposed, batches, input_rows, input_columns, sweeps, tolerance)
     local source = input.buffer.data
     local source_offset = input.offset
     for batch = 0, batches - 1 do
@@ -115,6 +116,10 @@ function cpu.run(input, left, singular, right_transposed, batches, input_rows, i
             if first[1] == second[1] then return first[2] < second[2] end
             return first[1] > second[1]
         end)
+        local zero_threshold = (input.buffer.dtype == "float32" and 1e-6 or 1e-12) * spectral[1][1]
+        for column = 1, columns do
+            if spectral[column][1] <= zero_threshold then spectral[column][1] = 0 end
+        end
         -- Reorder matrix columns and right singular vectors by descending singular value.
         local reordered_matrix, reordered_basis = {}, {}
         for column = 1, columns do
@@ -190,6 +195,133 @@ function cpu.run(input, left, singular, right_transposed, batches, input_rows, i
         end
     end
     return true
+end
+
+
+-- Large well-conditioned matrices use a Gram eigen solve (reusing the direct
+-- Householder/QL eigen backend) for O(n^3) scaling; rank-deficient, poorly
+-- conditioned, small, and non-finite cases retain one-sided cyclic Jacobi.
+local function gram_run(input, left, singular, right_transposed, batches, input_rows, input_columns, sweeps)
+    local source = input.buffer.data
+    local source_offset = input.offset
+    local transposed = input_rows < input_columns
+    local rows = transposed and input_columns or input_rows
+    local columns = transposed and input_rows or input_columns
+    local left_data, singular_data = left.buffer.data, singular.buffer.data
+    local right_data = right_transposed.buffer.data
+    local ratio_limit = input.buffer.dtype == "float32" and 1e-5 or 1e-11
+    local matrix = {}
+    for batch = 0, batches - 1 do
+        local base = source_offset + batch * input_rows * input_columns
+        if not transposed then
+            for row = 0, rows - 1 do
+                for column = 0, columns - 1 do
+                    matrix[row * columns + column] = source[base + row * input_columns + column]
+                end
+            end
+        else
+            for row = 0, rows - 1 do
+                for column = 0, columns - 1 do
+                    matrix[row * columns + column] = source[base + column * input_columns + row]
+                end
+            end
+        end
+        local gram = {}
+        for first = 0, columns - 1 do
+            for second = 0, first do
+                local sum = 0
+                for row = 0, rows - 1 do
+                    local row_base = row * columns
+                    sum = sum + matrix[row_base + first] * matrix[row_base + second]
+                end
+                gram[first * columns + second] = sum
+                gram[second * columns + first] = sum
+            end
+        end
+        local eigenvalues, order = cpu_eigh.symmetric(gram, columns, sweeps, 1e-15)
+        if not eigenvalues then return false end
+        local largest, smallest = eigenvalues[columns], eigenvalues[1]
+        if largest <= 0 or smallest <= largest * ratio_limit then return false end
+        local pairs_data = {}
+        for output = 1, columns do
+            local eigen_column = order[columns - output + 1]
+            local vector = {}
+            for component = 1, columns do
+                vector[component] = gram[(component - 1) * columns + eigen_column]
+            end
+            local transformed = {}
+            local norm_squared = 0
+            for row = 1, rows do
+                local base_row = (row - 1) * columns
+                local sum = 0
+                for component = 1, columns do sum = sum + matrix[base_row + component - 1] * vector[component] end
+                transformed[row] = sum
+                norm_squared = norm_squared + sum * sum
+            end
+            if norm_squared <= 0 then return false end
+            pairs_data[#pairs_data + 1] = { norm_squared, vector, transformed, output }
+        end
+        table.sort(pairs_data, function(first, second)
+            if first[1] == second[1] then return first[4] < second[4] end
+            return first[1] > second[1]
+        end)
+        local vectors, left_vectors = {}, {}
+        for output = 1, columns do
+            local entry = pairs_data[output]
+            local singular_value = math.sqrt(entry[1])
+            singular_data[batch * columns + output - 1] = singular_value
+            local vector, transformed = {}, {}
+            for component = 1, columns do vector[component] = entry[2][component] end
+            for row = 1, rows do transformed[row] = entry[3][row] / singular_value end
+            vectors[output], left_vectors[output] = vector, transformed
+        end
+        local left_base = batch * input_rows * columns
+        if not transposed then
+            for row = 0, input_rows - 1 do
+                for column = 0, columns - 1 do
+                    left_data[left_base + row * columns + column] = left_vectors[column + 1][row + 1]
+                end
+            end
+            local right_base = batch * columns * input_columns
+            for column = 0, columns - 1 do
+                for component = 0, columns - 1 do
+                    right_data[right_base + column * input_columns + component] = vectors[column + 1][component + 1]
+                end
+            end
+        else
+            for component = 0, input_rows - 1 do
+                for column = 0, columns - 1 do
+                    left_data[left_base + component * columns + column] = vectors[column + 1][component + 1]
+                end
+            end
+            local right_base = batch * columns * input_columns
+            for row = 0, columns - 1 do
+                for component = 0, input_columns - 1 do
+                    right_data[right_base + row * input_columns + component] = left_vectors[row + 1][component + 1]
+                end
+            end
+        end
+    end
+    return true
+end
+
+function cpu.run(input, left, singular, right_transposed, batches, input_rows, input_columns, sweeps, tolerance)
+    local source = input.buffer.data
+    local source_offset = input.offset
+    for batch = 0, batches - 1 do
+        local base = source_offset + batch * input_rows * input_columns
+        for index = 0, input_rows * input_columns - 1 do
+            local value = source[base + index]
+            if value ~= value or value == math.huge or value == -math.huge then return false end
+        end
+    end
+    local columns = math.min(input_rows, input_columns)
+    if columns > 8 and gram_run(input, left, singular, right_transposed, batches,
+        input_rows, input_columns, sweeps) then
+        return true
+    end
+    return jacobi_run(input, left, singular, right_transposed, batches,
+        input_rows, input_columns, sweeps, tolerance)
 end
 
 return cpu

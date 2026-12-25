@@ -1,0 +1,53 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local x1 = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 })
+local x2 = sm.tensor({ 5, 6, 7, 8 }, { 2, 2 })
+local weight = sm.ones({ 3, 2, 2 })
+local bias = sm.tensor({ 1, 2, 3 }, { 3 })
+check.tensor(sm.nn.bilinear(x1, x2, weight, bias), { 2, 3 },
+    { 34, 35, 36, 106, 107, 108 }, 1e-5)
+check.tensor(sm.nn.bilinear(sm.tensor({ 1, 2 }, { 2 }), sm.tensor({ 5, 6 }, { 2 }), weight, bias),
+    { 3 }, { 34, 35, 36 }, 1e-5)
+local layer = sm.nn.Bilinear(2, 2, 3, { weight = weight, bias = bias })
+check.tensor(layer(x1, x2), { 2, 3 }, { 34, 35, 36, 106, 107, 108 }, 1e-5)
+local generated = sm.nn.Bilinear(2, 3, 4, { seed = 7 })
+assert(generated(x1, sm.ones({ 2, 3 })):shape()[1] == 2 and generated(x1, sm.ones({ 2, 3 })):shape()[2] == 4)
+local gx1, gx2, gw, gb = sm.grad(function(a, b, w, c)
+    return sm.nn.bilinear(a, b, w, c):sum()
+end)(x1, x2, weight, bias)
+assert(gx1:isfinite():all():get() and gx2:isfinite():all():get()
+    and gw:isfinite():all():get() and gb:isfinite():all():get())
+local bf = sm.nn.bilinear(x1:cast("bfloat16"), x2:cast("bfloat16"),
+    weight:cast("bfloat16"), bias:cast("bfloat16"))
+assert(bf:dtype() == "bfloat16" and bf:isfinite():all():get())
+local f64 = sm.nn.bilinear(x1:cast("float64"), x2:cast("float64"),
+    weight:cast("float64"), bias:cast("float64"))
+assert(f64:dtype() == "float64")
+check.fails("matching leading shapes", function()
+    sm.nn.bilinear(sm.ones({ 2, 2 }), sm.ones({ 3, 2 }), weight)
+end)
+check.fails("final dimensions must match", function()
+    sm.nn.bilinear(sm.ones({ 2, 3 }), x2, weight)
+end)
+check.fails("bias shape must match", function()
+    sm.nn.bilinear(x1, x2, weight, sm.ones({ 2 }))
+end)
+
+local matrix = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 })
+local permute = sm.nn.Permute({ 2, 1 })
+check.tensor(permute(matrix), { 3, 2 }, { 1, 4, 2, 5, 3, 6 }, 0)
+local pg = sm.grad(function(value) return permute(value):sum() end)(matrix)
+assert(pg:shape()[1] == 2 and pg:isfinite():all():get())
+check.fails("length must match input rank", function() sm.nn.Permute({ 1, 2, 3 })(matrix) end)
+check.fails("must be nonempty", function() sm.nn.Permute({}) end)
+local reshape = sm.nn.Reshape({ 3, 2 })
+check.tensor(reshape(matrix), { 3, 2 }, { 1, 2, 3, 4, 5, 6 }, 0)
+local rg = sm.grad(function(value) return reshape(value):sum() end)(matrix)
+assert(rg:shape()[1] == 2 and rg:isfinite():all():get())
+check.fails("must preserve the element count", function() sm.nn.Reshape({ 4, 2 })(matrix) end)
+check.fails("positive exact integers", function() sm.nn.Reshape({ 2, 0 }) end)
+print("PASS Bilinear, Permute, and Reshape modules")

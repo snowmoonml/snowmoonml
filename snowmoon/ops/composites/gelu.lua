@@ -7,6 +7,7 @@ local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
 local precision = require("snowmoon.core.precision")
 local registry = require("snowmoon.ops.registry")
+local replay = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
 
 local scale = math.sqrt(2 / math.pi)
@@ -23,11 +24,13 @@ end
 
 registry.define{
     name = "gelu_tanh_cpu", arity = 1, internal = true,
+    bfloat16 = true, mixed_dtypes = true,
     shape = function(inputs) return { shape = inputs[1].shape } end,
     forward = { cpu = cpu.forward },
     save_inputs = { 1 },
     backward = function(gradient, node)
         local value = gradient
+        if tensor.state(value).buffer.dtype ~= "float32" then value = value:cast("float32") end
         if not layout.is_contiguous(tensor.state(value)) then value = value:to(value:device()) end
         local result = tensor.empty(node.plan.shape, "cpu", "float32")
         cpu.backward(tensor.state(result), node.plan, tensor.state(value), tensor.state(node.arguments[1]))
@@ -78,12 +81,29 @@ registry.define{
     end,
 }
 
-return function(input, approximation)
-    if approximation == nil or approximation == "tanh" then
-        local state = tensor.state(input)
-        if state and state.buffer.device == "cpu" and state.buffer.dtype == "float32"
+local function gelu(input, approximation)
+    local state = tensor.state(input)
+    if state and state.buffer.dtype == "bfloat16" then
+        local native = state.buffer.device == "cuda"
+            and precision.get("activations") == "bfloat16"
             and state.count > 0 and layout.is_contiguous(state)
-            and not capture.current() and not registry.higher_order() then
+            and not capture.current() and not registry.higher_order()
+            and not registry.forward_active()
+        local native_cpu = state.buffer.device == "cpu"
+            and (approximation == nil or approximation == "tanh")
+            and state.count > 0 and layout.is_contiguous(state)
+            and not capture.current() and not replay.current() and not registry.higher_order()
+            and not registry.forward_active()
+        if not native and not native_cpu then
+            return gelu(input:cast("float32"), approximation):cast("bfloat16")
+        end
+    end
+    if approximation == nil or approximation == "tanh" then
+        if state and state.buffer.device == "cpu"
+            and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
+            and state.count > 0 and layout.is_contiguous(state)
+            and not capture.current() and not registry.higher_order()
+            and not registry.forward_active() then
             return registry.call("gelu_tanh_cpu", input)
         end
         local native_dtype = state and (state.buffer.dtype == "float32"
@@ -105,3 +125,5 @@ return function(input, approximation)
     end
     return exact(input)
 end
+
+return gelu

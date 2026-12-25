@@ -138,6 +138,48 @@ local function checkpoints(path, malformed)
     assert(untouched.left.lora == nil and untouched.left.weight:requires_grad())
 end
 
+do
+    local function bf_model()
+        local layer = sm.nn.Linear(2, 2, { weight = value({ 1, 2, 3, 4 }, { 2, 2 }):requires_grad_(), bias = false })
+        return lora.attach(layer, { rank = 1, seed = 17 })
+    end
+    local bf, ref = bf_model(), bf_model()
+    local raw = value({ 1, 2, 3, 4 }, { 2, 2 }):cast("bfloat16")
+    local bf_input = raw:requires_grad_()
+    local output = bf(bf_input)
+    assert(output:dtype() == "bfloat16")
+    local ref_input = raw:detach():cast("float32"):requires_grad_()
+    local ref_output = ref(ref_input):cast("bfloat16")
+    assert((output:cast("float32") - ref_output:cast("float32")):abs():max():get() == 0)
+    output:cast("float32"):sum():backward()
+    ref_output:cast("float32"):sum():backward()
+    assert(bf_input.grad and bf_input.grad:dtype() == "float32" and bf_input.grad:isfinite():all():get())
+    assert((bf_input.grad - ref_input.grad):abs():max():get() <= 1e-5)
+end
+
+do
+    local model = projection()
+    lora.attach(model, { rank = 1, seed = 17, dtype = "bfloat16" })
+    assert(model.lora.a:dtype() == "bfloat16" and model.lora.b:dtype() == "bfloat16")
+    local x = value({ 2, 3 }, { 1, 1, 2 })
+    local y = model(x)
+    assert(y:dtype() == "float32")
+    local bf_x = x:cast("bfloat16"):requires_grad_()
+    local bf_y = model(bf_x)
+    assert(bf_y:dtype() == "bfloat16" and bf_y:isfinite():all():get())
+    bf_y:cast("float32"):sum():backward()
+    assert(bf_x.grad:dtype() == "float32" and model.lora.a.grad:dtype() == "float32")
+    local path = os.tmpname() .. ".safetensors"
+    sm.checkpoint.save_adapter(path, model)
+    local fresh = projection()
+    sm.checkpoint.load_adapter(path, fresh)
+    assert(fresh.lora.a:dtype() == "bfloat16" and fresh.lora.b:dtype() == "bfloat16")
+    os.remove(path)
+    check.fails("dtype must be float32 or bfloat16", function()
+        lora.attach(projection(), { rank = 1, seed = 17, dtype = "float64" })
+    end)
+end
+
 local base = os.tmpname()
 local path, malformed = base .. ".safetensors", base .. ".bad.safetensors"
 local ok, err = pcall(function()

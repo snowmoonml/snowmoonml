@@ -126,5 +126,46 @@ return function(device)
     end
     identity(tensor({}, { 1, 0 }))
     assert(cached == 18 and (x * 2):get(1) == 4)
+    do
+        local loop = sm.jit(function(value)
+            local total = value * 0
+            for index = 1, 3 do total = total + value * (index + 0.5) end
+            return total
+        end)
+        local loop_input = tensor({ 1, 2, 3 }):requires_grad_()
+        local looped = loop(loop_input)
+        check.tensor(looped, { 3 }, { 7.5, 15, 22.5 })
+        looped:sum():backward()
+        check.tensor(loop_input.grad, { 3 }, { 7.5, 7.5, 7.5 })
+
+        local branch = sm.jit(function(value)
+            if value:shape()[1] > 2 then return value * 2 end
+            return value * 3
+        end)
+        local short = tensor({ 1, 2 }):requires_grad_()
+        local long = tensor({ 1, 2, 3 }):requires_grad_()
+        check.tensor(branch(short), { 2 }, { 3, 6 })
+        local doubled = branch(long)
+        check.tensor(doubled, { 3 }, { 2, 4, 6 })
+        doubled:sum():backward()
+        check.tensor(long.grad, { 3 }, { 2, 2, 2 })
+        check.tensor(sm.grad(function(value) return branch(value):sum() end)(long), { 3 }, { 2, 2, 2 })
+
+        local multi = sm.jit(function(left, right)
+            local product = left * right
+            return product:sum(), product
+        end)
+        local left = tensor({ 2, 3 }):requires_grad_()
+        local right = tensor({ 4, 5 }):requires_grad_()
+        local total, product = multi(left, right)
+        assert(total:get() == 23)
+        check.tensor(product, { 2 }, { 8, 15 })
+        local left_grad, right_grad = sm.grad(function(a, b)
+            local scalar, values = multi(a, b)
+            return scalar + (values * values):sum()
+        end)(left, right)
+        check.tensor(left_grad, { 2 }, { 4 * 17, 5 * 31 })
+        check.tensor(right_grad, { 2 }, { 2 * 17, 3 * 31 })
+    end
     print("PASS " .. device .. " jit capture, replay, specialization, and gradients")
 end

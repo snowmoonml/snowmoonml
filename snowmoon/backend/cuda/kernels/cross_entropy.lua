@@ -17,6 +17,13 @@ return [==[extern "C" __global__ void sm_cross_entropy_targets_kernel(sm_cross_e
     }
 }
 
+__device__ float cross_entropy_score(const sm_cross_entropy &args, sm_index index)
+{
+    return args.scores_bfloat16
+        ? decode_bfloat16(((const unsigned short *)args.scores)[index])
+        : ((const float *)args.scores)[index];
+}
+
 __device__ void invalid_cross_entropy_row(const sm_cross_entropy &args, sm_index row)
 {
     if (args.invalid) atomicExch(args.invalid, 1);
@@ -46,19 +53,20 @@ extern "C" __global__ void sm_cross_entropy_forward(sm_cross_entropy args)
             invalid_cross_entropy_row(args, row);
             continue;
         }
-        const float *scores = args.scores + row * args.classes;
+        const sm_index base = row * args.classes;
         float maximum = -1.0f / 0.0f;
         for (sm_index col = 0; col < args.classes; ++col) {
-            maximum = combine_reduction(maximum, scores[col], 1);
+            maximum = combine_reduction(maximum, cross_entropy_score(args, base + col), 1);
         }
         double other_sum = 0;
         for (sm_index col = 0; col < args.classes; ++col) {
             if (col == label - 1) continue;
-            const float shifted = scores[col] - maximum;
+            const float shifted = cross_entropy_score(args, base + col) - maximum;
             const float weight = exp((double)shifted);
             other_sum += weight;
         }
-        finish_cross_entropy_row(args, row, maximum, scores[label - 1] - maximum, other_sum);
+        finish_cross_entropy_row(args, row, maximum,
+            cross_entropy_score(args, base + label - 1) - maximum, other_sum);
     }
 }
 
@@ -67,7 +75,7 @@ extern "C" __global__ void sm_cross_entropy_backward(sm_cross_entropy args)
     SM_GRID_LOOP(i, args.rows * args.classes) {
         const sm_index row = i / args.classes;
         const sm_index col = i - row * args.classes;
-        const float shifted = args.scores[i] - args.stats[2 * row];
+        const float shifted = cross_entropy_score(args, i) - args.stats[2 * row];
         const double log_probability = (double)shifted - args.stats[2 * row + 1];
         const bool selected = col + 1 == (sm_index)read_index(args.labels, row, args.index64);
         const float gradient = selected ? expm1(log_probability) : exp(log_probability);
@@ -88,8 +96,8 @@ extern "C" __global__ void sm_cross_entropy_rows(sm_cross_entropy args)
             continue;
         }
 
-        const float *scores = args.scores + row * args.classes;
-        for (sm_index col = lane; col < args.classes; col += 32) values[col] = scores[col];
+        const sm_index base = row * args.classes;
+        for (sm_index col = lane; col < args.classes; col += 32) values[col] = cross_entropy_score(args, base + col);
         const float maximum = ordered_row_max(values, args.classes, lane);
         for (sm_index col = lane; col < args.classes; col += 32) {
             const float shifted = values[col] - maximum;
@@ -97,7 +105,8 @@ extern "C" __global__ void sm_cross_entropy_rows(sm_cross_entropy args)
         }
         const float other_sum = ordered_row_sum(values, args.classes, lane);
         if (lane == 0) {
-            finish_cross_entropy_row(args, row, maximum, scores[label - 1] - maximum, other_sum);
+            finish_cross_entropy_row(args, row, maximum,
+                cross_entropy_score(args, base + label - 1) - maximum, other_sum);
         }
     }
 }
@@ -136,10 +145,12 @@ extern "C" __global__ void sm_softmax_rows_forward(sm_softmax_rows args)
     const int lane = threadIdx.x % 32;
     float *values = scratch[threadIdx.x / 32];
     SM_WARP_ROWS(row, args.rows) {
-        const float *input = args.input + row * args.width;
         float *weights = args.weights + row * args.width;
-        float *output = (float *)args.output + row * args.width;
-        for (sm_index col = lane; col < args.width; col += 32) values[col] = input[col];
+        void *output = (unsigned char *)args.output
+            + row * args.width * (args.output_bfloat16 ? 2 : 4);
+        for (sm_index col = lane; col < args.width; col += 32) {
+            values[col] = softmax_row_input(args, row, (int)col);
+        }
         const float maximum = ordered_row_max(values, args.width, lane);
         for (sm_index col = lane; col < args.width; col += 32) {
             const float shifted = values[col] - maximum;
@@ -151,7 +162,11 @@ extern "C" __global__ void sm_softmax_rows_forward(sm_softmax_rows args)
             args.stats[2 * row] = maximum;
             args.stats[2 * row + 1] = denominator;
         }
-        for (sm_index col = lane; col < args.width; col += 32) output[col] = values[col] / denominator;
+        for (sm_index col = lane; col < args.width; col += 32) {
+            const float value = values[col] / denominator;
+            if (args.output_bfloat16) ((unsigned short *)output)[col] = encode_bfloat16(value);
+            else ((float *)output)[col] = value;
+        }
     }
 }
 
@@ -161,7 +176,6 @@ extern "C" __global__ void sm_softmax_rows_backward(const __grid_constant__ sm_s
     const int lane = threadIdx.x % 32;
     float *values = scratch[threadIdx.x / 32];
     SM_WARP_ROWS(row, args.rows) {
-        const float *input = args.input + row * args.width;
         const float *weights = args.weights + row * args.width;
         float *output = (float *)args.output + row * args.width;
         const sm_index offset = position(row, args.shape, args.strides, args.rank - 1);
@@ -182,7 +196,9 @@ extern "C" __global__ void sm_softmax_rows_backward(const __grid_constant__ sm_s
         }
         const float maximum_grad = -ordered_row_sum(values, args.width, lane);
 
-        for (sm_index col = lane; col < args.width; col += 32) values[col] = input[col] == maximum;
+        for (sm_index col = lane; col < args.width; col += 32) {
+            values[col] = softmax_row_input(args, row, (int)col) == maximum;
+        }
         const float ties = ordered_row_sum(values, args.width, lane);
         for (sm_index col = lane; col < args.width; col += 32) {
             output[col] += (values[col] * maximum_grad) / ties;

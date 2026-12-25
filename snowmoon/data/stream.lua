@@ -5,9 +5,10 @@ local capture = require("snowmoon.core.capture")
 local replay = require("snowmoon.core.replay")
 
 local methods = {}
-local options_fields = { batch_size = true, drop_last = true, collate = true, collate_id = true }
+local options_fields = { batch_size = true, drop_last = true, collate = true, collate_id = true,
+    map = true, map_id = true }
 local state_fields = { version = true, fingerprint = true, batch_size = true, drop_last = true,
-    collate_id = true, cursor = true, position = true, exhausted = true }
+    collate_id = true, map_id = true, cursor = true, position = true, exhausted = true }
 
 local function integer(value)
     return type(value) == "number" and value >= 0 and value < 2^53 and value % 1 == 0
@@ -73,6 +74,10 @@ local function next_batch(self)
             break
         end
         cursor = copy_cursor(next_cursor, 0)
+        if self._map then
+            item = self._map(item)
+            assert(item ~= nil, "stream map must return a non-nil item")
+        end
         batch[slot] = item
     end
     local position = self._position + #batch
@@ -93,14 +98,15 @@ end
 function methods:state_dict()
     idle(self, "reading stream iterator state")
     return { version = 1, fingerprint = self._fingerprint, batch_size = self._batch_size,
-        drop_last = self._drop_last, collate_id = self._collate_id, cursor = copy_cursor(self._cursor, 0),
-        position = self._position, exhausted = self._exhausted }
+        drop_last = self._drop_last, collate_id = self._collate_id, map_id = self._map_id,
+        cursor = copy_cursor(self._cursor, 0), position = self._position, exhausted = self._exhausted }
 end
 
 function methods:prepare_load_state_dict(saved)
     idle(self, "restoring stream iterator state")
     assert(type(saved) == "table" and not getmetatable(saved) and saved.version == 1, "unsupported stream iterator state")
     for key in next, saved do assert(state_fields[key], "unknown stream state field: " .. tostring(key)) end
+    assert(saved.map_id == self._map_id, "stream mapping mismatch")
     assert(saved.fingerprint == self._fingerprint, "stream dataset fingerprint mismatch")
     assert(saved.batch_size == self._batch_size and saved.drop_last == self._drop_last
         and saved.collate_id == self._collate_id, "stream batch settings mismatch")
@@ -139,11 +145,17 @@ return function(source, options)
     local collate, collate_id = options.collate, options.collate_id
     assert((collate == nil and collate_id == nil) or (type(collate) == "function"
         and type(collate_id) == "string" and collate_id ~= ""), "stream collate requires a nonempty collate_id")
+    local map, map_id = options.map, options.map_id
+    assert((map == nil and map_id == nil)
+        or (type(map) == "function" and type(map_id) == "string" and map_id ~= ""),
+        "stream map requires a function and a nonempty map_id")
     local identity = source:fingerprint()
     assert(type(identity) == "string" and identity ~= "", "stream dataset fingerprint must be a nonempty string")
+    if map then identity = "stream-map-v1:" .. map_id .. ":" .. identity end
     local self = setmetatable({ _source = source, _read = source.read, _validate = source.validate_cursor,
         _fingerprint = identity, _batch_size = batch_size, _drop_last = options.drop_last == true,
-        _collate = collate, _collate_id = collate_id, _position = 0, _exhausted = false }, metatable)
+        _collate = collate, _collate_id = collate_id, _map = map, _map_id = map_id,
+        _position = 0, _exhausted = false }, metatable)
     self._cursor = restore_cursor(self, source:initial_cursor())
     return self
 end

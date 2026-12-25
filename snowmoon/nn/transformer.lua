@@ -18,7 +18,8 @@ local tensor = require("snowmoon.core.tensor")
 local transformer = {}
 
 local layer_fields = { seed = true, device = true, bias = true, dim_feedforward = true,
-    dropout = true, activation = true, norm_first = true, layer_norm_eps = true, causal = true }
+    dropout = true, activation = true, norm_first = true, layer_norm_eps = true, causal = true,
+    dtype = true }
 local activation_names = { relu = true, gelu = true, silu = true }
 local encoder_option_names = { mask = true, src_mask = true, padding_mask = true, src_key_padding_mask = true }
 local decoder_option_names = {
@@ -208,15 +209,19 @@ local function multihead_attention_forward(self, query_input, key_value_input, o
     return self.out_proj(output)
 end
 
-local function make_attention(width, heads, next_seed, device, bias, dropout_probability)
+local function make_attention(width, heads, next_seed, device, bias, dropout_probability, format)
     local attention = Module(multihead_attention_forward)
     attention._name, attention._width, attention._heads, attention._depth = "TransformerAttention",
         width, heads, width / heads
     attention._has_dropout = dropout_probability > 0
-    attention:register_module("q_proj", Linear(width, width, { seed = next_seed(), device = device, bias = bias }))
-    attention:register_module("k_proj", Linear(width, width, { seed = next_seed(), device = device, bias = bias }))
-    attention:register_module("v_proj", Linear(width, width, { seed = next_seed(), device = device, bias = bias }))
-    attention:register_module("out_proj", Linear(width, width, { seed = next_seed(), device = device, bias = bias }))
+    attention:register_module("q_proj", Linear(width, width,
+        { seed = next_seed(), device = device, bias = bias, dtype = format }))
+    attention:register_module("k_proj", Linear(width, width,
+        { seed = next_seed(), device = device, bias = bias, dtype = format }))
+    attention:register_module("v_proj", Linear(width, width,
+        { seed = next_seed(), device = device, bias = bias, dtype = format }))
+    attention:register_module("out_proj", Linear(width, width,
+        { seed = next_seed(), device = device, bias = bias, dtype = format }))
     if attention._has_dropout then
         attention:register_module("dropout", Dropout(dropout_probability, { seed = next_seed() }))
     end
@@ -228,6 +233,9 @@ local function feed_forward(self, hidden)
 end
 
 local function encoder_layer_forward(self, input, mask, padding_mask)
+    if tensor.state(input) and input:dtype() == "bfloat16" then
+        return encoder_layer_forward(self, input:cast("float32"), mask, padding_mask):cast("bfloat16")
+    end
     mask, padding_mask = parse_encoder_arguments(mask, padding_mask)
     local batch, time, device = validate_sequence(input, self._width, self._name)
     local block = attention_block(mask, padding_mask, batch, self._heads, time, time, device, self._name)
@@ -246,6 +254,14 @@ local function encoder_layer_forward(self, input, mask, padding_mask)
 end
 
 local function decoder_layer_forward(self, target, memory, self_mask, memory_mask, self_padding_mask, memory_padding_mask)
+    local target_state, memory_state = tensor.state(target), tensor.state(memory)
+    if (target_state and target_state.buffer.dtype == "bfloat16")
+        or (memory_state and memory_state.buffer.dtype == "bfloat16") then
+        local wide_target = target_state.buffer.dtype == "bfloat16" and target:cast("float32") or target
+        local wide_memory = memory_state.buffer.dtype == "bfloat16" and memory:cast("float32") or memory
+        return decoder_layer_forward(self, wide_target, wide_memory, self_mask, memory_mask,
+            self_padding_mask, memory_padding_mask):cast("bfloat16")
+    end
     self_mask, memory_mask, self_padding_mask, memory_padding_mask = parse_decoder_arguments(
         self_mask, memory_mask, self_padding_mask, memory_padding_mask)
     local batch, target_time, device = validate_sequence(target, self._width, self._name .. " target")
@@ -283,6 +299,8 @@ local function build_layer(kind, width, head_count, options)
     binding.options(options, layer_fields, label)
     assert(options.bias == nil or type(options.bias) == "boolean", label .. " bias must be a boolean")
     local use_bias = options.bias ~= false
+    local format = options.dtype or "float32"
+    assert(format == "float32" or format == "bfloat16", label .. " dtype must be float32 or bfloat16")
     local dropout = options.dropout == nil and 0.1 or options.dropout
     assert(type(dropout) == "number" and dropout >= 0 and dropout < 1,
         label .. " dropout must be a number in [0, 1)")
@@ -309,26 +327,26 @@ local function build_layer(kind, width, head_count, options)
     layer._config = { kind = kind, width = width, heads = head_count, options = {
         seed = options.seed, device = device, bias = use_bias, dim_feedforward = feed_forward_width,
         dropout = dropout, activation = activation_name, norm_first = norm_first,
-        layer_norm_eps = epsilon, causal = causal,
+        layer_norm_eps = epsilon, causal = causal, dtype = format,
     } }
     layer.norm_first, layer.causal = norm_first, causal
 
-    layer:register_module("self_attn", make_attention(width, head_count, next_seed, device, use_bias, dropout))
+    layer:register_module("self_attn", make_attention(width, head_count, next_seed, device, use_bias, dropout, format))
     if kind == "decoder" then
-        layer:register_module("cross_attn", make_attention(width, head_count, next_seed, device, use_bias, dropout))
+        layer:register_module("cross_attn", make_attention(width, head_count, next_seed, device, use_bias, dropout, format))
     end
     layer:register_module("linear1", Linear(width, feed_forward_width,
-        { seed = next_seed(), device = device, bias = use_bias }))
+        { seed = next_seed(), device = device, bias = use_bias, dtype = format }))
     layer:register_module("dropout", Dropout(dropout, { seed = next_seed() }))
     local activation_module = activation_name == "relu" and activation.ReLU()
         or (activation_name == "gelu" and activation.GELU() or activation.SiLU())
     layer:register_module("activation", activation_module)
     layer:register_module("linear2", Linear(feed_forward_width, width,
-        { seed = next_seed(), device = device, bias = use_bias }))
-    layer:register_module("norm1", LayerNorm(width, { epsilon = epsilon, device = device }))
-    layer:register_module("norm2", LayerNorm(width, { epsilon = epsilon, device = device }))
+        { seed = next_seed(), device = device, bias = use_bias, dtype = format }))
+    layer:register_module("norm1", LayerNorm(width, { epsilon = epsilon, device = device, dtype = format }))
+    layer:register_module("norm2", LayerNorm(width, { epsilon = epsilon, device = device, dtype = format }))
     if kind == "decoder" then
-        layer:register_module("norm3", LayerNorm(width, { epsilon = epsilon, device = device }))
+        layer:register_module("norm3", LayerNorm(width, { epsilon = epsilon, device = device, dtype = format }))
     end
     layer:register_module("dropout1", Dropout(dropout, { seed = next_seed() }))
     layer:register_module("dropout2", Dropout(dropout, { seed = next_seed() }))
@@ -400,6 +418,9 @@ local function normalize_norm_options(options)
 end
 
 local function encoder_stack_forward(self, input, mask, padding_mask)
+    if tensor.state(input) and input:dtype() == "bfloat16" then
+        return encoder_stack_forward(self, input:cast("float32"), mask, padding_mask):cast("bfloat16")
+    end
     mask, padding_mask = parse_encoder_arguments(mask, padding_mask)
     local hidden = input
     for index = 1, #self.layers do hidden = self.layers[index](hidden, mask, padding_mask) end
@@ -408,6 +429,14 @@ local function encoder_stack_forward(self, input, mask, padding_mask)
 end
 
 local function decoder_stack_forward(self, target, memory, self_mask, memory_mask, self_padding_mask, memory_padding_mask)
+    local target_state, memory_state = tensor.state(target), tensor.state(memory)
+    if (target_state and target_state.buffer.dtype == "bfloat16")
+        or (memory_state and memory_state.buffer.dtype == "bfloat16") then
+        local wide_target = target_state.buffer.dtype == "bfloat16" and target:cast("float32") or target
+        local wide_memory = memory_state.buffer.dtype == "bfloat16" and memory:cast("float32") or memory
+        return decoder_stack_forward(self, wide_target, wide_memory, self_mask, memory_mask,
+            self_padding_mask, memory_padding_mask):cast("bfloat16")
+    end
     self_mask, memory_mask, self_padding_mask, memory_padding_mask = parse_decoder_arguments(
         self_mask, memory_mask, self_padding_mask, memory_padding_mask)
     local hidden = target
@@ -441,7 +470,7 @@ local wrapper_fields = { seed = true, device = true, bias = true, dim_feedforwar
     dropout = true, activation = true, norm_first = true, layer_norm_eps = true,
     num_encoder_layers = true, num_decoder_layers = true,
     encoder_causal = true, decoder_causal = true,
-    custom_encoder = true, custom_decoder = true }
+    custom_encoder = true, custom_decoder = true, dtype = true }
 
 local wrapper_forward_fields = {
     src_mask = true, tgt_mask = true, memory_mask = true, cross_mask = true,
@@ -483,6 +512,13 @@ local function parse_wrapper_arguments(src_mask, tgt_mask, memory_mask,
 end
 
 local function transformer_forward(self, src, tgt, ...)
+    local src_state, tgt_state = tensor.state(src), tensor.state(tgt)
+    if (src_state and src_state.buffer.dtype == "bfloat16")
+        or (tgt_state and tgt_state.buffer.dtype == "bfloat16") then
+        local wide_src = src_state.buffer.dtype == "bfloat16" and src:cast("float32") or src
+        local wide_tgt = tgt_state.buffer.dtype == "bfloat16" and tgt:cast("float32") or tgt
+        return transformer_forward(self, wide_src, wide_tgt, ...):cast("bfloat16")
+    end
     local count = select("#", ...)
     assert(count <= 6, "Transformer forward accepts at most 6 positional arguments")
     local src_mask = select(1, ...)
@@ -540,6 +576,8 @@ function transformer.Transformer(d_model, nhead, options)
     local use_bias = true
     if options.bias ~= nil then use_bias = options.bias end
     assert(type(use_bias) == "boolean", label .. " bias must be a boolean")
+    local format = options.dtype or "float32"
+    assert(format == "float32" or format == "bfloat16", label .. " dtype must be float32 or bfloat16")
     local encoder_causal = false
     if options.encoder_causal ~= nil then encoder_causal = options.encoder_causal end
     assert(type(encoder_causal) == "boolean", label .. " encoder_causal must be a boolean")
@@ -559,7 +597,7 @@ function transformer.Transformer(d_model, nhead, options)
     local shared = {
         device = target_device, bias = use_bias, dim_feedforward = feed_forward_width,
         dropout = dropout, activation = activation_name, norm_first = norm_first,
-        layer_norm_eps = epsilon,
+        layer_norm_eps = epsilon, dtype = format,
     }
     local function make_layer(kind)
         local layer_options = {}
@@ -577,7 +615,8 @@ function transformer.Transformer(d_model, nhead, options)
     if custom_encoder ~= nil then
         encoder = custom_encoder
     else
-        local norm = LayerNorm(d_model, { epsilon = epsilon, device = target_device, bias = use_bias })
+        local norm = LayerNorm(d_model, { epsilon = epsilon, device = target_device, bias = use_bias,
+            dtype = format })
         encoder = transformer.TransformerEncoder(function() return make_layer("encoder") end,
             num_encoder_layers, { norm = norm })
     end
@@ -585,7 +624,8 @@ function transformer.Transformer(d_model, nhead, options)
     if custom_decoder ~= nil then
         decoder = custom_decoder
     else
-        local norm = LayerNorm(d_model, { epsilon = epsilon, device = target_device, bias = use_bias })
+        local norm = LayerNorm(d_model, { epsilon = epsilon, device = target_device, bias = use_bias,
+            dtype = format })
         decoder = transformer.TransformerDecoder(function() return make_layer("decoder") end,
             num_decoder_layers, { norm = norm })
     end

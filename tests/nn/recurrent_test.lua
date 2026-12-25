@@ -129,4 +129,28 @@ if device == "cpu" then
     end)
 end
 
+do
+    local input_values = patterned({ 2, 3, 2 }, 1)
+    for _, name in ipairs({ "LSTM", "GRU" }) do
+        local layer = sm.nn[name](2, 2, { device = device, seed = 7 })
+        local reference_layer = sm.nn[name](2, 2, { device = device, seed = 7 })
+        local bf_input = sm.tensor(input_values:to_table({ flat = true }), { 2, 3, 2 }, { device = device })
+            :cast("bfloat16"):requires_grad_()
+        local bf_output, bf_hidden, bf_cell = layer(bf_input)
+        assert(bf_output:dtype() == "bfloat16" and bf_hidden:dtype() == "bfloat16")
+        if bf_cell ~= nil then assert(bf_cell:dtype() == "bfloat16") end
+        local ref_input = bf_input:detach():cast("float32"):requires_grad_()
+        local ref_output, ref_hidden, ref_cell = reference_layer(ref_input)
+        assert((bf_output:cast("float32") - ref_output:cast("bfloat16"):cast("float32")):abs():max():get() == 0)
+        assert((bf_hidden:cast("float32") - ref_hidden:cast("bfloat16"):cast("float32")):abs():max():get() == 0)
+        bf_output:cast("float32"):sum():backward()
+        assert(bf_input.grad and bf_input.grad:dtype() == "float32" and bf_input.grad:isfinite():all():get())
+        assert(layer.weight_ih.grad and layer.weight_ih.grad:dtype() == "float32"
+            and layer.weight_ih.grad:isfinite():all():get())
+    end
+    local stacked = sm.nn.LSTM(2, 2, { device = device, seed = 7, num_layers = 2, bidirectional = true })
+    local bf_sequence = patterned({ 1, 3, 2 }, 2):cast("bfloat16")
+    local output, hidden, cell = stacked(bf_sequence)
+    assert(output:dtype() == "bfloat16" and hidden:dtype() == "bfloat16" and cell:dtype() == "bfloat16")
+end
 print("PASS " .. device .. " LSTM and GRU vs LibTorch, recurrent cells, input/state/parameter gradients, and JIT")

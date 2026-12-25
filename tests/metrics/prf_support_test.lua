@@ -1,0 +1,43 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local targets = sm.tensor({ 1, 2, 2, 1, 1 }, { 5 }, { dtype = "int64" })
+local predictions = sm.tensor({ 1, 2, 1, 1, 2 }, { 5 }, { dtype = "int64" })
+local metric = sm.metrics.precision_recall_fscore_support({ num_classes = 2 })
+metric:update(predictions, targets)
+local precision, recall, f1, support = metric:compute()
+-- class1 tp=2, pred=3 -> p=2/3; truth=3 -> r=2/3; f1=2/3; support=3
+-- class2 tp=1, pred=2 -> p=1/2; truth=2 -> r=1/2; f1=1/2; support=2
+assert(math.abs(precision[1] - 2 / 3) < 1e-6 and math.abs(recall[1] - 2 / 3) < 1e-6)
+assert(math.abs(f1[1] - 2 / 3) < 1e-6 and support[1] == 3)
+assert(math.abs(precision[2] - 0.5) < 1e-6 and math.abs(recall[2] - 0.5) < 1e-6)
+assert(math.abs(f1[2] - 0.5) < 1e-6 and support[2] == 2)
+
+local micro = sm.metrics.precision_recall_fscore_support({ num_classes = 2, average = "micro" })
+micro:update(predictions, targets)
+local mp, mr, mf, ms = micro:compute()
+assert(math.abs(mp - 3 / 5) < 1e-6 and math.abs(mr - 3 / 5) < 1e-6 and math.abs(mf - 0.6) < 1e-6)
+local macro = sm.metrics.precision_recall_fscore_support({ num_classes = 2, average = "macro" })
+macro:update(predictions, targets)
+local ap, ar, af = macro:compute()
+assert(math.abs(ap - (2 / 3 + 1 / 2) / 2) < 1e-6)
+local weighted = sm.metrics.precision_recall_fscore_support({ num_classes = 2, average = "weighted" })
+weighted:update(predictions, targets)
+local wp, wr, wf = weighted:compute()
+assert(math.abs(wp - ((2 / 3) * 3 + (1 / 2) * 2) / 5) < 1e-6)
+local selected = sm.metrics.precision_recall_fscore_support({ num_classes = 2, labels = { 2 } })
+selected:update(predictions, targets)
+local sp, sr, sf, ss = selected:compute()
+assert(#sp == 1 and math.abs(sp[1] - 0.5) < 1e-6 and ss[1] == 2)
+local logits = sm.tensor({ 2, 0, 0, 2, 2, 0, 2, 0, 0, 2 }, { 5, 2 })
+local logit_metric = sm.metrics.precision_recall_fscore_support({ num_classes = 2 })
+logit_metric:update(logits, targets)
+local lp, lr, lf, ls = logit_metric:compute()
+assert(math.abs(lp[1] - precision[1]) < 1e-6 and ls[2] == support[2])
+check.fails("average must be none, micro, macro, or weighted", function()
+    sm.metrics.precision_recall_fscore_support({ num_classes = 2, average = "bogus" })
+end)
+print("PASS precision_recall_fscore_support per-class/micro/macro/weighted, labels, logits, validation")

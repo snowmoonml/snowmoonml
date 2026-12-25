@@ -101,6 +101,14 @@ function methods:add_module(name, child)
     return self:register_module(name, child)
 end
 
+function methods:cpu()
+    return self:to("cpu")
+end
+
+function methods:cuda()
+    return self:to("cuda")
+end
+
 function methods:to(target)
     capture.require_eager("moving module tensors")
     replay.reject("moving module tensors")
@@ -151,6 +159,224 @@ end
 
 function methods:named_buffers()
     return named_members(self, "_buffers")
+end
+
+function methods:named_children()
+    local entries, seen = {}, {}
+    for _, entry in ipairs(self._children) do
+        local child = entry.value
+        if not seen[child] then
+            seen[child] = true
+            entries[#entries + 1] = { entry.name, child }
+        end
+    end
+    local index = 0
+    return function()
+        index = index + 1
+        local entry = entries[index]
+        if entry then return entry[1], entry[2] end
+    end
+end
+
+function methods:children()
+    local iterator = self:named_children()
+    return function()
+        local _, child = iterator()
+        return child
+    end
+end
+
+function methods:modules()
+    local iterator = self:named_modules()
+    return function()
+        local _, module = iterator()
+        return module
+    end
+end
+
+function methods:freeze()
+    return self:requires_grad_(false)
+end
+
+function methods:unfreeze()
+    return self:requires_grad_(true)
+end
+
+function methods:is_training()
+    return self:training_mode() == true
+end
+
+function methods:get_parameter(name)
+    assert(type(name) == "string" and name ~= "", "Module:get_parameter expects a nonempty string name")
+    for parameter_name, parameter in self:named_parameters() do
+        if parameter_name == name then return parameter end
+    end
+    return nil
+end
+
+function methods:get_buffer(name)
+    assert(type(name) == "string" and name ~= "", "Module:get_buffer expects a nonempty string name")
+    for buffer_name, buffer in self:named_buffers() do
+        if buffer_name == name then return buffer end
+    end
+    return nil
+end
+
+function methods:buffers()
+    local result, seen = {}, {}
+    for _, parameter in self:named_buffers() do
+        if not seen[parameter] then
+            seen[parameter] = true
+            result[#result + 1] = parameter
+        end
+    end
+    return result
+end
+
+function methods:num_buffers()
+    local count = 0
+    for _ in ipairs(self:buffers()) do count = count + 1 end
+    return count
+end
+
+function methods:num_modules()
+    local count = 0
+    for _ in self:named_modules() do count = count + 1 end
+    return count
+end
+
+function methods:has_submodule(name)
+    assert(type(name) == "string", "Module:has_submodule expects a string name")
+    if name == "" then return true end
+    for module_name in self:named_modules() do
+        if module_name == name then return true end
+    end
+    return false
+end
+
+function methods:has_module(name)
+    return self:has_submodule(name)
+end
+
+function methods:num_children()
+    local count = 0
+    for _ in self:named_children() do count = count + 1 end
+    return count
+end
+
+function methods:named_trainable_parameters()
+    local entries = {}
+    for _, parameter in ipairs(self:parameters()) do
+        -- Collected below with names from named_parameters to preserve deduplication.
+        local _ = parameter
+    end
+    local seen = {}
+    local iterator = self:named_parameters()
+    while true do
+        local name, parameter = iterator()
+        if name == nil then break end
+        if not seen[parameter] and parameter:requires_grad() then
+            seen[parameter] = true
+            entries[#entries + 1] = { name, parameter }
+        end
+    end
+    local index = 0
+    return function()
+        index = index + 1
+        local entry = entries[index]
+        if entry then return entry[1], entry[2] end
+    end
+end
+
+function methods:num_trainable_parameters()
+    return self:num_parameters(true)
+end
+
+function methods:num_parameters(only_trainable)
+    if only_trainable == nil then only_trainable = false end
+    assert(type(only_trainable) == "boolean", "Module:num_parameters expects a boolean flag")
+    local seen, count = {}, 0
+    for _, parameter in ipairs(self:parameters()) do
+        if not seen[parameter] then
+            seen[parameter] = true
+            if not only_trainable or parameter:requires_grad() then
+                count = count + tensor.state(parameter).count
+            end
+        end
+    end
+    return count
+end
+
+function methods:trainable_parameters()
+    local seen, result = {}, {}
+    for _, parameter in ipairs(self:parameters()) do
+        if not seen[parameter] then
+            seen[parameter] = true
+            if parameter:requires_grad() then result[#result + 1] = parameter end
+        end
+    end
+    return result
+end
+
+local function remove_member(self, entries, name, label)
+    capture.require_eager(label)
+    replay.reject(label)
+    assert(type(name) == "string" and name ~= "" and not name:find(".", 1, true),
+        label .. " expects a nonempty module member name without dots")
+    for index, entry in ipairs(entries) do
+        if entry.name == name then
+            table.remove(entries, index)
+            self._members[name] = nil
+            rawset(self, name, nil)
+            self._jit_revision = (self._jit_revision or 0) + 1
+            return entry.value
+        end
+    end
+    return nil
+end
+
+function methods:remove_parameter(name)
+    return remove_member(self, self._parameters, name, "remove_parameter")
+end
+
+function methods:remove_buffer(name)
+    return remove_member(self, self._buffers, name, "remove_buffer")
+end
+
+function methods:remove_module(name)
+    return remove_member(self, self._children, name, "remove_module")
+end
+
+function methods:has_parameter(name)
+    return self:get_parameter(name) ~= nil
+end
+
+function methods:has_buffer(name)
+    return self:get_buffer(name) ~= nil
+end
+
+function methods:get_submodule(name)
+    assert(type(name) == "string", "Module:get_submodule expects a string name")
+    if name == "" then return self end
+    for module_name, module in self:named_modules() do
+        if module_name == name then return module end
+    end
+    error("Module has no submodule " .. name, 2)
+end
+
+function methods:requires_grad_(flag)
+    capture.require_eager("changing parameter gradient tracking")
+    replay.reject("changing parameter gradient tracking")
+    if flag == nil then flag = true end
+    assert(type(flag) == "boolean", "Module:requires_grad_ expects a boolean flag")
+    local seen = {}
+    for _, parameter in ipairs(self:parameters()) do
+        if not seen[parameter] then
+            seen[parameter] = true
+            parameter:requires_grad_(flag)
+        end
+    end
+    return self
 end
 
 function methods:named_modules()

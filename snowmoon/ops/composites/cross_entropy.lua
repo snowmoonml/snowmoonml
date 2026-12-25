@@ -45,7 +45,8 @@ registry.define{
 registry.define{
     name = "cross_entropy_rows", arity = 2, internal = true,
     index_argument = 2, mask_argument = 2, save_inputs = { 1, 2 },
-    shape = function(inputs) return { shape = { inputs[1].shape[1] } } end,
+    bfloat16 = true, mixed_dtypes = true,
+    shape = function(inputs) return { shape = { inputs[1].shape[1] }, dtype = "float32" } end,
     forward = { cpu = cpu.forward, cuda = cuda.forward },
     backward = function(gradient, node)
         local scores = tensor.state(node.arguments[1])
@@ -87,7 +88,7 @@ local min_cpu_fused_classes = 16
 
 local function row_losses(logits, targets, scores, labels)
     local classes = scores.shape[#scores.shape]
-    local fused = scores.buffer.dtype == "float32"
+    local fused = (scores.buffer.dtype == "float32" or scores.buffer.dtype == "bfloat16")
         and not capture.current() and not registry.higher_order()
         and layout.is_contiguous(scores) and layout.is_contiguous(labels)
         and ((classes >= min_cpu_fused_classes and scores.buffer.device == "cpu")
@@ -240,7 +241,14 @@ return function(logits, targets, options)
         logits = logits:permute(order)
         if dense then targets = targets:permute(order) end
     end
-    if dtype.is_narrow_float(scores.buffer.dtype) then logits = logits:cast("float32") end
+    local bf16_device = scores.buffer.device == "cuda" and classes <= max_fused_classes
+        or scores.buffer.device == "cpu" and classes >= min_cpu_fused_classes
+    local bf16_fused = scores.buffer.dtype == "bfloat16" and bf16_device
+        and not dense and smoothing == 0 and ignore == nil and mask == nil
+        and sample_weight == nil and class_weight == nil
+        and not capture.current() and not registry.higher_order()
+        and axis == rank and layout.is_contiguous(scores) and layout.is_contiguous(labels)
+    if dtype.is_narrow_float(scores.buffer.dtype) and not bf16_fused then logits = logits:cast("float32") end
     logits = packed_reshape(logits, { samples, classes })
     if label_type == "bfloat16" then targets = targets:cast("float32") end
     targets = packed_reshape(targets, dense and { samples, classes } or { samples })

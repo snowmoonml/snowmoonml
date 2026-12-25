@@ -77,6 +77,17 @@ local ok, err = pcall(function()
     assert_export("one_hot", function(value) return sm.one_hot(value, 4) end, { labels }, { "CumSum", "Equal" })
     assert_export("float64", function(value) return value * 2 + 1 end,
         { sm.tensor({ 1, 2 }, { 2 }, { device = device, dtype = "float64" }) }, { "Mul", "Add" })
+    assert_export("trig_onnx", function(value) return sm.sin(value) + sm.atan(value) end,
+        { sm.tensor({ 0.2, -0.3 }, { 2 }, { device = device }) }, { "Sin", "Atan" })
+    assert_export("erfc_onnx", function(value) return sm.erfc(value) end,
+        { sm.tensor({ 0.2, 1.2 }, { 2 }, { device = device }) }, { "Erf", "Sub" })
+    assert_export("exp2_onnx", function(value) return sm.exp2(value) end,
+        { sm.tensor({ 1, 2 }, { 2 }, { device = device }) }, { "Pow" })
+    assert_export("fmax_fmin_onnx", function(left, right)
+        return sm.fmax(left, right) + sm.fmin(left, right)
+    end, { sm.tensor({ 1, 2 }, { 2 }, { device = device }),
+        sm.tensor({ 2, 1 }, { 2 }, { device = device }) }, { "IsNaN", "Max", "Min", "Where" })
+
 
     if directory then
         local outputs = { sm.no_grad(model.forward, model, x, bias) }
