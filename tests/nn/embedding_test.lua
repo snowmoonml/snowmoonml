@@ -214,7 +214,7 @@ return function(device)
         assert(bag_bf.weight.grad and bag_bf.weight.grad:dtype() == "float32")
         check.tensor(bag_bf.weight.grad:to("cpu"), { 3, 2 }, { 1, 1, 1, 1, 1, 1 }, 1e-6)
         check.fails("dtype must be float32 or bfloat16", function()
-            sm.nn.Embedding(3, 2, { seed = 1, device = device, dtype = "float64" })
+            sm.nn.Embedding(3, 2, { seed = 1, device = device, dtype = "int32" })
         end)
     end
     return check_collision_sums(device)

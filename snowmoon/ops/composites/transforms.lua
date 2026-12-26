@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local op = require("snowmoon.ops.registry").call
+local capture = require("snowmoon.core.capture")
 local comparisons = require("snowmoon.ops.composites.comparisons")
 local dtype = require("snowmoon.core.dtype")
 local tensor = require("snowmoon.core.tensor")
@@ -126,6 +127,14 @@ function transforms.masked_scatter(input, mask, source)
         target_mask = mask:reshape(padded)
     end
     target_mask = target_mask:expand(input_state.shape)
+    local record, transform = capture.current()
+    if record then
+        assert(transform == "ONNX export" or transform == "sm.vmap",
+            "masked_scatter is unavailable inside " .. tostring(transform))
+        local result = tensor.symbolic(input_state.shape, input_state.buffer.device, input_state.buffer.dtype)
+        record("masked_scatter", result, nil, input, target_mask, source)
+        return result
+    end
     local mask_flat = target_mask:contiguous():reshape({ input_state.count })
     local coordinates = nonzero(mask_flat)
     local count = coordinates:shape()[1]

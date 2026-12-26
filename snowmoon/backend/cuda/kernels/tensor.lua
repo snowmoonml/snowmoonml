@@ -23,6 +23,12 @@ __device__ float read_as_float(const void *input, sm_index index, int type)
     return ((const float *)input)[index];
 }
 
+__device__ double read_as_wide(const void *input, sm_index index, int type)
+{
+    if (type == sm_float64) return ((const double *)input)[index];
+    return (double)read_as_float(input, index, type);
+}
+
 __device__ void copy_value(void *output, sm_index to, const void *input, sm_index from,
                            int source, int target, int *invalid)
 {
@@ -95,10 +101,13 @@ extern "C" __global__ void sm_fold2d_kernel(const __grid_constant__ sm_fold2d ar
                 if (tap_x > x) break;
                 const sm_index col = (x - tap_x) / args.stride_w;
                 if (col >= args.in_w || (x - tap_x) % args.stride_w != 0) continue;
-                total += read_as_float(args.patches, offset + col * strides[2] + kx * strides[4], args.input_type);
+                const sm_index at = offset + col * strides[2] + kx * strides[4];
+                total += args.float64 ? ((const double *)args.patches)[at]
+                    : read_as_float(args.patches, at, args.input_type);
             }
         }
-        args.output[i] = total;
+        if (args.float64) ((double *)args.output)[i] = total;
+        else ((float *)args.output)[i] = (float)total;
     }
 }
 
@@ -107,7 +116,7 @@ extern "C" __global__ void sm_predicate_kernel(const __grid_constant__ sm_predic
     const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
     SM_GRID_LOOP(i, args.count) {
         const sm_index at = position(i, shape, shape + args.rank, args.rank);
-        const float value = read_as_float(args.input, at, args.input_type);
+        const double value = read_as_wide(args.input, at, args.input_type);
         args.output[i] = args.operation == 0 ? isfinite(value) : args.operation == 1 ? isnan(value) : isinf(value);
     }
 }
@@ -121,7 +130,7 @@ extern "C" __global__ void sm_boolean_reduce_kernel(const __grid_constant__ sm_b
         bool answer = args.all;
         for (sm_index item = threadIdx.x; item < args.reduction_count; item += blockDim.x) {
             const sm_index at = base + position(item, reduce_shape, reduce_shape + args.reduction_rank, args.reduction_rank);
-            answer = read_as_float(args.input, at, args.input_type) != 0;
+            answer = read_as_wide(args.input, at, args.input_type) != 0;
             if (answer != (bool)args.all) break;
         }
         const int result = args.all ? __syncthreads_and(answer) : __syncthreads_or(answer);

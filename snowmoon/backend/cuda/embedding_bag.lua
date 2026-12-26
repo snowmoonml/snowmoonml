@@ -26,6 +26,7 @@ local function arguments(plan, inputs)
         weight_row_stride = weight.strides[1], weight_column_stride = weight.strides[2],
         id64 = ids.buffer.dtype == "int64" and 1 or 0, offset64 = offsets.buffer.dtype == "int64" and 1 or 0,
         mean = plan.mean and 1 or 0, zero_padding = plan.zero_padding and 1 or 0,
+        float64 = weight.buffer.dtype == "float64" and 1 or 0,
     }})
 end
 

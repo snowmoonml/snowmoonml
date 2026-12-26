@@ -98,6 +98,17 @@ return function(device)
     assert(partial.clean == true, "seven-word overlap must not match an eight-word ngram")
     local seven = sm.eval.decontaminate(decon.evaluation, decon.corpus_partial, { ngram_size = 7 })
     assert(seven.contaminated == true, "seven-word overlap must match a seven-word ngram")
+    local multiple = sm.eval.decontaminate({
+        "alpha beta gamma delta epsilon zeta eta theta one",
+        "preface alpha beta gamma delta epsilon zeta eta theta two",
+    }, { "corpus alpha beta gamma delta epsilon zeta eta theta suffix" }, { ngram_size = 8 })
+    assert(multiple.match_count == 2 and multiple.matched_evaluation_count == 2
+        and multiple.matched_corpus_count == 1)
+    assert(#multiple.matched_evaluation_indices == 2 and multiple.matched_evaluation_indices[1] == 1
+        and multiple.matched_evaluation_indices[2] == 2)
+    assert(multiple.matches[1].evaluation_index == 1 and multiple.matches[2].evaluation_index == 2)
+    assert(multiple.scope.evaluation_items == 2 and multiple.scope.corpus_items == 1
+        and multiple.scope.ngram_size == 8)
     check.fails("unknown decontamination option", function()
         sm.eval.decontaminate({ "a" }, { "b" }, { field = "prompt" })
     end)
@@ -451,6 +462,67 @@ return function(device)
     local encoded = sm.eval.report_json(cf_report)
     local decoded = sm.eval.report_decode(encoded)
     assert(decoded.schema == "snowmoon.eval.v1" and decoded.task.name == "fixture_cf")
+    assert(type(decoded.split_fingerprint) == "string" and decoded.split_fingerprint ~= "")
+    assert(type(decoded.settings.encoded_input_identity) == "string"
+        and decoded.settings.encoded_input_identity ~= "")
+    local needle = '"split_fingerprint":"' .. cf_report.split_fingerprint .. '"'
+    local start = assert(encoded:find(needle, 1, true))
+    local finish = start + #needle - 1
+    local legacy_json
+    if encoded:sub(start - 1, start - 1) == "," then
+        legacy_json = encoded:sub(1, start - 2) .. encoded:sub(finish + 1)
+    elseif encoded:sub(finish + 1, finish + 1) == "," then
+        legacy_json = encoded:sub(1, start - 1) .. encoded:sub(finish + 2)
+    else
+        legacy_json = encoded:sub(1, start - 1) .. encoded:sub(finish + 1)
+    end
+    local legacy_decoded = sm.eval.report_decode(legacy_json)
+    assert(legacy_decoded.split_fingerprint == nil)
+    assert(sm.eval.report_json(legacy_decoded) == legacy_json)
+    check.fails("without split_fingerprint", function() sm.eval.compare(legacy_decoded, cf_report) end)
+    local id_task = sm.eval.task({ name = "identity_cf", formulation = "cf", model_phase = "base",
+        splits = { validation = { { id = "one", prompt = "p", choices = { "a", "b" }, answer = 1 } } } })
+    local function id_forward(input_ids)
+        return sm.zeros({ 1, input_ids:shape()[2], 2 }, { device = device, dtype = "float32" })
+    end
+    local id_a = sm.eval.evaluate(id_task, { split = "validation", forward = id_forward,
+        tokenize_choice = function(_, choice) return { 1 }, { choice == "a" and 1 or 2 } end,
+        device = device, normalization = "char" })
+    local id_b = sm.eval.evaluate(id_task, { split = "validation", forward = id_forward,
+        tokenize_choice = function(_, choice) return { 1 }, { choice == "a" and 2 or 1 } end,
+        device = device, normalization = "char" })
+    check.fails("cannot compare eval reports with different settings", function()
+        sm.eval.compare(id_a, id_b)
+    end)
+    local eos_a = sm.eval.evaluate(fg_task, { split = "validation", forward = fg_forward,
+        encode = encode_fg, decode = decode_fg, device = device,
+        generation_options = { max_new_tokens = fg.max_new_tokens, do_sample = false, eos_token_id = 1 } })
+    local eos_b = sm.eval.evaluate(fg_task, { split = "validation", forward = fg_forward,
+        encode = encode_fg, decode = decode_fg, device = device,
+        generation_options = { max_new_tokens = fg.max_new_tokens, do_sample = false, eos_token_id = 2 } })
+    check.fails("cannot compare eval reports with different settings", function()
+        sm.eval.compare(eos_a, eos_b)
+    end)
+    check.fails("free-form eval reports without recipe_identity", function()
+        sm.eval.compare(fg_report, fg_report)
+    end)
+    local function recipe_report(identity, decoder, suppress)
+        return sm.eval.evaluate(fg_task, { split = "validation", forward = fg_forward, device = device,
+            encode = encode_fg, decode = decoder, recipe_identity = identity,
+            generation_options = { max_new_tokens = fg.max_new_tokens, do_sample = false,
+                suppress_tokens = suppress } })
+    end
+    local recipe = recipe_report("fixture-decoder-v1", decode_fg)
+    local roundtrip = sm.eval.report_decode(sm.eval.report_json(recipe))
+    assert(sm.eval.compare(recipe, roundtrip).metric_count == #recipe.metrics)
+    local other_decode = recipe_report("fixture-decoder-v2", function() return "different answer" end)
+    check.fails("cannot compare eval reports with different settings", function()
+        sm.eval.compare(recipe, other_decode)
+    end)
+    local suppressed = recipe_report("fixture-decoder-v1", decode_fg, { fg.vocab })
+    check.fails("cannot compare eval reports with different settings", function()
+        sm.eval.compare(recipe, suppressed)
+    end)
     assert_metrics(decoded.metrics, fixture.validation_reference.metrics, 1e-10, "decoded CF")
     assert(sm.eval.report_json(decoded) == encoded, "report JSON must round-trip canonically")
     local noise_encoded = sm.eval.report_json(noise_report)
@@ -480,6 +552,58 @@ return function(device)
     assert(at_random.criteria.above_random.approaches[2].passed == false)
     local flipped = sm.eval.diagnose(fixture.diagnostics[5].options)
     assert(#flipped.criteria.ranking_consistency.pairs[1].violations == 1)
+    local sparse = sm.eval.diagnose({ metric = "accuracy", random_baseline = 0.2, max_seed_spread = 0.1,
+        observations = { { approach = "a", step = 1, seed = 1, score = 0.5 } } })
+    assert(sparse.passed == false and sparse.insufficient_observations == true
+        and sparse.criteria.coverage.passed == false and #sparse.criteria.coverage.violations >= 2)
+    local disjoint = sm.eval.diagnose({ metric = "accuracy", random_baseline = 0.2, max_seed_spread = 0.1,
+        observations = {
+            { approach = "a", step = 1, seed = 1, score = 0.5 },
+            { approach = "b", step = 2, seed = 1, score = 0.6 },
+        } })
+    assert(disjoint.passed == false and disjoint.criteria.coverage.passed == false
+        and disjoint.insufficient_observations == true)
+    local disjoint_options = {
+        metric = "accuracy", random_baseline = 0.2, max_seed_spread = 0.05,
+        observations = {
+            { approach = "a", step = 1, seed = 1, score = 0.5 },
+            { approach = "a", step = 1, seed = 2, score = 0.51 },
+            { approach = "a", step = 2, seed = 1, score = 0.6 },
+            { approach = "a", step = 2, seed = 2, score = 0.61 },
+            { approach = "b", step = 1, seed = 3, score = 0.4 },
+            { approach = "b", step = 1, seed = 4, score = 0.41 },
+            { approach = "b", step = 2, seed = 3, score = 0.45 },
+            { approach = "b", step = 2, seed = 4, score = 0.46 },
+        },
+    }
+    local disjoint_cohorts = sm.eval.diagnose(disjoint_options)
+    assert(disjoint_cohorts.passed == false and disjoint_cohorts.criteria.coverage.passed == false
+        and disjoint_cohorts.insufficient_observations == true)
+    local independent_options = {}
+    for key, value in pairs(disjoint_options) do independent_options[key] = value end
+    independent_options.independent_cohorts = true
+    local independent = sm.eval.diagnose(independent_options)
+    assert(independent.passed == true and independent.criteria.coverage.independent_cohorts == true
+        and independent.criteria.coverage.seed_cohort == nil)
+    local registered_options = {
+        metric = "accuracy", random_baseline = 0.2, max_seed_spread = 0.05,
+        seed_cohort = { 1, 2 },
+        observations = {
+            { approach = "a", step = 1, seed = 1, score = 0.5 },
+            { approach = "a", step = 1, seed = 2, score = 0.51 },
+            { approach = "a", step = 2, seed = 1, score = 0.6 },
+            { approach = "a", step = 2, seed = 2, score = 0.61 },
+            { approach = "b", step = 1, seed = 1, score = 0.4 },
+            { approach = "b", step = 1, seed = 2, score = 0.41 },
+            { approach = "b", step = 2, seed = 1, score = 0.45 },
+            { approach = "b", step = 2, seed = 2, score = 0.46 },
+        },
+    }
+    local registered = sm.eval.diagnose(registered_options)
+    assert(registered.passed == true and registered.criteria.coverage.seed_cohort_registered == true)
+    registered_options.seed_cohort = { 1, 2, 3 }
+    local missing_cohort = sm.eval.diagnose(registered_options)
+    assert(missing_cohort.passed == false and missing_cohort.criteria.coverage.passed == false)
     check.fails("diagnose max_seed_spread is required", function()
         sm.eval.diagnose({ metric = "accuracy", random_baseline = 0.2, observations = {
             { approach = "a", step = 1, seed = 1, score = 0.5 },
@@ -498,8 +622,28 @@ return function(device)
         normalization = "char", device = device,
         provenance = { checkpoint = "ckpt-b", step = 200, decay_stage = "stable", decay_progress = 0 },
     })
+    local alt_items = {}
+    for index, item in ipairs(fixture.validation_items) do
+        local copy = { id = item.id, prompt = item.prompt, mode = item.mode, answer = item.answer, choices = {} }
+        for choice_index, choice in ipairs(item.choices) do copy.choices[choice_index] = choice end
+        if index == 1 then
+            copy.id = copy.id .. "-different"
+            copy.answer = copy.answer % #copy.choices + 1
+        end
+        alt_items[index] = copy
+    end
+    local alt_task = sm.eval.task({ name = "fixture_cf", formulation = "cf", model_phase = "base",
+        splits = { validation = alt_items } })
+    local alt_report = sm.eval.evaluate(alt_task, {
+        split = "validation", forward = cf_forward, tokenize_choice = tokenize_choice,
+        normalization = "char", device = device, provenance = provenance,
+    })
+    check.fails("different evaluation split or item identity", function()
+        sm.eval.compare(cf_report, alt_report)
+    end)
     local comparison = sm.eval.compare(cf_report, candidate_report)
     assert(comparison.schema == "snowmoon.eval.compare.v1" and comparison.decay_equivalent == true)
+    assert(comparison.split_fingerprint == cf_report.split_fingerprint)
     assert(comparison.metric_count == #cf_report.metrics)
     local has_delta, delta_map = false, {}
     for _, entry in ipairs(comparison.entries) do

@@ -56,6 +56,13 @@ do
     end)
     assert(report.total_calls > 0 and report.total_cpu_ms >= 0)
     assert(report.total_allocations > 0 and report.total_allocated_bytes > 0)
+    assert(report.lua_heap_kb_before >= 0 and report.lua_heap_kb_after >= 0
+        and report.lua_heap_kb_delta == report.lua_heap_kb_after - report.lua_heap_kb_before)
+    assert(report.tensor_allocated_bytes_before >= 0 and report.tensor_allocated_bytes_after >= 0
+        and report.tensor_allocated_bytes_delta
+            == report.tensor_allocated_bytes_after - report.tensor_allocated_bytes_before
+        and report.tensor_peak_allocated_bytes_after >= report.tensor_peak_allocated_bytes_before
+        and report.tensor_allocations_after >= report.tensor_allocations_before)
     assert((profiled - profile_input * profile_input * profile_input):abs():max():get() == 0)
     local names = {}
     for _, operation in ipairs(report.operations) do
@@ -86,6 +93,13 @@ if device == "cuda" then
     assert(product:numel() == 1)
     assert(report_cuda.total_calls > 0 and report_cuda.total_cpu_ms >= 0 and report_cuda.total_gpu_ms >= 0)
     assert(report_cuda.total_allocations > 0 and report_cuda.total_allocated_bytes > 0)
+    assert(report_cuda.lua_heap_kb_before >= 0 and report_cuda.lua_heap_kb_after >= 0)
+    assert(type(report_cuda.memory_before) == "table" and type(report_cuda.memory_after) == "table")
+    for _, snapshot in ipairs({ report_cuda.memory_before, report_cuda.memory_after }) do
+        assert(snapshot.allocated_bytes >= 0 and snapshot.reserved_bytes >= snapshot.allocated_bytes
+            and snapshot.peak_allocated_bytes >= snapshot.allocated_bytes
+            and snapshot.peak_reserved_bytes >= snapshot.reserved_bytes)
+    end
     local names_cuda = {}
     for _, operation in ipairs(report_cuda.operations) do
         names_cuda[operation.name] = true

@@ -7,16 +7,19 @@ local cpu = require("snowmoon.backend.cpu.rope")
 local cuda = require("snowmoon.backend.cuda.rope")
 
 registry.define{
-    name = "rope_tables", arity = 1, parameters = 13, internal = true, bfloat16 = true, integer = true,
+    name = "rope_tables", arity = 1, parameters = 14, internal = true, bfloat16 = true, float64 = true, integer = true,
     shape = function(inputs, width, base, time, offset, explicit, scaling, yarn_mode,
-        yarn_factor, yarn_original, yarn_beta_fast, yarn_beta_slow, yarn_truncate, yarn_attention)
+        yarn_factor, yarn_original, yarn_beta_fast, yarn_beta_slow, yarn_truncate, yarn_attention, format_code)
         local positions = inputs[1]
         local batched = explicit and #positions.shape == 2
         assert(type(scaling) == "number" and scaling > 0 and scaling < math.huge,
             "rope_tables scaling must be positive and finite")
         local yarn = yarn_mode == 1
+        assert(format_code == nil or format_code == 0 or format_code == 1,
+            "rope_tables dtype code must be 0 or 1")
         local plan = {
-            dtype = "float32", stop_gradient = true, explicit = explicit, width = width, base = base,
+            dtype = format_code == 1 and "float64" or "float32", stop_gradient = true,
+            explicit = explicit, width = width, base = base,
             time = time, offset = offset, scaling = scaling, yarn = yarn,
             batch_stride = batched and positions.strides[1] or 0,
             time_stride = explicit and positions.strides[#positions.shape] or 0,
@@ -53,11 +56,13 @@ registry.define{
     forward = { cpu = cpu, cuda = cuda },
 }
 
-return function(anchor, width, base, time, offset, explicit, scaling, yarn)
+return function(anchor, width, base, time, offset, explicit, scaling, yarn, format_code)
+    format_code = format_code or 0
     if yarn == nil then
-        return registry.call("rope_tables", anchor, width, base, time, offset, explicit, scaling or 1)
+        return registry.call("rope_tables", anchor, width, base, time, offset, explicit, scaling or 1,
+            0, 1, 1, 32, 1, 1, 1, format_code)
     end
     return registry.call("rope_tables", anchor, width, base, time, offset, explicit, 1,
         1, yarn.factor, yarn.original_max_position_embeddings, yarn.beta_fast, yarn.beta_slow,
-        yarn.truncate and 1 or 0, yarn.attention_factor)
+        yarn.truncate and 1 or 0, yarn.attention_factor, format_code)
 end

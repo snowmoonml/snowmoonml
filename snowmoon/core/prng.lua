@@ -68,6 +68,20 @@ function prng.is_key(value)
     return keys[value] ~= nil
 end
 
+function prng.key_words(value)
+    local entry = assert(keys[value], "expected a random key")
+    assert(not entry.symbolic, "symbolic random keys have no concrete words")
+    return entry.low, entry.high
+end
+
+function prng.key_from_words(low, high)
+    assert(type(low) == "number" and low >= 0 and low < 4294967296 and low % 1 == 0,
+        "random key low word must be an exact uint32")
+    assert(type(high) == "number" and high >= 0 and high < 4294967296 and high % 1 == 0,
+        "random key high word must be an exact uint32")
+    return new_key(low, high)
+end
+
 function prng.symbolic_key()
     local key = setmetatable({}, key_mt)
     keys[key] = { symbolic = true }

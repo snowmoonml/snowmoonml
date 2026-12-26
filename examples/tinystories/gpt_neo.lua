@@ -8,6 +8,7 @@
 
 local sm = require("snowmoon")
 local capture = require("snowmoon.core.capture")
+local files = require("snowmoon.core.checkpoint_file")
 local nn = sm.nn
 local Module = nn.Module
 local binding = require("snowmoon.nn.parameter_binding")
@@ -47,8 +48,12 @@ local function can_fuse_inference(value, weights)
         or registry.forward_active() or registry.higher_order() or tape.tracks(value) then
         return false
     end
+    if value:dtype() ~= "float32" then return false end
     for _, weight in ipairs(weights) do
-        if weight == nil or tape.tracks(weight) then return false end
+        if weight == nil or tape.tracks(weight)
+            or (tensor.state(weight) and weight:dtype() ~= "float32") then
+            return false
+        end
     end
     return true
 end
@@ -132,8 +137,9 @@ local function forward(self, input, options)
     assert(total <= self.context, "GPT-Neo sequence exceeds the model context")
     if padding_mask ~= nil then
         local state = tensor.state(padding_mask)
-        assert(state and state.buffer.device == input:device() and state.buffer.dtype == "float32",
-            "GPT-Neo padding_mask must be an FP32 tensor on the input device")
+        assert(state and state.buffer.device == input:device()
+            and (state.buffer.dtype == "float32" or state.buffer.dtype == "float64"),
+            "GPT-Neo padding_mask must be an FP32 tensor on the input device (or FP64)")
         assert(#state.shape == 2 and state.shape[1] == batch and state.shape[2] == total,
             "GPT-Neo padding_mask expects [batch, total_length]")
     end
@@ -168,8 +174,13 @@ local function forward(self, input, options)
         padding_blocked = (1 - valid_current):reshape({ batch, time, 1 })
             + (1 - valid):reshape({ batch, 1, total })
     end
+    local hidden_format = tensor.state(hidden).buffer.dtype
+    if padding_blocked ~= nil and padding_blocked:dtype() ~= hidden_format then
+        padding_blocked = padding_blocked:cast(hidden_format)
+    end
     local local_blocked = padding_blocked
     if window_mask ~= nil then
+        if window_mask:dtype() ~= hidden_format then window_mask = window_mask:cast(hidden_format) end
         if local_blocked ~= nil then
             local_blocked = local_blocked + window_mask:reshape({ 1, time, total })
         else
@@ -222,7 +233,8 @@ function gpt_neo.new(config, device)
     local format = config.dtype or config.torch_dtype
     if format == json.null then format = nil end
     if format == nil then format = "float32" end
-    assert(format == "float32" or format == "bfloat16", "GPT-Neo dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "GPT-Neo dtype must be float32, float64, or bfloat16")
     local activation_function = config.activation_function or "gelu_new"
     if activation_function == "gelu_pytorch_tanh" then activation_function = "gelu_new" end
     assert(activation_function == "gelu_new" or activation_function == "gelu"
@@ -303,8 +315,9 @@ local function copy_parameter(target, source, label)
     assert(source ~= nil, "missing checkpoint tensor: " .. label)
     local target_state, source_state = tensor.state(target), tensor.state(source)
     assert(target_state and source_state, "GPT-Neo checkpoint entry is not a tensor: " .. label)
-    assert(source_state.buffer.dtype == "float32" or source_state.buffer.dtype == "bfloat16",
-        "GPT-Neo checkpoint tensor must be float32 or bfloat16: " .. label)
+    assert(source_state.buffer.dtype == "float32" or source_state.buffer.dtype == "float64"
+        or source_state.buffer.dtype == "bfloat16",
+        "GPT-Neo checkpoint tensor must be float32, float64, or bfloat16: " .. label)
     local same_shape = #target_state.shape == #source_state.shape
     if same_shape then
         for axis = 1, #target_state.shape do
@@ -415,6 +428,7 @@ function gpt_neo.config_from_hf(config)
     assert(config.attention_dropout == 0 and config.resid_dropout == 0 and config.embed_dropout == 0,
         "unsupported GPT-Neo dropout config")
     local intermediate_size = config.intermediate_size
+    if intermediate_size == json.null then intermediate_size = nil end
     if intermediate_size ~= nil then
         intermediate_size = positive_integer(intermediate_size, "GPT-Neo intermediate_size")
     end
@@ -459,7 +473,8 @@ function gpt_neo.config_from_hf(config)
     local format = config.dtype or config.torch_dtype
     if format == json.null then format = nil end
     if format == nil then format = "float32" end
-    assert(format == "float32" or format == "bfloat16", "GPT-Neo dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "GPT-Neo dtype must be float32, float64, or bfloat16")
     return {
         vocab_size = config.vocab_size, hidden_size = config.hidden_size, num_heads = config.num_heads,
         num_layers = config.num_layers, max_positions = config.max_position_embeddings,
@@ -488,10 +503,14 @@ function gpt_neo.save_pretrained(model, directory, options)
         cpu_tensors[key] = value:device() == "cpu" and value or value:to("cpu")
     end
     local weights = options.weights or (options.max_shard_size ~= nil and "model.safetensors.index.json" or "model.safetensors")
+    assert(type(weights) == "string" and weights ~= "", "GPT-Neo save_pretrained weights must be a nonempty path")
     local weight_path = directory .. "/" .. weights
+    local config_path = files.destination(directory .. "/config.json")
+    assert(files.destination(weight_path) ~= config_path, "GPT-Neo weights and config must have distinct paths")
+    assert(not files.is_directory(config_path), "GPT-Neo output path is a directory: " .. config_path)
+    if options.overwrite ~= true then files.require_new(config_path) end
     local write_options = { overwrite = options.overwrite }
     if options.max_shard_size ~= nil then write_options.max_shard_size = options.max_shard_size end
-    sm.checkpoint.write_tensors(weight_path, cpu_tensors, write_options)
     local layers = {}
     for _, kind in ipairs(config.attention_layers) do layers[#layers + 1] = '"' .. kind .. '"' end
     local tie = config.tie_word_embeddings and "true" or "false"
@@ -509,14 +528,17 @@ function gpt_neo.save_pretrained(model, directory, options)
         end
         arch_fields = '"architectures":[' .. table.concat(entries, ",") .. '],'
     end
-    local config_file = assert(io.open(directory .. "/config.json", "wb"), "cannot write GPT-Neo config")
-    config_file:write(string.format(
+    local content = string.format(
         '{"model_type":"gpt_neo","vocab_size":%d,"hidden_size":%d,"num_heads":%d,"num_layers":%d,"max_position_embeddings":%d,"window_size":%d,"context":%d,"intermediate_size":%d,"activation_function":"%s","attention_dropout":0,"resid_dropout":0,"embed_dropout":0,"layer_norm_epsilon":%.17g,"attention_layers":[%s],%s"initializer_range":%.17g,%s"tie_word_embeddings":%s,"torch_dtype":"%s"}',
         config.vocab_size, config.hidden_size, config.num_heads, config.num_layers,
         config.max_positions, config.window_size, config.context, config.intermediate_size,
         config.activation_function, config.layer_norm_epsilon, table.concat(layers, ","), token_fields,
-        config.initializer_range or 0.02, arch_fields, tie, config.dtype or "float32"))
-    config_file:close()
+        config.initializer_range or 0.02, arch_fields, tie, config.dtype or "float32")
+    files.atomic_write(config_path, function(file)
+        assert(file:write(content))
+        assert(file:flush())
+        sm.checkpoint.write_tensors(weight_path, cpu_tensors, write_options)
+    end, options.overwrite == true, true)
     return weight_path
 end
 
@@ -536,11 +558,15 @@ function gpt_neo.from_pretrained(directory, options)
             "unknown GPT-Neo from_pretrained option: " .. tostring(key))
     end
     local config = gpt_neo.config_from_hf(json.decode(read_file(directory .. "/config.json")))
-    if options.context ~= nil then config.context = options.context end
+    if options.context ~= nil then
+        assert(positive_integer(options.context, "GPT-Neo context") <= config.max_positions,
+            "GPT-Neo context cannot exceed max_positions")
+        config.context = options.context
+    end
     if options.seed ~= nil then config.seed = options.seed end
     if options.dtype ~= nil then
-        assert(options.dtype == "float32" or options.dtype == "bfloat16",
-            "GPT-Neo dtype must be float32 or bfloat16")
+        assert(options.dtype == "float32" or options.dtype == "float64" or options.dtype == "bfloat16",
+            "GPT-Neo dtype must be float32, float64, or bfloat16")
         config.dtype = options.dtype
     end
     local weights = options.weights

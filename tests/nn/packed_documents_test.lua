@@ -134,4 +134,101 @@ do
     end)
 end
 
-print("PASS " .. device .. " packed document attention, gradients, cache, BF16, noncausal, and Llama mask integration")
+do
+    -- Paired packed-vs-unpacked LM loss, gradient, and AdamW update parity with
+    -- reset positions, document masks, and explicit boundary-target masking.
+    local config = llama.config_from_hf({
+        model_type = "llama", vocab_size = 12, hidden_size = 8, num_attention_heads = 2,
+        num_key_value_heads = 1, head_dim = 4, intermediate_size = 16, num_hidden_layers = 2,
+        max_position_embeddings = 10, context = 10, rms_norm_eps = 1e-5, rope_theta = 10000,
+        tie_word_embeddings = true,
+    })
+    local separator, vocabulary = 9, 12
+    local packed, document_ids = sm.data.pack_sequences({
+        tensor({ 1, 2, 3, 4 }, { 4 }, "int64"),
+        tensor({ 5, 6, 7, 8 }, { 4 }, "int64"),
+    }, {
+        length = 10, separator = separator, padding_value = 0, return_document_ids = true,
+        return_position_ids = true,
+    })
+    local inputs = packed:slice(2, 1, 9):contiguous()
+    local targets = packed:slice(2, 2, 10):contiguous()
+    local input_docs = document_ids:slice(2, 1, 9):contiguous()
+    local target_docs = document_ids:slice(2, 2, 10):contiguous()
+    local attention_mask = sm.data.document_mask(input_docs)
+    local packed_positions = tensor({ 0, 1, 2, 3, 4, 0, 1, 2, 3 }, { 1, 9 }, "int64")
+    local input_table, target_table = inputs:to("cpu"):to_table()[1], targets:to("cpu"):to_table()[1]
+    local input_doc_table, target_doc_table = input_docs:to("cpu"):to_table()[1],
+        target_docs:to("cpu"):to_table()[1]
+    local labels_values = {}
+    local active = 0
+    for position = 1, 9 do
+        local token, input_doc, target_doc =
+            tonumber(target_table[position]), tonumber(input_doc_table[position]),
+            tonumber(target_doc_table[position])
+        if target_doc ~= 0 and target_doc == input_doc and token ~= separator then
+            labels_values[position], active = token, active + 1
+        else
+            labels_values[position] = 0
+        end
+    end
+    assert(active == 6, "packed target mask should keep six within-document targets")
+    local labels = sm.indices(labels_values, { 9 }, { device = device, dtype = "int64" })
+    local function packed_loss(model)
+        local logits = model(inputs, { attention_mask = attention_mask, position_ids = packed_positions })
+        return sm.nn.cross_entropy(logits:reshape({ 9, vocabulary }), labels, { ignore_index = 0 })
+    end
+    local doc1, doc2 = tensor({ 1, 2, 3, 4 }, { 1, 4 }, "int64"), tensor({ 5, 6, 7, 8 }, { 1, 4 }, "int64")
+    local positions = tensor({ 0, 1, 2, 3 }, { 1, 4 }, "int64")
+    local unpacked_targets = sm.indices({ 2, 3, 4, 6, 7, 8 }, { 6 }, { device = device, dtype = "int64" })
+    local function unpacked_loss(model)
+        local first = model(doc1, { position_ids = positions }):slice(2, 1, 3)
+        local second = model(doc2, { position_ids = positions }):slice(2, 1, 3)
+        local logits = sm.concat({ first, second }, 2):reshape({ 6, vocabulary })
+        return sm.nn.cross_entropy(logits, unpacked_targets)
+    end
+    local model = llama.new(config, device)
+    local packed_value = sm.no_grad(function() return packed_loss(model):get() end)
+    local unpacked_value = sm.no_grad(function() return unpacked_loss(model):get() end)
+    assert(math.abs(packed_value - unpacked_value) <= tolerance,
+        "packed and unpacked losses differ: " .. packed_value .. " vs " .. unpacked_value)
+    model:zero_grad()
+    packed_loss(model):backward()
+    local packed_grads = {}
+    for name, parameter in model:named_parameters() do packed_grads[name] = parameter.grad:detach():clone() end
+    model:zero_grad()
+    unpacked_loss(model):backward()
+    for name, parameter in model:named_parameters() do
+        close(parameter.grad, packed_grads[name], tolerance, "packed/unpacked gradient " .. name)
+    end
+    local packed_model, unpacked_model = llama.new(config, device), llama.new(config, device)
+    local packed_optimizer = sm.optim.AdamW(packed_model:parameters(), { lr = 0.01, weight_decay = 0.01 })
+    local unpacked_optimizer = sm.optim.AdamW(unpacked_model:parameters(), { lr = 0.01, weight_decay = 0.01 })
+    for _ = 1, 2 do
+        packed_optimizer:zero_grad()
+        unpacked_optimizer:zero_grad()
+        packed_loss(packed_model):backward()
+        unpacked_loss(unpacked_model):backward()
+        packed_optimizer:step()
+        unpacked_optimizer:step()
+    end
+    local unpacked_params = {}
+    for name, parameter in unpacked_model:named_parameters() do unpacked_params[name] = parameter end
+    for name, parameter in packed_model:named_parameters() do
+        close(parameter, unpacked_params[name], tolerance, "packed/unpacked AdamW parameter " .. name)
+    end
+    -- Negative control: supervising the cross-document boundary changes the loss.
+    local boundary_labels = {}
+    for position = 1, 9 do boundary_labels[position] = labels_values[position] end
+    boundary_labels[4] = 5 -- input separator belongs to document one, target token five starts document two
+    local boundary = sm.no_grad(function()
+        local logits = model(inputs, { attention_mask = attention_mask, position_ids = packed_positions })
+        return sm.nn.cross_entropy(logits:reshape({ 9, vocabulary }),
+            sm.indices(boundary_labels, { 9 }, { device = device, dtype = "int64" }),
+            { ignore_index = 0 }):get()
+    end)
+    assert(math.abs(boundary - packed_value) > 1e-4,
+        "cross-document boundary supervision must change the packed objective")
+end
+
+print("PASS " .. device .. " packed document attention, gradients, cache, BF16, noncausal, Llama mask, and packed LM parity")

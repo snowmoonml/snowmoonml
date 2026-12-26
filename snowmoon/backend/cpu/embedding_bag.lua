@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local ffi = require("ffi")
+local dtype = require("snowmoon.core.dtype")
 
 local backend = {}
 
@@ -55,7 +56,7 @@ function backend.backward(weight_grad, sample_grad, plan, inputs, gradient)
     local weight, indices, offsets, samples = unpack(inputs)
     local result = weight_grad and weight_grad.buffer.data
     local sample_result = sample_grad and sample_grad.buffer.data
-    if result then ffi.fill(result, weight_grad.count * ffi.sizeof("float")) end
+    if result then ffi.fill(result, weight_grad.count * dtype.resolve(weight_grad.buffer.dtype).bytes) end
     local source, upstream = weight.buffer.data, gradient.buffer.data
     local width, row_stride, column_stride = plan.width, unpack(weight.strides)
     ranges(plan, indices, offsets, function(bag, first, last, count)

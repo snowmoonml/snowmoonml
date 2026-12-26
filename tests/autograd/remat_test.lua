@@ -114,6 +114,11 @@ if device == "cuda" then
     automatic:sum():backward()
     close(rows.grad, dn, 2e-6)
     assert(report.layer_norm == 1)
+    rows:zero_grad()
+    local explicit = sm.remat_scope("layer_norm", layer.forward, layer, rows)
+    close(explicit, norm, 0)
+    explicit:sum():backward()
+    close(rows.grad, dn, 2e-6)
 
     if require("snowmoon.backend.cuda.matmul").supports_fast_bfloat16() then
         local replay_gelu = sm.remat(function(v)

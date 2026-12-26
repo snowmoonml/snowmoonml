@@ -52,6 +52,10 @@ return function(device)
     local full = sm.no_grad(function() return model(ids) end)
     assert(full:shape()[1] == 1 and full:shape()[2] == 5 and full:shape()[3] == 7)
     assert(full:isfinite():all():get(), "synthetic GPT-Neo produced non-finite logits")
+    local compiled = sm.jit(model)
+    local compiled_full = compiled(ids)
+    assert((compiled_full - full):abs():max():get() <= (device == "cuda" and 2e-4 or 1e-5),
+        "compiled GPT-Neo logits differ from eager")
 
     local explicit_positions = sm.indices({ 1, 2, 3, 4, 5 }, { 1, 5 }, { device = device })
     local explicit = sm.no_grad(function()
@@ -263,6 +267,27 @@ return function(device)
         local directory = os.tmpname()
         os.remove(directory)
         assert(os.execute("mkdir -p '" .. directory .. "'"))
+        gpt_neo.save_pretrained(model, directory)
+        local path = directory .. "/config.json"
+        local config_file = assert(io.open(path, "rb"))
+        local content = config_file:read("*a")
+        config_file:close()
+        local replaced, count = content:gsub('"intermediate_size":' .. tostring(model.config.intermediate_size),
+            '"intermediate_size":null')
+        assert(count == 1)
+        config_file = assert(io.open(path, "wb"))
+        config_file:write(replaced)
+        config_file:close()
+        local loaded = gpt_neo.from_pretrained(directory, { device = device, context = 6 })
+        assert(loaded.config.intermediate_size == 4 * model.config.hidden_size,
+            "JSON-null intermediate_size must default to 4 * hidden_size")
+        assert((sm.no_grad(function() return loaded(ids) end) - full):abs():max():get() <= tolerance)
+        assert(os.execute("rm -rf '" .. directory .. "'"))
+    end
+    do
+        local directory = os.tmpname()
+        os.remove(directory)
+        assert(os.execute("mkdir -p '" .. directory .. "'"))
         local cpu_tensors = {}
         for key, value in pairs(tensors) do
             if key ~= "lm_head.weight" then cpu_tensors[key] = value:to("cpu") end
@@ -312,7 +337,7 @@ return function(device)
         assert(loaded.config.window_size == model.config.window_size)
         assert((sm.no_grad(function() return loaded(ids) end) - full):abs():max():get() <= tolerance)
         assert(os.remove(directory .. "/model.safetensors"))
-        local sharded_path = gpt_neo.save_pretrained(model, directory, { max_shard_size = 512 })
+        local sharded_path = gpt_neo.save_pretrained(model, directory, { max_shard_size = 512, overwrite = true })
         assert(sharded_path == directory .. "/model.safetensors.index.json")
         local sharded_loaded = gpt_neo.from_pretrained(directory, { device = device })
         assert((sm.no_grad(function() return sharded_loaded(ids) end) - full):abs():max():get() <= tolerance)

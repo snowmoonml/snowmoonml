@@ -73,5 +73,28 @@ return function(device)
             assert((reverse - mixed):abs():max():get() <= tolerance)
         end
     end
+    do
+        local image64 = sm.tensor({ 1, 2, 3, 4 }, { 2, 2, 1 },
+            { device = device, dtype = "float64" }):requires_grad_()
+        local pixels64 = resize(image64, { 3, 3 })
+        assert(pixels64:dtype() == "float64")
+        check.tensor(pixels64:to("cpu"), { 3, 3, 1 }, { 1, 1.5, 2, 2, 2.5, 3, 3, 3.5, 4 }, 1e-12)
+        pixels64:sum():backward()
+        check.tensor(image64.grad:to("cpu"), { 2, 2, 1 }, { 2.25, 2.25, 2.25, 2.25 }, 1e-12)
+        local compiled64 = sm.jit(function(x) return resize(x, { 3, 3 }, { align_corners = true }) end)
+        local eager64 = resize(image64:detach(), { 3, 3 }, { align_corners = true })
+        local jitted64 = compiled64(image64:detach())
+        assert(jitted64:dtype() == "float64")
+        check.tensor(jitted64:to("cpu"), eager64:shape(), eager64:to_table({ flat = true }), 1e-12)
+        local mapped64 = sm.vmap(function(sample)
+            return resize(sample, { 3, 4 }, { align_corners = true })
+        end)(image64:detach():reshape({ 1, 2, 2, 1 }):expand({ 2, 2, 2, 1 }))
+        assert(mapped64:dtype() == "float64")
+        local expected64 = resize(image64:detach(), { 3, 4 }, { align_corners = true })
+            :expand({ 2, 3, 4, 1 })
+        assert((mapped64 - expected64):abs():max():get() <= 1e-12)
+        local nearest64 = resize(image64:detach(), { 3, 4 }, { mode = "nearest" })
+        assert(nearest64:dtype() == "float64")
+    end
     print("PASS " .. device .. " resize2d coordinate conventions, label masks, views, and gradients")
 end

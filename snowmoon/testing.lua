@@ -6,12 +6,14 @@ local backward = require("snowmoon.autograd.backward")
 local capture = require("snowmoon.core.capture")
 local custom = require("snowmoon.autograd.custom_gradient")
 local contracts = require("snowmoon.autograd.custom_operator").contracts
+local cuda_device = require("snowmoon.backend.cuda.device")
 local cuda_stream = require("snowmoon.backend.cuda.stream")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local memory = require("snowmoon.core.memory")
 local registry = require("snowmoon.ops.registry")
 local replay = require("snowmoon.core.replay")
+local storage = require("snowmoon.core.storage")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
@@ -301,9 +303,13 @@ function testing.profile(fn, ...)
     profiling_active = true
     registry.observe_profile(hook)
     local finish_allocations = observe_allocations(stack)
+    local lua_before = collectgarbage("count")
+    local tensor_before = storage.cpu_stats()
     local started = os.clock()
     local ok, results = pcall(function() return pack(fn(unpack(args, 1, args.n))) end)
     local elapsed = (os.clock() - started) * 1000
+    local lua_after = collectgarbage("count")
+    local tensor_after = storage.cpu_stats()
     registry.observe_profile(nil)
     profiling_active = false
     local total_allocations, total_allocated_bytes = finish_allocations()
@@ -319,6 +325,15 @@ function testing.profile(fn, ...)
     end)
     local report = { total_cpu_ms = elapsed, total_calls = total_calls,
         total_allocations = total_allocations, total_allocated_bytes = total_allocated_bytes,
+        lua_heap_kb_before = lua_before, lua_heap_kb_after = lua_after,
+        lua_heap_kb_delta = lua_after - lua_before,
+        tensor_allocated_bytes_before = tensor_before.allocated_bytes,
+        tensor_allocated_bytes_after = tensor_after.allocated_bytes,
+        tensor_allocated_bytes_delta = tensor_after.allocated_bytes - tensor_before.allocated_bytes,
+        tensor_peak_allocated_bytes_before = tensor_before.peak_allocated_bytes,
+        tensor_peak_allocated_bytes_after = tensor_after.peak_allocated_bytes,
+        tensor_allocations_before = tensor_before.allocations,
+        tensor_allocations_after = tensor_after.allocations,
         operations = operations }
     return report, unpack(results, 1, results.n)
 end
@@ -381,9 +396,12 @@ function testing.profile_cuda(fn, ...)
     profiling_active = true
     registry.observe_profile(hook)
     local finish_allocations = observe_allocations(stack)
+    local memory_before = cuda_device.stats()
+    local lua_before = collectgarbage("count")
     local started = os.clock()
     local ok, results = pcall(function() return pack(fn(unpack(args, 1, args.n))) end)
     local cpu_elapsed = (os.clock() - started) * 1000
+    local lua_after = collectgarbage("count")
     registry.observe_profile(nil)
     profiling_active = false
     local total_allocations, total_allocated_bytes = finish_allocations()
@@ -397,6 +415,7 @@ function testing.profile_cuda(fn, ...)
         close_events()
         error(synchronize_error, 0)
     end
+    local memory_after = cuda_device.stats()
     local total_gpu_ms = top_start:elapsed_time(top_end)
     for _, entry in ipairs(entries) do
         if entry.stop_event then
@@ -441,7 +460,10 @@ function testing.profile_cuda(fn, ...)
     end)
     local report = { total_cpu_ms = cpu_elapsed, total_gpu_ms = total_gpu_ms,
         total_calls = total_calls, total_allocations = total_allocations,
-        total_allocated_bytes = total_allocated_bytes, operations = operations }
+        total_allocated_bytes = total_allocated_bytes,
+        lua_heap_kb_before = lua_before, lua_heap_kb_after = lua_after,
+        lua_heap_kb_delta = lua_after - lua_before,
+        memory_before = memory_before, memory_after = memory_after, operations = operations }
     return report, unpack(results, 1, results.n)
 end
 

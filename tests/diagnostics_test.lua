@@ -281,6 +281,43 @@ assert(memory_cpu.device == "cpu" and memory_cpu.backend == "lua-heap"
     and memory_cpu.peak_available == false and memory_cpu.lua_heap_kb >= 0)
 near(memory_cpu.current_lua_heap_bytes, memory_cpu.lua_heap_kb * 1024, 1e-6, "cpu heap bytes")
 assert(sm.json.decode(sm.json.encode(memory_cpu)).backend == "lua-heap")
+do
+    local held = sm.zeros({ 2048 }, { dtype = "float32" })
+    local active = sm.diagnostics.memory("cpu")
+    assert(active.tensor_allocated_bytes >= 8192)
+    assert(active.tensor_peak_allocated_bytes >= active.tensor_allocated_bytes)
+    sm.memory.reset_peak("cpu")
+    local reset = sm.diagnostics.memory("cpu")
+    assert(reset.tensor_peak_allocated_bytes == reset.tensor_allocated_bytes)
+    assert(held:numel() == 2048)
+    check.fails("expects cuda or cpu", function() sm.memory.reset_peak("metal") end)
+    local stats = sm.memory.stats("cpu")
+    assert(stats.backend == "cpu" and stats.allocated_bytes >= 8192
+        and stats.peak_allocated_bytes >= stats.allocated_bytes
+        and stats.allocations >= stats.live_allocations and stats.frees >= 0)
+    local snapshot = sm.memory.snapshot("cpu")
+    assert(snapshot.backend == "cpu" and snapshot.pool.backend == "cpu"
+        and snapshot.pool.allocated_bytes == stats.allocated_bytes
+        and snapshot.device.available == false and type(snapshot.bins) == "table")
+    check.fails("memory.stats expects cuda or cpu", function() sm.memory.stats("metal") end)
+    check.fails("memory.snapshot expects cuda or cpu", function() sm.memory.snapshot("metal") end)
+end
+assert(memory_cpu.tensor_peak_available == true and memory_cpu.tensor_allocated_bytes >= 0
+    and memory_cpu.tensor_peak_allocated_bytes >= memory_cpu.tensor_allocated_bytes
+    and memory_cpu.tensor_allocations >= memory_cpu.tensor_live_allocations
+    and memory_cpu.tensor_frees >= 0)
+do
+    local before = sm.diagnostics.memory("cpu")
+    local live
+    sm.memory.scope(function()
+        local scratch = sm.zeros({ 1024 }, { dtype = "float32" })
+        live = sm.diagnostics.memory("cpu")
+        assert(scratch:numel() == 1024)
+    end)
+    assert(live.tensor_allocated_bytes >= before.tensor_allocated_bytes + 4096)
+    assert(live.tensor_peak_allocated_bytes >= live.tensor_allocated_bytes)
+    assert(live.tensor_allocations >= before.tensor_allocations + 1)
+end
 check.fails("memory device must be cpu or cuda", function()
     sm.diagnostics.memory("metal")
 end)
@@ -303,6 +340,17 @@ if device == "cuda" then
         sm.diagnostics.hardware("cuda", { cpu_model = "Fixture CPU" })
     end)
     assert(scratch:numel() == 64)
+end
+
+do
+    local build = require("snowmoon.build_identity")
+    assert(build.format == 1 and type(build.id) == "string" and build.id ~= "")
+    assert(type(build.source_revision) == "string" and build.source_revision ~= "")
+    assert(type(build.source_checksum) == "string" and build.source_checksum ~= "")
+    assert(type(build.luajit_revision) == "string" and build.luajit_revision ~= "")
+    assert(type(build.package_version) == "string" and build.package_version ~= "")
+    assert(type(build.platform) == "string" and build.platform ~= "")
+    assert(type(build.docs_revision) == "string" and build.docs_revision ~= "")
 end
 
 print(("PASS %s diagnostics config hashes, rank seeds, provenance, 6ND FLOPs/MFU, preflight, hardware, and memory reporting"):format(device))

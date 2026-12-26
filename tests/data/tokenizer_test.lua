@@ -877,6 +877,72 @@ local same_length_tensors = batch_wp:encode_batch({ "hello", "café" }, {
 assert(same_length_tensors.input_ids:shape()[1] == 2 and same_length_tensors.input_ids:shape()[2] == 3)
 assert(same_length_tensors.token_type_ids == nil and same_length_tensors.attention_mask:shape()[2] == 3)
 
+do
+    local full = batch_wp:encode("Hello, unaffable world!")
+    local content = {}
+    for index = 2, #full - 1 do content[#content + 1] = full[index] end
+    local function window(start_index, count)
+        local row = { 3 }
+        for offset = 0, math.min(count, #content - start_index + 1) - 1 do
+            row[#row + 1] = content[start_index + offset]
+        end
+        row[#row + 1] = 4
+        return row
+    end
+    local overflow = batch_wp:encode_batch({ "Hello, unaffable world!", "hello" }, {
+        padding = "max_length", truncation = true, max_length = 5,
+        return_overflowing_tokens = true, stride = 1, pad_token_id = 1,
+    })
+    local expected_rows = {}
+    local start_index = 1
+    while start_index <= #content do
+        local row = window(start_index, 3)
+        expected_rows[#expected_rows + 1] = row
+        if start_index + 2 >= #content then break end
+        start_index = start_index + 2
+    end
+    expected_rows[#expected_rows + 1] = { 3, 6, 4 }
+    assert(#overflow.input_ids == #expected_rows)
+    local expected_mapping = {}
+    for index = 1, #expected_rows - 1 do expected_mapping[index] = 1 end
+    expected_mapping[#expected_rows] = 2
+    list_equal(overflow.overflow_to_sample_mapping, expected_mapping, "overflow sample mapping")
+    for index, row in ipairs(expected_rows) do
+        local padded = {}
+        for cursor = 1, 5 do padded[cursor] = row[cursor] or 1 end
+        list_equal(overflow.input_ids[index], padded, "overflow window " .. index)
+        local mask = {}
+        for cursor = 1, 5 do mask[cursor] = cursor <= #row and 1 or 0 end
+        list_equal(overflow.attention_mask[index], mask, "overflow window mask " .. index)
+    end
+    local tensor_overflow = batch_wp:encode_batch({ "hello", "café" }, {
+        padding = "max_length", truncation = true, max_length = 4,
+        return_overflowing_tokens = true, return_tensors = "tensor", device = batch_device,
+        return_lengths = true,
+    })
+    assert(tensor_overflow.input_ids:shape()[1] == 2 and tensor_overflow.input_ids:shape()[2] == 4)
+    list_equal(tensor_overflow.overflow_to_sample_mapping:to_table({ flat = true }), { 1, 2 },
+        "overflow tensor mapping")
+    list_equal(tensor_overflow.lengths:to_table({ flat = true }), { 3, 3 }, "overflow tensor lengths")
+    check.fails("return_overflowing_tokens requires max_length and truncation", function()
+        batch_wp:encode_batch({ "hello" }, { padding = false, return_overflowing_tokens = true })
+    end)
+    check.fails("stride requires return_overflowing_tokens", function()
+        batch_wp:encode_batch({ "hello" }, { padding = false, stride = 1 })
+    end)
+    check.fails("stride must be a non-negative exact integer", function()
+        batch_wp:encode_batch({ "hello" }, { padding = false, return_overflowing_tokens = true,
+            max_length = 4, stride = -1 })
+    end)
+    check.fails("stride must be smaller than the available content length", function()
+        batch_wp:encode_batch({ "hello" }, { padding = false, return_overflowing_tokens = true,
+            max_length = 4, stride = 2 })
+    end)
+    check.fails("must leave room for content tokens", function()
+        batch_wp:encode_batch({ "hello" }, { padding = false, return_overflowing_tokens = true,
+            max_length = 2 })
+    end)
+end
 check.fails("BPE encode_batch texts must be a dense array", function()
     batch_bpe:encode_batch({ a = "x" }, { padding = false })
 end)

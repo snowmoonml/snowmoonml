@@ -6,6 +6,8 @@
 
 local sm = require("snowmoon")
 local binding = require("snowmoon.nn.parameter_binding")
+local checkpoint_file = require("snowmoon.core.checkpoint_file")
+local dtype = require("snowmoon.core.dtype")
 local json = require("snowmoon.core.json")
 local nn = sm.nn
 local Module = nn.Module
@@ -115,8 +117,9 @@ local function forward(self, input, options)
     assert(total <= self.context, "GPT-2 sequence exceeds the model context")
     if padding_mask ~= nil then
         local state = tensor.state(padding_mask)
-        assert(state and state.buffer.device == input:device() and state.buffer.dtype == "float32",
-            "GPT-2 padding_mask must be an FP32 tensor on the input device")
+        assert(state and state.buffer.device == input:device()
+            and (state.buffer.dtype == "float32" or state.buffer.dtype == "float64"),
+            "GPT-2 padding_mask must be an FP32 tensor on the input device (or FP64)")
         assert(#state.shape == 2 and state.shape[1] == batch and state.shape[2] == total,
             "GPT-2 padding_mask expects [batch, total_length]")
     end
@@ -141,6 +144,8 @@ local function forward(self, input, options)
         local valid_current = valid:slice(2, offset + 1, total):contiguous()
         padding_blocked = (1 - valid_current):reshape({ batch, time, 1 })
             + (1 - valid):reshape({ batch, 1, total })
+        local hidden_format = tensor.state(hidden).buffer.dtype
+        if padding_blocked:dtype() ~= hidden_format then padding_blocked = padding_blocked:cast(hidden_format) end
     end
     for index = 1, #self._blocks do
         hidden = self._blocks[index](hidden, caches and caches[index] or nil, padding_blocked)
@@ -197,7 +202,8 @@ function gpt2.config_from_hf(config)
     local format = config.dtype or config.torch_dtype
     if format == json.null then format = nil end
     if format == nil then format = "float32" end
-    assert(format == "float32" or format == "bfloat16", "GPT-2 dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "GPT-2 dtype must be float32, float64, or bfloat16")
     local head_dim = positive_integer(config.n_embd, "GPT-2 n_embd") / positive_integer(config.n_head, "GPT-2 n_head")
     assert(head_dim == math.floor(head_dim) and head_dim >= 1, "GPT-2 n_embd must divide by n_head")
     return {
@@ -244,7 +250,8 @@ function gpt2.new(config, device)
     assert(type(epsilon) == "number" and epsilon > 0 and epsilon < math.huge,
         "GPT-2 layer_norm_epsilon must be positive and finite")
     local format = config.dtype or "float32"
-    assert(format == "float32" or format == "bfloat16", "GPT-2 dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "GPT-2 dtype must be float32, float64, or bfloat16")
     local activation_function = config.activation_function or "gelu_new"
     if activation_function == "gelu_pytorch_tanh" then activation_function = "gelu_new" end
     assert(activation_function == "gelu_new" or activation_function == "gelu" or activation_function == "relu"
@@ -320,8 +327,9 @@ local function copy_parameter(target, source, label)
     assert(source ~= nil, "missing checkpoint tensor: " .. label)
     local target_state, source_state = tensor.state(target), tensor.state(source)
     assert(target_state and source_state, "GPT-2 checkpoint entry is not a tensor: " .. label)
-    assert(source_state.buffer.dtype == "float32" or source_state.buffer.dtype == "bfloat16",
-        "GPT-2 checkpoint tensor must be float32 or bfloat16: " .. label)
+    assert(source_state.buffer.dtype == "float32" or source_state.buffer.dtype == "float64"
+        or source_state.buffer.dtype == "bfloat16",
+        "GPT-2 checkpoint tensor must be float32, float64, or bfloat16: " .. label)
     assert(#target_state.shape == #source_state.shape, "GPT-2 checkpoint shape mismatch: " .. label)
     for axis = 1, #target_state.shape do
         assert(target_state.shape[axis] == source_state.shape[axis],
@@ -466,10 +474,16 @@ function gpt2.save_pretrained(model, directory, options)
     end
     local weights = options.weights
         or (options.max_shard_size ~= nil and "model.safetensors.index.json" or "model.safetensors")
+    assert(type(weights) == "string" and weights ~= "", "GPT-2 save_pretrained weights must be a nonempty path")
+    local max_shard_size = options.max_shard_size
+    if max_shard_size ~= nil then
+        assert(type(max_shard_size) == "number" and max_shard_size >= 1 and max_shard_size < 2^53
+            and max_shard_size % 1 == 0,
+            "GPT-2 save_pretrained max_shard_size must be a positive exact integer")
+    end
     local weight_path = directory .. "/" .. weights
     local write_options = { overwrite = options.overwrite }
-    if options.max_shard_size ~= nil then write_options.max_shard_size = options.max_shard_size end
-    sm.checkpoint.write_tensors(weight_path, cpu_tensors, write_options)
+    if max_shard_size ~= nil then write_options.max_shard_size = max_shard_size end
     local token_fields = ""
     for _, field in ipairs({ "bos_token_id", "eos_token_id", "pad_token_id" }) do
         if config[field] ~= nil then
@@ -483,8 +497,7 @@ function gpt2.save_pretrained(model, directory, options)
         architecture_fields = '"architectures":[' .. table.concat(entries, ",") .. '],'
     end
     local boolean = function(value) return value and "true" or "false" end
-    local config_file = assert(io.open(directory .. "/config.json", "wb"), "cannot write GPT-2 config")
-    config_file:write(string.format(
+    local config_content = string.format(
         '{"model_type":"gpt2","vocab_size":%d,"n_positions":%d,"n_ctx":%d,"n_embd":%d,"n_layer":%d,"n_head":%d,"n_inner":%d,"activation_function":"%s","layer_norm_epsilon":%.17g,"resid_pdrop":%.17g,"embd_pdrop":%.17g,"attn_pdrop":%.17g,"scale_attn_weights":%s,"scale_attn_by_inverse_layer_idx":%s,"reorder_and_upcast_attn":%s,"tie_word_embeddings":%s,"initializer_range":%.17g,"torch_dtype":"%s",%s%s"context":%d}',
         config.vocab_size, config.max_positions, config.max_positions, config.hidden_size,
         config.num_layers, config.num_heads, config.intermediate_size, config.activation_function,
@@ -492,8 +505,45 @@ function gpt2.save_pretrained(model, directory, options)
         boolean(config.scale_attn_weights), boolean(config.scale_attn_by_inverse_layer_idx),
         boolean(config.reorder_and_upcast_attn), boolean(config.tie_word_embeddings),
         config.initializer_range or 0.02, config.dtype or "float32", token_fields,
-        architecture_fields, config.context))
-    config_file:close()
+        architecture_fields, config.context)
+    local config_path = directory .. "/config.json"
+    local config_destination = checkpoint_file.destination(config_path)
+    local outputs = { config_destination }
+    local weight_destination = checkpoint_file.destination(weight_path)
+    outputs[#outputs + 1] = weight_destination
+    if weight_path:lower():sub(-23) == ".safetensors.index.json" then
+        local parent, filename = weight_destination:match("^(.*)/([^/]+)$")
+        local stem = filename:sub(1, #filename - 23)
+        assert(stem ~= "", "GPT-2 sharded weights filename must include a prefix")
+        local names = {}
+        for name in pairs(cpu_tensors) do names[#names + 1] = name end
+        table.sort(names)
+        local shard_count, current = 0, nil
+        local limit = max_shard_size or 10 * 1024 * 1024 * 1024
+        for _, name in ipairs(names) do
+            local value = cpu_tensors[name]
+            local state = assert(tensor.state(value), "GPT-2 checkpoint entry is not a tensor: " .. name)
+            local bytes = state.count * dtype.resolve(state.buffer.dtype).bytes
+            if current == nil or (current > 0 and current + bytes > limit) then
+                shard_count, current = shard_count + 1, bytes
+            else
+                current = current + bytes
+            end
+        end
+        assert(shard_count > 0, "GPT-2 save_pretrained requires at least one tensor")
+        for index = 1, shard_count do
+            outputs[#outputs + 1] = ("%s/%s-%05d-of-%05d.safetensors")
+                :format(parent, stem, index, shard_count)
+        end
+    end
+    for _, path in ipairs(outputs) do
+        assert(not checkpoint_file.is_directory(path), "GPT-2 output path is a directory: " .. path)
+        if not options.overwrite then checkpoint_file.require_new(path) end
+    end
+    sm.checkpoint.write_tensors(weight_path, cpu_tensors, write_options)
+    checkpoint_file.atomic_write(config_destination, function(file)
+        assert(file:write(config_content))
+    end, options.overwrite == true, true)
     return weight_path
 end
 
@@ -513,7 +563,8 @@ function gpt2.from_pretrained(directory, options)
     end
     if options.seed ~= nil then config.seed = options.seed end
     if options.dtype ~= nil then
-        assert(options.dtype == "float32" or options.dtype == "bfloat16", "GPT-2 dtype must be float32 or bfloat16")
+        assert(options.dtype == "float32" or options.dtype == "float64" or options.dtype == "bfloat16",
+            "GPT-2 dtype must be float32, float64, or bfloat16")
         config.dtype = options.dtype
     end
     local weights = options.weights

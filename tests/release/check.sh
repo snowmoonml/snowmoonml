@@ -40,8 +40,22 @@ installed="$tree/share/lua/5.1"
 for name in LICENSE LICENSE-BSD-3-Clause; do
     cmp "$source/$name" "$tree/lib/luarocks/rocks-5.1/snowmoon"/*/doc/"$name"
 done
-diff -r "$source/snowmoon" "$installed/snowmoon"
+cp -R "$source/snowmoon" "$scratch/source-snowmoon"
+rm "$scratch/source-snowmoon/build_identity.lua"
+cp "$installed/snowmoon/build_identity.lua" "$scratch/source-snowmoon/build_identity.lua"
+diff -r "$scratch/source-snowmoon" "$installed/snowmoon"
 cmp "$source/snowmoon.lua" "$installed/snowmoon.lua"
+LUA_PATH="$installed/?.lua" "$runner" -e '
+local build = require("snowmoon.build_identity")
+assert(build.format == 1 and type(build.id) == "string" and build.id ~= "development",
+    "installed artifact must carry a generated build identity")
+assert(type(build.source_revision) == "string" and build.source_revision ~= "")
+assert(type(build.source_checksum) == "string" and build.source_checksum:match("^[0-9a-f]+$"))
+assert(type(build.luajit_revision) == "string" and #build.luajit_revision >= 7)
+assert(build.package_version == "0.1.0-1" and type(build.platform) == "string" and build.platform ~= "")
+assert(type(build.docs_revision) == "string" and build.docs_revision ~= "")
+print("PASS installed build identity " .. build.id .. " revision " .. build.source_revision)
+'
 
 cp "$source/examples/quickstart.lua" "$scratch/consumer/"
 unset LUA_INIT LUA_INIT_5_1
@@ -93,6 +107,7 @@ export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH="$tree/lib/lua
 "$runner" tests/jit/vmap_test.lua "$device"
 "$runner" tests/jit/module_test.lua "$device"
 TEST_DEVICE="$device" "$runner" -e 'require("tests.jit.compile_test")(os.getenv("TEST_DEVICE"))'
+"$runner" tests/jit/trace_serialize_test.lua "$device"
 
 "$runner" tests/jit/cuda_graph_test.lua "$device"
 "$runner" tests/backend/cuda/stream_test.lua "$device"
@@ -183,6 +198,7 @@ TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.scaled_dot_product_attenti
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rope_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rms_norm_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.llama_model_test")(os.getenv("TEST_DEVICE"))'
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.qwen2_mistral_test")(os.getenv("TEST_DEVICE"))'
 "$runner" tests/nn/tinystories_generate_test.lua "$device"
 "$runner" tests/nn/llama_generate_test.lua "$device"
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.gpt_neo_test")(os.getenv("TEST_DEVICE"))'
@@ -253,6 +269,9 @@ TEST_DEVICE="$device" "$runner" -e 'require("tests.ops.composites.softmax_test")
 "$runner" tests/ops/atleast_misc_test.lua
 "$runner" tests/ops/stats_integration_test.lua
 "$runner" tests/ops/cg_test.lua
+"$runner" tests/ops/bicgstab_test.lua
+"$runner" tests/ops/gmres_test.lua
+"$runner" tests/ops/linalg_values_test.lua
 "$runner" tests/ops/indexing_extra_test.lua
 "$runner" tests/ops/inplace_shape_norm_test.lua
 "$runner" tests/ops/unflatten_take_atanh_test.lua

@@ -3,6 +3,7 @@
 
 -- Minimal Llama-style decoder with HuggingFace config/state-dict mapping.
 local sm = require("snowmoon")
+local files = require("snowmoon.core.checkpoint_file")
 local json = require("snowmoon.core.json")
 local nn = sm.nn
 local Module = nn.Module
@@ -77,14 +78,75 @@ local function no_rope_schedule(config, layers)
     return result, interval or 4
 end
 
-function llama.config_from_hf(config)
+local family_fields = { llama = true, mistral = true, qwen2 = true }
+
+local function config_family(config)
     assert(type(config) == "table", "HF Llama config must be a table")
-    assert(config.model_type == "llama", "expected a llama HuggingFace config")
+    local kind = config.model_type
+    assert(type(kind) == "string" and family_fields[kind],
+        "expected a llama HuggingFace config (or mistral/qwen2 config)")
+    return kind
+end
+
+local function projection_bias_for(kind, attention_bias)
+    if kind == "qwen2" then return { q = true, k = true, v = true, o = false } end
+    if kind == "mistral" then return { q = false, k = false, v = false, o = false } end
+    local flag = attention_bias == true
+    return { q = flag, k = flag, v = flag, o = flag }
+end
+
+local function normalized_projection_bias(kind, config)
+    local raw = config.projection_bias
+    if raw == nil or raw == json.null then
+        return projection_bias_for(kind, config.attention_bias)
+    end
+    assert(type(raw) == "table", "Llama projection_bias must be a table")
+    local result = {}
+    for _, name in ipairs({ "q", "k", "v", "o" }) do
+        assert(type(raw[name]) == "boolean", "Llama projection_bias." .. name .. " must be a boolean")
+        result[name] = raw[name]
+    end
+    for key in pairs(raw) do
+        assert(key == "q" or key == "k" or key == "v" or key == "o",
+            "unknown Llama projection_bias field: " .. tostring(key))
+    end
+    return result
+end
+
+local function positive_window(value, label)
+    if value == nil or value == json.null then return nil end
+    return positive_integer(value, label)
+end
+
+function llama.config_from_hf(config)
+    local kind = config_family(config)
     assert(config.hidden_act == nil or config.hidden_act == "silu", "expected silu Llama activation")
-    assert(config.attention_bias == nil or type(config.attention_bias) == "boolean",
+    local attention_bias = config.attention_bias
+    if attention_bias == json.null then attention_bias = nil end
+    assert(attention_bias == nil or type(attention_bias) == "boolean",
         "Llama attention_bias must be a boolean")
-    assert(config.mlp_bias == nil or type(config.mlp_bias) == "boolean",
-        "Llama mlp_bias must be a boolean")
+    local mlp_bias = config.mlp_bias
+    if mlp_bias == json.null then mlp_bias = nil end
+    assert(mlp_bias == nil or type(mlp_bias) == "boolean", "Llama mlp_bias must be a boolean")
+    if kind == "qwen2" then
+        assert(mlp_bias == nil or mlp_bias == false, "Qwen2 mlp_bias must be false or absent")
+        local use_sliding = config.use_sliding_window
+        if use_sliding == json.null then use_sliding = nil end
+        assert(use_sliding == nil or type(use_sliding) == "boolean",
+            "Qwen2 use_sliding_window must be a boolean")
+        assert(not use_sliding, "Qwen2 sliding-window attention is unavailable; use use_sliding_window = false")
+    elseif kind == "mistral" then
+        assert(attention_bias == nil or attention_bias == false,
+            "Mistral attention_bias must be false or absent")
+        assert(mlp_bias == nil or mlp_bias == false, "Mistral mlp_bias must be false or absent")
+    end
+    local sliding_window = nil
+    if kind == "mistral" then
+        sliding_window = positive_window(config.sliding_window, "Mistral sliding_window")
+    elseif kind == "qwen2" then
+        positive_window(config.sliding_window, "Qwen2 sliding_window")
+    end
+    local projection_bias = normalized_projection_bias(kind, config)
     local architectures
     if config.architectures ~= nil and config.architectures ~= json.null then
         assert(type(config.architectures) == "table", "Llama architectures must be a dense array of strings")
@@ -109,7 +171,7 @@ function llama.config_from_hf(config)
     local intermediate = positive_integer(config.intermediate_size, "Llama intermediate_size")
     local layers = positive_integer(config.num_hidden_layers, "Llama num_hidden_layers")
     local max_positions = positive_integer(config.max_position_embeddings, "Llama max_position_embeddings")
-    local epsilon = config.rms_norm_eps == nil and 1e-5 or config.rms_norm_eps
+    local epsilon = config.rms_norm_eps == nil and (kind == "llama" and 1e-5 or 1e-6) or config.rms_norm_eps
     assert(type(epsilon) == "number" and epsilon > 0 and epsilon < math.huge, "Llama rms_norm_eps must be positive and finite")
     local theta = config.rope_theta == nil and 10000 or config.rope_theta
     assert(type(theta) == "number" and theta >= 1 and theta < math.huge, "Llama rope_theta must be finite and at least 1")
@@ -123,7 +185,8 @@ function llama.config_from_hf(config)
     local format = config.dtype or config.torch_dtype
     if format == json.null then format = nil end
     if format == nil then format = "float32" end
-    assert(format == "float32" or format == "bfloat16", "Llama dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+            "Llama dtype must be float32 or bfloat16 or float64")
     local partial_rotary_factor = partial_rotary(config.partial_rotary_factor, head_dim)
     local raw_scaling = config.rope_scaling
     if raw_scaling == json.null then raw_scaling = nil end
@@ -135,9 +198,12 @@ function llama.config_from_hf(config)
         num_key_value_heads = kv_heads, head_dim = head_dim, intermediate_size = intermediate,
         num_hidden_layers = layers, max_position_embeddings = max_positions,
         rms_norm_eps = epsilon, rope_theta = theta,
+        model_type = kind,
+        projection_bias = projection_bias,
+        sliding_window = sliding_window,
         tie_word_embeddings = config.tie_word_embeddings == true,
-        attention_bias = config.attention_bias == true,
-        mlp_bias = config.mlp_bias == true,
+        attention_bias = attention_bias == true,
+        mlp_bias = mlp_bias == true,
         rope_scaling = scaling,
         rope_scaling_factor = rope_scaling_factor,
         partial_rotary_factor = partial_rotary_factor,
@@ -152,6 +218,10 @@ end
 
 function llama.new(config, device)
     assert(type(config) == "table", "Llama config must be a table")
+    local kind = config.model_type or "llama"
+    assert(type(kind) == "string" and family_fields[kind],
+        "expected a llama HuggingFace config (or mistral/qwen2 config)")
+    local projection_bias = normalized_projection_bias(kind, config)
     local vocabulary = positive_integer(config.vocab_size, "Llama vocab_size")
     local width = positive_integer(config.hidden_size, "Llama hidden_size")
     local heads = positive_integer(config.num_attention_heads, "Llama num_attention_heads")
@@ -163,11 +233,12 @@ function llama.new(config, device)
     local maximum = positive_integer(config.max_position_embeddings or context, "Llama max_position_embeddings")
     assert(context <= maximum, "Llama context cannot exceed max_position_embeddings")
     assert(heads % kv_heads == 0, "Llama num_attention_heads must be divisible by num_key_value_heads")
-    local epsilon = config.rms_norm_eps == nil and 1e-5 or config.rms_norm_eps
+    local epsilon = config.rms_norm_eps == nil and (kind == "llama" and 1e-5 or 1e-6) or config.rms_norm_eps
     local theta = config.rope_theta == nil and 10000 or config.rope_theta
     local seed = config.seed == nil and 100 or config.seed
     local attention_bias = config.attention_bias == true
     local mlp_bias = config.mlp_bias == true
+    local sliding_window = kind == "mistral" and positive_window(config.sliding_window, "Mistral sliding_window") or nil
     local partial_rotary_factor, rotary_width = partial_rotary(config.partial_rotary_factor, head_dim)
     local raw_scaling = config.rope_scaling
     if raw_scaling == json.null then raw_scaling = nil end
@@ -177,7 +248,8 @@ function llama.new(config, device)
     local scaling = rope_scaling.normalize(raw_scaling, "Llama rope_scaling", maximum)
     local no_rope_layers, no_rope_layer_interval = no_rope_schedule(config, depth)
     local format = config.dtype or "float32"
-    assert(format == "float32" or format == "bfloat16", "Llama dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+            "Llama dtype must be float32 or bfloat16 or float64")
     local embed = nn.Embedding(vocabulary, width, { seed = seed + 1, device = device, dtype = format })
     local layers = nn.ModuleList()
     for index = 1, depth do
@@ -199,6 +271,7 @@ function llama.new(config, device)
             if context_parallel then
                 local attention_options = { causal = true }
                 if document_ids ~= nil then attention_options.document_ids = document_ids end
+                if attention_mask ~= nil then attention_options.attention_mask = attention_mask end
                 attended = context_parallel:attention(query, key, value, attention_options)
             else
                 local attention_options = { causal = true, cache = cache }
@@ -215,10 +288,10 @@ function llama.new(config, device)
         local layer = nn.Module(layer_forward)
         rawset(layer, "use_rope", no_rope_layers[index] == 1)
         layer:register_module("input_norm", nn.RMSNorm(width, { epsilon = epsilon, device = device, dtype = format }))
-        layer:register_module("q_proj", nn.Linear(width, heads * head_dim, { seed = seed + 10 + index, device = device, bias = attention_bias, dtype = format }))
-        layer:register_module("k_proj", nn.Linear(width, kv_heads * head_dim, { seed = seed + 20 + index, device = device, bias = attention_bias, dtype = format }))
-        layer:register_module("v_proj", nn.Linear(width, kv_heads * head_dim, { seed = seed + 30 + index, device = device, bias = attention_bias, dtype = format }))
-        layer:register_module("o_proj", nn.Linear(width, width, { seed = seed + 40 + index, device = device, bias = attention_bias, dtype = format }))
+        layer:register_module("q_proj", nn.Linear(width, heads * head_dim, { seed = seed + 10 + index, device = device, bias = projection_bias.q, dtype = format }))
+        layer:register_module("k_proj", nn.Linear(width, kv_heads * head_dim, { seed = seed + 20 + index, device = device, bias = projection_bias.k, dtype = format }))
+        layer:register_module("v_proj", nn.Linear(width, kv_heads * head_dim, { seed = seed + 30 + index, device = device, bias = projection_bias.v, dtype = format }))
+        layer:register_module("o_proj", nn.Linear(width, width, { seed = seed + 40 + index, device = device, bias = projection_bias.o, dtype = format }))
         layer:register_module("post_norm", nn.RMSNorm(width, { epsilon = epsilon, device = device, dtype = format }))
         layer:register_module("gate_proj", nn.Linear(width, intermediate, { seed = seed + 50 + index, device = device, bias = mlp_bias, dtype = format }))
         layer:register_module("up_proj", nn.Linear(width, intermediate, { seed = seed + 60 + index, device = device, bias = mlp_bias, dtype = format }))
@@ -241,6 +314,12 @@ function llama.new(config, device)
             caches, attention_mask, position_ids, context_parallel, document_ids =
                 options.caches, options.attention_mask, options.position_ids, options.context_parallel,
                 options.document_ids
+            if format == "float64" and attention_mask ~= nil then
+                local mask_state = tensor.state(attention_mask)
+                if mask_state and mask_state.buffer.dtype == "float32" then
+                    attention_mask = attention_mask:cast("float64")
+                end
+            end
             assert(document_ids == nil or context_parallel ~= nil,
                 "Llama document_ids requires context_parallel")
             if caches ~= nil then
@@ -252,7 +331,6 @@ function llama.new(config, device)
                     and type(context_parallel.rank) == "function" and type(context_parallel.size) == "function",
                     "Llama context_parallel must be a context parallel object")
                 assert(caches == nil, "Llama context_parallel cannot be combined with caches")
-                assert(attention_mask == nil, "Llama context_parallel cannot be combined with attention_mask")
             end
         end
         local offset = caches and caches[1]:length() or 0
@@ -279,7 +357,8 @@ function llama.new(config, device)
                 "Llama position_ids must be an int32 or int64 tensor on the input device")
             assert(#position_state.shape == 2 and position_state.shape[1] == steps_batch
                 and position_state.shape[2] == steps_time, "Llama position_ids must have shape [batch, time]")
-            local table_options = { dims = rotary_width, base = theta, device = ids:device() }
+            local table_options = { dims = rotary_width, base = theta, device = ids:device(),
+                dtype = format == "float64" and "float64" or "float32" }
             if scaling ~= nil then table_options.scaling = scaling end
             rotary = { tables = nn.rope_tables(position_ids, table_options) }
         else
@@ -300,19 +379,20 @@ function llama.new(config, device)
     else
         model:register_module("head", nn.Linear(width, vocabulary, { seed = seed + 80, device = device, bias = false, dtype = format }))
     end
-    local table_options = { dims = rotary_width, base = theta, device = device }
+    local table_options = { dims = rotary_width, base = theta, device = device,
+        dtype = format == "float64" and "float64" or "float32" }
     if scaling ~= nil then table_options.scaling = scaling end
     local rotary = nn.rope_tables(context, table_options)
     model:register_buffer("rotary", rotary, { persistent = false })
     local normalized = llama.config_from_hf({
-        model_type = "llama", vocab_size = vocabulary, hidden_size = width,
+        model_type = kind, vocab_size = vocabulary, hidden_size = width,
         bos_token_id = config.bos_token_id, eos_token_id = config.eos_token_id,
         pad_token_id = config.pad_token_id,
         num_attention_heads = heads, num_key_value_heads = kv_heads, head_dim = head_dim,
         intermediate_size = intermediate, num_hidden_layers = depth,
         max_position_embeddings = maximum, rms_norm_eps = epsilon, rope_theta = theta,
         tie_word_embeddings = config.tie_word_embeddings == true, context = context,
-        attention_bias = attention_bias, mlp_bias = mlp_bias,
+        attention_bias = attention_bias, mlp_bias = mlp_bias, sliding_window = sliding_window,
         rope_scaling = scaling, partial_rotary_factor = partial_rotary_factor,
         no_rope_layers = no_rope_layers, no_rope_layer_interval = no_rope_layer_interval,
         dtype = format, architectures = config.architectures,
@@ -326,8 +406,9 @@ end
 
 local function copy_parameter(target, source, label)
     local target_state, source_state = assert(tensor.state(target)), assert(tensor.state(source))
-    assert(source_state.buffer.dtype == "float32" or source_state.buffer.dtype == "bfloat16",
-        "Llama checkpoint tensor must be float32 or bfloat16: " .. label)
+    assert(source_state.buffer.dtype == "float32" or source_state.buffer.dtype == "float64"
+        or source_state.buffer.dtype == "bfloat16",
+        "Llama checkpoint tensor must be float32, float64, or bfloat16: " .. label)
     assert(#target_state.shape == #source_state.shape, "Llama checkpoint shape mismatch: " .. label)
     for axis = 1, #target_state.shape do
         assert(target_state.shape[axis] == source_state.shape[axis],
@@ -375,8 +456,9 @@ function llama.load_hf_weights(model, path_or_tensors)
             prefix .. ".mlp.up_proj.weight")
         copy_parameter(block.down_proj.weight, take(prefix .. ".mlp.down_proj.weight"),
             prefix .. ".mlp.down_proj.weight")
-        if config.attention_bias then
-            for _, name in ipairs({ "q_proj", "k_proj", "v_proj", "o_proj" }) do
+        local bias = config.projection_bias or projection_bias_for(config.model_type or "llama", config.attention_bias)
+        for _, name in ipairs({ "q_proj", "k_proj", "v_proj", "o_proj" }) do
+            if bias[name:sub(1, 1)] then
                 local key = prefix .. ".self_attn." .. name .. ".bias"
                 copy_parameter(block[name].bias, take(key), key)
             end
@@ -417,8 +499,9 @@ function llama.hf_tensors(model)
         put(prefix .. ".mlp.gate_proj.weight", block.gate_proj.weight)
         put(prefix .. ".mlp.up_proj.weight", block.up_proj.weight)
         put(prefix .. ".mlp.down_proj.weight", block.down_proj.weight)
-        if config.attention_bias then
-            for _, name in ipairs({ "q_proj", "k_proj", "v_proj", "o_proj" }) do
+        local bias = config.projection_bias or projection_bias_for(config.model_type or "llama", config.attention_bias)
+        for _, name in ipairs({ "q_proj", "k_proj", "v_proj", "o_proj" }) do
+            if bias[name:sub(1, 1)] then
                 put(prefix .. ".self_attn." .. name .. ".bias", block[name].bias)
             end
         end
@@ -448,14 +531,24 @@ function llama.save_pretrained(model, directory, options)
         cpu_tensors[key] = value:device() == "cpu" and value or value:to("cpu")
     end
     local weights = options.weights or (options.max_shard_size ~= nil and "model.safetensors.index.json" or "model.safetensors")
+    assert(type(weights) == "string" and weights ~= "", "Llama save_pretrained weights must be a nonempty path")
     local weight_path = directory .. "/" .. weights
+    local config_path = files.destination(directory .. "/config.json")
+    assert(not files.is_directory(config_path), "Llama output path is a directory: " .. config_path)
+    if options.overwrite ~= true then files.require_new(config_path) end
     local write_options = { overwrite = options.overwrite }
     if options.max_shard_size ~= nil then write_options.max_shard_size = options.max_shard_size end
-    sm.checkpoint.write_tensors(weight_path, cpu_tensors, write_options)
-    local config_file = assert(io.open(directory .. "/config.json", "wb"), "cannot write Llama config")
+    local kind = config.model_type or "llama"
+    assert(type(kind) == "string" and family_fields[kind], "unsupported Llama model_type: " .. tostring(kind))
     local tie = config.tie_word_embeddings and "true" or "false"
-    local attention_bias = config.attention_bias and "true" or "false"
-    local mlp_bias = config.mlp_bias and "true" or "false"
+    local extra_fields = ""
+    if kind == "llama" then
+        local attention_bias = config.attention_bias and "true" or "false"
+        local mlp_bias = config.mlp_bias and "true" or "false"
+        extra_fields = '"attention_bias":' .. attention_bias .. ',"mlp_bias":' .. mlp_bias .. ','
+    elseif kind == "mistral" and config.sliding_window ~= nil then
+        extra_fields = string.format('"sliding_window":%d,', config.sliding_window)
+    end
     local function number_text(value) return string.format("%.17g", value) end
     local function scaling_text(value)
         if value == nil then return "null" end
@@ -518,14 +611,19 @@ function llama.save_pretrained(model, directory, options)
         end
         arch_fields = '"architectures":[' .. table.concat(entries, ",") .. '],'
     end
-    config_file:write(string.format(
-        '{"model_type":"llama","vocab_size":%d,"hidden_size":%d,"num_attention_heads":%d,"num_key_value_heads":%d,"head_dim":%d,"intermediate_size":%d,"num_hidden_layers":%d,"max_position_embeddings":%d,"rms_norm_eps":%.17g,"rope_theta":%.17g,%s%s"tie_word_embeddings":%s,%s"initializer_range":%.17g,%s"attention_bias":%s,"mlp_bias":%s,"rope_scaling":%s,"torch_dtype":"%s"}',
-        config.vocab_size, config.hidden_size, config.num_attention_heads, config.num_key_value_heads,
+    local config_content = string.format(
+        '{"model_type":"%s","vocab_size":%d,"hidden_size":%d,"num_attention_heads":%d,"num_key_value_heads":%d,"head_dim":%d,"intermediate_size":%d,"num_hidden_layers":%d,"max_position_embeddings":%d,"context":%d,"rms_norm_eps":%.17g,"rope_theta":%.17g,%s%s%s"tie_word_embeddings":%s,%s"initializer_range":%.17g,%s"rope_scaling":%s,"torch_dtype":"%s"}',
+        kind, config.vocab_size, config.hidden_size, config.num_attention_heads, config.num_key_value_heads,
         config.head_dim, config.intermediate_size, config.num_hidden_layers, config.max_position_embeddings,
-        config.rms_norm_eps, config.rope_theta, partial_field, no_rope_field, tie, token_fields,
-        config.initializer_range or 0.02, arch_fields, attention_bias, mlp_bias, rope_scaling,
-        config.dtype or "float32"))
-    config_file:close()
+        config.context or config.max_position_embeddings, config.rms_norm_eps, config.rope_theta,
+        partial_field, no_rope_field, extra_fields, tie, token_fields,
+        config.initializer_range or 0.02, arch_fields, rope_scaling,
+        config.dtype or "float32")
+    files.atomic_write(config_path, function(file)
+        assert(file:write(config_content))
+        assert(file:flush())
+        sm.checkpoint.write_tensors(weight_path, cpu_tensors, write_options)
+    end, options.overwrite == true, true)
     return weight_path
 end
 
@@ -546,8 +644,8 @@ function llama.from_pretrained(directory, options)
     end
     if options.seed ~= nil then config.seed = options.seed end
     if options.dtype ~= nil then
-        assert(options.dtype == "float32" or options.dtype == "bfloat16",
-            "Llama dtype must be float32 or bfloat16")
+        assert(options.dtype == "float32" or options.dtype == "float64" or options.dtype == "bfloat16",
+            "Llama dtype must be float32 or bfloat16 or float64")
         config.dtype = options.dtype
     end
     local weights = options.weights

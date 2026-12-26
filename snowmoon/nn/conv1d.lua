@@ -91,7 +91,8 @@ return function(in_channels, out_channels, width, options)
         local supplied = supplied_weight or supplied_bias
         format = supplied and supplied.buffer.dtype or "float32"
     end
-    assert(format == "float32" or format == "bfloat16", "Conv1d dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "Conv1d dtype must be float32 or bfloat16 or float64")
     local target_device = binding.device(options.device, options.weight,
         type(options.bias) ~= "boolean" and options.bias or nil)
     local stride = options.stride == nil and 1 or options.stride
@@ -117,26 +118,15 @@ return function(in_channels, out_channels, width, options)
         local bound = math.sqrt(6 / features)
         local weights = {}
         for i = 1, features * out_channels do weights[i] = (2 * draw() - 1) * bound end
-        if format == "bfloat16" then
-            weight = tape.require_grad(tensor.new(weights, weight_shape,
-                { device = target_device, dtype = "bfloat16" }), true)
-        else
-            weight = parameter(weights, weight_shape, target_device)
-        end
+        weight = parameter(weights, weight_shape, target_device, format)
     end
     local layer = Module(forward):register_parameter("weight", weight)
     if type(options.bias) ~= "boolean" and options.bias ~= nil then
         layer:register_parameter("bias", binding.tensor(options.bias, { out_channels }, target_device,
             format, "Conv1d bias"))
     elseif options.bias ~= false then
-        if format == "bfloat16" then
-            layer:register_parameter("bias", tape.require_grad(tensor.full({ out_channels }, 0,
-                { device = target_device, dtype = "bfloat16" }), true))
-        else
-            local biases = {}
-            for i = 1, out_channels do biases[i] = 0 end
-            layer:register_parameter("bias", parameter(biases, nil, target_device))
-        end
+        layer:register_parameter("bias", tensor.full({ out_channels }, 0,
+            { device = target_device, dtype = format }):requires_grad_())
     end
     layer.in_channels, layer.out_channels = in_channels, out_channels
     layer.groups = groups

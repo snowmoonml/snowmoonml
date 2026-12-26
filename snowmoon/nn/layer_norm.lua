@@ -20,7 +20,8 @@ local function forward_impl(self, input)
     local axis, width = #shape, self._width
     assert(shape[axis] == width, "LayerNorm expects its width on the last axis")
     local format = input:dtype()
-    assert(format == "float32" or format == "bfloat16", "LayerNorm input must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "LayerNorm input must be float32, float64, or bfloat16")
     local weight, bias = self.weight, self.bias
     if weight ~= nil and weight:dtype() == "bfloat16" then weight = weight:cast("float32") end
     if bias ~= nil and bias:dtype() == "bfloat16" then bias = bias:cast("float32") end
@@ -31,6 +32,13 @@ local function forward_impl(self, input)
         input, axis = input:reshape({ input:numel() / width, width }), 2
     end
     local recording = cuda and not capture.current() and tape.recording()
+    local single_use = recording and tape.graph().single_use == true
+    local select_replay = recording and tape.requires_grad(input) and policy.select
+    local selected_recompute = false
+    if select_replay and width > 128 then
+        selected_recompute = select_replay("layer_norm", input:numel() * 4) == true
+    end
+    local recompute = single_use or selected_recompute
     if cuda and bias ~= nil
         and (input:dtype() == "float32" or input:dtype() == "bfloat16") and input:numel() > 0
         and axis <= 2 and width <= cuda_layer_norm.max_width
@@ -39,6 +47,7 @@ local function forward_impl(self, input)
         and layout.is_contiguous(tensor.state(bias))
         and tensor.state(weight).buffer.dtype == "float32"
         and tensor.state(bias).buffer.dtype == "float32"
+        and not recompute
         and not capture.current() and not replay.current()
         and not registry.forward_active() and not registry.higher_order() then
         local tracked = registry.tracked(input) or registry.tracked(weight) or registry.tracked(bias)
@@ -63,7 +72,13 @@ local function forward_impl(self, input)
         local tracked = registry.tracked(input) or registry.tracked(weight)
         local operation
         if input:dtype() == "bfloat16" then
-            operation = tracked and "layer_norm_weighted_bf16_cuda_rows" or "layer_norm_weighted_bf16_rows"
+            if recompute then
+                operation = nil
+            else
+                operation = tracked and "layer_norm_weighted_bf16_cuda_rows" or "layer_norm_weighted_bf16_rows"
+            end
+        elseif recompute then
+            operation = "layer_norm_weighted_recompute_cuda_rows"
         else
             operation = tracked and "layer_norm_weighted_cuda_rows" or nil
         end
@@ -95,9 +110,7 @@ local function forward_impl(self, input)
         local output = registry.call("layer_norm_weighted_cpu_rows", input, weight, self._epsilon)
         return narrow and output:cast("bfloat16") or output
     end
-    local single_use = recording and tape.graph().single_use
-    local select_replay = recording and tape.requires_grad(input) and policy.select
-    local output = normalize(input, axis, width, self._epsilon, single_use, select_replay)
+    local output = normalize(input, axis, width, self._epsilon, recompute, nil)
     if weight then output = output * weight end
     if bias then output = output + bias end
     if flatten then output = output:reshape(shape) end
@@ -134,7 +147,8 @@ return function(width, epsilon, device, use_bias)
             local supplied = supplied_weight or supplied_bias
             format = supplied and supplied.buffer.dtype or "float32"
         end
-        assert(format == "float32" or format == "bfloat16", "LayerNorm dtype must be float32 or bfloat16")
+        assert(format == "float32" or format == "float64" or format == "bfloat16",
+            "LayerNorm dtype must be float32, float64, or bfloat16")
         if options.weight ~= nil then
             gain = binding.tensor(options.weight, shape, device, format, "LayerNorm weight")
         end

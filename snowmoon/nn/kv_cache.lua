@@ -109,7 +109,8 @@ function cache.new(options)
     assert(sinks == nil or window ~= nil, "KV cache sink_tokens requires window_size")
     local target = device.normalize(options.device)
     local format = options.dtype == nil and "float32" or options.dtype
-    assert(format == "float32" or format == "bfloat16", "KV cache dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "KV cache dtype must be float32, float64, or bfloat16")
     local result = setmetatable({}, metatable)
     local stored_capacity = window == nil and capacity or math.min(capacity, window + (sinks or 0))
     local current = { length = 0, capacity = capacity, stored = 0, stored_capacity = stored_capacity,

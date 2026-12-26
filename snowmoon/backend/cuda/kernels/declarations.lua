@@ -139,11 +139,11 @@ typedef struct {
     int maximum;
 } sm_contiguous_reduction;
 typedef struct {
-    float *output;
+    void *output;
     const void *patches;
     sm_index count, height, width, channels, in_h, in_w, kernel_h, kernel_w;
     sm_index stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w, patch_strides[6];
-    int input_type;
+    int input_type, float64;
 } sm_fold2d;
 typedef struct {
     float *output;
@@ -152,13 +152,14 @@ typedef struct {
     sm_index count, blocks;
 } sm_sum_all;
 typedef struct {
-    const float *input;
-    float *output;
+    const void *input;
+    void *output;
     double *partials;
     const sm_index *metadata;
     sm_index count, rank;
     double factor;
     int inplace;
+    int float64;
     sm_index inline_metadata[16];
 } sm_grad_clip;
 typedef struct {
@@ -306,14 +307,15 @@ typedef struct {
     sm_index inline_metadata[16];
 } sm_copy;
 typedef struct {
-    float *output;
-    const float *input;
+    void *output;
+    const void *input;
     const sm_index *metadata;
     sm_index count, rank;
     unsigned int threshold, seed;
-    float scale;
+    double scale;
     sm_index random_offset;
     unsigned int key_low, key_high;
+    int float64;
     sm_index inline_metadata[16];
 } sm_dropout;
 typedef struct {
@@ -338,13 +340,13 @@ typedef struct {
     sm_index inline_metadata[16];
 } sm_random_distribution;
 typedef struct {
-    float *output;
+    void *output;
     const void *positions;
     sm_index count, width, time, input_offset, batch_stride, time_stride;
     long long position_offset;
     float base, scaling;
     double attention_factor, yarn_factor, yarn_low, yarn_high;
-    int index64, yarn;
+    int index64, yarn, float64;
 } sm_rope_tables;
 typedef struct {
     void *output;
@@ -356,13 +358,13 @@ typedef struct {
     int bfloat16, float64, float16;
 } sm_matmul;
 typedef struct {
-    float *output;
-    const float *values;
+    void *output;
+    const void *values;
     const void *indices;
     const sm_index *metadata;
     sm_index count, rank, width, classes, columns;
     sm_index index_offset, value_offset, row_stride, column_stride;
-    int by_row, zero_padding, index64;
+    int by_row, zero_padding, index64, float64;
     int *invalid;
     sm_index *heads, *links;
     const sm_index *token_bags;
@@ -370,14 +372,15 @@ typedef struct {
     sm_index inline_metadata[25];
 } sm_indexed;
 typedef struct {
-    float *output, *sample_gradient, *token_scales;
+    void *output, *sample_gradient;
+    float *token_scales;
     sm_index *token_bags;
-    const float *weight, *samples, *gradient;
+    const void *weight, *samples, *gradient;
     const void *ids, *offsets;
     int *invalid;
     sm_index bags, tokens, width, classes, id_stride, offset_stride, sample_stride;
     sm_index weight_row_stride, weight_column_stride, grad_row_stride, grad_column_stride;
-    int id64, offset64, mean, zero_padding, one_based;
+    int id64, offset64, mean, zero_padding, one_based, float64;
 } sm_embedding_bag;
 typedef struct {
     void *output;

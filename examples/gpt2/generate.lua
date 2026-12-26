@@ -15,7 +15,7 @@ local function usage()
         "  --tokenizer-dir DIR   tokenizer directory (default: model directory)",
         "  --context N           override model context length",
         "  --device cpu|cuda     device (default: cpu)",
-        "  --precision MODE      float32|bfloat16|bfloat16_activations (default: float32)",
+        "  --precision MODE      float32|float64|bfloat16|bfloat16_activations (default: float32)",
         "  --max-new-tokens N    tokens to generate (default: 32)",
         "  --min-new-tokens N    minimum new tokens before EOS stop (default: 0)",
         "  --temperature T       sampling temperature; 0 = greedy (default: 0)",
@@ -246,10 +246,10 @@ local function run(options)
     assert(type(options.model) == "string" and options.model ~= "", "generate requires --model DIR")
     assert(type(options.prompt) == "string" and options.prompt ~= "", "generate requires --prompt TEXT")
     assert(options.device == "cpu" or options.device == "cuda", "--device must be cpu or cuda")
-    assert(options.precision == "float32" or options.precision == "bfloat16"
-        or options.precision == "bfloat16_activations",
-        "--precision must be float32, bfloat16, or bfloat16_activations")
-    assert(options.precision == "float32" or options.device == "cuda",
+    assert(options.precision == "float32" or options.precision == "float64"
+        or options.precision == "bfloat16" or options.precision == "bfloat16_activations",
+        "--precision must be float32, float64, bfloat16, or bfloat16_activations")
+    assert(options.precision == "float32" or options.precision == "float64" or options.device == "cuda",
         "--precision " .. options.precision .. " requires --device cuda")
     integer(options.max_new_tokens, "--max-new-tokens", 0)
     integer(options.min_new_tokens, "--min-new-tokens", 0)
@@ -280,7 +280,9 @@ local function run(options)
     integer(options.seed, "--seed", 0)
     if options.context ~= nil then integer(options.context, "--context", 1) end
     local tokenizer = tokenizer_module.from_pretrained(options.tokenizer_dir or options.model)
-    local model = gpt2.from_pretrained(options.model, { device = options.device, context = options.context })
+    local load_options = { device = options.device, context = options.context }
+    if options.precision == "float64" then load_options.dtype = "float64" end
+    local model = gpt2.from_pretrained(options.model, load_options)
     local prompt_ids = tokenizer:encode(options.prompt)
     assert(#prompt_ids > 0, "prompt encoded to no tokens")
     assert(#prompt_ids <= model.context, "prompt exceeds model context")
@@ -289,7 +291,8 @@ local function run(options)
     local function ids_tensor(ids)
         return sm.indices(ids, { 1, #ids }, { device = options.device })
     end
-    local cache_dtype = options.precision == "bfloat16_activations" and "bfloat16" or "float32"
+    local cache_dtype = options.precision == "bfloat16_activations" and "bfloat16"
+        or (model.config and model.config.dtype) or "float32"
     local caches = {}
     local config = model.config
     local head_dim = config.hidden_size / config.num_heads

@@ -40,12 +40,14 @@ local function make(name, run, classes, width, seed, device, options, allowed)
         local supplied = tensor.state(options.weight)
         format = options.dtype
         if format == nil then format = supplied and supplied.buffer.dtype or "float32" end
-        assert(format == "float32" or format == "bfloat16", name .. " dtype must be float32 or bfloat16")
+        assert(format == "float32" or format == "float64" or format == "bfloat16",
+            name .. " dtype must be float32 or bfloat16 or float64")
         if options.weight ~= nil then weight = binding.tensor(options.weight, shape, device, format, name .. " weight") end
     elseif options ~= nil then
         binding.options(options, { padding_index = true, dtype = true }, name)
         format = options.dtype or "float32"
-        assert(format == "float32" or format == "bfloat16", name .. " dtype must be float32 or bfloat16")
+        assert(format == "float32" or format == "float64" or format == "bfloat16",
+            name .. " dtype must be float32 or bfloat16 or float64")
     else
         format = "float32"
     end
@@ -59,11 +61,7 @@ local function make(name, run, classes, width, seed, device, options, allowed)
         local draw = seed == nil and math.random or random(seed)
         local values, bound = {}, math.sqrt(3 / width)
         for index = 1, size do values[index] = (2 * draw() - 1) * bound end
-        if format == "bfloat16" then
-            weight = tape.require_grad(tensor.new(values, shape, { device = device, dtype = "bfloat16" }), true)
-        else
-            weight = parameter(values, shape, device)
-        end
+        weight = parameter(values, shape, device, format)
     end
     local layer = Module(run):register_parameter("weight", weight)
     layer.zero_padding = zero_padding

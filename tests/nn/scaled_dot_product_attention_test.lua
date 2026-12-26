@@ -57,6 +57,35 @@ return function(device)
     local wide = attention(sequence:cast("bfloat16"), keys:cast("bfloat16"), values:cast("bfloat16"), { causal = true })
     assert(wide:dtype() == "float32" and (wide - full):abs():max():get() < 0.008)
     do
+        local q64 = sequence:cast("float64"):requires_grad_()
+        local k64 = keys:cast("float64"):requires_grad_()
+        local v64 = values:cast("float64"):requires_grad_()
+        local out64 = attention(q64, k64, v64, { causal = true, scale = 0.7 })
+        assert(out64:dtype() == "float64")
+        local expected64 = attention(sequence:cast("float64"), keys:cast("float64"),
+            values:cast("float64"), { causal = true, scale = 0.7 })
+        assert((out64 - expected64):abs():max():get() <= 1e-12)
+        local mask_values = {}
+        for row = 1, 5 do
+            for column = 1, 5 do mask_values[#mask_values + 1] = column <= row and 0 or 1 end
+        end
+        local mask64 = sm.tensor(mask_values, { 1, 1, 5, 5 }, { device = device, dtype = "float64" })
+        local masked64 = attention(q64, k64, v64, { causal = true, attention_mask = mask64 })
+        assert(masked64:dtype() == "float64" and masked64:cast("float32"):isfinite():all():get())
+        out64:sum():backward()
+        assert(q64.grad and q64.grad:dtype() == "float64"
+            and q64.grad:cast("float32"):isfinite():all():get())
+        assert(k64.grad and k64.grad:dtype() == "float64" and v64.grad and v64.grad:dtype() == "float64")
+        local compiled64 = sm.jit(function(a, b, c)
+            return attention(a, b, c, { causal = true, scale = 0.7 })
+        end)
+        local jit64 = compiled64(sequence:cast("float64"), keys:cast("float64"), values:cast("float64"))
+        assert(jit64:dtype() == "float64" and (jit64 - expected64):abs():max():get() <= 1e-12)
+        check.fails("must be an FP64 tensor", function()
+            attention(q64, k64, v64, { attention_mask = sm.zeros({ 1, 1, 5, 5 }, { device = device }) })
+        end)
+    end
+    do
         local q = input({ 0.2, -0.4, 0.7, 0.1, -0.3, 0.5, 0.6, -0.8 }, { 1, 2, 2, 2 }):requires_grad_()
         local k = input({ 0.3, 0.1, -0.6, 0.4, 0.8, -0.2, 0.5, -0.7 }, { 1, 2, 2, 2 }):requires_grad_()
         local v = input({ 0.5, -0.1, 0.2, 0.9, -0.3, 0.7, 0.4, -0.6 }, { 1, 2, 2, 2 }):requires_grad_()

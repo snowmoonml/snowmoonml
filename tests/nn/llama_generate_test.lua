@@ -80,6 +80,16 @@ assert(invalid:find("--top-p must be in (0, 1]", 1, true),
 local invalid_typical = run_generate("--temperature 0.8 --typical-p 0")
 assert(invalid_typical:find("--typical-p must be in (0, 1]", 1, true),
     "Llama generation should reject invalid typical-p")
+local context_output = run_generate("--context 4")
+assert(context_output ~= "" and not context_output:find("traceback", 1, true)
+    and context_output:sub(1, 1) == "a", "Llama --context override failed: " .. context_output)
+local invalid_context = run_generate("--context 0")
+assert(invalid_context:find("--context must be an exact integer >= 1", 1, true))
+local large_context = run_generate("--context 7")
+assert(large_context:find("Llama context cannot exceed max_position_embeddings", 1, true))
+local precision64 = run_generate("--precision float64")
+assert(precision64 ~= "" and not precision64:find("traceback", 1, true)
+    and precision64:sub(1, 1) == "a", "Llama float64 generation failed: " .. precision64)
 if device == "cuda" then
     for _, precision in ipairs({ "bfloat16", "bfloat16_activations" }) do
         local result = run_generate("--precision " .. precision)

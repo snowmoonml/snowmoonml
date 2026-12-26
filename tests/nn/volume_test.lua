@@ -123,15 +123,30 @@ do
         assert((reverse - numeric):abs():max():get() <= (device == "cuda" and 3e-2 or 2e-2),
             "AvgPool3d/AdaptiveAvgPool3d higher-order derivative differs from finite difference")
     end
-    check.fails("higher-order differentiation is unavailable for max pooling", function()
-        local layer = sm.nn.MaxPool3d(2)
-        local point = values({ 1, 2, 2, 2, 1 }, 1)
-        local direction = values({ 1, 2, 2, 2, 1 }, 5)
-        local first = sm.grad(function(x) return layer(x):sum() end)
-        return sm.grad(function(x)
+    do
+        local data, tangent_values = {}, {}
+        for index = 1, 27 do data[index], tangent_values[index] = index, index % 5 + 0.5 end
+        local point = tensor(data, { 1, 3, 3, 3, 1 })
+        local direction = tensor(tangent_values, { 1, 3, 3, 3, 1 })
+        local layer = sm.nn.MaxPool3d(2, { stride = 1 })
+        local function objective(x)
+            local y = layer(x)
+            return (y * y * y):sum()
+        end
+        local first = sm.grad(objective)
+        local reverse = sm.grad(function(x)
             return (first(x) * direction):sum()
         end)(point)
-    end)
+        local _, mixed = sm.jvp(first, { point }, { direction })
+        assert((reverse - mixed):abs():max():get() <= (device == "cuda" and 1e-4 or 2e-5),
+            "MaxPool3d jvp(grad) differs from grad(grad)")
+        local _, forward_tangent = sm.jvp(function(x) return layer(x) end, { point }, { direction })
+        assert(forward_tangent:isfinite():all():get(), "MaxPool3d jvp produced an invalid tangent")
+        local step = 1e-2
+        local numeric = (first(point + step * direction) - first(point - step * direction)) / (2 * step)
+        assert((reverse - numeric):abs():max():get() <= (device == "cuda" and 3e-2 or 2e-2),
+            "MaxPool3d higher-order derivative differs from finite difference")
+    end
 end
 
 local volume = tensor({ 1, 9, 9, 5, 9, 0, 4, 2 }, { 1, 2, 2, 2, 1 }):requires_grad_()

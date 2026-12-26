@@ -49,5 +49,7 @@ check.fails("unknown LPPool1d option", function() sm.nn.LPPool1d(2, 2, { padding
 check.fails("invalid LPPool2d kernel size", function() sm.nn.LPPool2d(2, 0) end)
 check.fails("invalid LPPool3d stride", function() sm.nn.LPPool3d(2, 2, { stride = 0 }) end)
 check.fails("batched channels-last tensor", function() sm.nn.lp_pool1d(sm.ones({ 2 }), 2, 2) end)
-check.fails("supports float32 and bfloat16", function() sm.nn.lp_pool1d(sequence:cast("float64"), 2, 2) end)
+check.fails("supports float32, float64, and bfloat16", function()
+    sm.nn.lp_pool1d(sm.indices({ 1, 2, 3, 4 }, { 1, 4, 1 }), 2, 2)
+end)
 print("PASS LPPool1d/2d/3d, p=1/2/3/inf/-inf, stride, functional aliases, BF16, gradients, and validation")

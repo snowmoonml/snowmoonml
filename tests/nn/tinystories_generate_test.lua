@@ -111,6 +111,9 @@ local expected = sm.no_grad(function()
     return true
 end)
 assert(expected)
+local precision64 = run_generate("--device " .. device .. " --precision float64")
+assert(precision64 ~= "" and not precision64:find("traceback", 1, true)
+    and precision64:sub(1, 1) == "a", "TinyStories float64 generation failed: " .. precision64)
 if device == "cuda" then
     for _, precision in ipairs({ "bfloat16", "bfloat16_activations" }) do
         local result = run_generate("--device cuda --precision " .. precision)
@@ -123,6 +126,24 @@ else
     assert(rejected:find("requires --device cuda", 1, true),
         "CPU TinyStories generation should reject non-float32 precision")
 end
+local context_command = string.format("%s examples/tinystories/generate.lua --model '%s' --prompt a --max-new-tokens 2 --temperature 0 --context 3 --device %s 2>&1",
+    runner, directory, device)
+local context_handle = assert(io.popen(context_command, "r"))
+local context_output = context_handle:read("*a")
+assert(context_handle:close() and context_output ~= "" and not context_output:find("traceback", 1, true)
+    and context_output:sub(1, 1) == "a", "TinyStories --context override failed: " .. context_output)
+local invalid_context_command = string.format("%s examples/tinystories/generate.lua --model '%s' --prompt a --max-new-tokens 2 --temperature 0 --context 0 --device %s 2>&1",
+    runner, directory, device)
+local invalid_context_handle = assert(io.popen(invalid_context_command, "r"))
+local invalid_context_output = invalid_context_handle:read("*a")
+assert(invalid_context_handle:close()
+    and invalid_context_output:find("--context must be an exact integer >= 1", 1, true))
+local large_context_command = string.format("%s examples/tinystories/generate.lua --model '%s' --prompt a --max-new-tokens 2 --temperature 0 --context 5 --device %s 2>&1",
+    runner, directory, device)
+local large_context_handle = assert(io.popen(large_context_command, "r"))
+local large_context_output = large_context_handle:read("*a")
+assert(large_context_handle:close()
+    and large_context_output:find("GPT-Neo context cannot exceed max_positions", 1, true))
 local help = assert(io.popen(runner .. " examples/tinystories/generate.lua --help 2>&1", "r"))
 local help_text = help:read("*a")
 assert(help:close() and help_text:find("Usage:", 1, true))

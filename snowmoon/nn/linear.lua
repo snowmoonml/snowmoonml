@@ -64,7 +64,8 @@ function linear.new(input_features, output_features, seed, device, use_bias)
             local supplied = supplied_weight or supplied_bias
             format = supplied and supplied.buffer.dtype or "float32"
         end
-        assert(format == "float32" or format == "bfloat16", "Linear dtype must be float32 or bfloat16")
+        assert(format == "float32" or format == "float64" or format == "bfloat16",
+            "Linear dtype must be float32 or bfloat16 or float64")
         if options.weight ~= nil then
             weight = binding.tensor(options.weight, shape, device, format, "Linear weight")
         end
@@ -79,18 +80,10 @@ function linear.new(input_features, output_features, seed, device, use_bias)
         local bound = math.sqrt(6 / input_features)
         local weights = {}
         for index = 1, size do weights[index] = (2 * draw() - 1) * bound end
-        if format == "bfloat16" then
-            weight = tape.require_grad(tensor.new(weights, shape, { device = device, dtype = "bfloat16" }), true)
-        else
-            weight = parameter(weights, shape, device)
-        end
+        weight = parameter(weights, shape, device, format)
     end
     if not bias and use_bias ~= false then
-        if format == "bfloat16" then
-            bias = tape.require_grad(tensor.full({ output_features }, 0, { device = device, dtype = "bfloat16" }), true)
-        else
-            bias = tensor.full({ output_features }, 0, { device = device }):requires_grad_()
-        end
+        bias = tensor.full({ output_features }, 0, { device = device, dtype = format }):requires_grad_()
     end
     local layer = Module(linear.forward):register_parameter("weight", weight)
     if bias then layer:register_parameter("bias", bias) end

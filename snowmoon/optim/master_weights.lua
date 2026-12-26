@@ -28,16 +28,16 @@ local function assert_sources(self)
     end
 end
 
-local function copy_source_to_master(source, master, format)
+local function copy_source_to_master(source, master, format, master_format)
     tape.no_grad(function()
-        local value = format == "float32" and source or source:cast("float32")
+        local value = format == master_format and source or source:cast(master_format)
         master:copy_(value)
     end)
 end
 
-local function copy_master_to_source(master, source, format)
+local function copy_master_to_source(master, source, format, master_format)
     tape.no_grad(function()
-        local value = format == "float32" and master or master:cast(format)
+        local value = format == master_format and master or master:cast(format)
         source:copy_(value)
     end)
 end
@@ -51,7 +51,7 @@ function methods:load_from_model()
     replay.reject("loading MasterWeights from model")
     assert_sources(self)
     for index, source in ipairs(self._sources) do
-        copy_source_to_master(source, self._masters[index], self._dtypes[index])
+        copy_source_to_master(source, self._masters[index], self._dtypes[index], self._master_dtype)
     end
     return self
 end
@@ -82,7 +82,8 @@ function methods:sync_gradients()
             if gradient == nil then
                 rawset(self._masters[index], "grad", nil)
             else
-                rawset(self._masters[index], "grad", gradient:detach():cast("float32"):clone())
+                rawset(self._masters[index], "grad",
+                    gradient:detach():cast(self._master_dtype):clone())
             end
         end
     end)
@@ -94,7 +95,7 @@ function methods:copy_to_model()
     replay.reject("copying MasterWeights to model")
     assert_sources(self)
     for index, source in ipairs(self._sources) do
-        copy_master_to_source(self._masters[index], source, self._dtypes[index])
+        copy_master_to_source(self._masters[index], source, self._dtypes[index], self._master_dtype)
     end
     return self
 end
@@ -108,14 +109,16 @@ function methods:state_dict()
         for index, master in ipairs(self._masters) do
             values[index] = { shape = layout.copy(state(master).shape), value = master:detach():clone() }
         end
-        return { version = 1, dtype = "float32", values = values }
+        return { version = 1, dtype = self._master_dtype, values = values }
     end)
 end
 
-local function validate_saved(saved, count, shapes)
+local function validate_saved(saved, count, shapes, expected_dtype)
     assert(type(saved) == "table" and not getmetatable(saved), "invalid MasterWeights state")
     for key in pairs(saved) do assert(state_fields[key], "unknown MasterWeights state field: " .. tostring(key)) end
-    assert(saved.version == 1 and saved.dtype == "float32", "unsupported MasterWeights state")
+    assert(saved.version == 1 and (saved.dtype == "float32" or saved.dtype == "float64"),
+        "unsupported MasterWeights state")
+    assert(saved.dtype == expected_dtype, "MasterWeights master dtype mismatch")
     local values = saved.values
     assert(type(values) == "table" and getmetatable(values) == nil, "invalid MasterWeights values")
     local entries = 0
@@ -135,7 +138,7 @@ local function validate_saved(saved, count, shapes)
         end
         assert(layout.same_shape(entry.shape, shapes[index]), "MasterWeights shape mismatch")
         local value = assert(state(entry.value), "MasterWeights value must be a tensor")
-        assert(value.buffer.dtype == "float32" and layout.same_shape(value.shape, entry.shape),
+        assert(value.buffer.dtype == saved.dtype and layout.same_shape(value.shape, entry.shape),
             "MasterWeights value dtype or shape mismatch")
         copies[index] = entry.value
     end
@@ -148,7 +151,7 @@ function methods:prepare_load_state_dict(saved)
     assert_sources(self)
     local shapes = {}
     for index, master in ipairs(self._masters) do shapes[index] = layout.copy(state(master).shape) end
-    local copies = validate_saved(saved, #self._masters, shapes)
+    local copies = validate_saved(saved, #self._masters, shapes, self._master_dtype)
     return function()
         tape.no_grad(function()
             for index, master in ipairs(self._masters) do
@@ -181,7 +184,14 @@ end
 return function(parameters, options)
     capture.require_eager("creating MasterWeights")
     replay.reject("creating MasterWeights")
-    assert(options == nil, "MasterWeights does not accept options")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "MasterWeights options must be a table")
+    for key in pairs(options) do
+        assert(key == "dtype", "unknown MasterWeights option: " .. tostring(key))
+    end
+    local master_dtype = options.dtype == nil and "float32" or options.dtype
+    assert(master_dtype == "float32" or master_dtype == "float64",
+        "MasterWeights dtype must be float32 or float64")
     local count = parameter_list(parameters)
     local sources, masters, formats, seen, storage = {}, {}, {}, {}, {}
     local graph = tape.graph()
@@ -192,17 +202,20 @@ return function(parameters, options)
             "MasterWeights parameters must have independent storage")
         assert(not tape.node(graph, source), "MasterWeights parameters must be leaf tensors")
         local format = input.buffer.dtype
-        assert(format == "float32" or dtype.is_narrow_float(format),
-            "MasterWeights parameters must be float32, float16, or bfloat16")
+        assert(format == "float32" or format == "float64" or dtype.is_narrow_float(format),
+            "MasterWeights parameters must be float32, float64, float16, or bfloat16")
+        assert(format ~= "float64" or master_dtype == "float64",
+            "MasterWeights float64 parameters require float64 masters")
         assert(input.buffer.device == "cpu" or input.buffer.device == "cuda",
             "MasterWeights supports CPU and CUDA parameters")
         seen[source], storage[input.buffer] = true, true
         local master = tape.no_grad(function()
-            local copy = source:detach():cast("float32"):clone()
+            local copy = source:detach():cast(master_dtype):clone()
             return copy:requires_grad_()
         end)
         assert(state(master).buffer ~= input.buffer, "MasterWeights master must have independent storage")
         sources[index], masters[index], formats[index] = source, master, format
     end
-    return setmetatable({ _sources = sources, _masters = masters, _dtypes = formats }, metatable)
+    return setmetatable({ _sources = sources, _masters = masters, _dtypes = formats,
+        _master_dtype = master_dtype }, metatable)
 end

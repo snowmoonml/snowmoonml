@@ -86,12 +86,14 @@ local function parse_decoder_arguments(self_mask, memory_mask, self_padding_mask
     return self_mask, memory_mask, self_padding_mask, memory_padding_mask
 end
 
-local function normalize_mask(mask, batch, heads, queries, keys, device, name)
+local function normalize_mask(mask, batch, heads, queries, keys, device, name, format)
     local state = tensor.state(mask)
-    assert(state and (state.buffer.dtype == "float32" or state.buffer.dtype == "bool"),
-        name .. " must be a float32 or bool tensor")
+    local expected_format = format == "float64" and "float64" or "float32"
+    assert(state and (state.buffer.dtype == "float32" or state.buffer.dtype == "float64"
+        or state.buffer.dtype == "bool"),
+        name .. " must be a float32 or bool tensor or float64 tensor")
     assert(state.buffer.device == device, name .. " must be on the input device")
-    local value = state.buffer.dtype == "bool" and mask:cast("float32") or mask
+    local value = state.buffer.dtype == "bool" and mask:cast(expected_format) or mask
     value = value:contiguous()
     local shape = state.shape
     if #shape == 2 then
@@ -111,23 +113,28 @@ local function normalize_mask(mask, batch, heads, queries, keys, device, name)
     error(name .. " must be a 2D, 3D, or 4D tensor", 2)
 end
 
-local function normalize_padding_mask(mask, batch, keys, device, name)
+local function normalize_padding_mask(mask, batch, keys, device, name, format)
     local state = tensor.state(mask)
-    assert(state and (state.buffer.dtype == "float32" or state.buffer.dtype == "bool"),
-        name .. " must be a float32 or bool tensor")
+    local expected_format = format == "float64" and "float64" or "float32"
+    assert(state and (state.buffer.dtype == "float32" or state.buffer.dtype == "float64"
+        or state.buffer.dtype == "bool"),
+        name .. " must be a float32 or bool tensor or float64 tensor")
     assert(state.buffer.device == device, name .. " must be on the input device")
     assert(#state.shape == 2 and state.shape[1] == batch and state.shape[2] == keys,
         name .. " must have shape {batch, time} with zero for valid positions")
-    local value = state.buffer.dtype == "bool" and mask:cast("float32") or mask
+    local value = state.buffer.dtype == "bool" and mask:cast(expected_format) or mask
     local valid = value:contiguous():eq(0)
     return (1 - valid):reshape({ batch, 1, 1, keys })
 end
 
-local function attention_block(mask, padding_mask, batch, heads, queries, keys, device, label)
+local function attention_block(mask, padding_mask, batch, heads, queries, keys, device, label, format)
     local block
-    if mask ~= nil then block = normalize_mask(mask, batch, heads, queries, keys, device, label .. " mask") end
+    if mask ~= nil then
+        block = normalize_mask(mask, batch, heads, queries, keys, device, label .. " mask", format)
+    end
     if padding_mask ~= nil then
-        local padding = normalize_padding_mask(padding_mask, batch, keys, device, label .. " padding_mask")
+        local padding = normalize_padding_mask(padding_mask, batch, keys, device,
+            label .. " padding_mask", format)
         block = block and block + padding or padding
     end
     return block
@@ -165,8 +172,9 @@ local function multihead_attention_forward(self, query_input, key_value_input, o
     local block = options.block
     if block ~= nil then
         local state = tensor.state(block)
-        assert(state and state.buffer.device == device and state.buffer.dtype == "float32" and #state.shape == 4,
-            "Transformer attention block mask must be a broadcastable FP32 4D tensor")
+        assert(state and state.buffer.device == device
+            and (state.buffer.dtype == "float32" or state.buffer.dtype == "float64") and #state.shape == 4,
+            "Transformer attention block mask must be a broadcastable FP32 or FP64 4D tensor")
         assert((state.shape[1] == 1 or state.shape[1] == batch)
             and (state.shape[2] == 1 or state.shape[2] == self._heads)
             and (state.shape[3] == 1 or state.shape[3] == queries)
@@ -238,7 +246,8 @@ local function encoder_layer_forward(self, input, mask, padding_mask)
     end
     mask, padding_mask = parse_encoder_arguments(mask, padding_mask)
     local batch, time, device = validate_sequence(input, self._width, self._name)
-    local block = attention_block(mask, padding_mask, batch, self._heads, time, time, device, self._name)
+    local block = attention_block(mask, padding_mask, batch, self._heads, time, time, device, self._name,
+        input:dtype())
     local hidden = input
     if self._norm_first then
         local normalized = self.norm1(hidden)
@@ -268,9 +277,9 @@ local function decoder_layer_forward(self, target, memory, self_mask, memory_mas
     local memory_batch, memory_time = validate_sequence(memory, self._width, self._name .. " memory")
     assert(batch == memory_batch, self._name .. " target and memory batch sizes must match")
     local self_block = attention_block(self_mask, self_padding_mask, batch, self._heads,
-        target_time, target_time, device, self._name .. " self")
+        target_time, target_time, device, self._name .. " self", target_state.buffer.dtype)
     local cross_block = attention_block(memory_mask, memory_padding_mask, batch, self._heads,
-        target_time, memory_time, device, self._name .. " cross")
+        target_time, memory_time, device, self._name .. " cross", target_state.buffer.dtype)
     local hidden = target
     if self._norm_first then
         local normalized = self.norm1(hidden)
@@ -300,7 +309,8 @@ local function build_layer(kind, width, head_count, options)
     assert(options.bias == nil or type(options.bias) == "boolean", label .. " bias must be a boolean")
     local use_bias = options.bias ~= false
     local format = options.dtype or "float32"
-    assert(format == "float32" or format == "bfloat16", label .. " dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        label .. " dtype must be float32 or bfloat16 or float64")
     local dropout = options.dropout == nil and 0.1 or options.dropout
     assert(type(dropout) == "number" and dropout >= 0 and dropout < 1,
         label .. " dropout must be a number in [0, 1)")
@@ -577,7 +587,8 @@ function transformer.Transformer(d_model, nhead, options)
     if options.bias ~= nil then use_bias = options.bias end
     assert(type(use_bias) == "boolean", label .. " bias must be a boolean")
     local format = options.dtype or "float32"
-    assert(format == "float32" or format == "bfloat16", label .. " dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        label .. " dtype must be float32 or bfloat16 or float64")
     local encoder_causal = false
     if options.encoder_causal ~= nil then encoder_causal = options.encoder_causal end
     assert(type(encoder_causal) == "boolean", label .. " encoder_causal must be a boolean")

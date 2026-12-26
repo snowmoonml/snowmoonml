@@ -238,4 +238,40 @@ end)
 check.fails("amin must be positive", function()
     sm.data.log_mel(16000, 400, 160, 24, { amin = 0 })
 end)
+do
+    local stereo_log_mel = sm.data.log_mel(16000, 400, 160, 24, { channels = 2 })
+    local mono_log_mel = sm.data.log_mel(16000, 400, 160, 24)
+    local interleaved = {}
+    local frame_total = 800
+    for frame = 0, frame_total - 1 do
+        local t = frame / 16000
+        interleaved[#interleaved + 1] = 0.5 * math.sin(2 * math.pi * 3000 * t)
+        interleaved[#interleaved + 1] = 0.5 * math.sin(2 * math.pi * 1000 * t)
+    end
+    local stereo_values, stereo_frames = stereo_log_mel(interleaved)
+    local mixed = {}
+    for frame = 0, frame_total - 1 do
+        mixed[frame + 1] = (interleaved[frame * 2 + 1] + interleaved[frame * 2 + 2]) / 2
+    end
+    local mono_values, mono_frames = mono_log_mel(mixed)
+    assert(stereo_frames == mono_frames and stereo_frames == 3)
+    assert(#stereo_values == #mono_values)
+    for index = 1, #mono_values do
+        assert(math.abs(stereo_values[index] - mono_values[index]) <= 1e-12,
+            "stereo log-mel should average interleaved channels")
+    end
+    local explicit_values = stereo_log_mel(interleaved, #interleaved)
+    for index = 1, #mono_values do
+        assert(math.abs(explicit_values[index] - mono_values[index]) <= 1e-12)
+    end
+    check.fails("log_mel channels must be a positive integer up to 65535", function()
+        sm.data.log_mel(16000, 400, 160, 24, { channels = 0 })
+    end)
+    check.fails("log_mel channels must be a positive integer up to 65535", function()
+        sm.data.log_mel(16000, 400, 160, 24, { channels = 1.5 })
+    end)
+    check.fails("log_mel sample_count must be a multiple of channels", function()
+        stereo_log_mel(interleaved, #interleaved + 1)
+    end)
+end
 print("PASS audio WAV 8/16/24/32-bit mono/multichannel encode/decode/info/save, log-mel options, and FFT")

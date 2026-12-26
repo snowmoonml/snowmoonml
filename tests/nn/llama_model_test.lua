@@ -47,6 +47,10 @@ return function(device)
     local logits = sm.no_grad(function() return model(ids) end)
     assert(logits:shape()[1] == 1 and logits:shape()[2] == 4 and logits:shape()[3] == 7)
     assert(logits:isfinite():all():get())
+    local compiled = sm.jit(model)
+    local compiled_logits = compiled(ids)
+    assert((compiled_logits - logits):abs():max():get() <= (device == "cuda" and 2e-4 or 1e-5),
+        "compiled Llama logits differ from eager")
 
     local caches = {}
     for layer = 1, 2 do
@@ -147,7 +151,7 @@ return function(device)
         local loaded_logits = sm.no_grad(function() return loaded(ids) end)
         assert((loaded_logits - logits):abs():max():get() <= tolerance)
         assert(os.remove(directory .. "/model.safetensors"))
-        llama.save_pretrained(model, directory, { max_shard_size = 256 })
+        llama.save_pretrained(model, directory, { max_shard_size = 256, overwrite = true })
         local sharded = llama.from_pretrained(directory, { device = device })
         assert((sm.no_grad(function() return sharded(ids) end) - logits):abs():max():get() <= tolerance)
         assert(os.remove(directory .. "/model.safetensors.index.json"))

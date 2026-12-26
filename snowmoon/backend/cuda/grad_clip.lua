@@ -13,6 +13,7 @@ local function arguments(input)
     local args = ffi.new("sm_grad_clip[1]")
     local params = args[0]
     params.input, params.count = input.buffer.data + input.offset, input.count
+    params.float64 = input.buffer.dtype == "float64" and 1 or 0
     local metadata
     if not layout.is_contiguous(input) then
         params.rank = #input.shape
@@ -53,6 +54,7 @@ end
 function clip.scale(input, output, factor)
     local args, metadata = arguments(input)
     args[0].output, args[0].factor = output.buffer.data + output.offset, factor
+    args[0].float64 = input.buffer.dtype == "float64" and 1 or 0
     args[0].inplace = input == output and 1 or 0
     compiler.enqueue("sm_grad_clip_scale", input.count, args, output, { input, metadata })
 end
@@ -61,6 +63,7 @@ end
 function clip.clamp(input, output, limit)
     local args, metadata = arguments(input)
     args[0].output, args[0].factor = output.buffer.data + output.offset, limit
+    args[0].float64 = input.buffer.dtype == "float64" and 1 or 0
     args[0].inplace = input == output and 1 or 0
     compiler.enqueue("sm_grad_clip_value", input.count, args, output, { input, metadata })
 end

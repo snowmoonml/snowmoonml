@@ -8,6 +8,7 @@ local dtype = require("snowmoon.core.dtype")
 local forward_ad = require("snowmoon.autograd.forward")
 local layout = require("snowmoon.core.layout")
 local policy = require("snowmoon.autograd.remat_policy")
+local precision = require("snowmoon.core.precision")
 local registry = require("snowmoon.ops.registry")
 local replay = require("snowmoon.core.replay")
 local tape = require("snowmoon.autograd.tape")
@@ -369,14 +370,24 @@ local train = registry.register_extension("batch_norm_training", function(input,
     return output
 end)
 
-local function forward(self, input)
+local function storage_cast(input, output)
+    local state = tensor.state(input)
+    if not state or not tensor.state(output) then return output end
+    local storage = precision.activation_storage(state.buffer.device, state.buffer.dtype,
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+    return storage and output:cast(storage) or output
+end
+
+local function batch_norm_forward(self, input)
     local training = self:training_mode()
     assert(training ~= nil, "BatchNorm needs a training mode: use model:train(), model:eval(), "
         .. "or pass { training = true } or { training = false } to model:call")
 
     local state = tensor.state(input)
     local format = state and state.buffer.dtype
-    assert(format == "float32" or format == "bfloat16", "BatchNorm input must be a float32 or bfloat16 tensor")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "BatchNorm input must be a float32, float64, or bfloat16 tensor")
     local shape, width = state.shape, self._width
     if self._expected_ranks ~= nil then
         assert(self._expected_ranks[#shape], self._rank_name .. " expects " .. self._rank_description)
@@ -387,8 +398,13 @@ local function forward(self, input)
     assert(not training or count > 1, "BatchNorm training requires more than one value per channel")
 
     local weight, bias = self.weight, self.bias
-    if weight ~= nil and weight:dtype() == "bfloat16" then weight = weight:cast("float32") end
-    if bias ~= nil and bias:dtype() == "bfloat16" then bias = bias:cast("float32") end
+    if format == "float64" then
+        if weight ~= nil and weight:dtype() ~= "float64" then weight = weight:cast("float64") end
+        if bias ~= nil and bias:dtype() ~= "float64" then bias = bias:cast("float64") end
+    else
+        if weight ~= nil and weight:dtype() == "bfloat16" then weight = weight:cast("float32") end
+        if bias ~= nil and bias:dtype() == "bfloat16" then bias = bias:cast("float32") end
+    end
     if training then
         return train(input, weight, bias, self.running_mean, self.running_var, self._momentum, self._epsilon)
     end
@@ -455,7 +471,11 @@ local function forward(self, input)
     return (normalize(input, width, weight, bias, self._epsilon, self.running_mean, self.running_var))
 end
 
-local function functional_batch_norm(input, options)
+local function forward(self, input)
+    return storage_cast(input, batch_norm_forward(self, input))
+end
+
+local function functional_batch_norm_core(input, options)
     local state = assert(tensor.state(input), "batch_norm expects an input tensor")
     assert(options == nil or type(options) == "table", "batch_norm options must be a table")
     options = options or {}
@@ -465,8 +485,8 @@ local function functional_batch_norm(input, options)
             "unknown batch_norm option: " .. tostring(key))
     end
     local format = state.buffer.dtype
-    assert(format == "float32" or format == "bfloat16",
-        "batch_norm input must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "batch_norm input must be float32, float64, or bfloat16")
     local rank = #state.shape
     assert(rank >= 2, "batch_norm expects a tensor with at least two dimensions")
     local width = state.shape[rank]
@@ -493,10 +513,16 @@ local function functional_batch_norm(input, options)
     end
     local weight = optional(options.weight, "weight")
     local bias = optional(options.bias, "bias")
-    if weight ~= nil and weight:dtype() == "bfloat16" then weight = weight:cast("float32") end
-    if bias ~= nil and bias:dtype() == "bfloat16" then bias = bias:cast("float32") end
-    local running_mean = optional(options.running_mean, "running_mean", "float32")
-    local running_var = optional(options.running_var, "running_var", "float32")
+    if format == "float64" then
+        if weight ~= nil and weight:dtype() ~= "float64" then weight = weight:cast("float64") end
+        if bias ~= nil and bias:dtype() ~= "float64" then bias = bias:cast("float64") end
+    else
+        if weight ~= nil and weight:dtype() == "bfloat16" then weight = weight:cast("float32") end
+        if bias ~= nil and bias:dtype() == "bfloat16" then bias = bias:cast("float32") end
+    end
+    local stats_dtype = format == "float64" and "float64" or "float32"
+    local running_mean = optional(options.running_mean, "running_mean", stats_dtype)
+    local running_var = optional(options.running_var, "running_var", stats_dtype)
     assert((running_mean == nil) == (running_var == nil), "batch_norm running_mean and running_var must be provided together")
     if not training then
         assert(running_mean ~= nil, "batch_norm evaluation requires running_mean and running_var")
@@ -506,6 +532,10 @@ local function functional_batch_norm(input, options)
     assert(count > 1, "batch_norm training requires more than one value per channel")
     local rate = running_mean ~= nil and momentum or 0
     return training_forward(input, weight, bias, running_mean, running_var, rate, epsilon)
+end
+
+local function functional_batch_norm(input, options)
+    return storage_cast(input, functional_batch_norm_core(input, options))
 end
 
 local BatchNorm = function(width, options)
@@ -532,12 +562,13 @@ local BatchNorm = function(width, options)
         local supplied = supplied_weight or supplied_bias
         format = supplied and supplied.buffer.dtype or "float32"
     end
-    assert(format == "float32" or format == "bfloat16", "BatchNorm dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "BatchNorm dtype must be float32, float64, or bfloat16")
     local target = binding.device(options.device, options.weight, options.bias)
     local layer = Module(forward)
     layer._width, layer._epsilon, layer._momentum = width, epsilon, momentum
     local shape = { width }
-    local stats_config = { device = target, dtype = "float32" }
+    local stats_config = { device = target, dtype = format == "float64" and "float64" or "float32" }
     if options.affine ~= false then
         local parameter_config = { device = target, dtype = format }
         local weight = options.weight ~= nil

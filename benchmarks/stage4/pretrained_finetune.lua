@@ -103,8 +103,8 @@ local checkpoint_logit_error = (restored_logits - sm.no_grad(function() return m
 local checkpoint_tied = restored.config.tie_word_embeddings and restored.wte.weight == restored.lm_head.weight
 local passed = loss_error <= tolerance and gradient_error <= tolerance and all_have_gradients
     and checkpoint_tied and checkpoint_logit_error <= tolerance
-print(("STAGE4 pretrained_finetune_result passed=%s model=%s revision=%s tokens=%d parameters=%d tied_embeddings=%s loss=%.9g fixture_loss=%.9f loss_error=%.9g gradient_max_error=%.9g all_gradients_finite=%s checkpoint_logit_error=%.9g checkpoint_tied=%s forward_ms=%.3f backward_ms=%.3f tolerance=%g")
-    :format(tostring(passed), fixture.model, fixture.revision, length, parameter_count,
+print(("STAGE4 pretrained_finetune_result passed=%s device=%s model=%s revision=%s tokens=%d parameters=%d tied_embeddings=%s loss=%.9g fixture_loss=%.9f loss_error=%.9g gradient_max_error=%.9g all_gradients_finite=%s checkpoint_logit_error=%.9g checkpoint_tied=%s forward_ms=%.3f backward_ms=%.3f tolerance=%g")
+    :format(tostring(passed), device, fixture.model, fixture.revision, length, parameter_count,
         tostring(model.config.tie_word_embeddings), loss_value, fixture.loss, loss_error,
         gradient_error, tostring(all_have_gradients), checkpoint_logit_error,
         tostring(checkpoint_tied), forward_ms, backward_ms, tolerance))

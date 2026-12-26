@@ -186,6 +186,51 @@ return function(device)
     end
 
     do
+        local directory = os.tmpname()
+        os.remove(directory)
+        assert(os.execute("mkdir -p '" .. directory .. "'"))
+        gpt2.save_pretrained(model, directory)
+        local function read(path)
+            local file = assert(io.open(path, "rb"))
+            local content = file:read("*a")
+            file:close()
+            return content
+        end
+        local config_before = read(directory .. "/config.json")
+        local weight_before = read(directory .. "/model.safetensors")
+        check.fails("already exists", function() gpt2.save_pretrained(model, directory) end)
+        assert(read(directory .. "/config.json") == config_before
+            and read(directory .. "/model.safetensors") == weight_before,
+            "failed save_pretrained changed an existing valid model directory")
+        assert(os.remove(directory .. "/model.safetensors"))
+        check.fails("already exists", function() gpt2.save_pretrained(model, directory) end)
+        local probe = io.open(directory .. "/model.safetensors", "rb")
+        assert(probe == nil, "failed save_pretrained published weights before config conflict")
+        assert(read(directory .. "/config.json") == config_before)
+        assert(os.execute("rm -rf '" .. directory .. "'"))
+
+        local blocked = os.tmpname()
+        os.remove(blocked)
+        assert(os.execute("mkdir -p '" .. blocked .. "/config.json'"))
+        check.fails("output path is a directory", function()
+            gpt2.save_pretrained(model, blocked, { overwrite = true })
+        end)
+        local weights_probe = io.open(blocked .. "/model.safetensors", "rb")
+        assert(weights_probe == nil, "config directory failure published weights")
+        assert(os.execute("rm -rf '" .. blocked .. "'"))
+
+        local weights_blocked = os.tmpname()
+        os.remove(weights_blocked)
+        assert(os.execute("mkdir -p '" .. weights_blocked .. "/model.safetensors'"))
+        check.fails("output path is a directory", function()
+            gpt2.save_pretrained(model, weights_blocked, { overwrite = true })
+        end)
+        local config_probe = io.open(weights_blocked .. "/config.json", "rb")
+        assert(config_probe == nil, "weights directory failure published config")
+        assert(os.execute("rm -rf '" .. weights_blocked .. "'"))
+    end
+
+    do
         for _, activation in ipairs({ "gelu_new", "gelu", "gelu_pytorch_tanh", "relu", "silu", "tanh" }) do
             local cfg = {}
             for key, value in pairs(reference.config) do cfg[key] = value end

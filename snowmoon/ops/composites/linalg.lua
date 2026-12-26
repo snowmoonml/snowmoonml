@@ -13,6 +13,8 @@ local order = require("snowmoon.ops.primitives.order"); local replay = require("
 local tensor = require("snowmoon.core.tensor")
 
 local linalg_vectors = require("snowmoon.ops.composites.linalg_vectors")
+local linalg_iterative = require("snowmoon.ops.composites.linalg_iterative")
+local linalg_values = require("snowmoon.ops.composites.linalg_values")
 local linalg_lu = require("snowmoon.ops.composites.linalg_lu")
 
 local linalg = {}
@@ -21,6 +23,8 @@ linalg.cross = linalg_vectors.cross
 linalg.diagonal = linalg_vectors.diagonal
 linalg.vector_norm = linalg_vectors.vector_norm
 linalg.cg = linalg_vectors.cg
+linalg.bicgstab = linalg_iterative.bicgstab
+linalg.gmres = linalg_iterative.gmres
 linalg.matrix_norm = linalg_vectors.matrix_norm
 linalg.polar = linalg_vectors.polar
 linalg.vander = linalg_vectors.vander
@@ -70,7 +74,8 @@ function linalg.eye(rows, columns, options)
     assert(format.name == "float32" or format.name == "float64", "eye supports float32 and float64")
     local target = device_module.normalize(options.device)
     assert(rows * columns < 2^51, "eye matrix exceeds the tensor allocation range")
-    capture.require_eager("linalg.eye")
+    local _, transform = capture.current()
+    if transform ~= "ONNX export" then capture.require_eager("linalg.eye") end
     local values = {}
     for row = 1, rows do
         for column = 1, columns do
@@ -255,25 +260,9 @@ local function solve_base(matrix, rhs, name)
     local matrix_state, n, batch_shape = validate_matrix(matrix, name)
     local right_hand_side, rhs_state, vector, width = linalg_vectors._broadcast_rhs(
         matrix_state, batch_shape, n, rhs, name)
-    if matrix_state.buffer.device == "cpu" and layout.is_contiguous(matrix_state)
-        and layout.is_contiguous(rhs_state)
-        and not capture.current() and not replay.current()
-        and not registry.tracked(matrix) and not registry.tracked(rhs)
-        and not registry.forward_active() and not registry.higher_order() then
-        local batches = 1
-        for index = 1, #batch_shape do batches = batches * batch_shape[index] end
-        local shape = {}
-        for index = 1, #batch_shape do shape[index] = batch_shape[index] end
-        if vector then
-            shape[#shape + 1] = n
-        else
-            shape[#shape + 1], shape[#shape + 2] = n, width
-        end
-        local solution = tensor.empty(shape, "cpu", matrix_state.buffer.dtype)
-        if cpu_solve.solve(matrix_state, rhs_state, tensor.state(solution), batches, n, width, name) then
-            return solution
-        end
-    end
+    local direct = linalg_direct.solve(matrix, rhs, matrix_state, rhs_state, n,
+        batch_shape, vector, width, right_hand_side, 0, name)
+    if direct ~= nil then return direct end
     local right = vector and right_hand_side:unsqueeze(#rhs_state.shape + 1) or right_hand_side
     local solution = tensor_eliminate(matrix, right, name, false)
     if vector then solution = solution:squeeze(#batch_shape + 2) end
@@ -289,11 +278,14 @@ local function gaussian_solve(matrix, rhs, name, options)
     local refine = options.refine == nil and 0 or options.refine
     assert(type(refine) == "number" and refine >= 0 and refine < 2^53 and refine % 1 == 0,
         "linalg.solve refine must be a non-negative exact integer")
-    local solution = solve_base(matrix, rhs, name)
     if refine > 0 then
         local matrix_state, n, batch_shape = validate_matrix(matrix, name)
-        local expanded_rhs, _, vector = linalg_vectors._broadcast_rhs(
+        local expanded_rhs, rhs_state, vector, width = linalg_vectors._broadcast_rhs(
             matrix_state, batch_shape, n, rhs, name)
+        local direct = linalg_direct.solve(matrix, rhs, matrix_state, rhs_state, n,
+            batch_shape, vector, width, expanded_rhs, refine, name)
+        if direct ~= nil then return direct end
+        local solution = solve_base(matrix, rhs, name)
         for _ = 1, refine do
             local predicted
             if vector then
@@ -303,8 +295,9 @@ local function gaussian_solve(matrix, rhs, name, options)
             end
             solution = solution + solve_base(matrix, expanded_rhs - predicted, name)
         end
+        return solution
     end
-    return solution
+    return solve_base(matrix, rhs, name)
 end
 
 function linalg.solve(matrix, rhs, options)
@@ -641,14 +634,8 @@ local function threshold_options(state, options, name)
     return relative, atol, svd_options, hermitian
 end
 
-function linalg.svdvals(input, options)
-    local _, values = linalg.svd(input, options)
-    return values
-end
-
-function linalg.eigvalsh(input, options)
-    return linalg.eigh(input, options)
-end
+linalg.svdvals = linalg_values.svdvals
+linalg.eigvalsh = linalg_values.eigvalsh
 
 function linalg.orth(input)
     local orthogonal = linalg.qr(input, { mode = "reduced" })
@@ -677,7 +664,7 @@ function linalg.solve_triangular(matrix, right_hand_side, options)
     assert(type(unit) == "boolean", "linalg.solve_triangular unitriangular must be a boolean")
     assert(type(left) == "boolean", "linalg.solve_triangular left must be a boolean")
     if not left then
-        local matrix_state, n = linalg_vectors._square_arguments(matrix, nil, "linalg.solve_triangular")
+        local matrix_state, n, batch_shape = linalg_vectors._square_arguments(matrix, nil, "linalg.solve_triangular")
         local rhs_state = assert(tensor.state(right_hand_side), "linalg.solve_triangular expects a tensor right-hand side")
         assert(rhs_state.buffer.dtype == "float32" or rhs_state.buffer.dtype == "float64",
             "linalg.solve_triangular supports float32 and float64 tensors")
@@ -689,9 +676,14 @@ function linalg.solve_triangular(matrix, right_hand_side, options)
             "linalg.solve_triangular left=false requires a matrix right-hand side")
         assert(rhs_shape[#rhs_shape] == n,
             "linalg.solve_triangular right-hand side matrix dimension must match the matrix")
+        local direct_right = linalg_direct.solve_triangular_right(matrix, right_hand_side,
+            matrix_state, rhs_state, n, batch_shape, upper, unit)
+        if direct_right ~= nil then return direct_right end
         local rank = #matrix_state.shape
         local transposed_matrix = matrix:transpose(rank - 1, rank)
         local transposed_rhs = right_hand_side:transpose(#rhs_shape - 1, #rhs_shape)
+        transposed_rhs = linalg_vectors._broadcast_rhs(matrix_state, batch_shape, n, transposed_rhs,
+            "linalg.solve_triangular", true)
         local solution = linalg.solve_triangular(transposed_matrix, transposed_rhs,
             { upper = not upper, unitriangular = unit, left = true })
         return solution:transpose(#solution:shape() - 1, #solution:shape())
@@ -750,6 +742,9 @@ function linalg.lu_solve(P, L, U, right_hand_side, options)
     assert(l_state.buffer.device == p_state.buffer.device and u_state.buffer.device == p_state.buffer.device
         and l_state.buffer.dtype == p_state.buffer.dtype and u_state.buffer.dtype == p_state.buffer.dtype,
         "linalg.lu_solve P, L, and U must share device and dtype")
+    local direct = linalg_direct.lu_solve(P, L, U, rhs_value, p_state, l_state, u_state,
+        n, batch_shape, vector, transpose)
+    if direct ~= nil then return direct end
     local rank = #batch_shape + 2
     local rhs_matrix = vector and rhs_value:unsqueeze(#rhs_state.shape + 1) or rhs_value
     if transpose then
@@ -774,7 +769,7 @@ function linalg.matrix_rank(input, options)
         assert(rows == columns, "linalg.matrix_rank hermitian input must be square")
         local eigenvalues = linalg.eigh(input, svd_options); values = eigenvalues:abs()
     else
-        local _, singular = linalg.svd(input, svd_options); values = singular
+        values = linalg.svdvals(input, svd_options)
     end
     local singular_axis = #batch_shape + 1; local threshold = op("maximum", values:max(singular_axis, true) * relative, atol or -math.huge)
     local flags = op("where", values:gt(threshold), 1, 0)
@@ -796,7 +791,7 @@ function linalg.cond(input, options)
         local svd_options = {}
         if options.sweeps ~= nil then svd_options.sweeps = options.sweeps end
         if options.tol ~= nil then svd_options.tol = options.tol end
-        local _, values = linalg.svd(input, svd_options); local singular_axis = #batch_shape + 1
+        local values = linalg.svdvals(input, svd_options); local singular_axis = #batch_shape + 1
         local score = values:max(singular_axis, false); local positive = values:gt(0)
         local flags = op("where", positive, 0, 1); local has_zero = flags:sum(singular_axis, false):gt(0)
         local safe = op("where", positive, values, 1); local smallest = op("min", safe, singular_axis, false)

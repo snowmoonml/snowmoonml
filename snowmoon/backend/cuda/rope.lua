@@ -20,6 +20,7 @@ return function(output, plan, inputs)
         yarn_low = plan.low or 0,
         yarn_high = plan.high or 0,
         yarn = plan.yarn and 1 or 0,
+        float64 = output.buffer.dtype == "float64" and 1 or 0,
     }})
     compiler.enqueue("sm_rope_tables_kernel", output.count / 2, args, output, inputs)
 end

@@ -238,7 +238,7 @@ async function main() {
         console.log(`Saved speech step timings: ${output}`);
       }
       if (projectKws) {
-        for (const file of ["kws.chk", "kws-test-logits.f32"]) {
+        for (const file of ["kws.chk", "kws-test-logits.f32", "kws-test-logits.f32.json"]) {
           await sandbox.filesystem.copyToLocal(`/tmp/${file}`, path.join(output, file));
         }
         console.log(`Saved checkpoint and test logits: ${output}`);

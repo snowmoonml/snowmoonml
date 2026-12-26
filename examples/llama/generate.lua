@@ -13,8 +13,9 @@ local function usage()
         "Usage: luajit examples/llama/generate.lua --model DIR --prompt TEXT [options]",
         "Options:",
         "  --tokenizer-dir DIR   tokenizer directory (default: model directory)",
+        "  --context N           override model context length",
         "  --device cpu|cuda     device (default: cpu)",
-        "  --precision MODE      float32|bfloat16|bfloat16_activations (default: float32)",
+        "  --precision MODE      float32|float64|bfloat16|bfloat16_activations (default: float32)",
         "  --max-new-tokens N    tokens to generate (default: 32)",
         "  --min-new-tokens N    minimum new tokens before EOS stop (default: 0)",
         "  --temperature T       sampling temperature; 0 = greedy (default: 0)",
@@ -45,7 +46,7 @@ local function parse_args(argv)
             options.help = true
             index = index + 1
         elseif key == "--model" or key == "--prompt" or key == "--tokenizer-dir"
-            or key == "--device" or key == "--precision" or key == "--max-new-tokens"
+            or key == "--context" or key == "--device" or key == "--precision" or key == "--max-new-tokens"
             or key == "--min-new-tokens"
             or key == "--temperature" or key == "--top-k" or key == "--top-p"
             or key == "--min-p" or key == "--typical-p" or key == "--repetition-penalty"
@@ -57,6 +58,7 @@ local function parse_args(argv)
             if key == "--model" then options.model = value
             elseif key == "--prompt" then options.prompt = value
             elseif key == "--tokenizer-dir" then options.tokenizer_dir = value
+            elseif key == "--context" then options.context = tonumber(value)
             elseif key == "--device" then options.device = value
             elseif key == "--precision" then options.precision = value
             elseif key == "--max-new-tokens" then options.max_new_tokens = tonumber(value)
@@ -243,11 +245,12 @@ end
 local function run(options)
     assert(type(options.model) == "string" and options.model ~= "", "generate requires --model DIR")
     assert(type(options.prompt) == "string" and options.prompt ~= "", "generate requires --prompt TEXT")
+    if options.context ~= nil then integer(options.context, "--context", 1) end
     assert(options.device == "cpu" or options.device == "cuda", "--device must be cpu or cuda")
-    assert(options.precision == "float32" or options.precision == "bfloat16"
-        or options.precision == "bfloat16_activations",
-        "--precision must be float32, bfloat16, or bfloat16_activations")
-    assert(options.precision == "float32" or options.device == "cuda",
+    assert(options.precision == "float32" or options.precision == "float64"
+        or options.precision == "bfloat16" or options.precision == "bfloat16_activations",
+        "--precision must be float32, float64, bfloat16, or bfloat16_activations")
+    assert(options.precision == "float32" or options.precision == "float64" or options.device == "cuda",
         "--precision " .. options.precision .. " requires --device cuda")
     integer(options.max_new_tokens, "--max-new-tokens", 0)
     integer(options.min_new_tokens, "--min-new-tokens", 0)
@@ -277,7 +280,10 @@ local function run(options)
     end
     integer(options.seed, "--seed", 0)
     local tokenizer = sm.tokenizer.from_pretrained(options.tokenizer_dir or options.model)
-    local model = llama_model.from_pretrained(options.model, { device = options.device })
+    local load_options = { device = options.device }
+    if options.precision == "float64" then load_options.dtype = "float64" end
+    if options.context ~= nil then load_options.context = options.context end
+    local model = llama_model.from_pretrained(options.model, load_options)
     local config = assert(rawget(model, "config"), "expected a Llama model")
     local prompt_ids = tokenizer:encode(options.prompt)
     assert(#prompt_ids > 0, "prompt encoded to no tokens")
@@ -287,7 +293,8 @@ local function run(options)
     local function ids_tensor(ids)
         return sm.indices(ids, { 1, #ids }, { device = options.device })
     end
-    local cache_dtype = options.precision == "bfloat16_activations" and "bfloat16" or "float32"
+    local cache_dtype = options.precision == "bfloat16_activations" and "bfloat16"
+        or (model.config and model.config.dtype) or "float32"
     local caches = {}
     for layer = 1, config.num_hidden_layers do
         caches[layer] = sm.nn.KVCache({ batch = 1, heads = config.num_key_value_heads,

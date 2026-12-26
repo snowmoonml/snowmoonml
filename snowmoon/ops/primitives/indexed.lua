@@ -14,7 +14,7 @@ local tensor = require("snowmoon.core.tensor")
 local function select_class_higher(g, node)
     local input, labels = unpack(node.arguments)
     local rows = labels:numel()
-    return registry.call("scatter_add", tensor.full_like(input, 0, "float32"),
+    return registry.call("scatter_add", tensor.full_like(input, 0, input:dtype()),
         registry.call("stack_axis", labels, 2), gradients.reshape(g, { rows, 1 }), 2)
 end
 
@@ -27,10 +27,10 @@ end
 local function define(name, label, by_row)
     registry.define{
         name = name, arity = 2, parameters = by_row and 0 or 1, internal = true,
-        index_argument = 2, mask_argument = 2, save_inputs = { 2 },
+        index_argument = 2, mask_argument = 2, save_inputs = { 2 }, float64 = true,
         higher_order = by_row and select_class_higher or embedding_lookup_higher,
         jvp = function(d, _, _, input, indices, padding)
-            local tangent = d[1] or tensor.full_like(input, 0, "float32")
+            local tangent = d[1] or tensor.full_like(input, 0, input:dtype())
             if by_row then return registry.call(name, tangent, indices) end
             return registry.call(name, tangent, indices, padding)
         end,
@@ -52,7 +52,7 @@ local function define(name, label, by_row)
         backward = function(g, node)
             local source = tensor.state(node.arguments[1])
             local device = source.buffer.device
-            local result = tensor.empty(source.shape, device, "float32")
+            local result = tensor.empty(source.shape, device, source.buffer.dtype)
             local target, indices, gradient = tensor.state(result), tensor.state(node.arguments[2]), tensor.state(g)
             if device == "metal" then
                 metal.select_class_backward(target, node.plan, indices, gradient)
@@ -83,7 +83,7 @@ end
 
 registry.define{
     name = "embedding_lookup_transpose", arity = 2, parameters = 3, internal = true,
-    index_argument = 2, mask_argument = 2, save_inputs = { 2 },
+    index_argument = 2, mask_argument = 2, save_inputs = { 2 }, float64 = true,
     jvp = function(d, _, plan, gradient, indices)
         return registry.call("embedding_lookup_transpose", d[1], indices,
             plan.classes, plan.width, plan.zero_padding)

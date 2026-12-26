@@ -31,13 +31,13 @@ local function zero(output)
 end
 
 registry.define{
-    name = "recurrent_zero_state", arity = 1, parameters = 1, internal = true, jvp = false,
+    name = "recurrent_zero_state", arity = 1, parameters = 1, internal = true, float64 = true, jvp = false,
     shape = function(inputs, hidden) return { shape = { inputs[1].shape[1], hidden } } end,
     forward = { cpu = zero, cuda = zero },
 }
 
 registry.define{
-    name = "recurrent_zero_states", arity = 1, parameters = 2, internal = true, jvp = false,
+    name = "recurrent_zero_states", arity = 1, parameters = 2, internal = true, float64 = true, jvp = false,
     shape = function(inputs, count, hidden)
         return { shape = { count, inputs[1].shape[1], hidden } }
     end,
@@ -47,15 +47,18 @@ registry.define{
 local function state_for(input, supplied, batch, hidden, device, label)
     if supplied == nil then return registry.call("recurrent_zero_state", input, hidden) end
     local state = tensor.state(supplied)
-    assert(state and state.buffer.device == device and state.buffer.dtype == "float32"
+    local format = tensor.state(input).buffer.dtype
+    assert(state and state.buffer.device == device and state.buffer.dtype == format
+        and (format == "float32" or format == "float64")
         and layout.same_shape(state.shape, { batch, hidden }),
-        label .. " must be float32 with shape {batch, hidden_features} on the input device")
+        label .. " must match the input dtype with shape {batch, hidden_features} on the input device")
     return supplied
 end
 
 local function input_shape(self, input, rank)
     local source = tensor.state(input)
-    assert(source and source.buffer.dtype == "float32", self._name .. " input must be a float32 tensor")
+    assert(source and (source.buffer.dtype == "float32" or source.buffer.dtype == "float64"),
+        self._name .. " input must be a float32 or float64 tensor")
     local shape = source.shape
     local axes = rank == 3 and "{batch, time, input_features}" or "{batch, input_features}"
     assert(#shape == rank and shape[rank] == self._input_features, self._name .. " input shape must be " .. axes)
@@ -177,11 +180,7 @@ end
 local function weights(rows, columns, draw, bound, device, format)
     local values = {}
     for index = 1, rows * columns do values[index] = (2 * draw() - 1) * bound end
-    if format == "bfloat16" then
-        return tape.require_grad(tensor.new(values, { rows, columns },
-            { device = device, dtype = "bfloat16" }), true)
-    end
-    return parameter(values, { rows, columns }, device)
+    return parameter(values, { rows, columns }, device, format)
 end
 
 local function new_layer(name, run, step, gates, input, hidden, draw, device, use_bias, format)
@@ -222,9 +221,11 @@ local function stacked_state(self, input, supplied, batch, label)
         return registry.call("recurrent_zero_states", input, count, width)
     end
     local state = tensor.state(supplied)
-    assert(state and state.buffer.device == device and state.buffer.dtype == "float32"
+    local format = tensor.state(input).buffer.dtype
+    assert(state and state.buffer.device == device and state.buffer.dtype == format
+        and (format == "float32" or format == "float64")
         and layout.same_shape(state.shape, { count, batch, width }),
-        label .. " must be float32 with shape {" .. count .. ", batch, hidden_features} on the input device")
+        label .. " must match the input dtype with shape {" .. count .. ", batch, hidden_features} on the input device")
     return supplied
 end
 
@@ -306,7 +307,8 @@ local function make(name, run, step, gates, input, hidden, options, allow_stacke
     binding.options(options, allow_stacked and stacked_fields or fields, name)
     assert(options.bias == nil or type(options.bias) == "boolean", name .. " bias must be a boolean")
     local format = options.dtype or "float32"
-    assert(format == "float32" or format == "bfloat16", name .. " dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        name .. " dtype must be float32 or bfloat16 or float64")
     local layers, bidirectional, dropout = 1, false, 0
     if allow_stacked then
         layers = options.num_layers == nil and 1 or options.num_layers

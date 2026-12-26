@@ -7,17 +7,31 @@ local speech = require("examples.kws.speech_commands")
 local prediction = require("examples.kws.prediction")
 local model = require("examples.kws.kws_model")
 local checkpoint = require("examples.training_checkpoint")
+local kws_checkpoint = require("examples.kws.kws_checkpoint")
+local json = require("snowmoon.core.json")
 
 local root, project = assert(arg[1], "expected Speech Commands directory"), assert(arg[2], "expected project directory")
 assert(ffi.abi("le"), "expected little-endian CUDA test logits")
 local classes, batch_size = #speech.classes, 32
 local network = model(speech.bands, classes, "cpu")
-local steps = checkpoint.load(project .. "/kws.chk", network:parameters())
+local steps = kws_checkpoint.load_weights(project .. "/kws.chk", network)
 assert(steps == 3072, "expected the 3,072-update project checkpoint")
 local paths = speech.test_paths(root)
 local test = speech.open(root .. "/features-v1", "test", "cpu")
 assert(test.count == 4890)
 for label, count in ipairs(test.counts) do assert(#paths[label] == count, "test order and cache differ") end
+local metadata_file = assert(io.open(project .. "/kws-test-logits.f32.json", "rb"),
+    "missing KWS logits metadata file")
+local metadata = json.decode(metadata_file:read("*a"))
+metadata_file:close()
+assert(type(metadata) == "table" and metadata.format == 1 and metadata.logits_format == "float32-le",
+    "invalid KWS logits metadata format")
+assert(metadata.split == "test", "KWS logits metadata split mismatch")
+assert(metadata.class_count == classes and metadata.clip_count == test.count,
+    "KWS logits metadata shape/clip count mismatch")
+assert(metadata.feature_identity == test.identity, "KWS logits metadata feature identity mismatch")
+assert(metadata.model_identity == kws_checkpoint.model_identity(network),
+    "KWS logits metadata model identity mismatch")
 local gpu = checkpoint.with_file(project .. "/kws-test-logits.f32", "rb", function(file)
     local bytes = assert(file:read("*a"))
     local count = #bytes / ffi.sizeof("float")

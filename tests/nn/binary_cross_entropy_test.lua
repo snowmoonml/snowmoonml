@@ -106,7 +106,7 @@ check.fails("weights must not require gradients", function() loss(matrix, same_s
 check.fails("finite and non-negative", function() loss(matrix, same_shape, { weight = -1 }) end)
 check.fails("finite and non-negative", function() loss(matrix, same_shape, { pos_weight = 1e100 }) end)
 check.fails("unknown binary cross-entropy option", function() loss(matrix, same_shape, { axis = 2 }) end)
-check.fails("targets must be a float32 or bfloat16 tensor", function()
+check.fails("targets must be a float32, float64, or bfloat16 tensor", function()
     loss(matrix, sm.indices({ 0, 1 }, { 2, 1 }, { device = device }))
 end)
 

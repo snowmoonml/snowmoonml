@@ -481,7 +481,7 @@ function methods:training_mode()
         assert(scope.modules[self], "register child modules before reading their mode inside sm.jit")
     else
         local record, transform = capture.current()
-        if not (record and transform == "ONNX export") then
+        if not (record and (transform == "ONNX export" or transform == "sm.vmap")) then
             capture.require_eager("reading module training mode")
         end
     end

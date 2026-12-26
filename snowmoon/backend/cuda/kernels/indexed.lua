@@ -11,6 +11,17 @@ __device__ sm_index checked_class(long long label, sm_index classes)
     return label >= 1 && (sm_index)label <= classes ? (sm_index)label : 0;
 }
 
+__device__ void indexed_store(void *data, sm_index index, double value, int float64)
+{
+    if (float64) ((double *)data)[index] = value;
+    else ((float *)data)[index] = (float)value;
+}
+
+__device__ double indexed_load(const void *data, sm_index index, int float64)
+{
+    return float64 ? ((const double *)data)[index] : (double)((const float *)data)[index];
+}
+
 __device__ const sm_index *indexed_shape(const sm_indexed &args)
 {
     return args.metadata ? args.metadata : args.inline_metadata;
@@ -31,14 +42,16 @@ extern "C" __global__ void sm_indexed_read_kernel(const __grid_constant__ sm_ind
         const sm_index item = i / args.width;
         const sm_index label = class_index(args, shape, item);
         if (label == args.classes + 1) {
-            args.output[i] = 0.0f;
+            indexed_store(args.output, i, 0.0, args.float64);
         } else if (label == 0) {
             if (args.invalid) atomicExch(args.invalid, 1);
-            else args.output[i] = __int_as_float(0x7fc00000);
+            else if (args.float64) indexed_store(args.output, i, __longlong_as_double(0x7ff8000000000000ULL), 1);
+            else ((float *)args.output)[i] = __int_as_float(0x7fc00000);
         } else {
             const sm_index row = args.by_row ? item : label - 1;
             const sm_index column = args.by_row ? label - 1 : i % args.width;
-            args.output[i] = args.values[args.value_offset + row * args.row_stride + column * args.column_stride];
+            const sm_index index = args.value_offset + row * args.row_stride + column * args.column_stride;
+            indexed_store(args.output, i, indexed_load(args.values, index, args.float64), args.float64);
         }
     }
 }
@@ -51,7 +64,8 @@ extern "C" __global__ void sm_indexed_add_kernel(const __grid_constant__ sm_inde
         const sm_index label = class_index(args, shape, item);
         if (label == 0) continue;
         const sm_index offset = args.value_offset + position(item, shape, gradient_strides, args.rank);
-        args.output[item * args.columns + label - 1] = args.values[offset];
+        indexed_store(args.output, item * args.columns + label - 1,
+            indexed_load(args.values, offset, args.float64), args.float64);
     }
 }
 
@@ -114,14 +128,37 @@ extern "C" __global__ void sm_embedding_order_kernel(sm_indexed args)
 __device__ float embedding_gradient_value(const sm_indexed &args, sm_index item, sm_index channel)
 {
     const sm_index bag = args.token_bags[item];
-    const float value = args.values[args.value_offset + bag * args.row_stride + channel];
+    const float value = ((const float *)args.values)[args.value_offset + bag * args.row_stride + channel];
     return args.token_scales ? value * args.token_scales[item] : value;
+}
+
+__device__ double embedding_gradient_value_double(const sm_indexed &args, sm_index item, sm_index channel)
+{
+    const sm_index bag = args.token_bags[item];
+    const double value = ((const double *)args.values)[args.value_offset + bag * args.row_stride + channel];
+    return args.token_scales ? value * (double)args.token_scales[item] : value;
 }
 
 extern "C" __global__ void sm_embedding_gradient_kernel(const __grid_constant__ sm_indexed args)
 {
     const sm_index *shape = indexed_shape(args);
     const sm_index *gradient_strides = shape + 2 * args.rank;
+    if (args.float64) {
+        SM_GRID_LOOP(i, args.classes * args.width) {
+            const sm_index row = i / args.width;
+            const sm_index channel = (i % args.width) * args.column_stride;
+            double total = 0;
+            for (sm_index item = args.heads[row]; item != 0; item = args.links[item - 1]) {
+                if (args.token_bags) total += embedding_gradient_value_double(args, item - 1, channel);
+                else {
+                    const sm_index offset = position(item - 1, shape, gradient_strides, args.rank);
+                    total += ((const double *)args.values)[args.value_offset + offset + channel];
+                }
+            }
+            ((double *)args.output)[i] = total;
+        }
+        return;
+    }
     SM_GRID_LOOP(i, args.classes * args.width) {
         const sm_index row = i / args.width;
         const sm_index channel = (i % args.width) * args.column_stride;
@@ -130,10 +167,10 @@ extern "C" __global__ void sm_embedding_gradient_kernel(const __grid_constant__ 
             if (args.token_bags) total += embedding_gradient_value(args, item - 1, channel);
             else {
                 const sm_index offset = position(item - 1, shape, gradient_strides, args.rank);
-                total += args.values[args.value_offset + offset + channel];
+                total += ((const float *)args.values)[args.value_offset + offset + channel];
             }
         }
-        args.output[i] = total;
+        ((float *)args.output)[i] = total;
     }
 }
 
@@ -163,15 +200,28 @@ extern "C" __global__ void sm_embedding_small_gradient_kernel(const __grid_const
         }
         __syncthreads();
 
-        for (sm_index column = threadIdx.x; column < args.width; column += blockDim.x) {
-            const sm_index channel = column * args.column_stride;
-            const sm_index base = args.value_offset + channel;
-            float total = 0;
-            for (unsigned int item = 0; item < matches; ++item) {
-                total += args.token_bags ? embedding_gradient_value(args, offsets[item], channel)
-                                         : args.values[base + offsets[item]];
+        if (args.float64) {
+            for (sm_index column = threadIdx.x; column < args.width; column += blockDim.x) {
+                const sm_index channel = column * args.column_stride;
+                const sm_index base = args.value_offset + channel;
+                double total = 0;
+                for (unsigned int item = 0; item < matches; ++item) {
+                    total += args.token_bags ? embedding_gradient_value_double(args, offsets[item], channel)
+                                             : ((const double *)args.values)[base + offsets[item]];
+                }
+                ((double *)args.output)[row * args.width + column] = total;
             }
-            args.output[row * args.width + column] = total;
+        } else {
+            for (sm_index column = threadIdx.x; column < args.width; column += blockDim.x) {
+                const sm_index channel = column * args.column_stride;
+                const sm_index base = args.value_offset + channel;
+                float total = 0;
+                for (unsigned int item = 0; item < matches; ++item) {
+                    total += args.token_bags ? embedding_gradient_value(args, offsets[item], channel)
+                                             : ((const float *)args.values)[base + offsets[item]];
+                }
+                ((float *)args.output)[row * args.width + column] = total;
+            }
         }
         __syncthreads();
     }
@@ -211,11 +261,15 @@ extern "C" __global__ void sm_embedding_bag_forward(const __grid_constant__ sm_e
                 atomicOr(args.invalid, 2);
                 continue;
             }
-            const double value = args.weight[(id - 1) * args.weight_row_stride + column];
-            total += args.samples ? value * args.samples[item * args.sample_stride] : value;
+            const sm_index at = (id - 1) * args.weight_row_stride + column;
+            const double value = indexed_load(args.weight, at, args.float64);
+            const double sample = args.samples ? indexed_load(args.samples, item * args.sample_stride, args.float64) : 1.0;
+            total += args.samples ? value * sample : value;
             ++count;
         }
-        args.output[i] = args.mean && count > 0 ? total / count : total;
+        const double result = args.mean && count > 0 ? total / count : total;
+        if (args.float64) ((double *)args.output)[i] = result;
+        else ((float *)args.output)[i] = (float)result;
     }
 }
 
@@ -233,19 +287,21 @@ extern "C" __global__ void sm_embedding_bag_backward_prepare(const __grid_consta
             if (args.token_bags) args.token_bags[item] = bag + (args.one_based ? 1 : 0);
             if (args.token_scales) {
                 args.token_scales[item] = args.zero_padding && id == 0 ? 0.0f
-                    : (args.samples ? args.samples[item * args.sample_stride]
+                    : (args.samples ? (float)indexed_load(args.samples, item * args.sample_stride, args.float64)
                         : (args.mean ? mean_scale : 1.0f));
             }
             if (args.sample_gradient) {
                 double total = 0;
                 if (id != 0) {
-                    const float *row = args.weight + (id - 1) * args.weight_row_stride;
-                    const float *gradient = args.gradient + bag * args.grad_row_stride;
                     for (sm_index column = 0; column < args.width; ++column) {
-                        total += (double)row[column * args.weight_column_stride] * gradient[column * args.grad_column_stride];
+                        const sm_index w = (id - 1) * args.weight_row_stride + column * args.weight_column_stride;
+                        const sm_index g = bag * args.grad_row_stride + column * args.grad_column_stride;
+                        total += indexed_load(args.weight, w, args.float64)
+                            * indexed_load(args.gradient, g, args.float64);
                     }
                 }
-                args.sample_gradient[item] = total;
+                if (args.float64) ((double *)args.sample_gradient)[item] = total;
+                else ((float *)args.sample_gradient)[item] = (float)total;
             }
         }
     }

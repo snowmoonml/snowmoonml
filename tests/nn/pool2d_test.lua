@@ -70,6 +70,8 @@ return function(device)
             sm.nn.AvgPool2d(2, { stride = 1 }),
             sm.nn.AvgPool2d({ 2, 3 }, { stride = { 1, 2 }, padding = { 1, 1 } }),
             sm.nn.AvgPool2d({ 2, 3 }, { stride = { 1, 2 }, padding = { 1, 1 }, count_include_pad = false }),
+            sm.nn.AvgPool2d(3, { stride = 2, padding = 1, ceil_mode = true }),
+            sm.nn.AvgPool2d(3, { stride = 2, padding = 1, ceil_mode = true, count_include_pad = false }),
         }
         for _, layer in ipairs(layers) do
             local function objective(x)
@@ -88,13 +90,33 @@ return function(device)
             assert((reverse - numeric):abs():max():get() <= 2e-2,
                 "AvgPool2d higher-order derivative differs from finite difference")
         end
-        check.fails("higher-order differentiation is unavailable for max pooling", function()
-            local layer = sm.nn.MaxPool2d(2, { stride = 1 })
-            local first = sm.grad(function(x) return layer(x):sum() end)
-            return sm.grad(function(x)
-                return (first(x) * direction):sum()
-            end)(point)
-        end)
+        for _, layer in ipairs({
+            sm.nn.MaxPool2d(2, { stride = 1 }),
+            sm.nn.MaxPool2d({ 2, 3 }, { stride = { 1, 2 }, padding = { 1, 1 } }),
+            sm.nn.MaxPool2d(3, { stride = 2, padding = 1, ceil_mode = true }),
+        }) do
+            local unique = values({ 1, 3, 4, 1 }, 17)
+            local unique_direction = values({ 1, 3, 4, 1 }, 23)
+            local function function_value(x)
+                local y = layer(x)
+                return (y * y * y):sum()
+            end
+            local first = sm.grad(function_value)
+            local reverse = sm.grad(function(x)
+                return (first(x) * unique_direction):sum()
+            end)(unique)
+            local _, mixed = sm.jvp(first, { unique }, { unique_direction })
+            assert((reverse - mixed):abs():max():get() <= (device == "cuda" and 1e-4 or 2e-5),
+                "MaxPool2d jvp(grad) differs from grad(grad)")
+            local _, forward_tangent = sm.jvp(function(x) return layer(x) end, { unique }, { unique_direction })
+            assert(forward_tangent:shape()[1] == layer(unique):shape()[1]
+                and forward_tangent:isfinite():all():get(), "MaxPool2d jvp produced an invalid tangent")
+            local step = 1e-2
+            local numeric = (first(unique + step * unique_direction)
+                - first(unique - step * unique_direction)) / (2 * step)
+            assert((reverse - numeric):abs():max():get() <= (device == "cuda" and 3e-2 or 2e-2),
+                "MaxPool2d higher-order derivative differs from finite difference")
+        end
     end
     do
         local raw = tensor({ 5, 5, 1, 5, 2, 4 }, { 1, 2, 3, 1 }):cast("bfloat16")

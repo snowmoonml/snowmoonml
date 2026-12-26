@@ -18,8 +18,8 @@ local function make(name, rank, description)
         local state = tensor.state(input)
         assert(state, name .. " expects a tensor")
         local format = state.buffer.dtype
-        assert(format == "float32" or format == "bfloat16",
-            name .. " expects a float32 or bfloat16 tensor")
+        assert(format == "float32" or format == "float64" or format == "bfloat16",
+            name .. " expects a float32, float64, or bfloat16 tensor")
         assert(#state.shape == rank, name .. " expects " .. description .. " input")
         if mode == false or self.probability == 0 or state.count == 0 then return input end
         if source ~= nil then
@@ -34,7 +34,8 @@ local function make(name, rank, description)
         else
             mask_shape = { state.shape[1], 1, 1, 1, state.shape[5] }
         end
-        local ones = tensor.full(mask_shape, 1, { device = state.buffer.device, dtype = "float32" })
+        local ones = tensor.full(mask_shape, 1, { device = state.buffer.device,
+            dtype = format == "float64" and "float64" or "float32" })
         local mask = dropout(ones, self.probability, source or self.generator)
         if format == "bfloat16" then
             return (input:cast("float32") * mask):cast("bfloat16")

@@ -24,7 +24,8 @@ local supported = {
     cast = true, detach = true, reshape = true, transpose = true, permute = true,
     expand = true, slice = true, select = true, stack_axis = true,
     sum = true, mean = true, max = true, min = true, argmax = true, argmin = true,
-    softmax = true, quantized_linear = true,
+    softmax = true, quantized_linear = true, pool2d = true, pool3d = true, adaptive_pool3d = true,
+    unfold3d = true, fold3d = true,
 }
 
 local function validate(value, expected, label)

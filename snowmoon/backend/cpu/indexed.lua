@@ -3,6 +3,7 @@
 
 local ffi = require("ffi")
 local copy = require("snowmoon.backend.cpu.elementwise")
+local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 
 local indexed = {}
@@ -27,7 +28,7 @@ function indexed.forward(output, plan, inputs)
     local width = plan.width
     each_index(plan, indices, function(item, row, column)
         if row == -1 then
-            ffi.fill(result + item * width, width * ffi.sizeof("float"))
+            ffi.fill(result + item * width, width * dtype.resolve(output.buffer.dtype).bytes)
         else
             local base = matrix.offset + row * row_stride + column * column_stride
             for dim = 0, width - 1 do result[item * width + dim] = source[base + dim * column_stride] end
@@ -38,7 +39,7 @@ end
 function indexed.backward(output, plan, indices, gradient)
     if output.count == 0 then return end
     local result, source = output.buffer.data, gradient.buffer.data
-    ffi.fill(result, output.count * ffi.sizeof("float"))
+    ffi.fill(result, output.count * dtype.resolve(output.buffer.dtype).bytes)
     local width, columns = plan.width, output.shape[2]
     each_index(plan, indices, function(item, row, column)
         if row == -1 then return end

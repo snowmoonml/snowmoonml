@@ -7,7 +7,8 @@ local replay = require("snowmoon.core.replay")
 
 local methods = {}
 local fields = { fingerprint = true, delimiter = true, quote = true, header = true, skip_blank = true,
-    max_line_bytes = true, max_columns = true, trim_whitespace = true, comment = true }
+    max_line_bytes = true, max_columns = true, trim_whitespace = true, comment = true, skip_rows = true,
+    columns = true }
 local metatable = { __index = methods }
 
 local function parse_line(line, delimiter, quote, offset, trim)
@@ -84,6 +85,48 @@ local function read_record(source, cursor, delimiter, quote, skip_blank, max_col
     end
 end
 
+local function project_record(record, indices, cursor)
+    local projected = {}
+    for position, index in ipairs(indices) do
+        local value = record[index]
+        if value == nil then
+            error(("CSV record at byte %d has fewer columns than selected"):format(cursor), 0)
+        end
+        projected[position] = value
+    end
+    return projected
+end
+
+local function resolve_columns(columns, header)
+    local lookup, selected = {}, {}
+    for index, name in ipairs(header) do
+        assert(lookup[name] == nil, "CSV header contains duplicate column name: " .. name)
+        lookup[name] = index
+    end
+    for index, name in ipairs(columns) do
+        local source_index = lookup[name]
+        assert(source_index ~= nil, "CSV column not found: " .. name)
+        selected[index] = source_index
+    end
+    return selected
+end
+
+local function validate_columns(columns)
+    assert(type(columns) == "table", "CSV source columns must be a non-empty dense array of strings")
+    local count = #columns
+    assert(count > 0, "CSV source columns must be a non-empty dense array of strings")
+    local seen, names = {}, {}
+    for key, name in pairs(columns) do
+        assert(type(key) == "number" and key >= 1 and key <= count and key % 1 == 0,
+            "CSV source columns must be a non-empty dense array of strings")
+        assert(type(name) == "string" and name ~= "", "CSV source columns entries must be nonempty strings")
+        assert(not seen[name], "CSV source columns must be unique")
+        seen[name] = true
+    end
+    for index = 1, count do names[index] = columns[index] end
+    return names
+end
+
 local function assert_open(self)
     assert(self._lines, "CSV source is closed")
 end
@@ -116,8 +159,12 @@ end
 function methods:read(cursor)
     assert_open(self)
     assert(cursor >= self._start, "CSV cursor precedes the header record")
-    return read_record(self._lines, cursor, self._delimiter, self._quote, self._skip_blank, self._max_columns,
-        self._trim_whitespace, self._comment)
+    local record, next_cursor = read_record(self._lines, cursor, self._delimiter, self._quote, self._skip_blank,
+        self._max_columns, self._trim_whitespace, self._comment)
+    if record ~= nil and self._column_indices ~= nil then
+        record = project_record(record, self._column_indices, cursor)
+    end
+    return record, next_cursor
 end
 
 function methods:header()
@@ -155,6 +202,10 @@ return function(path, options)
     assert(options.skip_blank == nil or type(options.skip_blank) == "boolean",
         "CSV source skip_blank must be a boolean")
     local header, skip_blank = options.header == true, options.skip_blank == true
+    local columns = options.columns ~= nil and validate_columns(options.columns) or nil
+    if columns ~= nil and not header then
+        error("CSV source columns requires header=true", 2)
+    end
     assert(options.trim_whitespace == nil or type(options.trim_whitespace) == "boolean",
         "CSV source trim_whitespace must be a boolean")
     local trim_whitespace = options.trim_whitespace == true
@@ -173,24 +224,53 @@ return function(path, options)
         assert(type(max_columns) == "number" and max_columns >= 1 and max_columns < 2^53
             and max_columns % 1 == 0, "CSV source max_columns must be a positive exact integer")
     end
+    local skip_rows = options.skip_rows
+    if skip_rows == nil then skip_rows = 0 end
+    assert(type(skip_rows) == "number" and skip_rows >= 0 and skip_rows < 2^53
+        and skip_rows % 1 == 0, "CSV source skip_rows must be a non-negative exact integer")
     local source = lines(path, { fingerprint = options.fingerprint, max_line_bytes = max_line_bytes })
-    local start_offset, header_record = 0, nil
-    if header then
-        local ok, record, next_offset = pcall(read_record, source, 0, delimiter, quote, skip_blank, max_columns,
-            trim_whitespace, comment)
-        if not ok then source:close() error(record, 0) end
-        if record == nil then source:close() error("CSV header is missing", 0) end
-        header_record, start_offset = record, next_offset
-    end
-    local prefix = "csv-v1:" .. (skip_blank and "skip_blank=1:" or "")
+    local start_offset, header_record, column_indices = 0, nil, nil
+    local ok, failure = pcall(function()
+        for _ = 1, skip_rows do
+            local record, next_offset
+            ok, record, next_offset = pcall(read_record, source, start_offset, delimiter, quote, skip_blank,
+                max_columns, trim_whitespace, comment)
+            if not ok then error(record, 0) end
+            if record == nil then error("CSV skip_rows exceeds available records", 0) end
+            start_offset = next_offset
+        end
+        if header then
+            local record, next_offset
+            ok, record, next_offset = pcall(read_record, source, start_offset, delimiter, quote, skip_blank,
+                max_columns, trim_whitespace, comment)
+            if not ok then error(record, 0) end
+            if record == nil then error("CSV header is missing", 0) end
+            header_record, start_offset = record, next_offset
+        end
+        if columns ~= nil then
+            column_indices = resolve_columns(columns, header_record)
+            local selected = {}
+            for index, source_index in ipairs(column_indices) do selected[index] = header_record[source_index] end
+            header_record = selected
+        end
+    end)
+    if not ok then source:close() error(failure, 0) end
+    local prefix = "csv-v1:" .. (skip_rows > 0 and ("skip_rows=" .. ("%.0f"):format(skip_rows) .. ":") or "")
+        .. (skip_blank and "skip_blank=1:" or "")
         .. (max_line_bytes and ("max_line_bytes=" .. ("%.0f"):format(max_line_bytes) .. ":") or "")
         .. (max_columns and ("max_columns=" .. ("%.0f"):format(max_columns) .. ":") or "")
         .. (trim_whitespace and "trim_whitespace=1:" or "")
         .. (comment and ("comment=" .. string.byte(comment) .. ":") or "")
-    local identity = prefix .. ("delimiter=%d:quote=%d:header=%d:%s"):format(
+    local columns_prefix = ""
+    if columns ~= nil then
+        local parts = { ("columns=%.0f:"):format(#columns) }
+        for _, name in ipairs(columns) do parts[#parts + 1] = ("%d:%s"):format(#name, name) end
+        columns_prefix = table.concat(parts, "") .. ":"
+    end
+    local identity = prefix .. columns_prefix .. ("delimiter=%d:quote=%d:header=%d:%s"):format(
         string.byte(delimiter), string.byte(quote), header and 1 or 0, source:fingerprint())
     return setmetatable({ _lines = source, _delimiter = delimiter, _quote = quote,
         _header = header_record, _start = start_offset, _skip_blank = skip_blank,
         _max_columns = max_columns, _trim_whitespace = trim_whitespace, _comment = comment,
-        _identity = identity }, metatable)
+        _column_indices = column_indices, _identity = identity }, metatable)
 end

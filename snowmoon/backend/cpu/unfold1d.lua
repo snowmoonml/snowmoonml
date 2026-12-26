@@ -2,14 +2,14 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local ffi = require("ffi")
-
-local byte_width = ffi.sizeof("float")
+local dtype = require("snowmoon.core.dtype")
 
 local function dilated(output, input, plan)
     local batches, windows, width, channels = unpack(output.shape)
     local batch_stride, time_stride, channel_stride = unpack(input.strides)
     local time = input.shape[2]
     local values, result = input.buffer.data, output.buffer.data
+    local byte_width = dtype.resolve(input.buffer.dtype).bytes
     local to = 0
     for batch = 0, batches - 1 do
         local base = input.offset + batch * batch_stride
@@ -34,6 +34,7 @@ return function(output, plan, inputs)
     local source = inputs[1]
     if plan.dilation ~= 1 then return dilated(output, source, plan) end
     local input, result = source.buffer.data, output.buffer.data
+    local byte_width = dtype.resolve(source.buffer.dtype).bytes
     local _, time, channels = unpack(source.shape)
     local batches, windows, width = unpack(output.shape)
     local batch_stride, time_stride, channel_stride = unpack(source.strides)

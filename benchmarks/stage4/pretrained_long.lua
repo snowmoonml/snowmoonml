@@ -84,8 +84,8 @@ end)
 local chunked = sm.concat({ first, second }, 2)
 local cached_error = (chunked - full):abs():max():get()
 local passed = maximum_error <= tolerance and cached_error <= tolerance
-print(("STAGE4 pretrained_long_result passed=%s model=%s revision=%s length=%d window=%d splits=%d,%d prompt_max_error=%.9g cached_max_error=%.9g tolerance=%g cold_full_forward_ms=%.3f warm_full_forward_ms=%.3f")
-    :format(tostring(passed), reference.model, reference.revision, reference.sequence_length,
+print(("STAGE4 pretrained_long_result passed=%s device=%s model=%s revision=%s length=%d window=%d splits=%d,%d prompt_max_error=%.9g cached_max_error=%.9g tolerance=%g cold_full_forward_ms=%.3f warm_full_forward_ms=%.3f")
+    :format(tostring(passed), device, reference.model, reference.revision, reference.sequence_length,
         reference.window_size, split, reference.sequence_length - split, maximum_error, cached_error,
         tolerance, cold_ms, warm_ms))
 assert(passed, "long-context TinyStories parity checks failed")

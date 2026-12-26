@@ -134,6 +134,35 @@ registry.define{
 }
 
 registry.define{
+    name = "layer_norm_weighted_recompute_cuda_rows", arity = 2, parameters = 1, internal = true,
+    shape = function(inputs, epsilon)
+        local input, weight = inputs[1], inputs[2]
+        local shape = input.shape
+        local width = shape[#shape]
+        assert(#weight.shape == 1 and weight.shape[1] == width,
+            "layer_norm_weighted_recompute_cuda_rows weight shape mismatch")
+        local rows = input.count / width
+        return { shape = shape, width = width, epsilon = epsilon, rows = rows, count = input.count,
+            recompute = true }
+    end,
+    forward = { cuda = cuda.forward_weighted_training },
+    save_inputs = { 1, 2 },
+    backward = function(gradient, node)
+        local input, weight = node.arguments[1], node.arguments[2]
+        local gradient_state = tensor.state(gradient)
+        if not layout.is_contiguous(gradient_state) then gradient = gradient:to(gradient:device()) end
+        local input_gradient = tensor.empty(node.plan.shape, "cuda", "float32")
+        cuda.backward_affine_input(tensor.state(input_gradient), node.plan, tensor.state(gradient),
+            tensor.state(weight), tensor.state(input))
+        local weight_gradient = tensor.empty(tensor.state(weight).shape, "cuda", "float32")
+        cuda.backward_weight(tensor.state(weight_gradient), nil, node.plan, tensor.state(gradient),
+            tensor.state(input))
+        return input_gradient, weight_gradient
+    end,
+    jvp = false,
+}
+
+registry.define{
     name = "layer_norm_weighted_cpu_rows", arity = 2, parameters = 1, internal = true,
     shape = function(inputs, epsilon)
         local input, weight = inputs[1], inputs[2]

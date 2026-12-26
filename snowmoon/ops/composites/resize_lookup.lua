@@ -26,7 +26,10 @@ registry.define{
         assert(extent > 0, "resize2d input spatial dimensions must be positive")
         local output_shape = {}
         for dimension = 1, #shape do output_shape[dimension] = dimension == axis and size or 1 end
-        local format = kind == 2 and "float32" or (extent < 2^31 and "int32" or "int64")
+        local format = extent < 2^31 and "int32" or "int64"
+        if kind == 2 then
+            format = inputs[1].buffer.dtype == "float64" and "float64" or "float32"
+        end
         return { shape = output_shape, dtype = format, stop_gradient = true,
             extent = extent, size = size, mode = mode, align_corners = align_corners, kind = kind }
     end,

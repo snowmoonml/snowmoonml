@@ -110,6 +110,94 @@ local function train(group, rank, path)
     step(restored, new_optimizer, false)
     local actual = restored:evaluate(function(network, x) return network(x) end, data)
     check.tensor(actual, { 4, 1 }, reference(data):to_table({ flat = true }), 4e-6)
+
+    local global = restored:global_state_dict()
+    assert(global.format == 1 and global.global == true and global.schema ~= nil)
+    local global_replacement = model(seed + 250 + rank)
+    local global_loaded = group:shard(global_replacement)
+    global_loaded:load_state_dict(global)
+    assert(global_replacement.updates:get() == 5)
+    local global_actual = global_loaded:evaluate(function(network, x) return network(x) end, data)
+    check.tensor(global_actual, { 4, 1 }, reference(data):to_table({ flat = true }), 4e-6)
+
+    local global_optimizer = restored:global_optimizer_state_dict(new_optimizer)
+    assert(global_optimizer.format == 1 and global_optimizer.global == true
+        and global_optimizer.kind == "AdamW" and global_optimizer.schema == global.schema)
+    local fresh_optimizer = sm.optim.AdamW(global_loaded:parameters(), settings)
+    global_loaded:load_optimizer_state_dict(fresh_optimizer, global_optimizer)
+    local actual_states, expected_states = fresh_optimizer:state_dict().states, new_optimizer:state_dict().states
+    for index = 1, #expected_states do
+        local actual_state, expected_state = actual_states[index], expected_states[index]
+        if expected_state == false then
+            assert(actual_state == false)
+        else
+            assert(actual_state and actual_state.step == expected_state.step)
+            check.tensor(actual_state.first, expected_state.first:shape(),
+                expected_state.first:to_table({ flat = true }), 0)
+            check.tensor(actual_state.second, expected_state.second:shape(),
+                expected_state.second:to_table({ flat = true }), 0)
+        end
+    end
+    check.fails("global sharded optimizer state format mismatch", function()
+        global_loaded:load_optimizer_state_dict(fresh_optimizer, { format = 2 })
+    end)
+
+    local published_path = path .. "-published.chk"
+    restored:publish_global_checkpoint(published_path, new_optimizer, { overwrite = true })
+    local published_replacement = model(seed + 275 + rank)
+    local published_shard = group:shard(published_replacement)
+    local published_optimizer = sm.optim.AdamW(published_shard:parameters(), settings)
+    local before_rejected = published_shard:state_dict()
+    local wrong_settings = rank == 0 and { lr = settings.lr * 2, weight_decay = settings.weight_decay } or settings
+    local wrong_optimizer = sm.optim.AdamW(published_shard:parameters(), wrong_settings)
+    check.fails(rank == 0 and "optimizer setting mismatch: lr"
+        or "another rank could not prepare the global sharded checkpoint", function()
+        published_shard:load_global_checkpoint(published_path, wrong_optimizer)
+    end)
+    local after_rejected = published_shard:state_dict()
+    for name, value in pairs(before_rejected.tensors) do
+        check.tensor(after_rejected.tensors[name], value:shape(), value:to_table({ flat = true }), 0)
+    end
+    for _, value in ipairs(wrong_optimizer:state_dict().states) do assert(value == false) end
+    published_shard:load_global_checkpoint(published_path, published_optimizer)
+    assert(published_replacement.updates:get() == 5)
+    local published_actual = published_shard:evaluate(function(network, x) return network(x) end, data)
+    check.tensor(published_actual, { 4, 1 }, reference(data):to_table({ flat = true }), 4e-6)
+    local published_states, source_states = published_optimizer:state_dict().states,
+        new_optimizer:state_dict().states
+    for index = 1, #source_states do
+        local actual_state, expected_state = published_states[index], source_states[index]
+        if expected_state == false then
+            assert(actual_state == false)
+        else
+            assert(actual_state and actual_state.step == expected_state.step)
+            check.tensor(actual_state.first, expected_state.first:shape(),
+                expected_state.first:to_table({ flat = true }), 0)
+            check.tensor(actual_state.second, expected_state.second:shape(),
+                expected_state.second:to_table({ flat = true }), 0)
+        end
+    end
+    check.fails("invalid global checkpoint option", function()
+        restored:publish_global_checkpoint(published_path, new_optimizer, { overwrite = "yes" })
+    end)
+
+    local global_path = path .. "-global-" .. rank .. ".chk"
+    local file_replacement = model(seed + 300 + rank)
+    local file_loaded = group:shard(file_replacement)
+    local writer = {
+        state_dict = function() return restored:global_state_dict() end,
+        prepare_load_state_dict = function(_, saved) return file_loaded:prepare_load_state_dict(saved) end,
+    }
+    sm.checkpoint.save(global_path, { model = writer })
+    local file_optimizer = sm.optim.AdamW(file_loaded:parameters(), settings)
+    sm.checkpoint.load(global_path, { model = writer })
+    local file_actual = file_loaded:evaluate(function(network, x) return network(x) end, data)
+    check.tensor(file_actual, { 4, 1 }, reference(data):to_table({ flat = true }), 4e-6)
+    assert(file_replacement.updates:get() == 5 and #file_optimizer:parameters() > 0)
+
+    step(global_loaded, fresh_optimizer, false)
+    local after_optimizer = global_loaded:evaluate(function(network, x) return network(x) end, data)
+    check.tensor(after_optimizer, { 4, 1 }, reference(data):to_table({ flat = true }), 4e-6)
 end
 
 local function conditional(group, rank)
@@ -127,6 +215,75 @@ local function conditional(group, rank)
     else assert(#optimizer:parameters() == 0) end
     optimizer:step()
     assert(shard:evaluate(function(network) return network() end):get() == 5.75)
+end
+
+local function grouped_topology_checkpoint(group, rank, path)
+    local function network()
+        local model = sm.nn.Module(function() end)
+        model:register_parameter("small", sm.ones({ 1 }, { device = "cuda", requires_grad = true }))
+        model:register_parameter("large", sm.full({ 5 }, 2, { device = "cuda", requires_grad = true }))
+        return model
+    end
+    local function optimizer(model, swap, second_lr)
+        local named = {}
+        for name, value in model:named_parameters() do named[name] = value end
+        local first = named.small and { named.small } or {}
+        local second = { named.large }
+        if swap then first, second = second, first end
+        return sm.optim.AdamW({ { params = first, lr = 0.01 },
+            { params = second, lr = second_lr or 0.05 } }, { weight_decay = 0.1 })
+    end
+    local function update(optim, value)
+        for _, parameter in ipairs(optim:parameters()) do
+            parameter.grad = sm.full(parameter:shape(), value, { device = "cuda" })
+        end
+        optim:step()
+    end
+    local shard = group:shard(network())
+    local optim = optimizer(shard)
+    check.fails(rank == 0 and "another rank" or "disagree on optimizer group for large", function()
+        shard:global_optimizer_state_dict(optimizer(shard, rank == 1))
+    end)
+    check.fails(rank == 0 and "another rank" or "disagree on optimizer kind, settings or group options", function()
+        shard:global_optimizer_state_dict(optimizer(shard, false, rank == 1 and 0.07 or nil))
+    end)
+    update(optim, 0.25)
+    local snapshot = shard:global_optimizer_state_dict(optim)
+    assert(snapshot.parameter_groups.small == 1 and snapshot.parameter_groups.large == 2)
+    assert(snapshot.groups[1].count == 1 and snapshot.groups[2].count == 1)
+    local same_size = optimizer(shard)
+    shard:load_optimizer_state_dict(same_size, snapshot)
+    assert(same_size:state_dict().groups[1].count == (rank == 0 and 1 or 0))
+    local checkpoint = path .. "-grouped-global.chk"
+    shard:publish_global_checkpoint(checkpoint, optim)
+    if rank == 0 then
+        local distributed = sm.distributed
+        local one = distributed.init({ id = distributed.unique_id(), rank = 0, size = 1 })
+        local reshaped = one:shard(network())
+        local resumed = optimizer(reshaped)
+        reshaped:load_global_checkpoint(checkpoint, resumed)
+        check.fails("optimizer group mismatch", function()
+            reshaped:load_global_checkpoint(checkpoint, optimizer(reshaped, true))
+        end)
+        local baseline = optimizer(network())
+        update(baseline, 0.25)
+        update(baseline, -0.125)
+        update(resumed, -0.125)
+        local expected = baseline:state_dict().states
+        local actual = resumed:state_dict().states
+        local params = baseline:parameters()
+        for index, parameter in ipairs(resumed:parameters()) do
+            local other = params[index]
+            check.tensor(parameter, other:shape(), other:to_table({ flat = true }), 1e-7)
+            assert(actual[index].step == expected[index].step and actual[index].step == 2)
+            for _, field in ipairs({ "first", "second" }) do
+                local moment = expected[index][field]
+                check.tensor(actual[index][field], moment:shape(), moment:to_table({ flat = true }), 1e-7)
+            end
+        end
+        one:close()
+        assert(os.remove(checkpoint))
+    end
 end
 
 local function failed_setup(group, rank)
@@ -183,7 +340,8 @@ return function(group, rank, path)
     steady_memory(group, rank)
     train(group, rank, path)
     conditional(group, rank)
+    grouped_topology_checkpoint(group, rank, path)
     failed_setup(group, rank)
-    print(("PASS NCCL rank %d: sharded AdamW parity, restore, tied parameters, allocation recovery and live memory")
+    print(("PASS NCCL rank %d: sharded AdamW parity, global model/optimizer publish and resharding, tied parameters, allocation recovery and live memory")
         :format(rank))
 end

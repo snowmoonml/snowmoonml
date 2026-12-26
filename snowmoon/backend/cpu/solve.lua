@@ -163,6 +163,54 @@ function cpu.triangular(matrix, rhs, output, batches, n, width, name, upper, uni
     return true
 end
 
+-- Solve X * T = B (row-wise forward/back substitution) for contiguous CPU
+-- matrices. The right-hand side has batch-major layout [..., rows, n].
+function cpu.triangular_right(matrix, rhs, output, batches, n, rows, name, upper, unit, batch_map)
+    local source, source_offset = matrix.buffer.data, matrix.offset
+    local rhs_data, rhs_offset = rhs.buffer.data, rhs.offset
+    local destination, output_offset = output.buffer.data, output.offset
+    local width = rows * n
+    for batch = 0, batches - 1 do
+        local matrix_base = source_offset + batch * n * n
+        local rhs_batch = batch_map and batch_map[batch + 1] or batch
+        local rhs_base = rhs_offset + rhs_batch * width
+        if not finite(source, matrix_base, n * n) then return false end
+        if not finite(rhs_data, rhs_base, width) then return false end
+        local a = {}
+        for index = 1, n * n do a[index] = source[matrix_base + index - 1] end
+        local output_base = output_offset + batch * width
+        for row = 0, rows - 1 do
+            local b, x = {}, {}
+            for column = 1, n do b[column] = rhs_data[rhs_base + row * n + column - 1] end
+            if upper then
+                for column = 1, n do
+                    local sum = b[column]
+                    for other = 1, column - 1 do
+                        sum = sum - x[other] * a[(other - 1) * n + column]
+                    end
+                    local diagonal = unit and 1 or a[(column - 1) * n + column]
+                    if diagonal == 0 then error(name .. " matrix is singular", 0) end
+                    x[column] = sum / diagonal
+                end
+            else
+                for column = n, 1, -1 do
+                    local sum = b[column]
+                    for other = column + 1, n do
+                        sum = sum - x[other] * a[(other - 1) * n + column]
+                    end
+                    local diagonal = unit and 1 or a[(column - 1) * n + column]
+                    if diagonal == 0 then error(name .. " matrix is singular", 0) end
+                    x[column] = sum / diagonal
+                end
+            end
+            for column = 1, n do
+                destination[output_base + row * n + column - 1] = x[column]
+            end
+        end
+    end
+    return true
+end
+
 function cpu.slogdet(matrix, sign_output, log_output, batches, n)
     local source = matrix.buffer.data
     local source_offset = matrix.offset
@@ -287,6 +335,168 @@ function cpu.lu(matrix, permutation, lower, upper, batches, rows, columns)
             for column = 1, columns do
                 local value = column >= row and a[(row - 1) * columns + column] or 0
                 u_data[u_base + (row - 1) * columns + column - 1] = value
+            end
+        end
+    end
+    return true
+end
+
+local function factorize(source, base, n, name)
+    local a = {}
+    for index = 1, n * n do
+        local value = source[base + index - 1]
+        if value ~= value or value == math.huge or value == -math.huge then return nil end
+        a[index] = value
+    end
+    local perm = {}
+    for row = 1, n do perm[row] = row end
+    for column = 0, n - 1 do
+        local pivot_row, best = column, math.abs(a[column * n + column + 1])
+        for row = column + 1, n - 1 do
+            local value = math.abs(a[row * n + column + 1])
+            if value > best then best, pivot_row = value, row end
+        end
+        if best == 0 then error(name .. " matrix is singular", 0) end
+        if pivot_row ~= column then
+            for c = 0, n - 1 do
+                local left, right = column * n + c + 1, pivot_row * n + c + 1
+                a[left], a[right] = a[right], a[left]
+            end
+            perm[column + 1], perm[pivot_row + 1] = perm[pivot_row + 1], perm[column + 1]
+        end
+        local pivot = a[column * n + column + 1]
+        for row = column + 1, n - 1 do
+            local factor = a[row * n + column + 1] / pivot
+            a[row * n + column + 1] = factor
+            if factor ~= 0 then
+                for c = column + 1, n - 1 do
+                    a[row * n + c + 1] = a[row * n + c + 1] - factor * a[column * n + c + 1]
+                end
+            end
+        end
+    end
+    return a, perm
+end
+
+local function substitute(a, perm, n, rhs, result)
+    local work = {}
+    for row = 1, n do work[row] = rhs[perm[row]] end
+    for row = 1, n do
+        local sum = work[row]
+        for k = 1, row - 1 do sum = sum - a[(row - 1) * n + k] * work[k] end
+        work[row] = sum
+    end
+    for row = n, 1, -1 do
+        local sum = work[row]
+        for k = row + 1, n do sum = sum - a[(row - 1) * n + k] * result[k] end
+        result[row] = sum / a[(row - 1) * n + row]
+    end
+end
+
+-- Direct LU solve with optional iterative refinement reusing one factorization.
+function cpu.solve_refined(matrix, rhs, output, batches, n, width, name, refine, batch_map)
+    local source, source_offset = matrix.buffer.data, matrix.offset
+    local right, right_offset = rhs.buffer.data, rhs.offset
+    local destination, output_offset = output.buffer.data, output.offset
+    for batch = 0, batches - 1 do
+        local base = source_offset + batch * n * n
+        local rhs_batch = batch_map and batch_map[batch + 1] or batch
+        local rhs_base = right_offset + rhs_batch * n * width
+        if not finite(right, rhs_base, n * width) then return false end
+        local a, perm = factorize(source, base, n, name)
+        if not a then return false end
+        local out_base = output_offset + batch * n * width
+        for column = 0, width - 1 do
+            local b = {}
+            for row = 1, n do b[row] = right[rhs_base + (row - 1) * width + column] end
+            local x = {}
+            substitute(a, perm, n, b, x)
+            for _ = 1, refine do
+                local residual, correction = {}, {}
+                for row = 1, n do
+                    local sum = 0
+                    for k = 1, n do
+                        sum = sum + source[base + (row - 1) * n + k - 1] * x[k]
+                    end
+                    residual[row] = b[row] - sum
+                end
+                substitute(a, perm, n, residual, correction)
+                for row = 1, n do x[row] = x[row] + correction[row] end
+            end
+            for row = 1, n do
+                destination[out_base + (row - 1) * width + column] = x[row]
+            end
+        end
+    end
+    return true
+end
+
+function cpu.lu_solve(permutation, lower, upper, rhs, output, batches, n, width, transpose)
+    local p_data, p_offset = permutation.buffer.data, permutation.offset
+    local l_data, l_offset = lower.buffer.data, lower.offset
+    local u_data, u_offset = upper.buffer.data, upper.offset
+    local right, right_offset = rhs.buffer.data, rhs.offset
+    local destination, output_offset = output.buffer.data, output.offset
+    for batch = 0, batches - 1 do
+        local p_base = p_offset + batch * n * n
+        local l_base = l_offset + batch * n * n
+        local u_base = u_offset + batch * n * n
+        local rhs_base = right_offset + batch * n * width
+        if not finite(p_data, p_base, n * n) or not finite(l_data, l_base, n * n)
+            or not finite(u_data, u_base, n * n) or not finite(right, rhs_base, n * width) then
+            return false
+        end
+        local p, l, u = {}, {}, {}
+        for index = 1, n * n do
+            p[index], l[index], u[index] = p_data[p_base + index - 1], l_data[l_base + index - 1],
+                u_data[u_base + index - 1]
+        end
+        local out_base = output_offset + batch * n * width
+        for column = 0, width - 1 do
+            local b = {}
+            for row = 1, n do b[row] = right[rhs_base + (row - 1) * width + column] end
+            local result = {}
+            if transpose then
+                local y, z = {}, {}
+                for row = 1, n do
+                    local sum = b[row]
+                    for k = 1, row - 1 do sum = sum - u[(k - 1) * n + row] * y[k] end
+                    local diagonal = u[(row - 1) * n + row]
+                    if diagonal == 0 then return false end
+                    y[row] = sum / diagonal
+                end
+                for row = n, 1, -1 do
+                    local sum = y[row]
+                    for k = row + 1, n do sum = sum - l[(k - 1) * n + row] * z[k] end
+                    z[row] = sum
+                end
+                for row = 1, n do
+                    local sum = 0
+                    for k = 1, n do sum = sum + p[(row - 1) * n + k] * z[k] end
+                    result[row] = sum
+                end
+            else
+                local y, w = {}, {}
+                for row = 1, n do
+                    local sum = 0
+                    for k = 1, n do sum = sum + p[(k - 1) * n + row] * b[k] end
+                    y[row] = sum
+                end
+                for row = 1, n do
+                    local sum = y[row]
+                    for k = 1, row - 1 do sum = sum - l[(row - 1) * n + k] * w[k] end
+                    w[row] = sum
+                end
+                for row = n, 1, -1 do
+                    local sum = w[row]
+                    for k = row + 1, n do sum = sum - u[(row - 1) * n + k] * result[k] end
+                    local diagonal = u[(row - 1) * n + row]
+                    if diagonal == 0 then return false end
+                    result[row] = sum / diagonal
+                end
+            end
+            for row = 1, n do
+                destination[out_base + (row - 1) * width + column] = result[row]
             end
         end
     end

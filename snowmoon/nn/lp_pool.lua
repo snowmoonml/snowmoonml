@@ -68,7 +68,8 @@ local function apply(input, norm_type, kernel, stride, ceil_mode, rank, name)
     local state = assert(tensor.state(input), name .. " expects a tensor")
     assert(#state.shape == rank + 2, name .. " expects a batched channels-last tensor of rank " .. (rank + 2))
     local format = state.buffer.dtype
-    assert(format == "float32" or format == "bfloat16", name .. " supports float32 and bfloat16 tensors")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        name .. " supports float32, float64, and bfloat16 tensors")
     local narrow = format == "bfloat16"
     local wide = narrow and input:cast("float32") or input
     local area

@@ -26,12 +26,14 @@ local batch_encode_options = {
     pad_token_id = true, pad_to_multiple_of = true,
     return_attention_mask = true, return_token_type_ids = true,
     return_tensors = true, device = true, dtype = true, return_lengths = true, return_special_tokens_mask = true,
+    return_overflowing_tokens = true, stride = true,
 }
 local batch_trigger_options = {
     padding = true, padding_side = true, truncation_side = true,
     pad_token_id = true, pad_to_multiple_of = true,
     return_attention_mask = true, return_token_type_ids = true,
     return_tensors = true, device = true, dtype = true, return_lengths = true, return_special_tokens_mask = true,
+    return_overflowing_tokens = true, stride = true,
 }
 
 local function batch_positive_integer(value, message)
@@ -113,6 +115,21 @@ local function encode_batch_structured(self, texts, options, kind)
         assert(max_length ~= nil, kind .. " encode_batch padding='max_length' requires max_length")
     end
 
+    local return_overflowing = default(options.return_overflowing_tokens, false)
+    assert(type(return_overflowing) == "boolean",
+        kind .. " encode_batch return_overflowing_tokens must be a boolean")
+    local stride = options.stride
+    if stride ~= nil then
+        assert(type(stride) == "number" and stride == stride and stride >= 0 and stride < 2^53
+            and stride % 1 == 0, kind .. " encode_batch stride must be a non-negative exact integer")
+        assert(return_overflowing, kind .. " encode_batch stride requires return_overflowing_tokens")
+    else
+        stride = 0
+    end
+    if return_overflowing then
+        assert(truncation_enabled and max_length ~= nil,
+            kind .. " encode_batch return_overflowing_tokens requires max_length and truncation")
+    end
     local multiple = options.pad_to_multiple_of
     if multiple ~= nil then
         batch_positive_integer(multiple, kind .. " encode_batch pad_to_multiple_of must be a positive exact integer")
@@ -185,36 +202,66 @@ local function encode_batch_structured(self, texts, options, kind)
         assert(content_limit >= 0, kind .. " encode_batch max_length is smaller than the added special tokens")
     end
 
-    local rows = {}
+    if return_overflowing then
+        assert(content_limit > 0,
+            kind .. " encode_batch max_length must leave room for content tokens when returning overflowing tokens")
+        assert(stride < content_limit,
+            kind .. " encode_batch stride must be smaller than the available content length")
+    end
+    local rows, row_samples = {}, {}
+    local function append_row(row, sample_index)
+        rows[#rows + 1], row_samples[#row_samples + 1] = row, sample_index
+    end
     for index = 1, count do
         local full_ids = self:encode(texts[index], { add_special_tokens = add_special })
         local content = {}
         for cursor = prefix_count + 1, #full_ids - suffix_count do
             content[#content + 1] = full_ids[cursor]
         end
-        if content_limit ~= nil and #content > content_limit then
-            local kept = {}
-            if truncation_side == "right" then
-                for cursor = 1, content_limit do kept[cursor] = content[cursor] end
+        local chunks
+        if return_overflowing then
+            chunks = {}
+            if #content == 0 then
+                chunks[1] = {}
             else
-                local start = #content - content_limit + 1
-                for cursor = 1, content_limit do kept[cursor] = content[start + cursor - 1] end
+                local step = content_limit - stride
+                local cursor = 1
+                while cursor <= #content do
+                    local chunk, last = {}, math.min(#content, cursor + content_limit - 1)
+                    for position = cursor, last do chunk[#chunk + 1] = content[position] end
+                    chunks[#chunks + 1] = chunk
+                    if last >= #content then break end
+                    cursor = cursor + step
+                end
             end
-            content = kept
+        else
+            if content_limit ~= nil and #content > content_limit then
+                local kept = {}
+                if truncation_side == "right" then
+                    for cursor = 1, content_limit do kept[cursor] = content[cursor] end
+                else
+                    local first = #content - content_limit + 1
+                    for cursor = 1, content_limit do kept[cursor] = content[first + cursor - 1] end
+                end
+                content = kept
+            end
+            chunks = { content }
         end
-        local row = {}
-        for _, id in ipairs(prefix) do row[#row + 1] = id end
-        for _, id in ipairs(content) do row[#row + 1] = id end
-        for _, id in ipairs(suffix) do row[#row + 1] = id end
-        if padding_mode == "max_length" and #row > max_length then
-            assert(false, kind .. " encode_batch sequence length " .. #row
-                .. " exceeds max_length " .. max_length .. " without truncation")
+        for _, chunk in ipairs(chunks) do
+            local row = {}
+            for _, id in ipairs(prefix) do row[#row + 1] = id end
+            for _, id in ipairs(chunk) do row[#row + 1] = id end
+            for _, id in ipairs(suffix) do row[#row + 1] = id end
+            if padding_mode == "max_length" and #row > max_length then
+                assert(false, kind .. " encode_batch sequence length " .. #row
+                    .. " exceeds max_length " .. max_length .. " without truncation")
+            end
+            append_row(row, index)
         end
-        rows[index] = row
     end
-
+    local row_count = #rows
     local longest = 0
-    for index = 1, count do
+    for index = 1, row_count do
         if #rows[index] > longest then longest = #rows[index] end
     end
     local target
@@ -228,7 +275,7 @@ local function encode_batch_structured(self, texts, options, kind)
     end
 
     local ids_rows, mask_rows, type_rows, special_rows, row_lengths = {}, {}, {}, {}, {}
-    for index = 1, count do
+    for index = 1, row_count do
         local row = rows[index]
         local pad_count = target ~= nil and target - #row or 0
         assert(pad_count >= 0, kind .. " encode_batch sequence length exceeds padding target")
@@ -269,9 +316,10 @@ local function encode_batch_structured(self, texts, options, kind)
     if return_token_type_ids then result.token_type_ids = type_rows end
     if return_lengths then result.lengths = row_lengths end
     if return_special_mask then result.special_tokens_mask = special_rows end
+    if return_overflowing then result.overflow_to_sample_mapping = row_samples end
     if return_tensors == "tensor" then
         local width = #ids_rows[1]
-        for index = 2, count do
+        for index = 2, row_count do
             assert(#ids_rows[index] == width,
                 kind .. " encode_batch cannot return tensors for variable-length sequences; enable padding")
         end
@@ -290,9 +338,13 @@ local function encode_batch_structured(self, texts, options, kind)
         if return_attention_mask then result.attention_mask = make_tensor(mask_rows) end
         if return_token_type_ids then result.token_type_ids = make_tensor(type_rows) end
         if return_lengths then
-            result.lengths = tensor.new(row_lengths, { count }, { dtype = tensor_dtype, device = tensor_device })
+            result.lengths = tensor.new(row_lengths, { row_count }, { dtype = tensor_dtype, device = tensor_device })
         end
         if return_special_mask then result.special_tokens_mask = make_tensor(special_rows) end
+        if return_overflowing then
+            result.overflow_to_sample_mapping = tensor.new(row_samples, { row_count },
+                { dtype = tensor_dtype, device = tensor_device })
+        end
     end
     return result
 end

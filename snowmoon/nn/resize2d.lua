@@ -47,8 +47,8 @@ return function(input, size, options)
     assert(options.align_corners == nil or (mode == "bilinear" and type(options.align_corners) == "boolean"),
         "resize2d align_corners is a boolean option for bilinear mode")
     local format = state.buffer.dtype
-    assert(mode == "nearest" or format == "float32" or format == "bfloat16",
-        "bilinear resize2d requires float32 or bfloat16 input")
+    assert(mode == "nearest" or format == "float32" or format == "float64" or format == "bfloat16",
+        "bilinear resize2d requires float32, float64, or bfloat16 input")
     local narrow = mode == "bilinear" and format == "bfloat16"
     if narrow then input = input:cast("float32") end
     local output = resize_axis(input, rank - 1, width, mode, options.align_corners)

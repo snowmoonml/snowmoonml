@@ -5,6 +5,7 @@ local cpu = require("snowmoon.backend.cpu.elementwise")
 local cuda = require("snowmoon.backend.cuda.cast")
 local cpu_fold = require("snowmoon.backend.cpu.fold2d")
 local cuda_fold = require("snowmoon.backend.cuda.fold2d")
+local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local memory = require("snowmoon.core.memory")
 local registry = require("snowmoon.ops.registry")
@@ -31,11 +32,13 @@ local function forward(pack, copy)
         if output.count == 0 then return end
         local source = inputs[1]
         if plan.pad_h > 0 or plan.pad_w > 0 then
-            local padded = tensor.state(tensor.empty(plan.padded_shape, source.buffer.device, "float32"))
-            memory.zero(padded.buffer.data, padded.buffer.device, padded.count * 4)
+            local format = source.buffer.dtype
+            local bytes = dtype.resolve(format).bytes
+            local padded = tensor.state(tensor.empty(plan.padded_shape, source.buffer.device, format))
+            memory.zero(padded.buffer.data, padded.buffer.device, padded.count * bytes)
             if source.count > 0 then
                 if not layout.is_contiguous(source) then
-                    local packed = tensor.state(tensor.empty(source.shape, source.buffer.device, "float32"))
+                    local packed = tensor.state(tensor.empty(source.shape, source.buffer.device, format))
                     pack(packed, source)
                     source = packed
                 end
@@ -53,7 +56,7 @@ local function forward(pack, copy)
 end
 
 registry.define{
-    name = "unfold2d", arity = 1, parameters = 8, internal = true, shape = shape, higher_order = true,
+    name = "unfold2d", arity = 1, parameters = 8, internal = true, shape = shape, higher_order = true, float64 = true,
     jvp = function(d, _, _, _, ...) return registry.call("unfold2d", d[1], ...) end,
     forward = {
         cpu = forward(function(output, source) cpu.pack(output.buffer.data, source) end, cpu.copy),
@@ -68,12 +71,12 @@ registry.define{
 }
 
 registry.define{
-    name = "fold2d", arity = 1, parameters = 8, internal = true, bfloat16 = true, higher_order = true,
+    name = "fold2d", arity = 1, parameters = 8, internal = true, bfloat16 = true, float64 = true, higher_order = true,
     jvp = function(d, _, _, _, ...) return registry.call("fold2d", d[1], ...) end,
     shape = function(inputs, height, width, stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w)
         local batch, _, _, _, _, channels = unpack(inputs[1].shape)
         return {
-            shape = { batch, height, width, channels }, dtype = "float32",
+            shape = { batch, height, width, channels },
             stride_h = stride_h, stride_w = stride_w, pad_h = pad_h, pad_w = pad_w,
             dilation_h = dilation_h, dilation_w = dilation_w,
         }

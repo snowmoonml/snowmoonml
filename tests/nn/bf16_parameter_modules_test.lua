@@ -84,7 +84,7 @@ do
     assert(bf.weight:dtype() == "bfloat16" and bf.bias:dtype() == "bfloat16")
     parity(bf, ref, vals({ 1, 3, 2 }, 1))
     check.fails("dtype must be float32 or bfloat16", function()
-        sm.nn.Conv1d(2, 2, 1, { device = device, dtype = "float64" })
+        sm.nn.Conv1d(2, 2, 1, { device = device, dtype = "int32" })
     end)
 end
 do
@@ -93,7 +93,7 @@ do
     assert(bf.weight:dtype() == "bfloat16" and bf.bias:dtype() == "bfloat16")
     parity(bf, ref, vals({ 1, 2, 2, 2, 2 }, 2))
     check.fails("dtype must be float32 or bfloat16", function()
-        sm.nn.Conv3d(2, 2, 1, { device = device, dtype = "float64" })
+        sm.nn.Conv3d(2, 2, 1, { device = device, dtype = "int32" })
     end)
 end
 do
@@ -148,7 +148,7 @@ do
     assert(bf_cell.weight_ih:dtype() == "bfloat16")
     assert(bf_cell(raw:select(2, 1):cast("bfloat16")):dtype() == "bfloat16")
     check.fails("dtype must be float32 or bfloat16", function()
-        sm.nn.LSTM(2, 2, { device = device, dtype = "float64" })
+        sm.nn.LSTM(2, 2, { device = device, dtype = "int32" })
     end)
 end
 do
@@ -171,7 +171,7 @@ do
     bf_out:cast("float32"):sum():backward()
     assert(bf_in.grad:dtype() == "float32" and bf.qkv.weight.grad:dtype() == "float32")
     check.fails("dtype must be float32 or bfloat16", function()
-        sm.nn.Attention(2, { heads = 1, context = 4, device = device, dtype = "float64" })
+        sm.nn.Attention(2, { heads = 1, context = 4, device = device, dtype = "int32" })
     end)
 end
 do
@@ -192,7 +192,7 @@ do
     assert(wrapper.encoder.layers[1].linear1.weight:dtype() == "bfloat16")
     assert(wrapper.decoder.layers[1].norm1.weight:dtype() == "bfloat16")
     check.fails("dtype must be float32 or bfloat16", function()
-        sm.nn.TransformerEncoderLayer(2, 1, { device = device, dtype = "float64" })
+        sm.nn.TransformerEncoderLayer(2, 1, { device = device, dtype = "int32" })
     end)
 end
 print("PASS " .. device .. " BF16 params across conv/norm/recurrent/attention/transformer modules")

@@ -32,8 +32,9 @@ end
 
 local function mask_state(mask, device, name)
     local state = tensor.state(mask)
-    assert(state and state.buffer.device == device and state.buffer.dtype == "float32",
-        "Attention " .. name .. " must be an FP32 tensor on the input device")
+    assert(state and state.buffer.device == device
+        and (state.buffer.dtype == "float32" or state.buffer.dtype == "float64"),
+        "Attention " .. name .. " must be an FP32 or FP64 tensor on the input device")
     return state
 end
 
@@ -76,6 +77,7 @@ local function forward(self, input, dropout, seed)
     end
     local shape = input:shape()
     local batch, time, device = shape[1], shape[2], input:device()
+    local format = input:dtype()
     local width, heads, depth, context = self._width, self._heads, self._depth, self._context
     assert(#shape == 3 and batch > 0 and time > 0 and time <= context and shape[3] == width,
         "Attention expects [batch, time, width] within its context")
@@ -136,6 +138,7 @@ local function forward(self, input, dropout, seed)
             end
             -- scaled_dot_product_attention masks use zero for masked positions.
             cached_mask = 1 - cached_mask
+            if cached_mask:dtype() ~= format then cached_mask = cached_mask:cast(format) end
         else
             allowed, active, valid = visibility(input, self._causal, padding_mask, attention_mask, batch, time,
                 self._window_size, self._sink_tokens)
@@ -199,7 +202,8 @@ return function(width, options)
             "unknown Attention option: " .. tostring(key))
     end
     local format = options.dtype or "float32"
-    assert(format == "float32" or format == "bfloat16", "Attention dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "Attention dtype must be float32 or bfloat16 or float64")
     assert(options.bias == nil or type(options.bias) == "boolean", "Attention bias must be a boolean")
     assert(options.tiled_attention == nil or type(options.tiled_attention) == "boolean",
         "Attention tiled_attention must be a boolean")
@@ -227,6 +231,7 @@ return function(width, options)
 
     local depth = width / heads
     if options.tiled_attention then
+        assert(format == "float32", "tiled attention requires float32")
         assert(options.device == "cuda" and depth == 64, "tiled attention requires CUDA and head width 64")
         assert(tiled_attention.supported(), "tiled attention requires an Ampere or newer CUDA target")
     end

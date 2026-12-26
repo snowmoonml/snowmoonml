@@ -76,24 +76,35 @@ function dataset.decontaminate(evaluation, corpus, options)
     local evaluation_lookup = {}
     for index = 1, evaluation_count do
         local text = entry_text(evaluation[index], "evaluation[" .. index .. "]")
+        local present = {}
         for _, ngram in ipairs(ngrams_from_words(normalized_words(text), ngram_size)) do
-            if evaluation_lookup[ngram] == nil then evaluation_lookup[ngram] = index end
+            if not present[ngram] then
+                present[ngram] = true
+                local entries = evaluation_lookup[ngram]
+                if entries == nil then
+                    entries = {}
+                    evaluation_lookup[ngram] = entries
+                end
+                entries[#entries + 1] = index
+            end
         end
     end
     local matches, seen = {}, {}
     for index = 1, corpus_count do
         local text = entry_text(corpus[index], "corpus[" .. index .. "]")
         for _, ngram in ipairs(ngrams_from_words(normalized_words(text), ngram_size)) do
-            local evaluation_index = evaluation_lookup[ngram]
-            if evaluation_index ~= nil then
-                local key = evaluation_index .. ":" .. index
-                if not seen[key] then
-                    seen[key] = true
-                    matches[#matches + 1] = setmetatable({
-                        evaluation_index = evaluation_index,
-                        corpus_index = index,
-                        ngram = ngram,
-                    }, json.object)
+            local entries = evaluation_lookup[ngram]
+            if entries ~= nil then
+                for _, evaluation_index in ipairs(entries) do
+                    local key = evaluation_index .. ":" .. index
+                    if not seen[key] then
+                        seen[key] = true
+                        matches[#matches + 1] = setmetatable({
+                            evaluation_index = evaluation_index,
+                            corpus_index = index,
+                            ngram = ngram,
+                        }, json.object)
+                    end
                 end
             end
         end
@@ -105,6 +116,24 @@ function dataset.decontaminate(evaluation, corpus, options)
         if a.corpus_index ~= b.corpus_index then return a.corpus_index < b.corpus_index end
         return a.ngram < b.ngram
     end)
+    local matched_evaluation, matched_corpus = {}, {}
+    for _, match in ipairs(matches) do
+        matched_evaluation[match.evaluation_index] = true
+        matched_corpus[match.corpus_index] = true
+    end
+    local matched_evaluation_indices, matched_corpus_indices = {}, {}
+    for index = 1, evaluation_count do
+        if matched_evaluation[index] then matched_evaluation_indices[#matched_evaluation_indices + 1] = index end
+    end
+    for index = 1, corpus_count do
+        if matched_corpus[index] then matched_corpus_indices[#matched_corpus_indices + 1] = index end
+    end
+    local scope = setmetatable({
+        evaluation_items = evaluation_count,
+        corpus_items = corpus_count,
+        ngram_size = ngram_size,
+        normalized_words = true,
+    }, json.object)
     local contaminated = #matches > 0
     return setmetatable({
         ngram_size = ngram_size,
@@ -114,6 +143,11 @@ function dataset.decontaminate(evaluation, corpus, options)
         clean = not contaminated,
         match_count = #matches,
         matches = setmetatable(matches, json.array),
+        matched_evaluation_indices = setmetatable(matched_evaluation_indices, json.array),
+        matched_corpus_indices = setmetatable(matched_corpus_indices, json.array),
+        matched_evaluation_count = #matched_evaluation_indices,
+        matched_corpus_count = #matched_corpus_indices,
+        scope = scope,
     }, json.object)
 end
 
@@ -246,6 +280,9 @@ function dataset.task(spec, options)
                 clean = report.clean,
                 match_count = report.match_count,
                 matches = report.matches,
+                matched_evaluation_indices = report.matched_evaluation_indices,
+                matched_corpus_indices = report.matched_corpus_indices,
+                scope = report.scope,
             }, json.object)
             if not report.clean and reject_contamination then
                 local match = report.matches[1]

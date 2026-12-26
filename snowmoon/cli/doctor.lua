@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local ffi = require("ffi")
+local build = require("snowmoon.build_identity")
 
 ffi.cdef[[
 void *opendir(const char *path);
@@ -92,7 +93,7 @@ local function human(checks, status)
         print("LuaJIT  " .. runtime.message)
     end
     if cpu.status == "ok" then
-        print("CPU     Ready (Snowmoon " .. cpu.version .. ")")
+        print("CPU     Ready (Snowmoon " .. cpu.version .. ", build " .. build.id .. ")")
     elseif cpu.status == "error" then
         print("CPU     " .. cpu.message)
     end
@@ -150,7 +151,7 @@ return function()
         status = 1
     end
     if os.getenv("SNOWMOON_DOCTOR_JSON") == "1" then
-        print(encode{ format = 1, ok = status == 0, checks = checks })
+        print(encode{ format = 1, ok = status == 0, build = build, checks = checks })
     else
         human(checks, status)
     end

@@ -148,9 +148,10 @@ do
         return sm.nn.AdaptiveAvgPool3d({ 1, 1, 1 })(value)
     end, { volume }, { volume_tangent })
     check.tensor(adaptive_tangent, { 1, 1, 1, 1, 1 }, { 0.390625 }, 1e-6)
-    fails("jvp is unavailable for max pooling", sm.jvp, function(value)
+    local _, max_tangent = sm.jvp(function(value)
         return sm.nn.MaxPool2d(2)(value)
     end, { image }, { image_tangent })
+    check.tensor(max_tangent, { 1, 1, 1, 1 }, { 3 })
 end
 
 fails("matching primal and tangent shapes", sm.jvp, cubic, { x }, { a })

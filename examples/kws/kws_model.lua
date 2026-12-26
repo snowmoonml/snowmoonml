@@ -16,11 +16,13 @@ return function(bands, classes, device)
     local classifier = sm.nn.Linear(48, classes, 107, device)
     local relu = sm.nn.ReLU()
 
-    return sm.nn.Module(function(_, input)
+    local network = sm.nn.Module(function(_, input)
         local features = relu(stem(input))
         features = relu(first(features))
         features = relu(second(features))
         features = relu(residual(features) + features)
         return classifier(features:mean(2) + features:max(2))
     end, nil, { stem, first, second, residual, classifier })
+    network:register_buffer("completed_updates", sm.full({}, 0, { device = device, dtype = "int64" }))
+    return network
 end

@@ -183,4 +183,37 @@ do
     local tolerance = device == "cuda" and 1e-4 or 1e-5
     assert((reverse - mixed):abs():max():get() <= tolerance)
 end
-print("PASS " .. device .. " GroupNorm and InstanceNorm values, gradients, layouts, BF16, JIT, and module state")
+do
+    local options64 = { device = device, dtype = "float64" }
+    local input64 = sm.tensor(values, shape, options64)
+    local weight64 = sm.tensor(scales, { channels }, options64)
+    local bias64 = sm.tensor(offsets, { channels }, options64)
+    local probe64 = sm.tensor(upstream, shape, options64)
+    local expected, expected_dx, expected_dw, expected_db = reference(2)
+    local grouped64 = sm.nn.GroupNorm(channels, { groups = 2, device = device, dtype = "float64", epsilon = epsilon })
+    assert(grouped64.weight:dtype() == "float64" and grouped64.bias:dtype() == "float64")
+    grouped64:load_state_dict({ weight = weight64, bias = bias64 })
+    local output64 = grouped64(input64)
+    assert(output64:dtype() == "float64")
+    close(output64, shape, expected, 1e-12)
+    local dx64, dw64, db64 = sm.grad(function(x, w, b)
+        return (sm.nn.group_norm(x, { groups = 2, weight = w, bias = b, epsilon = epsilon }) * probe64):sum()
+    end)(input64, weight64, bias64)
+    close(dx64, shape, expected_dx, 1e-12)
+    close(dw64, { channels }, expected_dw, 1e-12)
+    close(db64, { channels }, expected_db, 1e-12)
+    local instance64 = sm.nn.InstanceNorm(channels, { device = device, dtype = "float64",
+        epsilon = epsilon, affine = true })
+    instance64:load_state_dict({ weight = weight64, bias = bias64 })
+    local instance_expected = reference(channels)
+    close(instance64(input64), shape, instance_expected, 1e-12)
+    local compiled64 = sm.jit(function(x, w, b)
+        return sm.nn.group_norm(x, { groups = 2, weight = w, bias = b, epsilon = epsilon })
+    end)
+    close(compiled64(input64, weight64, bias64), shape, expected, 1e-12)
+    local float_weight = sm.tensor(scales, { channels }, { device = device })
+    local mixed = sm.nn.group_norm(input64, { groups = 2, weight = float_weight, bias = bias64, epsilon = epsilon })
+    assert(mixed:dtype() == "float64")
+    close(mixed, shape, expected, 1e-12)
+end
+print("PASS " .. device .. " GroupNorm and InstanceNorm values, gradients, layouts, float64, BF16, JIT, and module state")

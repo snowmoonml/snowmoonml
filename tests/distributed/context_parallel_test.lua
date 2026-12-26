@@ -132,14 +132,11 @@ local function attention_case(mode, dtype, causal, explicit_scale, scope, use_do
         serial_config.sink_tokens = scope.sink_tokens
     end
     if global_documents then
-        serial_config.attention_mask = sm.data.document_mask(global_documents, { causal = false })
+        local document_mask = sm.data.document_mask(global_documents, { causal = false })
+        if dtype == "float64" then document_mask = document_mask:cast("float64") end
+        serial_config.attention_mask = document_mask
     end
-    local serial_output
-    if dtype == "float64" then
-        serial_output = manual_attention(full_q, full_k, full_v, causal, explicit_scale and 0.4 or nil)
-    else
-        serial_output = sm.nn.scaled_dot_product_attention(full_q, full_k, full_v, serial_config)
-    end
+    local serial_output = sm.nn.scaled_dot_product_attention(full_q, full_k, full_v, serial_config)
     local serial_loss = (serial_output * full_w):sum()
     serial_loss:backward()
 
@@ -165,6 +162,169 @@ local function attention_case(mode, dtype, causal, explicit_scale, scope, use_do
     same(query.grad, slice_tensor(full_q.grad, start, stop), tolerance, mode .. " query gradient")
     same(key.grad, slice_tensor(full_k.grad, start, stop), tolerance, mode .. " key gradient")
     same(value.grad, slice_tensor(full_v.grad, start, stop), tolerance, mode .. " value gradient")
+end
+
+local function attention_mask_case(mode, dtype, causal, scope, per_head)
+    local batch, heads, kv_heads, local_time, depth = 2, 4, 2, 3, 4
+    local total_time = local_time * size
+    local tolerance = dtype == "float64" and 2e-7 or 6e-4
+    local full_q = make(fill_attention(batch, heads, total_time, depth, 21),
+        { batch, heads, total_time, depth }, dtype, true)
+    local full_k = make(fill_attention(batch, kv_heads, total_time, depth, 22),
+        { batch, kv_heads, total_time, depth }, dtype, true)
+    local full_v = make(fill_attention(batch, kv_heads, total_time, depth, 23),
+        { batch, kv_heads, total_time, depth }, dtype, true)
+    local full_w = make(fill_attention(batch, heads, total_time, depth, 24),
+        { batch, heads, total_time, depth }, dtype, false)
+    local mask_values, mask_heads = {}, per_head and heads or 1
+    for b = 1, batch do
+        for h = 1, mask_heads do
+            for q = 1, total_time do
+                for k = 1, total_time do
+                    local blocked = (q > 2 and k == 1) or (b == 2 and q < total_time and k == total_time)
+                        or (per_head and h > 2 and q > 1 and k == 2)
+                    mask_values[#mask_values + 1] = blocked and 1 or 0
+                end
+            end
+        end
+    end
+    local user_mask = make(mask_values, { batch, mask_heads, total_time, total_time }, dtype, false)
+    local serial_config = { causal = causal, attention_mask = user_mask }
+    if scope then
+        serial_config.window_size, serial_config.sink_tokens = scope.window_size, scope.sink_tokens
+    end
+    local serial_output = sm.nn.scaled_dot_product_attention(full_q, full_k, full_v, serial_config)
+    local serial_loss = (serial_output * full_w):sum()
+    serial_loss:backward()
+    local start, stop = rank * local_time + 1, (rank + 1) * local_time
+    local query = make(slice_values(full_q, start, stop), { batch, heads, local_time, depth }, dtype, true)
+    local key = make(slice_values(full_k, start, stop), { batch, kv_heads, local_time, depth }, dtype, true)
+    local value = make(slice_values(full_v, start, stop), { batch, kv_heads, local_time, depth }, dtype, true)
+    local weight = make(slice_values(full_w, start, stop), { batch, heads, local_time, depth }, dtype, false)
+    local cp = group:context_parallel({ mode = mode })
+    local cp_config = { causal = causal, attention_mask = user_mask }
+    if scope then
+        cp_config.window_size, cp_config.sink_tokens = scope.window_size, scope.sink_tokens
+    end
+    local output = cp:attention(query, key, value, cp_config)
+    same(output, slice_tensor(serial_output, start, stop), tolerance, mode .. " user mask output")
+    local loss = (output * weight):sum()
+    loss:backward()
+    same(query.grad, slice_tensor(full_q.grad, start, stop), tolerance, mode .. " user mask query gradient")
+    same(key.grad, slice_tensor(full_k.grad, start, stop), tolerance, mode .. " user mask key gradient")
+    same(value.grad, slice_tensor(full_v.grad, start, stop), tolerance, mode .. " user mask value gradient")
+end
+
+local function attention_bias_case(mode, dtype, causal, per_head)
+    local batch, heads, kv_heads, local_time, depth = 2, 4, 2, 3, 4
+    local total_time = local_time * size
+    local tolerance = dtype == "float64" and 2e-7 or 6e-4
+    local full_q = make(fill_attention(batch, heads, total_time, depth, 31),
+        { batch, heads, total_time, depth }, dtype, true)
+    local full_k = make(fill_attention(batch, kv_heads, total_time, depth, 32),
+        { batch, kv_heads, total_time, depth }, dtype, true)
+    local full_v = make(fill_attention(batch, kv_heads, total_time, depth, 33),
+        { batch, kv_heads, total_time, depth }, dtype, true)
+    local full_w = make(fill_attention(batch, heads, total_time, depth, 34),
+        { batch, heads, total_time, depth }, dtype, false)
+    local bias_values, bias_heads = {}, per_head and heads or 1
+    for b = 1, batch do
+        for h = 1, bias_heads do
+            for q = 1, total_time do
+                for k = 1, total_time do
+                    bias_values[#bias_values + 1] = (q - k) * 0.03 + (h % 3) * 0.05 + b * 0.02
+                end
+            end
+        end
+    end
+    local bias_shape = { batch, bias_heads, total_time, total_time }
+    local full_bias = make(bias_values, bias_shape, dtype, false)
+    local serial_output = sm.nn.scaled_dot_product_attention(full_q, full_k, full_v,
+        { causal = causal, bias = full_bias })
+    local serial_loss = (serial_output * full_w):sum()
+    serial_loss:backward()
+    local start, stop = rank * local_time + 1, (rank + 1) * local_time
+    local local_bias = make(bias_values, bias_shape, dtype, true)
+    local local_output = sm.nn.scaled_dot_product_attention(full_q:detach(), full_k:detach(),
+        full_v:detach(), { causal = causal, bias = local_bias })
+    local local_loss = (local_output:slice(3, start, stop) * full_w:slice(3, start, stop)):sum()
+    local_loss:backward()
+    local query = make(slice_values(full_q, start, stop), { batch, heads, local_time, depth }, dtype, true)
+    local key = make(slice_values(full_k, start, stop), { batch, kv_heads, local_time, depth }, dtype, true)
+    local value = make(slice_values(full_v, start, stop), { batch, kv_heads, local_time, depth }, dtype, true)
+    local weight = make(slice_values(full_w, start, stop), { batch, heads, local_time, depth }, dtype, false)
+    local cp = group:context_parallel({ mode = mode })
+    local cp_bias = make(bias_values, bias_shape, dtype, true)
+    local output = cp:attention(query, key, value, { causal = causal, attention_bias = cp_bias })
+    same(output, slice_tensor(serial_output, start, stop), tolerance, mode .. " attention_bias output")
+    local loss = (output * weight):sum()
+    loss:backward()
+    same(query.grad, slice_tensor(full_q.grad, start, stop), tolerance, mode .. " attention_bias query gradient")
+    same(key.grad, slice_tensor(full_k.grad, start, stop), tolerance, mode .. " attention_bias key gradient")
+    same(value.grad, slice_tensor(full_v.grad, start, stop), tolerance, mode .. " attention_bias value gradient")
+    assert(cp_bias.grad ~= nil and cp_bias.grad:dtype() == local_bias.grad:dtype(), mode .. " attention_bias gradient missing")
+    same(cp_bias.grad, local_bias.grad, tolerance, mode .. " attention_bias bias gradient")
+end
+
+local function attention_dropout_case(mode, dtype, causal)
+    local batch, heads, kv_heads, local_time, depth = 2, 4, 2, 3, 4
+    local total_time = local_time * size
+    local tolerance = dtype == "float64" and 5e-6 or 4e-4
+    local full_q = make(fill_attention(batch, heads, total_time, depth, 61),
+        { batch, heads, total_time, depth }, dtype, false)
+    local full_k = make(fill_attention(batch, kv_heads, total_time, depth, 62),
+        { batch, kv_heads, total_time, depth }, dtype, false)
+    local full_v = make(fill_attention(batch, kv_heads, total_time, depth, 63),
+        { batch, kv_heads, total_time, depth }, dtype, false)
+    local full_w = make(fill_attention(batch, heads, total_time, depth, 64),
+        { batch, heads, total_time, depth }, dtype, false)
+    local start, stop = rank * local_time + 1, (rank + 1) * local_time
+    local query = make(slice_values(full_q, start, stop), { batch, heads, local_time, depth }, dtype, true)
+    local key = make(slice_values(full_k, start, stop), { batch, kv_heads, local_time, depth }, dtype, true)
+    local value = make(slice_values(full_v, start, stop), { batch, kv_heads, local_time, depth }, dtype, true)
+    local weight = make(slice_values(full_w, start, stop), { batch, heads, local_time, depth }, dtype, false)
+    local cp = group:context_parallel({ mode = mode })
+    local options = { causal = causal, dropout = 0.25, seed = 913 }
+    local output = cp:attention(query, key, value, options)
+    assert(output:dtype() == dtype and output:isfinite():all():get(), mode .. " dropout output metadata")
+    local repeated = cp:attention(query, key, value, options)
+    same(output, repeated, tolerance, mode .. " dropout deterministic replay")
+    local different = cp:attention(query, key, value, { causal = causal, dropout = 0.25, seed = 914 })
+    assert((output - different):abs():max():get() > 1e-4, mode .. " dropout seed did not change output")
+    if mode == "all_gather" then
+        local reference = sm.nn.scaled_dot_product_attention(
+            make(slice_values(full_q, start, stop), { batch, heads, local_time, depth }, dtype, false),
+            full_k, full_v,
+            { causal = causal, query_offset = causal and (start - 1) or nil, dropout = 0.25, seed = 913 })
+        same(output, reference, tolerance, "all_gather dropout SDPA parity")
+    end
+    local loss = (output * weight):sum()
+    loss:backward()
+    assert(query.grad and query.grad:dtype() == dtype and query.grad:isfinite():all():get(),
+        mode .. " dropout query gradient")
+    assert(key.grad and key.grad:dtype() == dtype and key.grad:isfinite():all():get(),
+        mode .. " dropout key gradient")
+    assert(value.grad and value.grad:dtype() == dtype and value.grad:isfinite():all():get(),
+        mode .. " dropout value gradient")
+    -- Deterministic masks make directional finite differences comparable.
+    local direction_values, direction =
+        fill_attention(batch, heads, local_time, depth, 65), nil
+    direction = make(direction_values, { batch, heads, local_time, depth }, dtype, false)
+    local analytic = (query.grad * direction):sum():get()
+    local function evaluate_query(offset)
+        local values = {}
+        local flat_q = slice_values(full_q, start, stop)
+        local flat_d = direction_values
+        for index = 1, #flat_q do values[index] = flat_q[index] + offset * flat_d[index] end
+        local changed = make(values, { batch, heads, local_time, depth }, dtype, false)
+        local produced = cp:attention(changed, key:detach(), value:detach(), options)
+        return ((produced * weight):sum():get())
+    end
+    local step = dtype == "float64" and 1e-6 or 1e-2
+    local numeric = (evaluate_query(step) - evaluate_query(-step)) / (2 * step)
+    assert(math.abs(analytic - numeric) <= (dtype == "float64" and 2e-4 or 4e-2),
+        mode .. " dropout query gradient differs from finite difference: "
+            .. tostring(analytic) .. " vs " .. tostring(numeric))
 end
 
 local function long_sequence_case()
@@ -263,7 +423,37 @@ local function llama_case(mode)
     for name, parameter in model:named_parameters() do
         same(parameter, serial_parameters[name], tolerance, mode .. " Llama update " .. name)
     end
-    check.fails("Llama context_parallel cannot be combined with attention_mask", function()
+    local mask_values = {}
+    for b = 1, 2 do
+        for query = 1, total_time do
+            for key = 1, total_time do
+                local blocked = (query > 1 and key == 1)
+                    or (b == 2 and query < total_time and key == total_time)
+                mask_values[#mask_values + 1] = blocked and 1 or 0
+            end
+        end
+    end
+    local user_mask = make(mask_values, { 2, 1, total_time, total_time }, "float32", false)
+    serial:zero_grad()
+    model:zero_grad()
+    local serial_mask_logits = serial(ids, { attention_mask = user_mask })
+    local serial_mask_loss = sm.nn.cross_entropy(
+        serial_mask_logits:reshape({ 2 * total_time, config.vocab_size }), labels:reshape({ 2 * total_time }))
+    serial_mask_loss:backward()
+    local local_mask_logits = model(local_ids, { context_parallel = cp, attention_mask = user_mask })
+    same(local_mask_logits, slice_tensor(serial_mask_logits, start, stop, 2), tolerance,
+        mode .. " Llama attention_mask logits")
+    local local_mask_loss = sm.nn.cross_entropy(
+        local_mask_logits:reshape({ 2 * local_time, config.vocab_size }), local_labels:reshape({ 2 * local_time }))
+    local_mask_loss:backward()
+    replica:sync_gradients()
+    for name, parameter in model:named_parameters() do
+        local expected = assert(serial_parameters[name], "missing serial parameter " .. name)
+        if expected.grad ~= nil then
+            same(parameter.grad, expected.grad, tolerance, mode .. " Llama attention_mask gradient " .. name)
+        else assert(parameter.grad == nil, mode .. " unexpected Llama attention_mask gradient " .. name) end
+    end
+    check.fails("context parallel attention attention_mask", function()
         model(local_ids, { context_parallel = cp, attention_mask = sm.zeros({ 1, 1, 1, 1 }, { device = "cuda" }) })
     end)
     check.fails("Llama context_parallel must be a context parallel object", function()
@@ -352,6 +542,9 @@ local ok, failure = xpcall(function()
     attention_case("ring", "float64", true, false)
     attention_case("all_gather", "float32", true, false)
     attention_case("all_gather", "float32", true, true)
+    attention_case("all_gather", "float64", true, false)
+    attention_case("all_gather", "float64", false, false)
+    attention_case("all_gather", "float64", true, false, { window_size = 4, sink_tokens = 1 }, true)
     attention_case("all_gather", "float32", true, false, { window_size = 2, sink_tokens = 0 })
     attention_case("all_gather", "float32", true, false, { window_size = 4, sink_tokens = 1 })
     attention_case("ring", "float32", true, false, nil, true)
@@ -360,6 +553,23 @@ local ok, failure = xpcall(function()
     attention_case("all_gather", "float32", true, false, nil, true)
     attention_case("all_gather", "float32", false, false, nil, true)
     attention_case("all_gather", "float32", true, false, { window_size = 4, sink_tokens = 1 }, true)
+    attention_mask_case("ring", "float32", true)
+    attention_mask_case("ring", "float64", true)
+    attention_mask_case("ring", "float64", false)
+    attention_mask_case("ring", "float32", true, { window_size = 4, sink_tokens = 1 })
+    attention_mask_case("ring", "float32", true, nil, true)
+    attention_mask_case("all_gather", "float64", true, nil, true)
+    attention_mask_case("all_gather", "float32", true)
+    attention_mask_case("all_gather", "float64", true)
+    attention_mask_case("all_gather", "float32", true, { window_size = 4, sink_tokens = 1 })
+    attention_bias_case("ring", "float32", true, true)
+    attention_bias_case("all_gather", "float32", false, false)
+    attention_bias_case("all_gather", "float64", true, true)
+    attention_bias_case("ring", "float64", true, false)
+    attention_dropout_case("ring", "float32", true)
+    attention_dropout_case("ring", "float64", false)
+    attention_dropout_case("all_gather", "float32", true)
+    attention_dropout_case("all_gather", "float64", false)
     local cp = group:context_parallel({ mode = "ring" })
     local probe = make({ 1, 2, 3, 4 }, { 1, 1, 1, 4 }, "float32", false)
     check.fails("unknown context parallel attention option", function()
@@ -377,6 +587,15 @@ local ok, failure = xpcall(function()
     check.fails("attention sink_tokens requires window_size", function()
         cp:attention(probe, probe, probe, { sink_tokens = 1 })
     end)
+    check.fails("context parallel attention dropout must be in [0, 1)", function()
+        cp:attention(probe, probe, probe, { dropout = 1 })
+    end)
+    check.fails("context parallel attention seed must be an unsigned 32-bit integer", function()
+        cp:attention(probe, probe, probe, { dropout = 0.2 })
+    end)
+    check.fails("context parallel attention seed must be an unsigned 32-bit integer", function()
+        cp:attention(probe, probe, probe, { dropout = 0.2, seed = -1 })
+    end)
     check.fails("context parallel document_ids must be an int32 or int64 CUDA tensor", function()
         cp:attention(probe, probe, probe, { document_ids = sm.indices({ 1 }, { 1 }) })
     end)
@@ -390,6 +609,24 @@ local ok, failure = xpcall(function()
     check.fails("incompatible query, key and value shapes", function()
         cp:attention(probe, wrong, wrong)
     end)
+    do
+        local q = make(fill_attention(1, 2, 2, 4, 11), { 1, 2, 2, 4 }, "float32", false)
+        local valid_options = rank == 0 and { causal = 1 } or { causal = true }
+        local failed, problem = pcall(function() cp:attention(q, q, q, valid_options) end)
+        assert(not failed, "rank-local context-parallel validation error must be propagated to all ranks")
+        local message = tostring(problem)
+        assert(message:find(rank == 0 and "context parallel attention causal must be a boolean"
+            or "another rank has invalid context parallel attention arguments", 1, true), message)
+        local mismatch = "context parallel ranks disagree on mode, tensor shapes, dtypes or document IDs layout"
+        if size > 1 then
+            local documents = rank == 0 and sm.indices({ 1, 1 }, { 1, 2 }, { device = "cuda" }) or nil
+            check.fails(mismatch, function() cp:attention(q, q, q, { document_ids = documents }) end)
+            local different = rank == 0 and wrong or probe
+            check.fails(mismatch, function() cp:attention(different, different, different) end)
+            local different_mode = group:context_parallel({ mode = rank == 0 and "ring" or "all_gather" })
+            check.fails(mismatch, function() different_mode:attention(q, q, q) end)
+        end
+    end
     long_sequence_case()
     llama_case("ring")
     llama_case("all_gather")

@@ -4,20 +4,19 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
 
-local x = sm.tensor({ 2, 3, 4 }, { 3 }):requires_grad_()
-local y = sm.tensor({ 1, 1, 1 }, { 3 }, { dtype = "bfloat16" }):requires_grad_()
-x.grad = sm.tensor({ 2, 3, 4 }, { 3 })
-y.grad = sm.tensor({ 1, 1, 1 }, { 3 })
-assert(x.grad ~= nil and y.grad ~= nil)
-sm.optim.zero_grad({ x, y })
-assert(x.grad == nil and y.grad == nil)
+for _, dtype in ipairs({ "float32", "float64", "bfloat16" }) do
+    local parameter = sm.ones({ 3 }, { dtype = dtype }):requires_grad_()
+    parameter.grad = sm.ones({ 3 }, { dtype = dtype == "bfloat16" and "float32" or dtype })
+    sm.optim.zero_grad({ parameter })
+    assert(parameter.grad == nil)
+end
 local z = sm.tensor({ 1, 2 }, { 2 }):requires_grad_()
 sm.optim.zero_grad({ z })
 assert(z.grad == nil)
-check.fails("float32/bfloat16 leaf", function()
+check.fails("leaf tensors", function()
     sm.optim.zero_grad({ sm.indices({ 1, 2 }, { 2 }) })
 end)
-check.fails("float32/bfloat16 leaf", function()
+check.fails("leaf tensors", function()
     local a = sm.tensor({ 1, 2 }, { 2 }):requires_grad_()
     local b = a * 2
     sm.optim.zero_grad({ b })

@@ -5,6 +5,7 @@ local ffi = require("ffi")
 local sm = require("snowmoon")
 local check = require("tests.check")
 local files = require("snowmoon.core.checkpoint_file")
+local core_tensor = require("snowmoon.core.tensor")
 local device = arg[1] or "cpu"
 
 local prefix = os.tmpname()
@@ -253,6 +254,149 @@ local function extended_import()
     check.tensor(canonical, { 5 }, { 0, 1, 127, 128, 255 }, 0)
 end
 
+local function mmap_reader()
+    local source = {
+        alpha = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { dtype = "float32" }),
+        wide = sm.tensor({ 1 + 2^-40, -0.5 }, { 2 }, { dtype = "float64" }),
+        counter = sm.tensor({ 9007199254740993LL }, { 1 }, { dtype = "int64" }),
+        flag = sm.tensor({ true, false }, { 2 }, { dtype = "bool" }),
+        half = sm.tensor({ 1.5, -0.5 }, { 2 }, { dtype = "bfloat16" }),
+        empty = sm.zeros({ 2, 0 }, { dtype = "float32" }),
+    }
+    sm.checkpoint.write_tensors(path, source, { overwrite = true, metadata = { format = "mmap" } })
+    local loaded, metadata = sm.checkpoint.read_tensors(path, { mmap = true })
+    assert(metadata.format == "mmap")
+    check.tensor(loaded.alpha, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+    assert(loaded.wide:dtype() == "float64" and loaded.wide:get(1) == 1 + 2^-40)
+    assert(loaded.counter:get(1) == 9007199254740993LL)
+    assert(loaded.flag:dtype() == "bool" and loaded.flag:get(1) == true and loaded.flag:get(2) == false)
+    check.tensor(loaded.half, { 2 }, { 1.5, -0.5 }, 0)
+    assert(loaded.empty:numel() == 0)
+    for _, key in ipairs({ "alpha", "counter", "flag", "half" }) do
+        local buffer = core_tensor.state(loaded[key]).buffer
+        assert(buffer.readonly == true and buffer.owner ~= nil,
+            "mmap tensor should be a zero-copy read-only view: " .. key)
+    end
+    assert(core_tensor.state(loaded.wide).buffer.readonly == nil,
+        "unaligned mmap tensor should fall back to a copied tensor")
+    check.fails("cannot write to read-only tensor storage", function()
+        sm.no_grad(function() loaded.alpha:copy_(sm.zeros({ 2, 2 }, { dtype = "float32" })) end)
+    end)
+    local single = sm.checkpoint.read_tensor(path, "alpha", { mmap = true })
+    check.tensor(single, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+    assert(core_tensor.state(single).buffer.readonly == true)
+    check.fails("cannot write to read-only tensor storage", function()
+        sm.no_grad(function() single:copy_(sm.zeros({ 2, 2 }, { dtype = "float32" })) end)
+    end)
+    local escaped_read, escaped_alias
+    local callback_value = sm.checkpoint.with_tensors(path, function(read, names, metadata)
+        assert(table.concat(names, ",") == "alpha,counter,empty,flag,half,wide")
+        assert(metadata.format == "mmap")
+        escaped_read = read
+        local value = read("alpha")
+        assert(core_tensor.state(value).buffer.readonly == true)
+        local converted = read("wide", { dtype = "float32", shape = { 2 } })
+        assert(converted:dtype() == "float32")
+        check.tensor(converted, { 2 }, { 1, -0.5 }, 1e-5)
+        escaped_alias = value
+        return value
+    end, { mmap = true })
+    check.tensor(callback_value, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+    check.fails("reader is closed", function() escaped_read("counter") end)
+    os.remove(path)
+    collectgarbage(); collectgarbage()
+    check.tensor(escaped_alias, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+    escaped_alias = nil
+    collectgarbage(); collectgarbage()
+    sm.checkpoint.write_tensors(path, source, { overwrite = true, metadata = { format = "mmap" } })
+    check.fails("invalid Safetensors read option: mmap", function()
+        sm.checkpoint.read_tensor(path, "alpha", { mmap = "yes" })
+    end)
+    check.fails("invalid Safetensors read option: mmap", function()
+        sm.checkpoint.with_tensors(path, function() end, { mmap = "yes" })
+    end)
+    local shard_prefix = os.tmpname()
+    local shard_index = shard_prefix .. ".safetensors.index.json"
+    sm.checkpoint.write_tensors(shard_index, { alpha = source.alpha, counter = source.counter },
+        { max_shard_size = 16, metadata = { owner = "mmap" } })
+    local directory, filename = shard_index:match("^(.*)/([^/]+)$")
+    local stem = filename:sub(1, #filename - #".safetensors.index.json")
+    local shard_paths = { directory .. "/" .. stem .. "-00001-of-00002.safetensors",
+        directory .. "/" .. stem .. "-00002-of-00002.safetensors" }
+    local sharded_mapped, sharded_metadata = sm.checkpoint.read_tensors(shard_index, { mmap = true })
+    assert(sharded_metadata.owner == "mmap")
+    check.tensor(sharded_mapped.alpha, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+    assert(sharded_mapped.counter:get(1) == 9007199254740993LL)
+    assert(core_tensor.state(sharded_mapped.alpha).buffer.readonly == true
+        and core_tensor.state(sharded_mapped.counter).buffer.readonly == true)
+    local sharded_escape
+    local sharded_callback = sm.checkpoint.with_tensors(shard_index, function(read, names)
+        assert(table.concat(names, ",") == "alpha,counter")
+        sharded_escape = read
+        return read("counter")
+    end, { mmap = true })
+    check.fails("unknown Safetensors tensor option: mmap", function()
+        sm.checkpoint.with_tensors(shard_index, function(read) return read("counter", { mmap = false }) end,
+            { mmap = true })
+    end)
+    assert(sharded_callback:get(1) == 9007199254740993LL)
+    check.fails("reader is closed", function() sharded_escape("alpha") end)
+    for _, shard_path in ipairs(shard_paths) do os.remove(shard_path) end
+    os.remove(shard_index)
+    collectgarbage(); collectgarbage()
+    check.tensor(sharded_mapped.alpha, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+    assert(sharded_mapped.counter:get(1) == 9007199254740993LL)
+    local second = os.tmpname() .. ".safetensors"
+    sm.checkpoint.write_tensors(second, { alpha = source.alpha })
+    local mapped = sm.checkpoint.read_tensors(second, { mmap = true })
+    ffi.cdef[[
+        int getpagesize(void);
+        int mincore(void *addr, size_t len, void *vec);
+    ]]
+    local page_size = tonumber(ffi.C.getpagesize())
+    local address = ffi.cast("uintptr_t", core_tensor.state(mapped.alpha).buffer.data)
+    local page = ffi.cast("void *", address - address % page_size)
+    local residency = ffi.new("uint8_t[1]")
+    sm.checkpoint.write_tensors(second, { beta = sm.ones({ 17 }) }, { overwrite = true })
+    check.tensor(sm.checkpoint.read_tensors(second, { mmap = true }).beta, { 17 }, {
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    }, 0)
+    os.remove(second)
+    collectgarbage(); collectgarbage()
+    assert(ffi.C.mincore(page, page_size, residency) == 0, "a live mmap tensor lost its mapping")
+    check.tensor(mapped.alpha, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+    local alias = mapped.alpha:transpose(1, 2)
+    mapped.alpha = nil
+    collectgarbage(); collectgarbage()
+    check.tensor(alias, { 2, 2 }, { 1, 3, 2, 4 }, 0)
+    alias = nil
+    collectgarbage(); collectgarbage()
+    local result = ffi.C.mincore(page, page_size, residency)
+    -- macOS reports unmapped pages as nonresident, while Linux returns an error.
+    assert(result == -1 or residency[0] % 2 == 0, "mmap survived the last tensor alias")
+    local codes = ffi.new("uint16_t[11]", {
+        0, 0x8000, 1, 0x03ff, 0x0400, 0x3c00, 0xfbff, 0x7c00, 0xfc00, 0x7e03, 0xfc40,
+    })
+    local sections = {
+        { "weight", "F16", { 1, 11 }, ffi.string(codes, ffi.sizeof(codes)) },
+    }
+    local offset, header_parts, data_parts = 0, {}, {}
+    for _, section in ipairs(sections) do
+        local shape_parts = {}
+        for index, extent in ipairs(section[3]) do shape_parts[index] = tostring(extent) end
+        header_parts[#header_parts + 1] = string.format('"%s":{"dtype":"%s","shape":[%s],"data_offsets":[%d,%d]}',
+            section[1], section[2], table.concat(shape_parts, ","), offset, offset + #section[4])
+        data_parts[#data_parts + 1] = section[4]
+        offset = offset + #section[4]
+    end
+    write_fixture("{" .. table.concat(header_parts, ",") .. "}", table.concat(data_parts))
+    local widened = sm.checkpoint.read_tensors(path, { mmap = true, float16 = "float32" })
+    assert(widened.weight:dtype() == "float32" and widened.weight:get(1, 3) == 2^-24
+        and widened.weight:get(1, 7) == -65504 and widened.weight:get(1, 11) ~= widened.weight:get(1, 11))
+    assert(core_tensor.state(widened.weight).buffer.readonly == nil,
+        "widened mmap tensors should be copied writable tensors")
+end
+
 local function sharded_weights()
     local json = require("snowmoon.checkpoint.header_json")
     local first, second = json.quote(path:match("[^/]+$")), json.quote(copy:match("[^/]+$"))
@@ -396,12 +540,42 @@ local function sharded_writer()
         os.remove(reshard_second)
         os.remove(resharded)
 
-        sm.checkpoint.write_tensors(index, tensors, { max_shard_size = 100, overwrite = true })
-        local single_shard = base .. "-00001-of-00001.safetensors"
+        local files = require("snowmoon.core.checkpoint_file")
+        local atomic_write = files.atomic_write
+        local calls, incomplete_shard = 0, nil
+        files.atomic_write = function(destination, ...)
+            if destination:match("%.safetensors$") then
+                calls = calls + 1
+                if calls == 2 then error("interrupted second shard") end
+                incomplete_shard = destination
+            end
+            return atomic_write(destination, ...)
+        end
+        local changed = { alpha = alpha + 10, beta = beta + 10, gamma = gamma, flag = flag }
+        local ok, problem = pcall(sm.checkpoint.write_tensors, index, changed,
+            { max_shard_size = 16, overwrite = true })
+        files.atomic_write = atomic_write
+        assert(not ok and problem:find("interrupted second shard", 1, true))
+        assert(bytes(index) == before and not exists(incomplete_shard))
+        local unchanged = sm.checkpoint.read_tensors(index, { mmap = true })
+        check.tensor(unchanged.alpha, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+        check.tensor(unchanged.beta, { 2 }, { 5, 6 }, 0)
+
+        sm.checkpoint.with_tensors(index, function(read)
+            check.tensor(read("alpha"), { 2, 2 }, { 1, 2, 3, 4 }, 0)
+            sm.checkpoint.write_tensors(index, changed, { max_shard_size = 100, overwrite = true })
+            check.tensor(read("beta"), { 2 }, { 5, 6 }, 0)
+        end)
+        local directory = index:match("^(.*/)")
+        local weight_map = require("snowmoon.core.json").decode(bytes(index)).weight_map
+        local single_shard = directory .. weight_map.alpha
+        assert(weight_map.alpha == weight_map.gamma)
         assert(exists(single_shard))
         local overwritten = sm.checkpoint.read_tensors(index)
-        check.tensor(overwritten.alpha, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+        check.tensor(overwritten.alpha, { 2, 2 }, { 11, 12, 13, 14 }, 0)
+        check.tensor(overwritten.beta, { 2 }, { 15, 16 }, 0)
         assert(overwritten.gamma:get(1) == 7LL)
+        check.tensor(unchanged.alpha, { 2, 2 }, { 1, 2, 3, 4 }, 0)
         os.remove(first_shard)
         os.remove(second_shard)
         os.remove(third_shard)
@@ -459,6 +633,7 @@ local ok, problem = pcall(function()
     invalid_files()
     fp16_import()
     extended_import()
+    mmap_reader()
     sharded_weights()
     sharded_writer()
 end)

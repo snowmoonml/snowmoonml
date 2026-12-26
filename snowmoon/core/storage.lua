@@ -1,10 +1,13 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local ffi = require("ffi")
 local memory = require("snowmoon.core.memory")
 local dtype = require("snowmoon.core.dtype")
 
 local storage = {}
+local cpu_stats = { allocated_bytes = 0, peak_allocated_bytes = 0, allocations = 0,
+    live_allocations = 0, frees = 0 }
 
 -- Construction writes may use the host mapping before a buffer has been submitted.
 local function host_visible(buffer)
@@ -13,12 +16,55 @@ end
 
 function storage.new(count, dtype, device)
     local data, native = memory.allocate(count, dtype, device)
-    return { data = data, native = native, dtype = dtype.name, device = device, version = 0 }
+    local buffer = { data = data, native = native, dtype = dtype.name, device = device, version = 0 }
+    if device == "cpu" and count > 0 then
+        local bytes = count * dtype.bytes
+        cpu_stats.allocated_bytes = cpu_stats.allocated_bytes + bytes
+        if cpu_stats.allocated_bytes > cpu_stats.peak_allocated_bytes then
+            cpu_stats.peak_allocated_bytes = cpu_stats.allocated_bytes
+        end
+        cpu_stats.allocations = cpu_stats.allocations + 1
+        cpu_stats.live_allocations = cpu_stats.live_allocations + 1
+        local tracked = bytes
+        buffer.tracker = ffi.gc(ffi.new("char[1]"), function()
+            cpu_stats.allocated_bytes = cpu_stats.allocated_bytes - tracked
+            cpu_stats.live_allocations = cpu_stats.live_allocations - 1
+            cpu_stats.frees = cpu_stats.frees + 1
+        end)
+    end
+    return buffer
+end
+
+function storage.cpu_stats()
+    return { allocated_bytes = cpu_stats.allocated_bytes, peak_allocated_bytes = cpu_stats.peak_allocated_bytes,
+        allocations = cpu_stats.allocations, live_allocations = cpu_stats.live_allocations,
+        frees = cpu_stats.frees }
+end
+
+function storage.reset_cpu_peak()
+    cpu_stats.peak_allocated_bytes = cpu_stats.allocated_bytes
+end
+
+function storage.version(buffer)
+    local shared = buffer.version_ref
+    return shared and shared.value or buffer.version
+end
+
+function storage.bump(buffer)
+    local shared = buffer.version_ref
+    if shared then shared.value = shared.value + 1 else buffer.version = buffer.version + 1 end
+end
+
+function storage.share_version(buffer)
+    if buffer.version_ref == nil then
+        buffer.version_ref = { value = buffer.version }
+    end
+    return buffer.version_ref
 end
 
 function storage.record_index_bounds(buffer, minimum, maximum)
     if minimum >= 0 and maximum < 2^53 then
-        buffer.index_limit, buffer.index_version = tonumber(maximum), buffer.version
+        buffer.index_limit, buffer.index_version = tonumber(maximum), storage.version(buffer)
         buffer.has_padding = minimum == 0
     end
 end
@@ -83,7 +129,8 @@ function storage.sequence(buffer, count, format, value_at, minimum, maximum)
 end
 
 function storage.indices_valid(buffer, classes, zero_padding)
-    return buffer.index_limit ~= nil and buffer.index_version == buffer.version and buffer.index_limit <= classes
+    return buffer.index_limit ~= nil and buffer.index_version == storage.version(buffer)
+        and buffer.index_limit <= classes
         and (zero_padding or not buffer.has_padding)
 end
 

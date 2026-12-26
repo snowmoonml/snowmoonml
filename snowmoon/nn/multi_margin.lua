@@ -28,8 +28,8 @@ function multi_margin.multi_margin_loss(predictions, targets, options)
     local source = assert(tensor.state(predictions), "multi-margin loss expects predictions and targets tensors")
     local target_state = assert(tensor.state(targets), "multi-margin loss expects predictions and targets tensors")
     local format = source.buffer.dtype
-    assert(format == "float32" or format == "bfloat16",
-        "multi-margin loss expects float32 or bfloat16 predictions")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "multi-margin loss expects float32, float64, or bfloat16 predictions")
     assert(target_state.buffer.dtype == "int32" or target_state.buffer.dtype == "int64",
         "multi-margin loss targets must be int32 or int64")
     assert(source.buffer.device == target_state.buffer.device, "tensor devices must match")
@@ -48,8 +48,8 @@ function multi_margin.multi_margin_loss(predictions, targets, options)
     local matrix = value:contiguous():reshape({ samples, classes })
     local labels = targets:contiguous():reshape({ samples })
     local labels_column = labels:reshape({ samples, 1 })
-    local ones = tensor.full_like(labels, 1, "float32"):reshape({ samples, 1 })
-    local one_hot = op("scatter", tensor.full_like(matrix, 0, "float32"), labels_column, ones, 2)
+    local ones = tensor.full_like(labels, 1, matrix:dtype()):reshape({ samples, 1 })
+    local one_hot = op("scatter", tensor.full_like(matrix, 0, matrix:dtype()), labels_column, ones, 2)
     local true_scores = op("select_class", matrix, labels):reshape({ samples, 1 })
     local differences = margin - true_scores + matrix
     local hinge = op("where", differences:gt(0), differences, 0)

@@ -227,7 +227,7 @@ return function(device)
         assert(bf_weight.bias.grad and bf_weight.bias.grad:dtype() == "float32")
         assert((bf_input.grad - ref_input.grad):abs():max():get() <= 1e-5)
         check.fails("dtype must be float32 or bfloat16", function()
-            sm.nn.Conv2d(2, 2, 1, { device = device, dtype = "float64" })
+            sm.nn.Conv2d(2, 2, 1, { device = device, dtype = "int32" })
         end)
     end
     print("PASS " .. device .. " Conv2d forward, strided input, padding, grouped isolation, and numerical gradients")

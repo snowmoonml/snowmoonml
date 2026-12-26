@@ -31,6 +31,7 @@ status=0
 "$launcher" doctor --json > "$scratch/doctor.json" || status=$?
 test "$status" -eq 0
 grep -Fq '"format":1,"ok":true' "$scratch/doctor.json"
+grep -Fq '"build":{' "$scratch/doctor.json"
 grep -Fq '"gc64":true' "$scratch/doctor.json"
 grep -Fq 'installed tree/share/lua/5.1/snowmoon.lua' "$scratch/doctor.json"
 version=$("$launcher" --version)

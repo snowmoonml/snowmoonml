@@ -104,6 +104,8 @@ return function(api)
     tensor.bind("dropout3d", api.dropout3d)
     tensor.bind("resize2d", api.resize2d)
     if api.cg then tensor.bind("cg", api.cg) end
+    if api.bicgstab then tensor.bind("bicgstab", api.bicgstab) end
+    if api.gmres then tensor.bind("gmres", api.gmres) end
     if api.batch_norm then tensor.bind("batch_norm", api.batch_norm) end
     return api
 end

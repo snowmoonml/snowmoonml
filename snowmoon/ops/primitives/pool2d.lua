@@ -25,6 +25,47 @@ local function shape(inputs, kh, kw, sh, sw, ph, pw, maximum, include_padding, c
         ceil_mode = ceil_mode == true }
 end
 
+local function axis_bounds(plan, index, axis)
+    local size = axis == 2 and plan.input_shape[2] or plan.input_shape[3]
+    local kernel = axis == 2 and plan.kh or plan.kw
+    local stride = axis == 2 and plan.sh or plan.sw
+    local padding = axis == 2 and plan.ph or plan.pw
+    local origin = index * stride - padding
+    return math.max(0, origin), math.min(size, origin + kernel)
+end
+
+local function axis_divisor(plan, index, axis)
+    local size = axis == 2 and plan.input_shape[2] or plan.input_shape[3]
+    local kernel = axis == 2 and plan.kh or plan.kw
+    local stride = axis == 2 and plan.sh or plan.sw
+    local padding = axis == 2 and plan.ph or plan.pw
+    if plan.include_padding then
+        local origin = index * stride - padding
+        return math.min(size + padding, origin + kernel) - origin
+    end
+    local first, last = axis_bounds(plan, index, axis)
+    return last - first
+end
+
+local function axis_matrix(plan, axis, device, format)
+    local size = axis == 2 and plan.input_shape[2] or plan.input_shape[3]
+    local grid = axis == 2 and plan.shape[2] or plan.shape[3]
+    local values = {}
+    for index = 0, grid - 1 do
+        local factor = 1 / axis_divisor(plan, index, axis)
+        local row = index * size
+        for input = 0, size - 1 do values[row + input + 1] = 0 end
+        local first, last = axis_bounds(plan, index, axis)
+        for input = first, last - 1 do values[row + input + 1] = factor end
+    end
+    return tensor.new(values, { grid, size }, { dtype = format or "float32", device = device })
+end
+
+local function winner_tensor(plan)
+    local state = assert(plan.winners, "max pooling winners are unavailable")
+    return tensor.alias(state, state.shape, state.strides, state.offset, state.count)
+end
+
 local function tracked(backend)
     return function(output, plan, inputs)
         if plan.maximum then
@@ -35,17 +76,25 @@ local function tracked(backend)
 end
 
 registry.define{
-    name = "pool2d", arity = 1, parameters = 9, internal = true, shape = shape,
-    jvp = function(d, _, _, input, kh, kw, sh, sw, ph, pw, maximum, include_padding, ceil_mode)
-        if maximum then error("jvp is unavailable for max pooling", 0) end
-        local tangent = d[1] or tensor.full_like(input, 0, "float32")
+    name = "pool2d", arity = 1, parameters = 9, internal = true, float64 = true, shape = shape,
+    jvp = function(d, _, plan, input, kh, kw, sh, sw, ph, pw, maximum, include_padding, ceil_mode)
+        local tangent = d[1] or tensor.full_like(input, 0, input:dtype())
+        if maximum then
+            local winners = registry.call("cast", registry.call("add",
+                registry.call("cast", winner_tensor(plan), "float64"), 1), "int64")
+            local batch, height, width, channels = unpack(plan.input_shape)
+            local out_h, out_w = plan.shape[2], plan.shape[3]
+            local indices = registry.call("reshape", winners, { batch, out_h * out_w, channels })
+            local flat = registry.call("reshape", tangent:contiguous(), { batch, height * width, channels })
+            return registry.call("reshape", registry.call("gather", flat, indices, 2), plan.shape)
+        end
         return registry.call("pool2d", tangent, kh, kw, sh, sw, ph, pw, false, include_padding, ceil_mode)
     end,
     forward = { cpu = cpu.forward, cuda = cuda.forward },
     forward_tracked = { cpu = tracked(cpu), cuda = tracked(cuda) },
     backward = function(gradient, node)
         local device = gradient:device()
-        local result = tensor.empty(node.plan.input_shape, device, "float32")
+        local result = tensor.empty(node.plan.input_shape, device, gradient:dtype())
         local backend = device == "cuda" and cuda or cpu
         backend.backward(tensor.state(result), node.plan, tensor.state(gradient))
         return result
@@ -53,27 +102,27 @@ registry.define{
     higher_order = function(gradient, node)
         local plan = node.plan
         if plan.maximum then
-            error("higher-order differentiation is unavailable for max pooling", 0)
+            local winners = registry.call("cast", registry.call("add",
+                registry.call("cast", winner_tensor(plan), "float64"), 1), "int64")
+            local batch, height, width, channels = unpack(plan.input_shape)
+            local out_h, out_w = plan.shape[2], plan.shape[3]
+            local indices = registry.call("reshape", winners, { batch, out_h * out_w, channels })
+            local zeros = tensor.full({ batch, height * width, channels }, 0,
+                { device = gradient:device(), dtype = gradient:dtype() })
+            local values = registry.call("reshape", gradient:contiguous(), { batch, out_h * out_w, channels })
+            local scattered = registry.call("scatter_add", zeros, indices, values, 2)
+            return registry.call("reshape", scattered, { batch, height, width, channels })
         end
-        if plan.ceil_mode then
-            error("higher-order differentiation is unavailable for ceil-mode pooling", 0)
-        end
-        local input = node.arguments[1]
         local batch, height, width, channels = unpack(plan.input_shape)
         local out_h, out_w = plan.shape[2], plan.shape[3]
-        local reshaped = gradient:reshape({ batch, out_h, out_w, 1, 1, channels })
-        local weighted
-        if plan.include_padding then
-            weighted = reshaped / (plan.kh * plan.kw)
-        else
-            local ones = tensor.full_like(input, 1)
-            local patches = registry.call("unfold2d", ones, plan.kh, plan.kw, plan.sh, plan.sw,
-                plan.ph, plan.pw, 1, 1)
-            local counts = patches:sum({ 4, 5 }, true)
-            weighted = reshaped / counts
-        end
-        local expanded = weighted:expand({ batch, out_h, out_w, plan.kh, plan.kw, channels })
-        return registry.call("fold2d", expanded, height, width, plan.sh, plan.sw,
-            plan.ph, plan.pw, 1, 1)
+        local device, format = gradient:device(), gradient:dtype()
+        local width_matrix = axis_matrix(plan, 3, device, format):transpose(1, 2)
+        local height_matrix = axis_matrix(plan, 2, device, format):transpose(1, 2)
+        local stage = gradient:contiguous():reshape({ batch * out_h, out_w, channels })
+        stage = registry.call("matmul", width_matrix:expand({ batch * out_h, width, out_w }), stage)
+        stage = stage:reshape({ batch, out_h, width, channels })
+        stage = stage:reshape({ batch, out_h, width * channels })
+        stage = registry.call("matmul", height_matrix:expand({ batch, height, out_h }), stage)
+        return stage:reshape({ batch, height, width, channels })
     end,
 }

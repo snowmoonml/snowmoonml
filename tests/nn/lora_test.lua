@@ -176,7 +176,7 @@ do
     assert(fresh.lora.a:dtype() == "bfloat16" and fresh.lora.b:dtype() == "bfloat16")
     os.remove(path)
     check.fails("dtype must be float32 or bfloat16", function()
-        lora.attach(projection(), { rank = 1, seed = 17, dtype = "float64" })
+        lora.attach(projection(), { rank = 1, seed = 17, dtype = "int32" })
     end)
 end
 

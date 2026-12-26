@@ -91,7 +91,52 @@ local reference = sm.nn.silu(packed(alternate))
 assert((actual - reference):abs():max():get() < 1e-6)
 inference:close()
 
-local empty = sm.zeros({ 0 }, options)
+do
+    local image_values = {}
+    for index = 1, 16 do image_values[index] = index / 7 end
+    local image = sm.tensor(image_values, { 1, 4, 4, 1 }, options)
+    local pooled = sm.cuda.graph(function(input)
+        return sm.nn.functional.max_pool2d(input, 2), sm.nn.functional.avg_pool2d(input, 2),
+            sm.nn.functional.adaptive_avg_pool2d(input, { 2, 2 })
+    end, { image })
+    local max_out, avg_out, adaptive_out = pooled:replay(image)
+    close(max_out, sm.nn.functional.max_pool2d(image, 2))
+    close(avg_out, sm.nn.functional.avg_pool2d(image, 2))
+    close(adaptive_out, sm.nn.functional.adaptive_avg_pool2d(image, { 2, 2 }))
+    pooled:close()
+    local volume_values = {}
+    for index = 1, 64 do volume_values[index] = index / 9 end
+    local volume = sm.tensor(volume_values, { 1, 4, 4, 4, 1 }, options)
+    local volume_pooled = sm.cuda.graph(function(input)
+        return sm.nn.functional.max_pool3d(input, 2), sm.nn.functional.avg_pool3d(input, 2),
+            sm.nn.functional.adaptive_avg_pool3d(input, { 2, 2, 2 })
+    end, { volume })
+    local max3, avg3, adaptive3 = volume_pooled:replay(volume)
+    close(max3, sm.nn.functional.max_pool3d(volume, 2))
+    close(avg3, sm.nn.functional.avg_pool3d(volume, 2))
+    close(adaptive3, sm.nn.functional.adaptive_avg_pool3d(volume, { 2, 2, 2 }))
+    volume_pooled:close()
+end
+
+do
+    local volume_values = {}
+    for index = 1, 64 do volume_values[index] = index / 9 end
+    local volume = sm.tensor(volume_values, { 1, 4, 4, 4, 1 }, options)
+    local unfold_graph = sm.cuda.graph(function(input)
+        return sm.nn.functional.unfold3d(input, 2)
+    end, { volume })
+    local unfolded = unfold_graph:replay(volume)
+    close(unfolded, sm.nn.functional.unfold3d(volume, 2))
+    unfold_graph:close()
+    local patches = sm.cuda.graph(function(input)
+        return sm.nn.functional.fold3d(input, { 4, 4, 4 }, 2)
+    end, { unfolded })
+    local folded = patches:replay(unfolded)
+    close(folded, sm.nn.functional.fold3d(unfolded, { 4, 4, 4 }, 2))
+    patches:close()
+end
+
+local empty = sm.zeros({ 0 }, options)local empty = sm.zeros({ 0 }, options)local empty = sm.zeros({ 0 }, options)
 local no_kernels = sm.cuda.graph(function(x) return x + 1 end, { empty })
 assert(no_kernels:node_count() == 0 and no_kernels:replay(empty):numel() == 0)
 no_kernels:close()

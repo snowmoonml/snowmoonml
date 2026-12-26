@@ -24,7 +24,7 @@ local function window_plan(shape, kernel, stride, padding, dilation, ceil_mode)
 end
 
 registry.define{
-    name = "unfold3d", arity = 1, parameters = 4, internal = true, bfloat16 = true, higher_order = true,
+    name = "unfold3d", arity = 1, parameters = 4, internal = true, bfloat16 = true, float64 = true, higher_order = true,
     jvp = function(d, _, _, _, ...) return registry.call("unfold3d", d[1], ...) end,
     shape = function(inputs, kernel, stride, padding, dilation)
         local input = inputs[1].shape
@@ -41,7 +41,7 @@ registry.define{
 }
 
 registry.define{
-    name = "fold3d", arity = 1, parameters = 4, internal = true, higher_order = true,
+    name = "fold3d", arity = 1, parameters = 4, internal = true, float64 = true, higher_order = true,
     jvp = function(d, _, _, _, ...) return registry.call("fold3d", d[1], ...) end,
     shape = function(inputs, shape, stride, padding, dilation)
         local _, d, h, w, kd, kh, kw = unpack(inputs[1].shape)
@@ -55,6 +55,11 @@ registry.define{
         return registry.call("unfold3d", g, plan.kernel, plan.stride, plan.padding, plan.dilation)
     end,
 }
+
+local function winner_tensor(plan)
+    local state = assert(plan.winners, "max pooling winners are unavailable")
+    return tensor.alias(state, state.shape, state.strides, state.offset, state.count)
+end
 
 local function tracked_pool(forward)
     return function(output, plan, inputs)
@@ -91,7 +96,7 @@ local function axis_divisor(plan, index, axis)
     return math.min(size + pad, start + plan.kernel[axis]) - math.max(-pad, start)
 end
 
-local function axis_matrix(plan, axis, device)
+local function axis_matrix(plan, axis, device, format)
     local size, grid = plan.volume[axis], plan.grid[axis]
     local values = {}
     for index = 0, grid - 1 do
@@ -110,21 +115,31 @@ local function axis_matrix(plan, axis, device)
             end
         end
     end
-    return tensor.new(values, { grid, size }, { dtype = "float32", device = device })
+    return tensor.new(values, { grid, size }, { dtype = format or "float32", device = device })
 end
 
 local function pool_higher_order(gradient, node)
     local plan = node.plan
     if plan.maximum then
-        error("higher-order differentiation is unavailable for max pooling", 0)
+        local winners = registry.call("cast", registry.call("add",
+                registry.call("cast", winner_tensor(plan), "float64"), 1), "int64")
+        local batch, depth, height, width, channels = unpack(plan.input_shape)
+        local out_d, out_h, out_w = unpack(plan.grid)
+        local indices = registry.call("reshape", winners, { batch, out_d * out_h * out_w, channels })
+        local zeros = tensor.full({ batch, depth * height * width, channels }, 0,
+            { device = gradient:device(), dtype = gradient:dtype() })
+        local values = registry.call("reshape", gradient:contiguous(), { batch, out_d * out_h * out_w, channels })
+        local scattered = registry.call("scatter_add", zeros, indices, values, 2)
+        return registry.call("reshape", scattered, { batch, depth, height, width, channels })
     end
     local batch, depth, height, width, channels = unpack(plan.input_shape)
     local out_d, out_h, out_w = unpack(plan.grid)
     local device = gradient:device()
-    local d_matrix = axis_matrix(plan, 1, device):transpose(1, 2)
-    local h_matrix = axis_matrix(plan, 2, device):transpose(1, 2)
-    local w_matrix = axis_matrix(plan, 3, device):transpose(1, 2)
-    local stage = gradient:reshape({ batch * out_d * out_h, out_w, channels })
+    local format = gradient:dtype()
+    local d_matrix = axis_matrix(plan, 1, device, format):transpose(1, 2)
+    local h_matrix = axis_matrix(plan, 2, device, format):transpose(1, 2)
+    local w_matrix = axis_matrix(plan, 3, device, format):transpose(1, 2)
+    local stage = gradient:contiguous():reshape({ batch * out_d * out_h, out_w, channels })
     stage = registry.call("matmul", w_matrix:expand({ batch * out_d * out_h, width, out_w }), stage)
     stage = stage:reshape({ batch, out_d, out_h, width, channels })
     stage = stage:reshape({ batch * out_d, out_h, width * channels })
@@ -137,22 +152,32 @@ end
 
 local function define_pool(name, parameters, plan_for)
     local jvp
+    local function max_jvp(d, plan, input)
+        local tangent = d[1] or tensor.full_like(input, 0, input:dtype())
+        local winners = registry.call("cast", registry.call("add",
+                registry.call("cast", winner_tensor(plan), "float64"), 1), "int64")
+        local batch, depth, height, width, channels = unpack(plan.input_shape)
+        local out_d, out_h, out_w = unpack(plan.grid)
+        local indices = registry.call("reshape", winners, { batch, out_d * out_h * out_w, channels })
+        local flat = registry.call("reshape", tangent:contiguous(), { batch, depth * height * width, channels })
+        return registry.call("reshape", registry.call("gather", flat, indices, 2), plan.shape)
+    end
     if name == "pool3d" then
-        jvp = function(d, _, _, input, kernel, stride, padding, dilation, maximum, ceil_mode, include_padding, divisor)
-            if maximum then error("jvp is unavailable for max pooling", 0) end
-            local tangent = d[1] or tensor.full_like(input, 0, "float32")
+        jvp = function(d, _, plan, input, kernel, stride, padding, dilation, maximum, ceil_mode, include_padding, divisor)
+            if maximum then return max_jvp(d, plan, input) end
+            local tangent = d[1] or tensor.full_like(input, 0, input:dtype())
             return registry.call("pool3d", tangent, kernel, stride, padding, dilation, false, ceil_mode,
                 include_padding, divisor)
         end
     elseif name == "adaptive_pool3d" then
-        jvp = function(d, _, _, input, grid, maximum)
-            if maximum then error("jvp is unavailable for max pooling", 0) end
-            local tangent = d[1] or tensor.full_like(input, 0, "float32")
+        jvp = function(d, _, plan, input, grid, maximum)
+            if maximum then return max_jvp(d, plan, input) end
+            local tangent = d[1] or tensor.full_like(input, 0, input:dtype())
             return registry.call("adaptive_pool3d", tangent, grid, false)
         end
     end
     registry.define{
-        name = name, arity = 1, parameters = parameters, internal = true, jvp = jvp,
+        name = name, arity = 1, parameters = parameters, internal = true, float64 = true, jvp = jvp,
         shape = function(inputs, ...)
             local input = inputs[1].shape
             assert(#input == 5 and input[2] > 0 and input[3] > 0 and input[4] > 0,
@@ -166,7 +191,7 @@ local function define_pool(name, parameters, plan_for)
         forward_tracked = { cpu = tracked_pool(cpu.pool), cuda = tracked_pool(cuda.pool) },
         backward = function(g, node)
             local device = g:device()
-            local result = tensor.empty(node.plan.input_shape, device, "float32")
+            local result = tensor.empty(node.plan.input_shape, device, g:dtype())
             local backend = device == "cuda" and cuda or cpu
             backend.pool_backward(tensor.state(result), node.plan, tensor.state(g))
             return result

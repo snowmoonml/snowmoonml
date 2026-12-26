@@ -18,7 +18,7 @@ local rope = {}
 local apply_options = { dims = true, layout = true, base = true, position_offset = true, positions = true,
     tables = true, scaling_factor = true, scaling = true }
 local table_options = { dims = true, base = true, position_offset = true, device = true,
-    scaling_factor = true, scaling = true }
+    scaling_factor = true, scaling = true, dtype = true }
 
 local function options_for(options, allowed, label)
     assert(options == nil or type(options) == "table", label .. " expects an options table")
@@ -149,29 +149,34 @@ function rope.tables(length_or_positions, options)
     local config = options_for(options, table_options, "rope_tables")
     local width, theta = rotary_width(config.dims), base(config.base)
     local linear, yarn = scaling_plan(config)
+    local format = config.dtype == nil and "float32" or config.dtype
+    assert(format == "float32" or format == "float64",
+        "rope_tables dtype must be float32 or float64")
+    local format_code = format == "float64" and 1 or 0
     if type(length_or_positions) == "number" then
         local time = length_or_positions
         assert(time >= 0 and time < 2^53 and time % 1 == 0, "rope_tables length must be a nonnegative integer")
         local start = offset(config.position_offset, time)
         capture.require_eager("rope_tables with a length")
-        local anchor = tensor.empty({ 0 }, device.normalize(config.device), "float32")
-        return make_tables(anchor, width, theta, time, start, false, linear, yarn)
+        local anchor = tensor.empty({ 0 }, device.normalize(config.device), format)
+        return make_tables(anchor, width, theta, time, start, false, linear, yarn, format_code)
     end
     local positions, time = position_shape(length_or_positions)
     assert(config.position_offset == nil, "rope_tables positions and position_offset are mutually exclusive")
     assert(config.device == nil or device.normalize(config.device) == positions.buffer.device,
         "rope_tables positions must be on the requested device")
-    return make_tables(length_or_positions, width, theta, time, 0, true, linear, yarn)
+    return make_tables(length_or_positions, width, theta, time, 0, true, linear, yarn, format_code)
 end
 
-local function factors(input, config, state, width, batch, time, linear, yarn)
+local function factors(input, config, state, width, batch, time, linear, yarn, format)
+    local table_format = format == "float64" and "float64" or "float32"
     if config.tables ~= nil then
         assert(config.base == nil and config.positions == nil and config.position_offset == nil
             and config.scaling_factor == nil and config.scaling == nil,
             "rope tables already encode base and positions")
         local tables = tensor.state(config.tables)
-        assert(tables and tables.buffer.dtype == "float32" and tables.buffer.device == state.buffer.device,
-            "rope tables must be a float32 tensor on the input device")
+        assert(tables and tables.buffer.dtype == table_format and tables.buffer.device == state.buffer.device,
+            "rope tables must be a " .. table_format .. " tensor on the input device")
         local dims = tables.shape
         assert((#dims == 2 and dims[1] == time and dims[2] == width)
             or (#dims == 3 and dims[1] == batch and dims[2] == time and dims[3] == width),
@@ -185,9 +190,11 @@ local function factors(input, config, state, width, batch, time, linear, yarn)
         assert(positions.buffer.device == state.buffer.device, "rope positions must be on the input device")
         assert(length == time and (#positions.shape == 1 or positions.shape[1] == batch),
             "rope positions must match the input batch and time dimensions")
-        return make_tables(config.positions, width, theta, time, 0, true, linear, yarn)
+        return make_tables(config.positions, width, theta, time, 0, true, linear, yarn,
+            table_format == "float64" and 1 or 0)
     end
-    return make_tables(input, width, theta, time, offset(config.position_offset, time), false, linear, yarn)
+    return make_tables(input, width, theta, time, offset(config.position_offset, time), false, linear, yarn,
+        table_format == "float64" and 1 or 0)
 end
 
 function rope.apply(input, options)
@@ -196,7 +203,8 @@ function rope.apply(input, options)
     assert(state and #state.shape == 4, "rope expects a [batch, heads, time, depth] tensor")
     local batch, heads, time, depth = unpack(state.shape)
     local format = state.buffer.dtype
-    assert(format == "float32" or format == "bfloat16", "rope expects float32 or bfloat16 input")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "rope expects float32, float64, or bfloat16 input")
     local layout = config.layout
     assert(layout == nil or layout == "half_split" or layout == "interleaved",
         "rope layout must be 'half_split' or 'interleaved'")
@@ -206,7 +214,7 @@ function rope.apply(input, options)
     width = rotary_width(width)
     assert(width <= depth, "rope dims must fit the input head width")
     local linear, yarn = scaling_plan(config)
-    local coefficients = factors(input, config, state, width, batch, time, linear, yarn)
+    local coefficients = factors(input, config, state, width, batch, time, linear, yarn, format)
     if config.tables ~= nil and state.buffer.device == "cuda"
         and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
         and width == depth and state.count > 0

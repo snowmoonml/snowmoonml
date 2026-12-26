@@ -157,7 +157,10 @@ extern "C" __global__ void sm_layer_norm_forward(sm_layer_norm args)
         }
         const float variance = ordered_row_sum(values, args.width, lane) / (float)args.width;
         const float deviation = sqrtf(variance + args.epsilon);
-        if (lane == 0 && args.deviation) args.deviation[row] = deviation;
+        if (lane == 0) {
+            if (args.deviation) args.deviation[row] = deviation;
+            if (args.mean) args.mean[row] = mean;
+        }
         for (sm_index col = lane; col < args.width; col += 32) {
             float value = (centered ? centered[col] : input[col * args.column_stride] - mean) / deviation;
             if (args.weight) value *= args.weight[col];
@@ -321,7 +324,9 @@ extern "C" __global__ void sm_layer_norm_weight_backward(sm_layer_norm args)
         for (sm_index row = 0; row < args.rows; ++row) {
             const sm_index index = row * args.width + column;
             const float g = args.input[index];
-            const float centered = args.centered[index];
+            const float centered = args.centered
+                ? args.centered[index]
+                : (args.original[row * args.row_stride + column * args.column_stride] - args.mean[row]);
             bias_total += g;
             weight_total += g * (centered / args.deviation[row]);
         }
@@ -388,18 +393,22 @@ extern "C" __global__ void sm_layer_norm_affine_backward(sm_layer_norm args)
     float *values = scratch[threadIdx.x / 32];
     SM_WARP_ROWS(row, args.rows) {
         const float *gradient = args.input + row * args.row_stride;
-        const float *centered = args.centered + row * args.width;
+        const float *centered_row = args.centered ? args.centered + row * args.width : nullptr;
+        const float *original_row = args.original ? args.original + row * args.row_stride : nullptr;
+        const float mean = args.mean ? args.mean[row] : 0.0f;
         float *output = args.output + row * args.width;
         const float deviation = args.deviation[row];
         for (sm_index col = lane; col < args.width; col += 32) {
             const float direct = (gradient[col * args.column_stride] * args.weight[col]) / deviation;
+            const float centered = centered_row ? centered_row[col] : (original_row[col * args.column_stride] - mean);
             output[col] = direct;
-            values[col] = -direct * (centered[col] / deviation);
+            values[col] = -direct * (centered / deviation);
         }
         const float divisor_grad = ordered_row_sum(values, args.width, lane);
         const float square_grad = (divisor_grad / (2 * deviation)) / (float)args.width;
         for (sm_index col = lane; col < args.width; col += 32) {
-            const float term = square_grad * centered[col];
+            const float centered = centered_row ? centered_row[col] : (original_row[col * args.column_stride] - mean);
+            const float term = square_grad * centered;
             values[col] = output[col] + (term + term);
         }
         const float mean_grad = ordered_row_sum(values, args.width, lane) / (float)args.width;
@@ -414,20 +423,24 @@ extern "C" __global__ void sm_layer_norm_affine_wide_backward(sm_layer_norm args
     float *values = scratch[threadIdx.x / 32];
     SM_WARP_ROWS(row, args.rows) {
         const float *gradient = args.input + row * args.row_stride;
-        const float *centered = args.centered + row * args.width;
+        const float *centered_row = args.centered ? args.centered + row * args.width : nullptr;
+        const float *original_row = args.original ? args.original + row * args.row_stride : nullptr;
+        const float mean = args.mean ? args.mean[row] : 0.0f;
         float *output = args.output + row * args.width;
         const float deviation = args.deviation[row];
         double divisor_sum = 0;
         for (sm_index col = lane; col < args.width; col += 32) {
             const float direct = (gradient[col * args.column_stride] * args.weight[col]) / deviation;
+            const float centered = centered_row ? centered_row[col] : (original_row[col * args.column_stride] - mean);
             values[col] = direct;
-            divisor_sum += (float)(-direct * (centered[col] / deviation));
+            divisor_sum += (float)(-direct * (centered / deviation));
         }
         const float divisor_grad = warp_row_sum(divisor_sum);
         const float square_grad = (divisor_grad / (2 * deviation)) / (float)args.width;
         double correction_sum = 0;
         for (sm_index col = lane; col < args.width; col += 32) {
-            const float term = square_grad * centered[col];
+            const float centered = centered_row ? centered_row[col] : (original_row[col * args.column_stride] - mean);
+            const float term = square_grad * centered;
             const float corrected = values[col] + (term + term);
             values[col] = corrected;
             correction_sum += corrected;

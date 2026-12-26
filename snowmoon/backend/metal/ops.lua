@@ -74,7 +74,7 @@ function ops.transfer(output, _, inputs)
     if source == "cpu" then
         -- Only the newly allocated Metal destination is mapped in this path.
         cpu.pack(output.buffer.data, input)
-        if input.buffer.index_version == input.buffer.version then
+        if input.buffer.index_version == storage.version(input.buffer) then
             storage.record_index_bounds(output.buffer, input.buffer.has_padding and 0 or 1, input.buffer.index_limit)
         end
         return

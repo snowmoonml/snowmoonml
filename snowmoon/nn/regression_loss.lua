@@ -84,9 +84,15 @@ local function margin_ranking_loss(input1, input2, target, options)
     local target_state = assert(tensor.state(target), "margin ranking loss expects a target tensor")
     for _, current in ipairs({ first_state, second_state, target_state }) do
         local format = current.buffer.dtype
-        assert(format == "float32" or format == "bfloat16",
-            "margin ranking loss expects float32 or bfloat16 tensors")
+        assert(format == "float32" or format == "float64" or format == "bfloat16",
+            "margin ranking loss expects float32, float64, or bfloat16 tensors")
         assert(current.buffer.device == first_state.buffer.device, "tensor devices must match")
+    end
+    if first_state.buffer.dtype == "float64" or second_state.buffer.dtype == "float64"
+        or target_state.buffer.dtype == "float64" then
+        assert(first_state.buffer.dtype == "float64" and second_state.buffer.dtype == "float64"
+            and target_state.buffer.dtype == "float64",
+            "margin ranking loss float64 tensors must share dtype")
     end
     assert(layout.same_shape(first_state.shape, second_state.shape)
         and layout.same_shape(first_state.shape, target_state.shape),
@@ -172,10 +178,15 @@ local function gaussian_inputs(predictions, targets, variance, name)
     local third = assert(tensor.state(variance), name .. " expects predictions, targets, and variance tensors")
     for _, current in ipairs({ first, second, third }) do
         local format = current.buffer.dtype
-        assert(format == "float32" or format == "bfloat16",
-            name .. " expects float32 or bfloat16 tensors")
+        assert(format == "float32" or format == "float64" or format == "bfloat16",
+            name .. " expects float32, float64, or bfloat16 tensors")
         assert(current.buffer.device == first.buffer.device, "tensor devices must match")
         assert(layout.same_shape(first.shape, current.shape), name .. " requires matching shapes")
+    end
+    if first.buffer.dtype == "float64" or second.buffer.dtype == "float64"
+        or third.buffer.dtype == "float64" then
+        assert(first.buffer.dtype == "float64" and second.buffer.dtype == "float64"
+            and third.buffer.dtype == "float64", name .. " float64 tensors must share dtype")
     end
     local function wide(value, current)
         return current.buffer.dtype == "bfloat16" and value:cast("float32") or value
@@ -235,8 +246,9 @@ local function non_negative_weight(value, name)
         return value
     end
     local state = assert(tensor.state(value), name .. " must be a number or tensor")
-    assert(state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16",
-        name .. " must be float32 or bfloat16")
+    assert(state.buffer.dtype == "float32" or state.buffer.dtype == "float64"
+        or state.buffer.dtype == "bfloat16",
+        name .. " must be float32, float64, or bfloat16")
     return state.buffer.dtype == "bfloat16" and value:cast("float32") or value
 end
 

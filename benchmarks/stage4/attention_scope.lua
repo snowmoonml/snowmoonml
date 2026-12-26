@@ -101,7 +101,8 @@ for _, context in ipairs(contexts) do
     end)
     assert(compact:length() == context)
     local compact_error = (compact_output - scoped_reference):abs():max():get()
-    assert(compact_error <= (device == "cuda" and 2e-4 or 2e-5), "compact cache parity mismatch: " .. compact_error)
+    local tolerance = device == "cuda" and 2e-4 or 2e-5
+    assert(compact_error <= tolerance, "compact cache parity mismatch: " .. compact_error)
     assert(compact:retained_length() <= compact:retained_capacity())
 
     local score_bytes = batch * heads * context * context * 4
@@ -124,5 +125,7 @@ for _, r in ipairs(results) do
             r.sink_visible, r.score_bytes, r.cache_bytes, r.compact_bytes,
             r.compact_retained, r.compact_capacity, r.compact_error))
 end
-print("STAGE4 attention_scope_result passed=true device=" .. device ..
-    " window=64 sink_tokens=4 cache_semantics=dense_prefix_and_compact_retention")
+local max_compact_error = 0
+for _, r in ipairs(results) do max_compact_error = math.max(max_compact_error, r.compact_error) end
+print(("STAGE4 attention_scope_result passed=true device=%s window=64 sink_tokens=4 cache_semantics=dense_prefix_and_compact_retention compact_max_error=%.9g tolerance=%g")
+    :format(device, max_compact_error, device == "cuda" and 2e-4 or 2e-5))

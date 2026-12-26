@@ -118,6 +118,11 @@ local function tracks_inputs(arity, ...)
             if observer.tracks((select(index, ...))) then return true end
         end
     end
+    if forward_observer and forward_observer.active() then
+        for index = 1, arity do
+            if forward_observer.tracks((select(index, ...))) then return true end
+        end
+    end
     return false
 end
 

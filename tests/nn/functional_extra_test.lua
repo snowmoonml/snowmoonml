@@ -4,7 +4,7 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
 
-assert(type(sm.version) == "string" and sm.version:match("^%d+%.%d+%.%d+$") ~= nil)
+assert(sm.version == require("snowmoon.version") and sm.version:match("^%d+%.%d+%.%d+%-%d+$") ~= nil)
 local x = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 })
 local w = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 })
 local b = sm.tensor({ 0.5, -0.5 }, { 2 })

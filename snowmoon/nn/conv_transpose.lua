@@ -154,7 +154,8 @@ local function make(rank, in_channels, out_channels, kernel, options)
         local supplied = supplied_weight or supplied_bias
         format = supplied and supplied.buffer.dtype or "float32"
     end
-    assert(format == "float32" or format == "bfloat16", name .. " dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        name .. " dtype must be float32 or bfloat16 or float64")
     local target_device = binding.device(options.device, options.weight,
         type(options.bias) ~= "boolean" and options.bias or nil)
     local function dimensions(value, minimum, neutral, field)
@@ -192,26 +193,15 @@ local function make(rank, in_channels, out_channels, kernel, options)
         local draw = options.seed == nil and math.random or random(options.seed)
         local weights, bound = {}, math.sqrt(6 / features)
         for i = 1, features * in_channels do weights[i] = (2 * draw() - 1) * bound end
-        if format == "bfloat16" then
-            weight = tape.require_grad(tensor.new(weights, weight_shape,
-                { device = target_device, dtype = "bfloat16" }), true)
-        else
-            weight = parameter(weights, weight_shape, target_device)
-        end
+        weight = parameter(weights, weight_shape, target_device, format)
     end
     local layer = Module(forward):register_parameter("weight", weight)
     if type(options.bias) ~= "boolean" and options.bias ~= nil then
         layer:register_parameter("bias", binding.tensor(options.bias, { out_channels }, target_device,
             format, name .. " bias"))
     elseif options.bias ~= false then
-        if format == "bfloat16" then
-            layer:register_parameter("bias", tape.require_grad(tensor.full({ out_channels }, 0,
-                { device = target_device, dtype = "bfloat16" }), true))
-        else
-            local zeros = {}
-            for i = 1, out_channels do zeros[i] = 0 end
-            layer:register_parameter("bias", parameter(zeros, nil, target_device))
-        end
+        layer:register_parameter("bias", tensor.full({ out_channels }, 0,
+            { device = target_device, dtype = format }):requires_grad_())
     end
     layer.spatial_rank, layer.name = rank, name
     layer.in_channels, layer.out_channels, layer.groups = in_channels, out_channels, groups

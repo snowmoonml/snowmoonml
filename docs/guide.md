@@ -94,6 +94,10 @@ See the [benchmark guide](../benchmarks/README.md).
   for a custom install location. `make install` runs the same build checks
   and install steps when GNU Make is already available.
 - Run `snowmoon doctor` to check LuaJIT, CPU execution, and CUDA when available.
+  JSON output includes the installed `build` identity (`id`, `source_revision`,
+  `source_checksum`, `luajit_revision`, `package_version`, `platform`,
+  `docs_revision`); release rocks generate this manifest during `make rock`
+  and bind provenance's default engine revision to `source_revision`.
   `--require-cuda` makes CUDA readiness mandatory. Add `--json` for one
   machine-readable report with `format = 1` and a status for each check.
   Exit codes are `0` for ready, `1` for core failure, `2` when required CUDA
@@ -421,12 +425,14 @@ local det = linalg.det(a)                      -- 36
 - `linalg.polar(x)`, `linalg.vander(x, options)`, and eager `linalg.matrix_exp(x)`
   provide polar decomposition, Vandermonde matrices, and matrix exponential;
   `sm.version` exposes the package version string.
-- `linalg.outer(a, b)` and `linalg.dot(a, b)` operate on 1D tensors and inherit
+- `sm.version` matches the package/rockspec version (`0.1.0-1`) and `snowmoon --version`.
+`linalg.outer(a, b)` and `linalg.dot(a, b)` operate on 1D tensors and inherit
   autograd/JIT support from `einsum`. `linalg.diag_embed(x, { offset })` embeds
   batched vectors into matrices, `linalg.diagonal(x, { offset })` extracts
   batched diagonals, `linalg.cross(a, b, { dim })` computes cross products,
   and `linalg.vector_norm(x, { ord, axis, keepdim })` computes 1/2/inf/-inf
-  norms; `linalg.svdvals(x)` returns singular values, `linalg.eigvalsh(x)`
+  norms; `linalg.svdvals(x)` returns singular values (with direct CPU
+values-only Householder/Jacobi/Gram paths), `linalg.eigvalsh(x)`
   returns symmetric eigenvalues, `linalg.orth(x)` returns a reduced QR
   orthonormal basis, and `linalg.diagflat(x)` flattens then embeds a diagonal.
   `linalg.matrix_norm(x, { ord })` computes trailing-matrix `'fro'`,
@@ -472,9 +478,15 @@ local det = linalg.det(a)                      -- 36
 - Contiguous eager CPU `float32`/`float64` untracked `cholesky` uses a direct
   batched lower-triangular backend with float32-aligned intermediate rounding;
   `solve`, `inv`, and `det` use a direct batched partial-pivoting
-  Gaussian-elimination backend. Tracked inputs, transforms, JIT capture/replay,
-  non-contiguous inputs, non-finite values, and CUDA use the differentiated
-  tensor composition.
+  Gaussian-elimination backend. Also on contiguous untracked CPU inputs,
+  `linalg.lu_solve` (including `{ transpose = true }`) solves directly from
+  dense `P`/`L`/`U` factors into one result allocation, and
+  `linalg.solve(..., { refine = N })` / `linalg.cholesky_solve(..., { refine = N })`
+  factor once, apply N residual-correction refinements, and return one result
+  allocation. Shared/broadcast right-hand sides on contiguous untracked CPU
+  matrices take these direct solve/cholesky-solve paths with one result
+  allocation. Tracked inputs, transforms, JIT capture/replay, non-contiguous
+  inputs, non-finite values, and CUDA use the differentiated tensor composition.
 - `linalg.solve(matrix, rhs)` performs Gaussian elimination with partial
   pivoting for square matrices `{n, n}` or batched matrices `{..., n, n}` and
   matching vector `{..., n}` or matrix `{..., n, k}` right-hand sides.
@@ -879,11 +891,11 @@ higher-order reverse differentiation through their composition rule.
 EmbeddingBag sum/mean and per-sample weighted pooling support forward-mode
 and higher-order reverse differentiation (including Hessian-vector products);
 pooling layout helpers are non-differentiable integer-index mappings.
-`Conv1d`, `Conv3d`, transposed convolutions, and average 2D/3D and adaptive
-average 2D/3D pooling support forward-over-reverse and nested reverse
-Hessian-vector products through differentiable unfold/fold and separable
-pooling adjoints; max-pooling derivatives explicitly reject forward and
-higher-order transforms. CTC
+`Conv1d`, `Conv3d`, transposed convolutions, max/average 2D/3D and adaptive
+2D/3D pooling support forward-over-reverse and nested reverse Hessian-vector
+products through differentiable unfold/fold, winner gather/scatter, and
+separable pooling adjoints; ceil-mode average 2D pooling uses separable
+window/divisor matrices. CTC
 loss supports forward-mode through its exact logit derivative (the scalar
 directional derivative is the gradient/logit dot product); reverse-differentiating
 that first-order JVP explicitly raises because the CTC posterior Hessian is not
@@ -1203,7 +1215,7 @@ prediction:sum():backward()
 ```
 
 For low-precision model parameters that must remain in `float16` or `bfloat16`
-while optimizer state and updates stay FP32, `sm.optim.MasterWeights(parameters)`
+while optimizer state and updates stay FP32, `sm.optim.MasterWeights(parameters, options)`
 owns separate FP32 master leaves (`parameters()`), validates and copies source
 gradients (`sync_gradients()`), writes updated masters back with
 `copy_to_model()`, and checkpoints as a component. It composes with
@@ -1500,10 +1512,12 @@ and `[in_channels, kernel_height, kernel_width, out_channels / groups]` for 2D.
 
 `sm.nn.resize2d(input, { height, width }, options)` accepts HWC and NHWC
 tensors on CPU and CUDA and propagates gradients for floating inputs.
-Bilinear mode uses half-pixel coordinates with edge clamping by default.
-Set `align_corners = true` for corner-aligned bilinear sampling.
-`mode = "nearest"` selects the nearest source pixel by its center and
-preserves integer labels and boolean masks. Resize runs in eager mode.
+Bilinear mode uses half-pixel coordinates with edge clamping by default,
+accepts float32/float64/bfloat16 inputs, and preserves float64 output and
+gradient dtype. Set `align_corners = true` for corner-aligned bilinear
+sampling. `mode = "nearest"` selects the nearest source pixel by its center
+and preserves integer labels and boolean masks. Resize composes with
+`sm.jit`, `sm.vmap`, and ONNX export.
 
 ### Spatial pooling
 
@@ -1799,8 +1813,9 @@ Training uses the current batch and requires at least two values per
 channel. Evaluation uses the saved running statistics. Select the mode
 on the layer, the enclosing model, or the forward call before using it.
 
-The options are `device`, `epsilon` (default `1e-5`), `momentum` (default
-`0.1`), and `affine` (default `true`). Momentum is the weight of the new
+The options are `device`, `dtype` (`float32`, `float64`, or `bfloat16`),
+`epsilon` (default `1e-5`), `momentum` (default `0.1`), and `affine` (default
+`true`). Momentum is the weight of the new
 batch statistics in the running averages. Training normalizes using the
 population variance and updates the running variance using the sample
 variance. Each training forward updates the averages, including each
@@ -1808,10 +1823,11 @@ microbatch in an accumulated optimizer update. A momentum of zero keeps
 the running statistics fixed.
 
 The running mean starts at zero and the running variance starts at one.
-Both are persistent FP32 buffers. The affine parameters are FP32 and the
-output preserves the input dtype for FP32 and BF16 inputs. BatchNorm
-updates its buffers once per compiled training forward. Evaluation
-reads the latest buffers without writing them.
+Both are persistent FP32 buffers for float32/BF16 layers and FP64 buffers for
+float64 layers. The affine parameters and output preserve the layer dtype;
+float64 BatchNorm uses the differentiable composition path on CPU/CUDA while
+BF16 keeps FP32 gradients. BatchNorm updates its buffers once per compiled
+training forward. Evaluation reads the latest buffers without writing them.
 
 Use `sm.remat_scope("batch_norm", fn, ...)` to reduce saved activation
 memory for first-order BatchNorm training, in eager code or with
@@ -1879,7 +1895,7 @@ separate storage so their values can be restored independently.
 
 `sm.tokenizer` provides eager host-side text tokenizers that return one-based
 token IDs compatible with `sm.nn.Embedding` and `cross_entropy`.
-`Embedding`/`EmbeddingBag` accept `dtype = "bfloat16"` weights (or infer it
+`Embedding`/`EmbeddingBag` accept `dtype = "float64"` and `dtype = "bfloat16"` weights (or infer it
 from a supplied BF16 weight); BF16 weights are cast to FP32 for lookup/pooling,
 returned as BF16, and receive FP32 gradients.
 Functional helpers `sm.nn.linear`, `sm.nn.layer_norm`, `sm.nn.conv1d`,
@@ -1965,10 +1981,24 @@ schedules; `sm.optim.zero_grad` clears leaf gradients and
 add likelihood losses; `sm.nn.multilabel_soft_margin_loss`/`MultiLabelSoftMarginLoss`
 adds multilabel soft-margin loss; and `sm.eye`/`sm.diag`/`sm.trace`/`sm.outer`/
 `sm.dot`/`sm.cross`/`sm.diag_embed` expose top-level linear-algebra aliases.
-`Linear`, `LayerNorm`, and `BatchNorm` also accept `dtype = "bfloat16"`
-parameters (or infer from supplied weights); BF16 parameters are cast to FP32
-for kernel math and receive FP32 gradients, while BF16 activation storage /
-matmul behavior preserves the module’s existing output dtype rules.
+`Linear`, `Embedding`, `EmbeddingBag`, `Bilinear`, `Conv1d`/`Conv2d`/`Conv3d`,
+`ConvTranspose1d`/`ConvTranspose2d`/`ConvTranspose3d`, `LSTM`/`GRU`/`RNN` and
+their cells, `LayerNorm`, `RMSNorm`, `GroupNorm`/`InstanceNorm`, and
+`BatchNorm` accept `dtype = "float64"` (or infer it from supplied weights)
+and preserve FP64 outputs, parameters, running statistics where applicable,
+and gradients on CPU/CUDA; pooling, LP pooling, and spatial
+unfold/fold primitives also preserve float64. `Dropout`/`Dropout1d`/`2d`/`3d`,
+`Attention` and `KVCache`, `TransformerEncoderLayer`/`TransformerDecoderLayer`/
+`Transformer`/`TransformerEncoder`/`TransformerDecoder`, `LoRA` adapters,
+`nn.init` initializers, `RoPE` tables/application, `LogSumExp`, `cross_entropy`
+(including probability targets and filters), `nll_loss`, regression,
+distribution, margin, triplet, and BCE losses, and `ctc_loss`/`ctc_decode`
+support `float64` with FP64 outputs/gradients (BF16 keeps FP32 compute/gradients);
+Transformer and Attention masks accept matching FP64 tensors or bool masks. `Linear`, `LayerNorm`, and
+`BatchNorm` also accept `dtype = "bfloat16"` parameters (or infer from
+supplied weights); BF16 parameters are cast to FP32 for kernel math and receive
+FP32 gradients, while BF16 activation storage / matmul behavior preserves the
+module’s existing output dtype rules.
 `BatchNorm` accepts supplied `weight`/`bias` parameters (requiring
 affine=true). `Conv1d`/`Conv2d`/`Conv3d`/`ConvTranspose1d`/`ConvTranspose2d`
 also accept supplied `weight` and tensor `bias` construction options.
@@ -2235,10 +2265,18 @@ same-rank/device/dtype tensors on their first dimension into a batch-first
 detached tensor (left padding supported) and can return int64 sequence lengths
 and/or a bool valid-token mask.
 `sm.data.pack_sequences(sequences, { length = n, separator = nil,
-padding_value = 0, drop_last = false, return_lengths = false, return_mask = false })`
+padding_value = 0, drop_last = false, return_lengths = false, return_mask = false,
+return_document_ids = false, return_position_ids = false })`
 concatenates dense 1D tensors into fixed-length packed rows with optional
 separators, final-row padding, dropped partial rows, valid-token counts per
-row, and/or a bool valid-token mask.
+row, a bool valid-token mask, one-based document IDs, and/or per-document
+positions. Separators belong to the preceding document (EOS-style boundary);
+for causal LM training build labels from `targets = packed:slice(2, 2, context)`
+and mask cross-document, padding, and (unless intentionally supervised)
+separator targets, for example using `ignore_index` with `cross_entropy`; the
+packed-LM gate verifies loss, gradient, and AdamW parity against unpacked
+documents with reset position IDs (`tests/nn/packed_documents_test.lua`,
+`benchmarks/stage4/packed_lm.lua`).
 
 ### Prefetch input batches
 
@@ -2687,9 +2725,10 @@ smoothing (`exp` default, `none`, `floor`, `add-k`), `smooth_value`,
 n-gram handling, and lowercase; `compute()` returns `score`, `precisions`, `bp`,
 lengths, `counts`, and `totals`. `sm.metrics.rouge(options)` streams segment-mean
 ROUGE-1/2/L/Lsum following `rouge-score` 0.1.2 tokenization/scoring
-(`use_stemmer=false`, newline-split ROUGE-Lsum, multi-reference best-F1 target
-selection) and returns per-type `{precision, recall, fmeasure}`; Porter
-stemming, NLTK sentence splitting, and bootstrap CIs are not implemented.
+(Porter stemming, configurable `split_summaries` sentence splitting,
+multi-reference best-F1 target selection), returns per-type
+`{precision, recall, fmeasure}`, and offers deterministic `ROUGE:bootstrap_ci`
+low/mid/high percentile intervals over stored segment scores.
 `sm.metrics.classwise_calibration_error(options)` computes per-class
 probability calibration over the same uniform right-boundary bins and returns
 either the macro mean or a one-based per-class list for `norm = "l1" | "l2" |
@@ -2902,11 +2941,16 @@ the listed shard headers before reading tensor data. `read_tensors` and
 weights by passing a `.safetensors.index.json` path to `save_weights` or
 `write_tensors`; `max_shard_size` is a positive exact byte limit (default
 `10 GiB`) and tensors are grouped in deterministic sorted-name order without
-splitting individual tensors. Shards are named
-`stem-00001-of-NNNNN.safetensors`, the index records `weight_map` and numeric
-`metadata.total_size`, and overwrite protection checks every shard and index
-before writing. Existing sharded tensors can be read and written to a new index
-with a different `max_shard_size` to reshard them.
+splitting individual tensors. New writes use `stem-00001-of-NNNNN.safetensors`
+names. Overwriting uses a fresh set of shard paths and then replaces the index.
+Prior shards remain available to readers holding the earlier index. The index
+records `weight_map` and numeric `metadata.total_size`. Write to a new index
+with a different `max_shard_size` to reshard existing tensors.
+
+Pass `mmap = true` to `read_tensors`, `read_tensor`, or `with_tensors` for
+single-file or sharded reads. Aligned native CPU payloads return read-only
+views that retain their mappings after the reader closes. Keep mapped contents
+immutable and clone the tensors when training requires writable storage.
 
 To build a model directly from Safetensors, let its constructor accept
 a tensor reader. `with_tensors` reads only the named tensors requested by the
@@ -3140,7 +3184,8 @@ synchronization.
 Use `sm.to_dlpack` and `sm.from_dlpack` with a native library in the same
 process. The default ABI is `DLManagedTensorVersioned`. Pass `legacy = true`
 for a library that uses `DLManagedTensor`. DLPack supports Snowmoon's FP32,
-BF16, INT32, INT64, and boolean tensors with nonnegative element strides.
+FP64, FP16, BF16, INT32, INT64, and boolean tensors with nonnegative element
+strides.
 
 ```lua
 local handle = sm.to_dlpack(sm.tensor({ 1, 2, 3 }))
@@ -3154,16 +3199,35 @@ tensor pointer to `void *` using LuaJIT FFI and pass it to `sm.from_dlpack`.
 Specify `legacy = true` for an untyped pointer to the legacy ABI. A successful
 import consumes the pointer. An import that raises leaves it with the caller.
 
-Exports produce independent CPU snapshots, including when the Snowmoon tensor
-is on CUDA. Imports copy by default to the producer's device. Pass
-`device = "cpu"` or `device = "cuda"` to choose the destination. CUDA imports
-accept pointers on Snowmoon's active CUDA device and synchronize the transfer
-before releasing the producer. Pass `copy = false` for a read-only CPU view.
-Its views keep the producer's storage alive. Keep all other aliases read-only
-for the lifetime of the shared storage.
+Exports produce independent CPU snapshots by default (`flags = IS_COPIED`),
+including when the Snowmoon tensor is on CUDA. Pass `copy = false` to export a
+zero-copy CPU or CUDA view preserving shape, strides, and byte offset; the
+handle or returned pointer retains the source tensor until its deleter runs.
+`read_only = true` sets the versioned `READ_ONLY` flag (with either copied or
+zero-copy export; legacy export rejects it). A read-only source preserved
+through zero-copy automatically keeps `READ_ONLY` on every versioned re-export;
+legacy zero-copy cannot represent read-only ownership and raises, while legacy
+copies remain independent snapshots. Imports copy by default to the producer's
+device. Pass `device = "cpu"` or `device = "cuda"` to choose the
+destination, or `copy = false` for a zero-copy CPU/CUDA view whose source
+flags (`READ_ONLY`, `IS_COPIED`, sub-byte rejection) are validated. CUDA
+transfers verifies the active device and synchronize before releasing the
+producer; zero-copy aliases keep shared storage alive until the last view is
+released.
 
 `make install` includes the native export bridge. From a checkout, `make
-dlpack-native` builds it for `bin/snowmoon run`.
+dlpack-native` builds it for `bin/snowmoon run`. Copied CPU imports widen
+signed 8/16-bit and unsigned 8/16/32-bit integer DLPack dtypes to `int32`/
+`int64`; zero-copy widening is rejected. Zero-copy exports reuse one
+shared native deleter per ABI (so repeated export/release cycles do not allocate
+unbounded FFI callbacks). Zero-copy Snowmoon aliases re-imported from the same
+managed pointer/handle share storage version tracking: writes through either
+alias bump the shared version and invalidate tensors saved for backward rather
+than silently returning stale-gradient results. Writes performed directly by
+foreign code or through third-party wrapper pointers are outside Snowmoon's
+version tracking; do not mutate storage saved by a live graph, and use
+`read_only = true` when sharing with read-only consumers. The default copied
+export remains independently owned.
 
 ### Export an inference graph to ONNX
 
@@ -3190,18 +3254,24 @@ function with supported tensor operations, fixed shapes, and valid 1-based
 indices for embedding or gather inputs. The exporter covers FP32 arithmetic,
 matmul, common activations, reductions, views, embedding and gather, plus the
 operations used by SmolLM2's full-sequence forward. Pure Lua decisions on
-shapes and other static configuration are resolved during capture. Export
-through the default FP32 precision policy. An unsupported operation or a
-branch that reads tensor values fails before the file is published.
+shapes and other static configuration are resolved during capture. Constants
+explicitly constructed inside the exported function (`sm.tensor`, `sm.full`,
+`sm.arange`, `sm.linalg.eye`) become static initializers. Export through the
+default FP32 precision policy. An unsupported operation or a branch that reads
+tensor values fails before the file is published.
 
 Pass `{ overwrite = true }` to replace an existing file. `make
 test-onnx-external` exports every fixture graph and validates each file with
 `onnx.checker.check_model(..., full_check=True)` and
 `onnx.reference.ReferenceEvaluator` (requires Python `onnx` and `numpy`; the
 engine runtime remains Python-free). The fixture suite currently validates all
-84 graphs (including loss-target, var/std, covariance, functional embedding,
-document/position mask, Llama, and functional fold/unfold lowerings) with
-maximum floating error about `3.8e-6`. The [SmolLM2 ONNX
+112 graphs (including loss-target, var/std, covariance, functional embedding,
+document/position mask, Llama, GPT-Neo/GPT-2, float64 normalization/SDPA/resize,
+float64 Linear/Bilinear/Embedding/EmbeddingBag/Conv/ConvTranspose/pooling/
+unfold/fold/RNN/GRU/LSTM, float64 Attention/Transformer layers/RoPE/losses/LoRA,
+static CTC loss, cdist, take_along_axis, and functional fold/unfold lowerings)
+with maximum floating error about
+`3.8e-6`. The [SmolLM2 ONNX
 check](../benchmarks/smollm2/README.md#onnx-export) shows how to verify a model
 in ONNX Runtime using its C++ SDK.
 
@@ -3295,8 +3365,11 @@ decrease and dtype invariants, and reports timing and CUDA memory. A
 activation storage (exercising BF16 LayerNorm/attention/loss paths) and
 FP32 master weights. GradScaler
 updates match plain optimizer updates, reject non-finite gradients atomically,
-and back off the scale across SGD, Adam, AdamW, Adamax, NAdam, Adadelta,
-Adafactor, Shampoo, Muon, and SOAP on CPU and L4 CUDA. Run
+revalidate edited/replaced/clipped gradients between `unscale_` and `step`, and
+back off the scale across SGD, Adam, AdamW, Adamax, NAdam, Adadelta,
+Adafactor, Shampoo, Muon, and SOAP on CPU and L4 CUDA; gradient clipping uses
+max-scaled stable p-norms and rejects NaN/infinite values for every norm
+including `math.huge`. Run
 `luajit benchmarks/stage4/workload.lua all cpu` or
 `MODAL_PROFILE=default node benchmarks/stage4/modal.cjs`. The Modal launcher accepts
 `--plan-gpt`, `--prepare-gpt`, and `--run-gpt`. Its CPU image downloads and
@@ -3413,8 +3486,9 @@ masks/caches retain the ordinary composition.
 
 `examples/llama/generate.lua` provides cached greedy/sampling generation for a
 local Llama directory and tokenizer (`--model`, `--tokenizer-dir`, `--prompt`,
-`--max-new-tokens`, `--temperature`, `--top-k`, `--seed`, `--device`,
-`--precision`). CUDA supports `float32`, `bfloat16` (autocast + matmul
+`--context`, `--max-new-tokens`, `--temperature`, `--top-k`, `--seed`,
+`--device`, `--precision`). `--precision float64` loads FP64 model/cache on CPU
+or CUDA. CUDA also supports `float32`, `bfloat16` (autocast + matmul
 precision), and `bfloat16_activations` (BF16 activation storage, matmul
 precision, and BF16 KV caches); non-float32 precision with CPU is rejected.
 
@@ -3428,11 +3502,46 @@ the fused BF16 RMSNorm/RoPE/SwiGLU kernels) while keeping FP32
 parameters/optimizer state.
 
 `examples/tinystories/generate.lua` provides cached greedy/sampling generation
-for a local TinyStories/HF GPT-Neo directory (`--model`, `--prompt`,
+for a local TinyStories/HF GPT-Neo directory (`--model`, `--prompt`, `--context`,
 `--max-new-tokens`, `--temperature`, `--top-k`, `--seed`, `--device`,
 `--precision`, `--tokenizer-dir`), loading tokenizer and weights from the model
-directory. CUDA supports `float32`, `bfloat16`, and
-`bfloat16_activations` (with BF16 KV caches); non-float32 CPU is rejected.
+directory. `--precision float64` loads FP64 model/cache on CPU or CUDA. CUDA
+also supports `float32`, `bfloat16`, and `bfloat16_activations` (with BF16 KV
+caches); non-float64 non-float32 CPU precision is rejected.
+
+Coverage/provenance build manifests are generated into the rock at package
+time (`snowmoon/build_identity.lua`), checked by `make test-rock`, and exposed
+by `snowmoon doctor --json` and diagnostics provenance so installed artifacts
+are distinguishable even when the API version remains `0.1.0-1`.
+
+`examples/opt/opt_model.lua` provides an OPT adapter (`config_from_hf`, `new`,
+`load_hf_weights`, `hf_tensors`, `save_pretrained`, `from_pretrained`) with
+learned positional embeddings using the OPT offset, `word_embed_proj_dim`
+input/output projections, pre-LayerNorm decoder layers, tied/untied LM heads,
+padding masks, KV-cache prefill/decode, compiled forwards, and Safetensors/
+sharded persistence. `examples/opt/generate.lua` and `examples/opt/train.lua`
+provide cached generation and identity-pinned deterministic training/resume
+CLIs (exact uint64 sampler v2, model/tokenizer/data/precision identity, FP32/
+FP64 resume parity, and context-preserving export).
+
+`examples/gpt2/train.lua` trains or resumes an HF-style GPT-2 decoder
+(`--model`, `--data`, `--steps`, `--context`, `--batch-size`, `--lr`, `--seed`,
+`--checkpoint`, `--resume`, `--output`, `--device`, `--precision
+float32|float64`) with deterministic exact uint64 sampler-v2 next-token windows
+(minimum `context + 1` corpus supported), device-placed batch tensors, AdamW,
+atomic component checkpointing, and `save_pretrained` model export. Training
+checkpoints pin model-config, tokenizer-state, raw-corpus/encoded-token stream,
+sampler identity, and precision (relocation allowed when identities match;
+changed corpus/tokenizer/model/precision or legacy unversioned checkpoints
+rejected). `save_pretrained` preflights the full output set before writing and
+publishes config atomically after weights. `examples/bert/bert_model.lua` adds
+BERT encoder/BertForMaskedLM/BertForSequenceClassification/
+BertForTokenClassification/BertForQuestionAnswering adapters with HF
+config/state-dict mapping, key-padding/pairwise masks, pooler, tied MLM head,
+classifier/QA heads, Safetensors persistence, and float64 support.
+`examples/bert/train_mlm.lua` provides deterministic masked-LM training and
+fresh-process resume with model/tokenizer/data/precision/mask-probability
+identity and context-preserving export.
 
 The reusable `examples/llama/llama_model.lua` example builds a Llama-style GQA/RoPE/RMSNorm/SwiGLU decoder from
 HuggingFace Llama configs (`config_from_hf`), supports `torch_dtype`/`dtype`
@@ -3453,6 +3562,11 @@ Safetensors files with cached forward parity. The Stage 4 Llama benchmark
 builds its model through this example module; `benchmarks/stage4/context_extension.lua`
 prototypes staged short-context → ABF → YaRN/partial/NoPE training with a fresh
 optimizer/learning-rate schedule and mid-stage checkpoint/resume per stage.
+`examples/llama/train.lua` provides deterministic Llama next-token training and
+fresh-process resume (`--checkpoint`/`--resume`/`--output`/`--precision
+float32|float64`) pinning model config, tokenizer state, corpus token stream,
+sampler version, and precision; checkpoints allow directory relocation when
+identities match, and `save_pretrained` preserves the training context.
 
 For sequence-sharded context-parallel training, create `local cp =
 group:context_parallel({ mode = "ring" })` (or `mode = "all_gather"`), keep the
@@ -3461,16 +3575,28 @@ rank's contiguous local token slice with `model(local_ids, { context_parallel =
 cp })`, compute a local cross-entropy loss, call `loss:backward()` and
 `replica:sync_gradients()`, then step the optimizer. The module applies the
 rank's global RoPE position offset automatically (or use explicit local
-`position_ids`) and supports GQA on CUDA float32/float64 ring tensors.
-`context_parallel` cannot be combined with KV caches or `attention_mask`. The
-current implementation is eager-only, first-order, contiguous equal-shard
-causal/noncausal attention with optional `window_size`/`sink_tokens` scope
-support; it still has no user masks/bias/dropout/packed document masks, and its
-per-block score tensor is `O(local_time^2)`. Scope-enabled ring masks are built
-in Lua/tensor operations per block. It is verified by
+`position_ids`) and supports GQA on CUDA float32/float64 ring/all-gather
+tensors. It accepts local `document_ids` and a global `attention_mask`
+(`[time, time]`, `[batch, time, time]`, or `[batch, head_dim, time, time]`
+with `head_dim = 1` or the query-head count, matching the input dtype; zero
+allowed and nonzero blocked), composable with causal/window/sink and document
+masks and GQA. Global `attention_bias` (alias `bias`) tensors with the same
+broadcastable shapes/dtype are added to scores before masking with
+shared/per-head semantics; biases may require gradients, returning rank-local
+query-row bias gradients (reduce across broadcast batch/head axes for shared
+biases and sum/all-reduce across CP ranks before the optimizer step).
+`context_parallel` also accepts deterministic attention-weight dropout via
+`dropout` and `seed` options: all-gather mode forwards them to SDPA over local
+query rows and full keys, while ring mode applies a deterministic per-block
+seed (`seed + block` modulo `2^32`) after each block softmax and recomputes the
+same masks in backward. `context_parallel` cannot be combined with KV caches.
+The current implementation is eager-only, first-order, contiguous equal-shard
+attention; its per-block score tensor is `O(local_time^2)`. Masks are
+built in Lua/tensor operations per block. It is verified by
 `make test-cuda-context-parallel` on two and four ranks (set
-`SNOWMOON_CP_RANKS=4` and expose four devices), including scope cases, Llama
-training gradient/update parity, and an 8192-token tiny-model ring benchmark.
+`SNOWMOON_CP_RANKS=4` and expose four devices), including scope, user-mask, and
+document-mask cases, Llama training gradient/update parity, and an 8192-token
+tiny-model ring benchmark.
 Production 128k fused ring kernels and zigzag/head-tail balancing remain future
 work.
 
@@ -3526,7 +3652,23 @@ matched LibTorch run, GPU profiling commands, and acceptance criteria.
 
 The Speech Commands v0.02 example trains a temporal Conv1d classifier on
 one-second clips. It builds log-mel features on the CPU once and keeps the
-archives, WAVs, and features under `build/speech-commands/`.
+archives, WAVs, and features under `build/speech-commands/`. Each split writes
+a `<split>.manifest.json` pinning ordered relative source paths, source and
+feature-file fingerprints, record counts, label order, and the log-mel recipe.
+Preparation writes the feature files under content-specific names and replaces
+the manifest after every file is ready. Use `make kws-features` to rebuild
+earlier cache formats. Readers verify the feature files before iteration.
+Older files can remain in the cache directory until no active run needs them.
+KWS checkpoints use the named Snowmoon component format
+(model, AdamW optimizer, step, feature/data identity, and Park–Miller sampler
+state), support `--resume`/`--checkpoint`/`--overwrite` with exact
+fresh-process resume parity, and still read published legacy weights-only
+checkpoints (fresh optimizer, sampler reconstructed from step). Exact resume
+from an earlier named checkpoint requires the cache format and runner that
+produced its feature identity. `--logits-out`
+writes `<path>.json` metadata with model identity, split, feature identity,
+class/clip counts, and logits layout; CPU/GPU replay requires matching metadata
+before comparing logits.
 
 ```sh
 make kws-features
@@ -3541,10 +3683,11 @@ per-class accuracy. Run a fixed training recipe with `--eval-split test` to
 score all 4,890 official test clips against the published 88.2% top-1
 baseline. [Speech Commands evaluation protocol](https://arxiv.org/html/1804.03209#S7.SS1)
 
-Use `--checkpoint` for the model weights and `--logits-out` for the ordered
-evaluation logits. The checkpoint is for inference. `make kws` is the
-checkout shortcut and accepts the existing `KWS_DEVICE`, `KWS_STEPS`, and
-`KWS_EVAL` overrides.
+Use `--checkpoint` for named recoverable training state, `--resume` for named
+state or published legacy weights, and `--logits-out` for the ordered
+evaluation logits plus the `.json` metadata sidecar required by CPU/GPU replay.
+`make kws` is the checkout shortcut and accepts the existing `KWS_DEVICE`,
+`KWS_STEPS`, and `KWS_EVAL` overrides.
 
 On CPU, set `SNOWMOON_OPENBLAS` to the path of a shared OpenBLAS library
 with 32-bit BLAS integers to accelerate dense matrix products. The Modal
@@ -3702,7 +3845,7 @@ ranking/standard/calibration metrics, multiclass OVO ROC AUC and OVR micro
 averaging, per-class `classification_report`, multilabel indicator
 accuracy/precision/recall/F1/IoU metrics, and threshold-binned ROC/PR curves;
 weighted text metrics, averaged or classwise calibration curves, other
-threshold-binned approximations, interpolated PR AUC, ROUGE Porter stemming/NLTK sentence splitting/bootstrap CIs,
+threshold-binned approximations, interpolated PR AUC, full Punkt model loading for ROUGE sentence splitting,
 non-whitespace BLEU tokenizers, sparse multilabel indicators, subset accuracy,
 classwise reliability curves, and other metric families are not bundled; distributed execution targets
 data-parallel/sharded single-host training rather than multi-node
@@ -3799,12 +3942,26 @@ fallback kernel on Turing and can use cuBLAS on Ampere and newer cards.
 `make test-cuda-compile` checks that NVRTC can compile the kernels on a Linux
 CPU machine with CUDA 12.x or 13.x NVRTC installed.
 
+Context-parallel attention validates rank-local arguments before any ring or
+all-gather work and exchanges a validation status first, so one rank's invalid
+options or tensor arguments fail every rank explicitly instead of hanging in
+collectives. Sharded modules provide `global_state_dict()` and accept that
+global format in `prepare_load_state_dict`/`load_state_dict`, gathering full
+state with deterministic all-gather and slicing rank-local shards for a new
+sharded replica; per-rank `state_dict()` checkpoints retain their strict
+rank/world-size checks.
+
 For replicated training, see [CUDA data parallel training](../DESIGN.md#cuda-data-parallel-training).
 For rank-local weights, gradients, and optimizer state, see [CUDA sharded training](../DESIGN.md#cuda-sharded-training).
 Run `make test-cuda-distributed` on Linux with two visible NVIDIA GPUs and
 NCCL 2.19 or newer. The suite compares replicated and sharded AdamW updates
 with single-GPU references, checks sharded checkpoint restore, and measures
-live bytes held by each rank between updates.
+live bytes held by each rank between updates. With unequal active targets per
+rank, `replica:sync_gradients()` averages rank gradients, so scale each rank's
+local mean loss by `world_size * local_active_denominator / global_denominator`
+(or accumulate unnormalized numerator losses and scale after synchronization);
+a rank with zero active targets still participates in the same collectives, and
+an all-masked update skips without changing parameters by common agreement.
 
 For causal attention with head width 64, set `tiled_attention = true` in
 the options passed to `sm.nn.Attention`. CUDA BF16 Tensor Cores handle the
@@ -4259,3 +4416,89 @@ Added optimizer `add_param_group` and `Tensor:batch_norm` method binding.
 
 Added repeatable `--stop-string TEXT` to Llama/TinyStories generation CLIs with
 decoded-stop truncation.
+
+
+Batch 33 additions: `sm.linalg.bicgstab`/`sm.bicgstab`/`Tensor:bicgstab` eager
+non-symmetric iterative solver; JSONL `skip_rows`; float64 gradient clipping and
+zeroing (`sm.optim.*`) on CPU/CUDA; differentiable context-parallel
+`attention_bias` gradients; ONNX `masked_scatter` lowering (114/114 externally
+validated graphs); max/adaptive pooling JVP/higher-order and ceil-mode average
+`pool2d` higher-order; ROUGE `split_summaries=true` and `ROUGE:bootstrap_ci`;
+GPT-2 trainer `--precision float32|float64` with checkpoint precision pinning;
+and `BertForSequenceClassification` HF adapter with persistence and classifier
+parity.
+
+
+Batch 39 additions: ONNX deterministic seeded/keyed dropout static-mask
+lowerings; `encode_batch` overflowing windows/stride with one-based
+`overflow_to_sample_mapping`; GPT-J decoder adapter, cached generation CLI,
+and deterministic training/resume CLI with independent NumPy fixture;
+QR-reusing direct CPU least-squares refinement; broadcast/shared-RHS direct CPU
+right triangular solves; ONNX average pool3d `divisor_override` lowering;
+CUDA graph `unfold3d`/`fold3d` support; and CPU `sm.memory.stats("cpu")`/
+`snapshot("cpu")` accounting.
+
+Batch 38 additions: direct CPU right-side `solve_triangular(left=false)`
+substitution with one result allocation; activation-storage support for
+`normalize`/`Normalize` and pixel shuffle/unshuffle/channel-shuffle; CUDA graph
+support for 2D/3D max/avg/adaptive pooling kernels; CPU peak reset via
+`sm.memory.reset_peak("cpu")`; DistilBERT sequence-classification training in
+the BERT classifier CLI; Qwen2/Mistral KV-cache prefill/decode parity and
+training/generation CLI integration; expanded externally validated ONNX
+fixtures (126/126 graphs) for scan, movement, NaN transforms, and linalg
+decompositions/solves/matrix functions; and per-example `sm.vmap` fallback for
+automatic-scaling `linalg.matrix_exp`.
+
+Batch 38 additions: direct CPU right-side `solve_triangular(left=false)`
+substitution with one result allocation; activation-storage support for
+`normalize`/`Normalize` and pixel shuffle/unshuffle/channel-shuffle; CUDA graph
+support for 2D/3D max/avg/adaptive pooling kernels; CPU peak reset via
+`sm.memory.reset_peak("cpu")`; DistilBERT sequence-classification training in
+the BERT classifier CLI; Qwen2/Mistral KV-cache prefill/decode parity and
+training/generation CLI integration; expanded externally validated ONNX
+fixtures (126/126 graphs) for scan, movement, NaN transforms, and linalg
+decompositions/solves/matrix functions; and per-example `sm.vmap` fallback for
+automatic-scaling `linalg.matrix_exp`.
+
+Batch 37 additions: sharded Safetensors `mmap = true` reads and mmap support in
+`with_tensors`/`read_tensor`; one-allocation direct CPU upper/refined
+`linalg.cholesky_solve`; JIT trace serialization for compiled modules with
+read-only constants and captured immutable random keys; Qwen2/Mistral
+config/projection-bias support in the Llama-family adapter with independent
+NumPy fixtures; expanded ONNX conv1d/conv_transpose1d option parity and
+constant triangular-index fixtures (121/121 externally validated graphs);
+explicit positive-output validation for 1D pooling modules; and a deterministic
+BERT sequence-classification training/resume CLI with checkpoint identity and
+FP64 parity.
+
+Batch 36 additions: linalg `matrix_rank`/`cond`/`matrix_norm(ord="nuc")` now
+route through values-only `svdvals` when possible and export to ONNX; expanded
+ONNX export fixtures for values-only linalg, reflection/replication/circular
+padding, `masked_fill`, `outer`, and `meshgrid`; `sm.vmap` coverage tests for
+gather/scatter/indexing/tile/normalize/layer_norm; JSONL nested dot-path
+`fields` projection; DistilBERT encoder/sequence-classifier adapter; GPT-Neo
+training/resume CLI; CPU tensor storage accounting in
+`sm.diagnostics.memory("cpu")`; read-only zero-copy Safetensors `mmap = true`
+reads; JIT trace serialization with `sm.jit_export`/`sm.jit_import`; and
+widened/nonzero-byte-offset DLPack import coverage. External ONNX validation
+passes 117/117 graphs.
+
+Batch 35 additions: `MasterWeights` float64 master dtype option; autocast
+activation storage for scaled dot-product attention; copied DLPack import
+widening for signed/unsigned 8/16/32-bit integers; `BertForQuestionAnswering`
+head with start/end logits; deterministic BERT MLM training CLI with
+checkpoint identity and FP64 parity (plus float64 `cross_entropy` ignore-index
+dtype fix); `ShardedModule:publish_global_checkpoint`/
+`load_global_checkpoint`; `sm.vmap` support for `masked_scatter`; compiled
+`sm.jit` coverage for Llama/GPT-Neo/BERT classifier/token/QA heads; and direct
+CPU values-only `svdvals`/`eigvalsh` paths.
+
+Batch 34 additions: context-parallel attention dropout (`dropout`/`seed`, with
+deterministic ring block seeds and all-gather SDPA parity); sharded global
+optimizer-state resharding (`global_optimizer_state_dict`/
+`prepare_load_optimizer_state_dict`/`load_optimizer_state_dict`); GMRES
+(`sm.linalg.gmres`/`sm.gmres`/`Tensor:gmres`); Llama next-token training CLI
+with checkpoint identity and FP64 parity; `BertForTokenClassification` adapter;
+CSV `columns` and JSONL `fields` projection; BatchNorm CUDA activation storage
+under autocast; `GradScaler:step_with_grads`; profiling Lua-heap and CUDA
+allocator memory snapshots; and explicit `layer_norm` remat policy mode.

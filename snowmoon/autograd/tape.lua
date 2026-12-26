@@ -5,6 +5,7 @@ local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
 local forward = require("snowmoon.autograd.forward")
 local replay = require("snowmoon.core.replay")
+local storage = require("snowmoon.core.storage")
 local tensor = require("snowmoon.core.tensor")
 
 local tape = {}
@@ -188,7 +189,7 @@ function tape.before_write(count, ...)
 end
 
 function tape.verify_version(name, label, value, expected)
-    local actual = tensor.state(value).buffer.version
+    local actual = storage.version(tensor.state(value).buffer)
     if actual ~= expected then
         error(("%s saved %s was modified in place (expected version %s, got %s)")
             :format(name, label, expected, actual), 0)
@@ -219,7 +220,7 @@ local function record(graph, definition, arity, result, plan, ...)
     for _, index in ipairs(save or {}) do
         local state = tensor.state(arguments[index])
         if state then
-            saved[index] = state.buffer.version
+            saved[index] = storage.version(state.buffer)
         end
     end
     local save_output = definition.save_output
@@ -230,7 +231,7 @@ local function record(graph, definition, arity, result, plan, ...)
     -- Each result owns its node, so dropping a result releases its unused predecessors together.
     attach(graph, result, {
         definition = definition, arity = arity, plan = plan, parents = parents, arguments = arguments, saved = saved,
-        output_version = save_output and tensor.state(result).buffer.version or nil,
+        output_version = save_output and storage.version(tensor.state(result).buffer) or nil,
     })
 end
 

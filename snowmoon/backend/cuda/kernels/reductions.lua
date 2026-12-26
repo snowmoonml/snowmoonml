@@ -275,7 +275,8 @@ extern "C" __global__ void sm_grad_norm_partials(const __grid_constant__ sm_grad
     double total = 0;
     SM_GRID_LOOP(i, args.count) {
         const sm_index offset = args.rank == 0 ? i : position(i, shape, shape + args.rank, args.rank);
-        const double value = args.input[offset];
+        const double value = args.float64 ? ((const double *)args.input)[offset]
+            : (double)((const float *)args.input)[offset];
         total += value * value;
     }
     total = sum_block(total);
@@ -295,7 +296,12 @@ extern "C" __global__ void sm_grad_clip_scale(const __grid_constant__ sm_grad_cl
     const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
     SM_GRID_LOOP(i, args.count) {
         const sm_index offset = args.rank == 0 ? i : position(i, shape, shape + args.rank, args.rank);
-        args.output[args.inplace ? offset : i] = (double)args.input[offset] * args.factor;
+        const sm_index target = args.inplace ? offset : i;
+        if (args.float64) {
+            ((double *)args.output)[target] = ((const double *)args.input)[offset] * args.factor;
+        } else {
+            ((float *)args.output)[target] = (float)((double)((const float *)args.input)[offset] * args.factor);
+        }
     }
 }
 
@@ -304,13 +310,16 @@ extern "C" __global__ void sm_grad_clip_value(const __grid_constant__ sm_grad_cl
     const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
     SM_GRID_LOOP(i, args.count) {
         const sm_index offset = args.rank == 0 ? i : position(i, shape, shape + args.rank, args.rank);
-        double value = (double)args.input[offset];
+        const sm_index target = args.inplace ? offset : i;
+        double value = args.float64 ? ((const double *)args.input)[offset]
+            : (double)((const float *)args.input)[offset];
         const double limit = args.factor;
         if (value == value) {
             if (value > limit) value = limit;
             else if (value < -limit) value = -limit;
         }
-        args.output[args.inplace ? offset : i] = (float)value;
+        if (args.float64) ((double *)args.output)[target] = value;
+        else ((float *)args.output)[target] = (float)value;
     }
 }
 

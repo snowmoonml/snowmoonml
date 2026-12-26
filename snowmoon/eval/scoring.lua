@@ -13,6 +13,7 @@ local classification = require("snowmoon.metrics.classification")
 local probabilistic = require("snowmoon.metrics.probabilistic")
 local text_errors = require("snowmoon.metrics.text.errors")
 local generation = require("snowmoon.generation.init")
+local cross_entropy = require("snowmoon.ops.composites.cross_entropy")
 
 local scoring = {}
 
@@ -41,6 +42,28 @@ local function finite(value, label)
     assert(type(value) == "number" and value == value and math.abs(value) < math.huge,
         label .. " must be a finite number")
     return value
+end
+
+local function new_hash()
+    local a, b, length = 0, 0, 0
+    local hash = {}
+    function hash.feed(text)
+        text = tostring(text)
+        length = length + #text
+        for index = 1, #text do
+            local byte = text:byte(index)
+            a = (a * 257 + byte) % 2147483647
+            b = (b * 65599 + byte) % 2147483629
+        end
+    end
+    function hash.field(value)
+        local text = tostring(value)
+        hash.feed(#text .. ":" .. text .. ";")
+    end
+    function hash.finish()
+        return ("%d-%d-%d"):format(length, a, b)
+    end
+    return hash
 end
 
 local function dense_tokens(values, label)
@@ -90,6 +113,44 @@ local function validate_provenance(value)
     return object(copied)
 end
 
+local function split_fingerprint(task, split, items)
+    local a, b, length = 0, 0, 0
+    local function feed(text)
+        text = tostring(text)
+        length = length + #text
+        for index = 1, #text do
+            local byte = text:byte(index)
+            a = (a * 257 + byte) % 2147483647
+            b = (b * 65599 + byte) % 2147483629
+        end
+    end
+    local function field(value)
+        local text = tostring(value)
+        feed(#text .. ":" .. text .. ";")
+    end
+    field("eval-split-v1")
+    field(task.name)
+    field(task.formulation)
+    field(split)
+    field(#items)
+    for _, item in ipairs(items) do
+        field(item.id)
+        field(item.prompt)
+        field(item.mode)
+        if item.choices ~= nil then
+            field("choices")
+            field(#item.choices)
+            for _, choice in ipairs(item.choices) do field(choice) end
+            field("answer")
+            field(item.answer)
+        else
+            field("target")
+            field(item.target)
+        end
+    end
+    return ("%d-%d-%d"):format(length, a, b)
+end
+
 local function select_items(task, options)
     assert(type(task) == "table" and type(task.splits) == "table",
         "expected a task created by sm.eval.task")
@@ -121,7 +182,7 @@ local function task_metadata(task)
     })
 end
 
-local function forward_rows(forward, token_ids, device)
+local function forward_logits(forward, token_ids, device)
     local input = tensor.new_indices(token_ids, { 1, #token_ids }, { dtype = "int64", device = device })
     local logits = forward(input)
     local state = tensor.state(logits)
@@ -134,25 +195,21 @@ local function forward_rows(forward, token_ids, device)
     if state.buffer.dtype == "bfloat16" or state.buffer.dtype == "float16" then
         logits = logits:cast("float32")
     end
-    local raw = logits:detach():to_table()
-    return raw[1], state.shape[3]
+    return logits:detach(), state.shape[3]
 end
 
-local function row_logprob(row, target, label)
-    local maximum = -math.huge
-    for index = 1, #row do
-        local value = tonumber(row[index])
-        assert(type(value) == "number" and value == value and math.abs(value) < math.huge,
-            label .. " forward logits must be finite")
-        if value > maximum then maximum = value end
-    end
-    local total = 0
-    for index = 1, #row do total = total + math.exp(tonumber(row[index]) - maximum) end
-    local log_norm = maximum + math.log(total)
-    local value = tonumber(row[target])
-    local result = value - log_norm
-    assert(result == result and math.abs(result) < math.huge, label .. " log-probability must be finite")
-    return result
+local function continuation_logprob(logits, prompt_length, choice_ids, device, index)
+    local choice_count = #choice_ids
+    local selected = logits:slice(2, prompt_length, prompt_length + choice_count - 1):contiguous()
+    assert(selected:isfinite():all():get(), "eval choice " .. tostring(index) .. " forward logits must be finite")
+    local targets = tensor.new_indices(choice_ids, { choice_count },
+        { dtype = "int64", device = device })
+    local total = cross_entropy(selected:reshape({ choice_count, selected:shape()[3] }):cast("float64"),
+        targets, { reduction = "sum" }):get()
+    local logprob = -total
+    assert(logprob == logprob and math.abs(logprob) < math.huge,
+        "eval choice " .. tostring(index) .. " token log-probability must be finite")
+    return logprob
 end
 
 local function group_items(items)
@@ -305,7 +362,11 @@ function scoring.loglikelihood(task, options)
     local provenance = validate_provenance(options.provenance)
     local metadata = task_metadata(task)
     local items, split, final_test = select_items(task, options)
+    local fingerprint = split_fingerprint(task, split, items)
     local choices_count
+    local identity = new_hash()
+    identity.field("eval-choice-encoded-inputs-v1")
+    identity.field(#items)
     local runs = tape.no_grad(function()
         local results = {}
         for _, item in ipairs(items) do
@@ -320,19 +381,18 @@ function scoring.loglikelihood(task, options)
                 choice_ids = dense_tokens(choice_ids, "choice token IDs")
                 assert(#prompt_ids > 0, "eval prompt token IDs must be non-empty")
                 assert(#choice_ids > 0, "eval choice token IDs must be non-empty")
+                identity.field(#prompt_ids)
+                for _, token in ipairs(prompt_ids) do identity.field(token) end
+                identity.field(#choice_ids)
+                for _, token in ipairs(choice_ids) do identity.field(token) end
                 local combined = {}
                 for token = 1, #prompt_ids do combined[#combined + 1] = prompt_ids[token] end
                 for token = 1, #choice_ids do combined[#combined + 1] = choice_ids[token] end
-                local rows, vocab = forward_rows(options.forward, combined, device)
+                local logits, vocab = forward_logits(options.forward, combined, device)
                 for token = 1, #combined do
                     assert(combined[token] <= vocab, "eval input token ID exceeds forward vocabulary")
                 end
-                local logprob = 0
-                for token = 1, #choice_ids do
-                    local position = #prompt_ids + token - 1
-                    logprob = logprob + row_logprob(rows[position], choice_ids[token],
-                        "eval choice " .. tostring(index) .. " token " .. tostring(token))
-                end
+                local logprob = continuation_logprob(logits, #prompt_ids, choice_ids, device, index)
                 assert(logprob == logprob and math.abs(logprob) < math.huge,
                     "eval choice log-probability must be finite")
                 local length
@@ -391,13 +451,26 @@ function scoring.loglikelihood(task, options)
         schema = "snowmoon.eval.v1",
         task = metadata,
         split = split,
+        split_fingerprint = fingerprint,
         final_test = final_test,
         provenance = provenance,
-        settings = object({ normalization = normalization }),
+        settings = object({ normalization = normalization, encoded_input_identity = identity.finish() }),
         runs = run_list,
         metrics = compute_cf_metrics(runs, choices_count),
         seed_summary = array({}),
     })
+end
+
+local function generation_array(value)
+    local result = array({})
+    for index, item in ipairs(value) do
+        result[index] = type(item) == "table" and generation_array(item) or item
+    end
+    return result
+end
+
+local function has_callbacks(value)
+    return type(value) == "function" or (type(value) == "table" and #value > 0)
 end
 
 function scoring.generate(task, options)
@@ -405,7 +478,7 @@ function scoring.generate(task, options)
     assert(type(options) == "table", "eval options must be a table")
     local allowed = { split = true, allow_final_test = true, forward = true, device = true,
         provenance = true, encode = true, decode = true, generation_options = true,
-        seeds = true, extract = true }
+        seeds = true, extract = true, recipe_identity = true }
     for key in pairs(options) do
         assert(allowed[key], "unknown eval option: " .. tostring(key))
     end
@@ -414,16 +487,31 @@ function scoring.generate(task, options)
     assert(type(options.decode) == "function", "fg eval requires decode(token_ids)")
     assert(type(options.generation_options) == "table", "fg eval requires generation_options")
     if options.extract ~= nil then assert(type(options.extract) == "function", "eval extract must be a function") end
+    local recipe_identity = options.recipe_identity
+    assert(recipe_identity == nil or (type(recipe_identity) == "string" and recipe_identity:match("%S")),
+        "fg eval recipe_identity must be a nonempty string")
     local device = options.device == nil and "cpu" or options.device
     assert(device == "cpu" or device == "cuda", "eval device must be cpu or cuda")
     local provenance = validate_provenance(options.provenance)
     local metadata = task_metadata(task)
     local items, split, final_test = select_items(task, options)
+    local fingerprint = split_fingerprint(task, split, items)
 
     local generation_options = {}
     for key, value in pairs(options.generation_options) do generation_options[key] = value end
     assert(generation_options.max_new_tokens ~= nil or generation_options.max_length ~= nil,
         "eval generation_options requires max_new_tokens or max_length")
+    local encoded_prompts = {}
+    local input_identity = new_hash()
+    input_identity.field("eval-generation-encoded-prompts-v1")
+    input_identity.field(#items)
+    for item_index, item in ipairs(items) do
+        local prompt_ids = dense_tokens(options.encode(item.prompt), "encoded prompt token IDs")
+        assert(#prompt_ids > 0, "eval prompt token IDs must be non-empty")
+        encoded_prompts[item_index] = prompt_ids
+        input_identity.field(#prompt_ids)
+        for _, token in ipairs(prompt_ids) do input_identity.field(token) end
+    end
     if generation_options.num_return_sequences ~= nil then
         assert(generation_options.num_return_sequences == 1,
             "eval free-form generation requires num_return_sequences = 1; use seeds for repeated samples")
@@ -455,8 +543,8 @@ function scoring.generate(task, options)
             for key, value in pairs(generation_options) do run_options[key] = value end
             if spec.seed ~= nil then run_options.source = prng.key(spec.seed) end
             local results = {}
-            for _, item in ipairs(items) do
-                local prompt_ids = dense_tokens(options.encode(item.prompt), "encoded prompt token IDs")
+            for item_index, item in ipairs(items) do
+                local prompt_ids = encoded_prompts[item_index]
                 local input = tensor.new_indices(prompt_ids, { 1, #prompt_ids },
                     { dtype = "int64", device = device })
                 local output = generation.generate(options.forward, input, run_options)
@@ -511,8 +599,9 @@ function scoring.generate(task, options)
         "max_new_tokens", "max_length", "min_length", "min_new_tokens", "num_beams",
         "num_beam_groups", "diversity_penalty", "do_sample", "temperature", "top_k", "top_p",
         "typical_p", "min_p", "repetition_penalty", "frequency_penalty", "presence_penalty",
-        "no_repeat_ngram_size", "pad_token_id", "forced_bos_token_id", "forced_eos_token_id",
-        "use_cache", "output_scores", "output_beam_indices",
+        "no_repeat_ngram_size", "pad_token_id", "eos_token_id", "forced_bos_token_id",
+        "forced_eos_token_id", "early_stopping", "use_cache", "output_scores", "output_beam_indices",
+        "length_penalty", "num_return_sequences", "min_tokens_to_keep", "num_assistant_tokens",
     }
     for _, key in ipairs(scalar_options) do
         local value = generation_options[key]
@@ -520,17 +609,44 @@ function scoring.generate(task, options)
             generation_settings[key] = value
         end
     end
+    for _, key in ipairs({ "eos_token_id", "forced_eos_token_id", "forced_bos_token_id", "pad_token_id",
+        "bad_words_ids", "suppress_tokens", "begin_suppress_tokens", "force_words_ids", "forced_tokens" }) do
+        local value = generation_options[key]
+        if type(value) == "table" then
+            generation_settings[key] = generation_array(value)
+        end
+    end
+    if type(generation_options.logit_bias) == "table" then
+        local bias = object({})
+        for token, value in pairs(generation_options.logit_bias) do
+            bias[string.format("%.0f", token)] = value
+        end
+        generation_settings.logit_bias = bias
+    end
+    local generation_settings_with_identity = object({
+        token_ids = object(generation_settings),
+        encoded_input_identity = input_identity.finish(),
+        stopping_criteria = has_callbacks(generation_options.stopping_criteria),
+        row_stopping_criteria = has_callbacks(generation_options.row_stopping_criteria),
+        logits_processors = has_callbacks(generation_options.logits_processor),
+        has_prefix_callback = generation_options.prefix_allowed_tokens_fn ~= nil,
+        has_attention_mask = generation_options.attention_mask ~= nil,
+        has_assistant_model = generation_options.assistant_model ~= nil,
+        has_random_source = generation_options.source ~= nil,
+    })
     local settings = object({
         seeds = array(seeds or {}),
         exact_match_lowercase = task.exact_match_lowercase == true,
         uses_sampling = generation_options.do_sample == true,
         has_extract = options.extract ~= nil,
-        generation = object(generation_settings),
+        recipe_identity = recipe_identity,
+        generation = generation_settings_with_identity,
     })
     return object({
         schema = "snowmoon.eval.v1",
         task = metadata,
         split = split,
+        split_fingerprint = fingerprint,
         final_test = final_test,
         provenance = provenance,
         settings = settings,

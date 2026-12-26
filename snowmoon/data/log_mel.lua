@@ -18,9 +18,12 @@ return function(sample_rate, frame_size, hop_size, bands, options)
     assert(options == nil or type(options) == "table", "log_mel options must be a table")
     options = options or {}
     for key in pairs(options) do
-        assert(key == "fmin" or key == "fmax" or key == "power" or key == "amin",
+        assert(key == "fmin" or key == "fmax" or key == "power" or key == "amin" or key == "channels",
             "unknown log_mel option: " .. tostring(key))
     end
+    local channels = options.channels == nil and 1 or options.channels
+    assert(positive_integer(channels) and channels <= 65535,
+        "log_mel channels must be a positive integer up to 65535")
     local function finite(value, label)
         assert(type(value) == "number" and value == value and math.abs(value) < math.huge,
             "log_mel " .. label .. " must be a finite number")
@@ -63,6 +66,20 @@ return function(sample_rate, frame_size, hop_size, bands, options)
     return function(samples, sample_count)
         sample_count = sample_count or #samples
         assert(positive_integer(sample_count) and sample_count >= #samples, "invalid log-mel sample count")
+        if channels > 1 then
+            assert(sample_count % channels == 0, "log_mel sample_count must be a multiple of channels")
+            local mixed = {}
+            local frame_count = sample_count / channels
+            for frame = 0, frame_count - 1 do
+                local total = 0
+                for channel = 0, channels - 1 do
+                    total = total + (samples[frame * channels + channel + 1] or 0)
+                end
+                mixed[frame + 1] = total / channels
+            end
+            samples = mixed
+            sample_count = frame_count
+        end
         local values, real, imaginary = {}, {}, {}
         local frames = math.max(1, 1 + math.floor((sample_count - frame_size) / hop_size))
         for frame = 0, frames - 1 do

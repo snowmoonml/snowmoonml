@@ -9,6 +9,8 @@ local precision = require("snowmoon.core.precision")
 local proto = require("snowmoon.jit.onnx_proto")
 local spatial = require("snowmoon.jit.onnx_lower_spatial")
 local rope_lower = require("snowmoon.jit.onnx_lower_rope")
+local dropout_lower = require("snowmoon.jit.onnx_lower_dropout")
+local pool_lower = require("snowmoon.jit.onnx_lower_pool")
 local replay = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
 local trace = require("snowmoon.jit.trace")
@@ -111,6 +113,8 @@ local function lower(graph, examples, options)
             initializer = initializer, scalar = scalar }
         if spatial.kinds[kind] then return spatial.translate(env, kind, args, output) end
         if rope_lower.kinds[kind] then return rope_lower.translate(env, kind, args, output) end
+        if dropout_lower.kinds[kind] then return dropout_lower.translate(env, kind, args, output) end
+        if pool_lower.kinds[kind] then return pool_lower.translate(env, kind, args, output) end
         if kind == "recurrent_zero_state" or kind == "recurrent_zero_states" then
             local zeros = tensor.full(output.shape, 0, { dtype = output.dtype })
             emit("Identity", { initializer(zeros) }, output)
@@ -317,62 +321,6 @@ local function lower(graph, examples, options)
                     emit("Identity", { source }, output)
                 end
             end
-        elseif kind == "pool2d" then
-            local source = math_arg(1, output.dtype)
-            local kh, kw, sh, sw, ph, pw = args[2], args[3], args[4], args[5], args[6], args[7]
-            local maximum, include_padding, ceil_mode = args[8], args[9], args[10]
-            assert(#source.shape == 4, "ONNX pool2d expects [batch, height, width, channels]")
-            assert(output.shape[2] > 0 and output.shape[3] > 0,
-                "ONNX pool2d requires positive output spatial extents")
-            local nchw, pooled = { name = output.name .. "_nchw" }, { name = output.name .. "_pooled" }
-            emit("Transpose", { source }, nchw, { { "perm", { 0, 3, 1, 2 } } })
-            local attrs = {
-                { "kernel_shape", { kh, kw } }, { "strides", { sh, sw } }, { "pads", { ph, pw, ph, pw } },
-                { "ceil_mode", ceil_mode and 1 or 0 },
-            }
-            if maximum then
-                emit("MaxPool", { nchw }, pooled, attrs)
-            elseif ceil_mode and include_padding then
-                local padded_input = { name = output.name .. "_padded" }
-                local padded_nchw = { name = output.name .. "_padded_nchw" }
-                emit("Pad", { source, indices({ 0, ph, pw, 0, 0, ph, pw, 0 }, { 8 }, "int64"),
-                    scalar(0, output.dtype) }, padded_input)
-                emit("Transpose", { padded_input }, padded_nchw, { { "perm", { 0, 3, 1, 2 } } })
-                emit("AveragePool", { padded_nchw }, pooled,
-                    { { "kernel_shape", { kh, kw } }, { "strides", { sh, sw } }, { "pads", { 0, 0, 0, 0 } },
-                      { "ceil_mode", 1 }, { "count_include_pad", 0 } })
-            else
-                attrs[#attrs + 1] = { "count_include_pad", (not ceil_mode and include_padding) and 1 or 0 }
-                emit("AveragePool", { nchw }, pooled, attrs)
-            end
-            emit("Transpose", { pooled }, output, { { "perm", { 0, 2, 3, 1 } } })
-        elseif kind == "pool3d" then
-            local source = math_arg(1, output.dtype)
-            local kernel, strides, padding, dilation = args[2], args[3], args[4], args[5]
-            local maximum, ceil_mode, include_padding, divisor = args[6], args[7], args[8], args[9]
-            assert(divisor == nil, "ONNX pool3d does not support divisor_override")
-            assert(#source.shape == 5, "ONNX pool3d expects [batch, depth, height, width, channels]")
-            assert(output.shape[2] > 0 and output.shape[3] > 0 and output.shape[4] > 0,
-                "ONNX pool3d requires positive output spatial extents")
-            if not maximum then
-                assert(dilation[1] == 1 and dilation[2] == 1 and dilation[3] == 1,
-                    "ONNX average pool3d does not support dilation")
-            end
-            local ncdhw, pooled = { name = output.name .. "_ncdhw" }, { name = output.name .. "_pooled" }
-            emit("Transpose", { source }, ncdhw, { { "perm", { 0, 4, 1, 2, 3 } } })
-            local attrs = {
-                { "kernel_shape", kernel }, { "strides", strides },
-                { "pads", { padding[1], padding[2], padding[3], padding[1], padding[2], padding[3] } },
-                { "ceil_mode", ceil_mode and 1 or 0 },
-            }
-            if maximum then
-                attrs[#attrs + 1] = { "dilations", dilation }
-                emit("MaxPool", { ncdhw }, pooled, attrs)
-            else
-                attrs[#attrs + 1] = { "count_include_pad", include_padding and 1 or 0 }
-                emit("AveragePool", { ncdhw }, pooled, attrs)
-            end
-            emit("Transpose", { pooled }, output, { { "perm", { 0, 2, 3, 4, 1 } } })
         elseif kind == "stack_axis" then
             emit("Unsqueeze", { arg(1), indices({ args[2] - 1 }) }, output)
         elseif kind == "select" then
@@ -559,7 +507,8 @@ local function lower(graph, examples, options)
             local samples, mode, zero_padding
             if kind == "weighted_embedding_bag" then samples, mode, zero_padding = arg(4), args[5], args[6]
             else mode, zero_padding = args[4], args[5] end
-            assert(weight.dtype == "float32", "ONNX embedding_bag requires float32 weights")
+            assert(weight.dtype == "float32" or weight.dtype == "float64",
+                "ONNX embedding_bag requires float32 or float64 weights")
             assert(#ids.shape == 1 and #offsets.shape == 1, "ONNX embedding_bag expects flat ids and offsets")
             assert(mode == "sum" or mode == "mean", "ONNX embedding_bag mode must be sum or mean")
             local bags = offsets.shape[1] - 1
@@ -629,7 +578,7 @@ local function lower(graph, examples, options)
                     emit("Concat", mask_rows, membership, { { "axis", 0 } })
                 end
                 local membership_float, pooled = { name = output.name .. "_membership_float" }, { name = output.name .. "_pooled" }
-                cast(membership, membership_float, "float32")
+                cast(membership, membership_float, weight.dtype)
                 emit("MatMul", { membership_float, rows }, pooled)
                 if mode == "mean" then
                     local lengths = { name = output.name .. "_lengths" }
@@ -638,7 +587,7 @@ local function lower(graph, examples, options)
                     if zero_padding then
                         local padding_float, padded_rows = { name = output.name .. "_padding_float" }, { name = output.name .. "_padded_rows" }
                         local padding_counts = { name = output.name .. "_padding_counts" }
-                        cast(padding_mask, padding_float, "float32")
+                        cast(padding_mask, padding_float, weight.dtype)
                         emit("Mul", { membership_float, padding_float }, padded_rows)
                         emit("ReduceSum", { padded_rows, indices({ 1 }, { 1 }, "int64") }, padding_counts, { { "keepdims", 1 } })
                         divisor = { name = output.name .. "_valid_lengths" }
@@ -710,6 +659,40 @@ local function lower(graph, examples, options)
                     emit("Concat", { count, flat }, output, { { "axis", 0 } })
                 end
             end
+        elseif kind == "masked_scatter" then
+            local target, mask, source = arg(1, output.dtype), arg(2), arg(3, output.dtype)
+            assert(target.dtype == source.dtype and target.dtype == output.dtype,
+                "ONNX masked_scatter requires matching input and source dtypes")
+            assert(mask.dtype == "bool", "ONNX masked_scatter requires a boolean mask")
+            local count = 1
+            for axis = 1, #target.shape do count = count * target.shape[axis] end
+            local mask_work = mask
+            if mask.dtype == "bool" then
+                mask_work = { name = output.name .. "_mask_int" }
+                cast(mask, mask_work, "int64")
+            end
+            local mask_flat = { name = output.name .. "_mask_flat" }
+            local nonzero = { name = output.name .. "_nonzero" }
+            local positions = { name = output.name .. "_positions" }
+            local source_flat = { name = output.name .. "_source_flat" }
+            local position_shape = { name = output.name .. "_position_shape" }
+            local count_scalar = { name = output.name .. "_count_scalar" }
+            local range = { name = output.name .. "_range" }
+            local updates = { name = output.name .. "_updates" }
+            local target_flat = { name = output.name .. "_target_flat" }
+            local scattered = { name = output.name .. "_scattered" }
+            emit("Reshape", { mask_work, indices({ count }, { 1 }, "int64") }, mask_flat)
+            emit("NonZero", { mask_flat }, nonzero)
+            emit("Reshape", { nonzero, indices({ -1 }, { 1 }, "int64") }, positions)
+            emit("Reshape", { source, indices({ -1 }, { 1 }, "int64") }, source_flat)
+            emit("Shape", { positions }, position_shape)
+            emit("Squeeze", { position_shape, indices({ 0 }, { 1 }, "int64") }, count_scalar)
+            emit("Range", { scalar(0, "int64"), count_scalar, scalar(1, "int64") }, range)
+            emit("Gather", { source_flat, range }, updates, { { "axis", 0 } })
+            emit("Reshape", { target, indices({ count }, { 1 }, "int64") }, target_flat)
+            emit("ScatterElements", { target_flat, positions, updates }, scattered,
+                { { "axis", 0 }, { "reduction", "none" } })
+            emit("Reshape", { scattered, indices(target.shape, { #target.shape }, "int64") }, output)
         elseif kind == "scatter" or kind == "scatter_add" then
             local target, index_tensor, updates = math_arg(1, output.dtype), arg(2), math_arg(3, output.dtype)
             assert(#target.shape >= 1, "ONNX " .. kind .. " requires a rank >= 1 target")
@@ -756,7 +739,7 @@ local function lower(graph, examples, options)
                     { "noop_with_empty_axes", type(axis) == "table" and #axis == 0 and 1 or 0 } })
             cast(reduced, output, "bool")
         elseif kind == "attention_causal_mask" then
-            local anchor = tensor.empty({ 0 }, "cpu", "float32")
+            local anchor = tensor.empty({ 0 }, "cpu", output.dtype)
             emit("Identity", { initializer(causal_mask(anchor, args[2], args[3], args[4])) }, output)
         elseif kind == "attention_document_mask" then
             local ids = arg(1)
@@ -847,7 +830,7 @@ local function lower(graph, examples, options)
                     values[#values + 1] = allowed and 1 or 0
                 end
             end
-            emit("Identity", { initializer(tensor.new(values, { queries, keys }, { dtype = "float32" })) }, output)
+            emit("Identity", { initializer(tensor.new(values, { queries, keys }, { dtype = output.dtype })) }, output)
         elseif kind == "slice" then
             local source, axis = arg(1), args[2]
             emit("Slice", { source, indices({ (args[3] or 1) - 1 }), indices({ args[4] or source.shape[axis] }),

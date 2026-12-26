@@ -83,12 +83,15 @@ function checkpoint.save_weights(path, model, options)
     return checkpoint.save(path, { model = model }, options)
 end
 
-local function tensor_read_options(path, options, allow_device)
+local function tensor_read_options(path, options, allow_device, allow_mmap)
     local format = weight_path(path)
     assert(options == nil or type(options) == "table", "expected Safetensors read options")
-    local widen_half, target, target_dtype = false, "cpu", nil
+    local widen_half, target, target_dtype, mmap = false, "cpu", nil, false
     for key, value in pairs(options or {}) do
-        if key == "float16" then
+        if key == "mmap" and allow_mmap then
+            assert(type(value) == "boolean", "invalid Safetensors read option: mmap")
+            mmap = value
+        elseif key == "float16" then
             assert(value == "float32", "invalid Safetensors read option: " .. tostring(key))
             widen_half = true
         elseif key == "device" and allow_device then
@@ -105,14 +108,18 @@ local function tensor_read_options(path, options, allow_device)
             error("invalid Safetensors read option: " .. tostring(key), 0)
         end
     end
-    return widen_half, target, format, target_dtype
+    return widen_half, target, format, target_dtype, mmap
 end
 
 function checkpoint.read_tensors(path, options)
     capture.require_eager("reading Safetensors")
-    local widen_half, target, format, target_dtype = tensor_read_options(path, options, true)
+    local widen_half, target, format, target_dtype, mmap = tensor_read_options(path, options, true, true)
     local saved
-    if format == "sharded" then
+    if mmap and format == "sharded" then
+        saved = sharded.read_mmap(path, widen_half)
+    elseif mmap then
+        saved = safetensors.mmap(path, widen_half)
+    elseif format == "sharded" then
         saved = sharded.read(path, widen_half)
     else
         saved = checkpoint_file.with_file(path, "rb", function(file) return safetensors.read(file, widen_half) end)
@@ -131,8 +138,18 @@ end
 function checkpoint.with_tensors(path, operation, options)
     capture.require_eager("reading Safetensors")
     assert(type(operation) == "function", "expected a Safetensors reader callback")
-    local widen_half, _, format = tensor_read_options(path, options, false)
-    if format == "sharded" then return sharded.with_reader(path, widen_half, operation) end
+    local widen_half, _, format, _, mmap = tensor_read_options(path, options, false, true)
+    if format == "sharded" then
+        if mmap then return sharded.with_reader_mmap(path, widen_half, operation) end
+        return sharded.with_reader(path, widen_half, operation)
+    end
+    if mmap then
+        local read, names, metadata, close = safetensors.mmap_reader(path, widen_half)
+        local ok, result = pcall(operation, read, names, metadata)
+        close()
+        if not ok then error(result, 0) end
+        return result
+    end
     return checkpoint_file.with_file(path, "rb", function(file)
         return operation(safetensors.reader(file, widen_half))
     end)
@@ -144,8 +161,8 @@ function checkpoint.read_tensor(path, name, options)
     assert(options == nil or type(options) == "table", "expected Safetensors tensor read options")
     local path_options, tensor_options = {}, {}
     for key, value in pairs(options or {}) do
-        if key == "float16" then
-            path_options.float16 = value
+        if key == "float16" or key == "mmap" then
+            path_options[key] = value
         elseif key == "shape" or key == "source_dtype" or key == "dtype" or key == "device" then
             tensor_options[key] = value
         else

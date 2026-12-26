@@ -142,10 +142,99 @@ local function train()
     end
 end
 
+local function uneven_supervision()
+    local function linear(seed)
+        local model = sm.nn.Module(function(self, input) return self.linear(input) end)
+        model:register_module("linear", sm.nn.Linear(2, 1, { device = "cuda", seed = seed }))
+        return model
+    end
+    local function parameter_map(model)
+        local map = {}
+        for name, value in model:named_parameters() do map[name] = value end
+        return map
+    end
+    local function compare_parameters(reference, model, tolerance, label)
+        local map = parameter_map(model)
+        for name, value in reference:named_parameters() do
+            check_same(map[name], value, tolerance, label .. " " .. name)
+        end
+    end
+    local function compare_gradients(reference, model, tolerance, label)
+        local map = parameter_map(model)
+        for name, value in reference:named_parameters() do
+            check_same(map[name].grad, value.grad, tolerance, label .. " gradient " .. name)
+        end
+    end
+    local data = make({ 0.5, -1, 1.5, 0.25, -0.75, 2 }, { 3, 2 })
+    local labels = make({ 0.25, -0.5, 1 }, { 3, 1 })
+    local settings = { lr = 0.02, weight_decay = 0.05 }
+
+    -- Uneven local supervision (2 + 1 samples) with global-denominator loss scaling.
+    local reference, source = linear(77), linear(77 + rank)
+    local replica = group:replicate(source)
+    local baseline = sm.optim.AdamW(reference:parameters(), settings)
+    local optimizer = sm.optim.AdamW(source:parameters(), settings)
+    local ranges = { { 1, 2 }, { 3, 3 } }
+    local first, last = ranges[rank + 1][1], ranges[rank + 1][2]
+    local scale = 2 * (last - first + 1) / 3
+    for _ = 1, 3 do
+        baseline:zero_grad()
+        optimizer:zero_grad()
+        sm.nn.mse_loss(reference(data), labels):backward()
+        local local_loss = sm.nn.mse_loss(source(data:slice(1, first, last)),
+            labels:slice(1, first, last)) * scale
+        local_loss:backward()
+        replica:sync_gradients()
+        compare_gradients(reference, source, 3e-6, "uneven supervision")
+        baseline:step()
+        optimizer:step()
+        compare_parameters(reference, source, 3e-6, "uneven supervision")
+    end
+
+    -- One rank has zero active targets; both ranks still execute the same collectives.
+    local reference0, source0 = linear(88), linear(88 + rank)
+    local replica0 = group:replicate(source0)
+    local baseline0 = sm.optim.AdamW(reference0:parameters(), settings)
+    local optimizer0 = sm.optim.AdamW(source0:parameters(), settings)
+    for _ = 1, 2 do
+        baseline0:zero_grad()
+        optimizer0:zero_grad()
+        local ref_loss = sm.nn.mse_loss(reference0(data:slice(1, 1, 2)), labels:slice(1, 1, 2))
+        ref_loss:backward()
+        if rank == 0 then
+            local local_loss = sm.nn.mse_loss(source0(data:slice(1, 1, 2)), labels:slice(1, 1, 2)) * 2
+            local_loss:backward()
+        end
+        replica0:sync_gradients()
+        compare_gradients(reference0, source0, 3e-6, "zero-active rank")
+        baseline0:step()
+        optimizer0:step()
+        compare_parameters(reference0, source0, 3e-6, "zero-active rank")
+    end
+
+    -- An all-masked update is skipped by common agreement without changing state.
+    optimizer0:zero_grad()
+    local before = parameter_map(source0)
+    local saved = {}
+    for name, value in pairs(before) do saved[name] = value:detach():clone() end
+    local steps = optimizer0:state_dict().states
+    replica0:sync_gradients()
+    for name, value in pairs(before) do
+        assert(rawget(value, "grad") == nil, "all-masked sync must leave no gradient: " .. name)
+    end
+    optimizer0:step()
+    for name, value in pairs(before) do check_same(value, saved[name], 0, "all-masked skip " .. name) end
+    local after_steps = optimizer0:state_dict().states
+    for index = 1, #steps do
+        assert(after_steps[index].step == steps[index].step, "all-masked skip advanced optimizer")
+    end
+end
+
 local ok, failure = xpcall(function()
     incompatible_schema()
     odd_gradients()
     multiple_buckets()
+    uneven_supervision()
     train()
     require("tests.distributed.sharded_test")(group, rank, path)
 end, debug.traceback)

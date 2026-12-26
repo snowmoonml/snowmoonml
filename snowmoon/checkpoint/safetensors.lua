@@ -8,6 +8,7 @@ local layout = require("snowmoon.core.layout")
 local tensor = require("snowmoon.core.tensor")
 local json = require("snowmoon.checkpoint.header_json")
 local payload = require("snowmoon.checkpoint.tensor_bytes")
+local mapped_file = require("snowmoon.core.mapped_file")
 
 local safetensors = {}
 local formats = { F32 = "float32", F64 = "float64", F16 = "float16", BF16 = "bfloat16", I32 = "int32", I64 = "int64", BOOL = "bool" }
@@ -32,33 +33,18 @@ local function plain_metadata(values)
     return values
 end
 
-local function fields(file, widen_half)
-    assert(ffi.abi("le"), "Safetensors requires a little-endian host")
-    local length = assert(file:seek("end"))
-    assert(length < 2^53, "Safetensors file exceeds exact integer range")
-    assert(file:seek("set", 0))
-    local function bytes(count)
-        local data = file:read(count)
-        assert(data and #data == count, "truncated Safetensors file")
-        return data
-    end
-    local word = ffi.new("uint64_t[1]")
-    ffi.copy(word, bytes(8), 8)
-    assert(word[0] <= max_header, "Safetensors header exceeds size limit")
-    local header_size = tonumber(word[0])
-    local data_size = length - 8 - header_size
-    assert(header_size > 0 and data_size >= 0, "invalid Safetensors header length")
-    local header = json.decode(bytes(header_size))
-    local metadata = header.__metadata__
+local function parse_header(header, data_size, widen_half)
+    local metadata_check = json.decode(header)
+    local metadata = metadata_check.__metadata__
     if metadata then
         assert(getmetatable(metadata) == json.object, "expected Safetensors string metadata")
         plain_metadata(metadata)
         setmetatable(metadata, nil)
-        header.__metadata__ = nil
+        metadata_check.__metadata__ = nil
     end
 
     local entries = {}
-    for name, info in pairs(header) do
+    for name, info in pairs(metadata_check) do
         assert(getmetatable(info) == json.object and type(info.dtype) == "string"
             and getmetatable(info.shape) == json.array and getmetatable(info.data_offsets) == json.array,
             "invalid Safetensors tensor descriptor: " .. name)
@@ -91,9 +77,59 @@ local function fields(file, widen_half)
         position = entry.finish
     end
     assert(position == data_size, "unindexed data in Safetensors file")
-    return entries, metadata or {}, bytes, 8 + header_size
+    return entries, metadata or {}
 end
 
+local function fields(file, widen_half)
+    assert(ffi.abi("le"), "Safetensors requires a little-endian host")
+    local length = assert(file:seek("end"))
+    assert(length < 2^53, "Safetensors file exceeds exact integer range")
+    assert(file:seek("set", 0))
+    local function bytes(count)
+        local data = file:read(count)
+        assert(data and #data == count, "truncated Safetensors file")
+        return data
+    end
+    local word = ffi.new("uint64_t[1]")
+    ffi.copy(word, bytes(8), 8)
+    assert(word[0] <= max_header, "Safetensors header exceeds size limit")
+    local header_size = tonumber(word[0])
+    local data_size = length - 8 - header_size
+    assert(header_size > 0 and data_size >= 0, "invalid Safetensors header length")
+    local entries, metadata = parse_header(bytes(header_size), data_size, widen_half)
+    return entries, metadata, bytes, 8 + header_size
+end
+
+local function mmap_fields(path, widen_half)
+    assert(ffi.abi("le"), "Safetensors requires a little-endian host")
+    local mapping = mapped_file.open(path)
+    local length = mapping:size()
+    if length < 8 then
+        mapping:close()
+        error("truncated Safetensors file")
+    end
+    local head = mapping:read_string(0, 8)
+    local word = ffi.new("uint64_t[1]")
+    ffi.copy(word, head, 8)
+    if word[0] > max_header then
+        mapping:close()
+        error("Safetensors header exceeds size limit")
+    end
+    local header_size = tonumber(word[0])
+    local data_size = length - 8 - header_size
+    if not (header_size > 0 and data_size >= 0) then
+        mapping:close()
+        error("invalid Safetensors header length")
+    end
+    local ok, entries, metadata = pcall(function()
+        return parse_header(mapping:read_string(8, header_size), data_size, widen_half)
+    end)
+    if not ok then
+        mapping:close()
+        error(entries)
+    end
+    return mapping, entries, metadata, 8 + header_size
+end
 local function read_entry(bytes, entry, format)
     local length = entry.finish - entry.start
     if entry.reader then return entry.reader(bytes, entry.shape, length) end
@@ -113,6 +149,45 @@ function safetensors.read(file, widen_half)
     return { tensors = tensors, metadata = metadata }
 end
 
+local mapped_tensor
+
+function safetensors.mmap(path, widen_half)
+    local mapping, entries, metadata, start = mmap_fields(path, widen_half)
+    local tensors = {}
+    local ok, problem = pcall(function()
+        for _, entry in ipairs(entries) do
+            tensors[entry.name] = mapped_tensor(mapping, start, entry, "cpu", entry.dtype)
+        end
+    end)
+    mapping:close()
+    if not ok then error(problem) end
+    return { tensors = tensors, metadata = metadata }
+end
+
+local function tensor_request(indexed, name, options)
+    assert(type(name) == "string", "expected a Safetensors tensor name")
+    local entry = assert(indexed[name], "missing Safetensors tensor " .. name)
+    assert(options == nil or type(options) == "table", "expected Safetensors tensor options")
+    options = options or {}
+    for key in pairs(options) do
+        assert(key == "shape" or key == "source_dtype" or key == "dtype" or key == "device",
+            "unknown Safetensors tensor option: " .. tostring(key))
+    end
+    if options.shape ~= nil then
+        layout.dense_length(options.shape, "Safetensors shape")
+        assert(layout.same_shape(options.shape, entry.shape), "Safetensors shape mismatch for " .. name)
+    end
+    local source_dtype = entry.half and "float16" or entry.dtype
+    assert(options.source_dtype == nil or options.source_dtype == source_dtype
+        or options.source_dtype == entry.tag,
+        "Safetensors source dtype mismatch for " .. name)
+    local target = device.normalize(options.device)
+    local format = dtype.resolve(options.dtype == nil and entry.dtype or options.dtype).name
+    assert(format == entry.dtype or (dtype.is_floating(format) and dtype.is_floating(entry.dtype)),
+        "Safetensors dtype conversion requires floating-point tensors: " .. name)
+    return entry, target, format
+end
+
 function safetensors.reader(file, widen_half)
     local entries, metadata, bytes, start = fields(file, widen_half)
     local indexed, names = {}, {}
@@ -122,26 +197,7 @@ function safetensors.reader(file, widen_half)
     table.sort(names)
     local function read(name, options)
         assert(io.type(file) == "file", "Safetensors reader is closed")
-        assert(type(name) == "string", "expected a Safetensors tensor name")
-        local entry = assert(indexed[name], "missing Safetensors tensor " .. name)
-        assert(options == nil or type(options) == "table", "expected Safetensors tensor options")
-        options = options or {}
-        for key in pairs(options) do
-            assert(key == "shape" or key == "source_dtype" or key == "dtype" or key == "device",
-                "unknown Safetensors tensor option: " .. tostring(key))
-        end
-        if options.shape ~= nil then
-            layout.dense_length(options.shape, "Safetensors shape")
-            assert(layout.same_shape(options.shape, entry.shape), "Safetensors shape mismatch for " .. name)
-        end
-        local source_dtype = entry.half and "float16" or entry.dtype
-        assert(options.source_dtype == nil or options.source_dtype == source_dtype
-            or options.source_dtype == entry.tag,
-            "Safetensors source dtype mismatch for " .. name)
-        local target = device.normalize(options.device)
-        local format = dtype.resolve(options.dtype == nil and entry.dtype or options.dtype).name
-        assert(format == entry.dtype or (dtype.is_floating(format) and dtype.is_floating(entry.dtype)),
-            "Safetensors dtype conversion requires floating-point tensors: " .. name)
+        local entry, target, format = tensor_request(indexed, name, options)
         assert(file:seek("set", start + entry.start))
         local value = read_entry(bytes, entry, format)
         if value:dtype() ~= format then value = value:cast(format) end
@@ -149,6 +205,58 @@ function safetensors.reader(file, widen_half)
         return value
     end
     return read, names, metadata
+end
+
+mapped_tensor = function(mapping, start, entry, target, format)
+    local native = entry.reader == nil and not entry.half and formats[entry.tag] == entry.dtype
+    if target == "cpu" and format == entry.dtype and native then
+        if (entry.finish - entry.start) == 0 then
+            return tensor.empty(entry.shape, "cpu", entry.dtype)
+        end
+        if ((start + entry.start) % dtype.resolve(entry.dtype).bytes) == 0 then
+            local item = dtype.resolve(entry.dtype)
+            local _, count = layout.contiguous(entry.shape)
+            local buffer = {
+                data = ffi.cast(item.pointer, mapping:address(start + entry.start,
+                    entry.finish - entry.start)),
+                device = "cpu", dtype = entry.dtype, version = 0, readonly = true,
+                owner = mapping:retain(),
+            }
+            return tensor.alias({ buffer = buffer }, entry.shape,
+                layout.contiguous(entry.shape), 0, count)
+        end
+    end
+    local position = start + entry.start
+    local function bytes(count)
+        local value = mapping:read_string(position, count)
+        position = position + count
+        return value
+    end
+    local value = read_entry(bytes, entry, format)
+    if value:dtype() ~= format then value = value:cast(format) end
+    if target ~= "cpu" then value = value:to(target) end
+    return value
+end
+
+function safetensors.mmap_reader(path, widen_half)
+    local mapping, entries, metadata, start = mmap_fields(path, widen_half)
+    local indexed, names = {}, {}
+    for index, entry in ipairs(entries) do
+        indexed[entry.name], names[index] = entry, entry.name
+    end
+    table.sort(names)
+    local closed = false
+    local function close()
+        if closed then return end
+        closed = true
+        mapping:close()
+    end
+    local function read(name, options)
+        assert(not closed, "Safetensors reader is closed")
+        local entry, target, format = tensor_request(indexed, name, options)
+        return mapped_tensor(mapping, start, entry, target, format)
+    end
+    return read, names, metadata, close
 end
 
 local function sorted_keys(map)

@@ -66,12 +66,19 @@ local function check_recomputed_rows()
     tape.single_use({ input, layer.weight }, function()
         local result = layer(input)
         sm.no_grad(source.set_, source, 0, 2, 1)
-        check.fails("layer_norm_recompute_rows saved input 1 was modified in place", function()
+        check.fails("saved input 1 was modified in place", function()
             result:backward(gradient)
         end)
     end)
-    retained:backward(gradient)
-    assert((expected[2] - input.grad):abs():max():get() == 0)
+    check.fails("saved input 1 was modified in place", function()
+        retained:backward(gradient)
+    end)
+    local fresh_source = sm.tensor(values, { rows + 1, width }, { device = "cuda" })
+    local fresh_input = fresh_source:slice(1, 2, rows + 1):requires_grad_()
+    local fresh_layer = sm.nn.LayerNorm(width, 1e-3, "cuda", false)
+    local fresh = fresh_layer(fresh_input)
+    fresh:backward(gradient)
+    assert((expected[2] - fresh_input.grad):abs():max():get() == 0)
 end
 
 return function(device)
@@ -215,8 +222,8 @@ return function(device)
         assert((input.grad - ref_input.grad):abs():max():get() <= 1e-5)
         assert(bf_layer.weight.grad and bf_layer.weight.grad:dtype() == "float32")
         assert(bf_layer.bias.grad and bf_layer.bias.grad:dtype() == "float32")
-        check.fails("dtype must be float32 or bfloat16", function()
-            sm.nn.LayerNorm(3, { epsilon = 1e-3, device = device, dtype = "float64" })
+        check.fails("dtype must be float32, float64, or bfloat16", function()
+            sm.nn.LayerNorm(3, { epsilon = 1e-3, device = device, dtype = "int32" })
         end)
     end
     do
@@ -244,6 +251,56 @@ return function(device)
     local compiled_output = sm.no_grad(function() return compiled(compiled_input) end)
     assert((compiled_output - eager_output):abs():max():get() <= 1e-6, "LayerNorm JIT output differs from eager")
 
+    do
+        local opts = { device = device, dtype = "float64" }
+        local raw = sm.tensor({ 1, -2, 3, 4, 0.5, -1.5, 2.25, -0.75 }, { 2, 4 }, opts)
+        local gain = sm.tensor({ 0.7, 1.3, -0.4, 1.1 }, { 4 }, opts)
+        local offset = sm.tensor({ 0.2, -0.5, 0.9, -0.1 }, { 4 }, opts)
+        local seed = sm.tensor({ 0.3, -0.2, 0.5, 0.7, -0.4, 0.6, -0.1, 0.25 }, { 2, 4 }, opts)
+        local function reference(value, weight, bias)
+            local mean = value:mean(2, true)
+            local centered = value - mean
+            local variance = (centered * centered):mean(2, true)
+            local normalized = centered / (variance + 1e-5):sqrt()
+            if weight then normalized = normalized * weight end
+            if bias then normalized = normalized + bias end
+            return normalized
+        end
+        local layer64 = sm.nn.LayerNorm(4, { device = device, dtype = "float64" })
+        assert(layer64.weight:dtype() == "float64" and layer64.bias:dtype() == "float64")
+        layer64:load_state_dict({ weight = gain, bias = offset })
+        local output = layer64(raw)
+        assert(output:dtype() == "float64")
+        local expected = reference(raw, gain, offset)
+        assert((output - expected):abs():max():get() <= 1e-12)
+        local value = raw:clone():requires_grad_()
+        local weight = gain:clone():requires_grad_()
+        local bias = offset:clone():requires_grad_()
+        local loss = (sm.nn.layer_norm(value, { normalized_shape = 4, weight = weight, bias = bias }) * seed):sum()
+        loss:backward()
+        local ref_value, ref_weight, ref_bias = raw:clone():requires_grad_(), gain:clone():requires_grad_(),
+            offset:clone():requires_grad_()
+        local ref_loss = (reference(ref_value, ref_weight, ref_bias) * seed):sum()
+        ref_loss:backward()
+        assert(value.grad:dtype() == "float64" and weight.grad:dtype() == "float64"
+            and bias.grad:dtype() == "float64")
+        assert((value.grad - ref_value.grad):abs():max():get() <= 1e-12)
+        assert((weight.grad - ref_weight.grad):abs():max():get() <= 1e-12)
+        assert((bias.grad - ref_bias.grad):abs():max():get() <= 1e-12)
+        local compiled64 = sm.jit(function(x, w, b)
+            return sm.nn.layer_norm(x, { normalized_shape = 4, weight = w, bias = b })
+        end)
+        assert((compiled64(raw, gain, offset) - expected):abs():max():get() <= 1e-12)
+        local function objective(x)
+            return (layer64(x) * layer64(x)):sum()
+        end
+        local direction = raw:clone()
+        local first = sm.grad(objective)
+        local reverse = sm.grad(function(x) return (first(x) * direction):sum() end)(raw)
+        local _, mixed = sm.jvp(first, { raw }, { direction })
+        assert(reverse:dtype() == "float64" and mixed:dtype() == "float64")
+        assert((reverse - mixed):abs():max():get() <= 1e-10)
+    end
     if device == "cuda" then
         for _, width in ipairs({ 1, 33, 128, 129, 383, 384, 512, 513 }) do compare_with_cpu(width) end
         compare_with_cpu(384, 2^18)

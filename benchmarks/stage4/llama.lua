@@ -160,8 +160,8 @@ end)
 local tolerance = device == "cuda" and (precision == "bfloat16_activations" and 5e-4 or 5e-5) or 1e-5
 local passed = final < initial and parameter_error == 0 and logits_error == 0
     and cached_error <= tolerance and decode_error <= tolerance
-print(("STAGE4 llama_result passed=%s precision=%s config=width:%d,heads:%d,kv_heads:%d,depth:%d,context:%d,vocab:%d steps=%d initial_loss=%.9g final_loss=%.9g checkpoint_parameter_error=%.9g checkpoint_logits_error=%.9g cached_max_error=%.9g decode_max_error=%.9g tolerance=%g")
-    :format(tostring(passed), precision, width, heads, kv_heads, depth, context, vocabulary, steps, initial, final,
+print(("STAGE4 llama_result passed=%s device=%s precision=%s config=width:%d,heads:%d,kv_heads:%d,depth:%d,context:%d,vocab:%d steps=%d initial_loss=%.9g final_loss=%.9g checkpoint_parameter_error=%.9g checkpoint_logits_error=%.9g cached_max_error=%.9g decode_max_error=%.9g tolerance=%g")
+    :format(tostring(passed), device, precision, width, heads, kv_heads, depth, context, vocabulary, steps, initial, final,
         parameter_error, logits_error, cached_error, decode_error, tolerance))
 print(("STAGE4 llama_timing_median_ms forward=%.4f backward=%.4f total_step=%.4f")
     :format(median(forward_samples), median(backward_samples), median(step_samples)))

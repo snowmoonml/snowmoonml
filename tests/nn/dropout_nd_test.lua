@@ -47,7 +47,7 @@ local grad2 = sm.grad(function(value) return sm.nn.Dropout2d(0.5, { seed = 3 })(
 assert(grad2:isfinite():all():get())
 assert(sm.nn.Dropout2d(0.5, { seed = 4 })(image:cast("bfloat16")):dtype() == "bfloat16")
 check.fails("expects {batch, height, width, channels} input", function() d2(sequence) end)
-check.fails("expects a float32 or bfloat16 tensor", function()
+check.fails("expects a float32, float64, or bfloat16 tensor", function()
     sm.nn.Dropout2d(0.5):eval()(sm.indices({ 1, 2 }, { 1, 1, 1, 2 }))
 end)
 local volume = sm.ones({ 1, 2, 2, 2, 3 })

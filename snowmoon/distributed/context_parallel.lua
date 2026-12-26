@@ -8,8 +8,10 @@ local custom_gradient = require("snowmoon.autograd.custom_gradient").wrap
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local memory = require("snowmoon.core.memory")
+local protocol = require("snowmoon.distributed.protocol")
 local replay = require("snowmoon.core.replay")
 local shape_ops = require("snowmoon.ops.composites.shape")
+local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
 local op = require("snowmoon.ops.registry").call
@@ -67,6 +69,79 @@ local function document_full_mask(global_ids, query_start, time, format)
     return op("reshape", allowed, { batch, 1, time, total })
 end
 
+local function canonical_attention_mask(self, mask, batch, heads, time, format)
+    local state = assert(tensor.state(mask), "context parallel attention attention_mask must be a tensor")
+    assert(state.buffer.device == "cuda",
+        "context parallel attention attention_mask must be on CUDA")
+    assert(state.buffer.dtype == format,
+        "context parallel attention attention_mask must match the input dtype")
+    local total = time * self._size
+    local shape = state.shape
+    assert(#shape >= 2 and #shape <= 4,
+        "context parallel attention attention_mask must be 2D, 3D, or 4D")
+    if #shape == 2 then
+        assert(shape[1] == total and shape[2] == total,
+            "context parallel attention attention_mask must have global time dimensions")
+        return op("reshape", mask, { 1, 1, total, total })
+    elseif #shape == 3 then
+        assert((shape[1] == batch or shape[1] == 1) and shape[2] == total and shape[3] == total,
+            "context parallel attention attention_mask must match batch and global time")
+        return op("reshape", mask, { shape[1], 1, total, total })
+    end
+    assert((shape[1] == batch or shape[1] == 1) and (shape[2] == 1 or shape[2] == heads)
+        and shape[3] == total and shape[4] == total,
+        "context parallel attention attention_mask must match batch, one or query heads, and global time")
+    return mask
+end
+
+local function user_mask_block(mask, query_start, key_start, time, format, kv_heads, groups)
+    local state = tensor.state(mask)
+    local block = mask:slice(3, query_start, query_start + time - 1)
+        :slice(4, key_start, key_start + time - 1)
+    block = shape_ops.contiguous(block)
+    local allowed = op("cast", comparisons.eq(block, 0), format)
+    if state.shape[2] == 1 then
+        return op("reshape", allowed, { state.shape[1], 1, 1, time, time })
+    end
+    return op("reshape", allowed, { state.shape[1], kv_heads, groups, time, time })
+end
+
+local function canonical_attention_bias(self, bias, batch, heads, time, format)
+    local state = assert(tensor.state(bias), "context parallel attention attention_bias must be a tensor")
+    assert(state.buffer.device == "cuda",
+        "context parallel attention attention_bias must be on CUDA")
+    assert(state.buffer.dtype == format,
+        "context parallel attention attention_bias must match the input dtype")
+    local total = time * self._size
+    local shape = state.shape
+    assert(#shape >= 2 and #shape <= 4,
+        "context parallel attention attention_bias must be 2D, 3D, or 4D")
+    if #shape == 2 then
+        assert(shape[1] == total and shape[2] == total,
+            "context parallel attention attention_bias must have global time dimensions")
+        return op("reshape", bias, { 1, 1, total, total })
+    elseif #shape == 3 then
+        assert((shape[1] == batch or shape[1] == 1) and shape[2] == total and shape[3] == total,
+            "context parallel attention attention_bias must match batch and global time")
+        return op("reshape", bias, { shape[1], 1, total, total })
+    end
+    assert((shape[1] == batch or shape[1] == 1) and (shape[2] == 1 or shape[2] == heads)
+        and shape[3] == total and shape[4] == total,
+        "context parallel attention attention_bias must match batch, one or query heads, and global time")
+    return bias
+end
+
+local function user_bias_block(bias, query_start, key_start, time, kv_heads, groups)
+    local state = tensor.state(bias)
+    local block = bias:slice(3, query_start, query_start + time - 1)
+        :slice(4, key_start, key_start + time - 1)
+    block = shape_ops.contiguous(block)
+    if state.shape[2] == 1 then
+        return op("reshape", block, { state.shape[1], 1, 1, time, time })
+    end
+    return op("reshape", block, { state.shape[1], kv_heads, groups, time, time })
+end
+
 local function normalize_block_mask(mask, time)
     local shape = tensor.state(mask).shape
     if #shape == 5 then return mask end
@@ -120,7 +195,7 @@ local function pack_exchange(self, values, shape, format)
     return result, keep, send, receive
 end
 
-local function block_attention(query, key, value, diagonal, scale, mask)
+local function block_attention(query, key, value, diagonal, scale, mask, bias, dropout, seed)
     local q = tensor.state(query)
     local k = tensor.state(key)
     local batch, heads, time, depth = unpack(q.shape)
@@ -131,6 +206,7 @@ local function block_attention(query, key, value, diagonal, scale, mask)
     local key5 = op("reshape", key4, { batch, kv_heads, 1, time, depth })
     local scores = op("matmul", query5, op("transpose", key5, 4, 5))
     scores = op("mul", scores, scale)
+    if bias then scores = op("add", scores, bias) end
     if mask then
         local allowed = normalize_block_mask(mask, time)
         local negative = op("sub", op("mul", scores, 0), math.huge)
@@ -169,6 +245,7 @@ local function block_attention(query, key, value, diagonal, scale, mask)
         lse = op("add", maximum, op("log", total))
         weights = op("exp", op("sub", scores, lse))
     end
+    if dropout then weights = op("dropout", weights, dropout, seed) end
     local value5 = op("reshape", value, { batch, kv_heads, 1, time, depth })
     local output = op("matmul", weights, value5)
     output = op("reshape", output, { batch, heads, time, depth })
@@ -190,31 +267,56 @@ local function merge_online(output, lse, next_output, next_lse)
     return merged, merged_lse
 end
 
-local function ring_forward(self, query, key, value, causal, scale, window, sinks, global_ids)
+local function ring_forward(self, query, key, value, causal, scale, window, sinks, global_ids, user_mask,
+    bias_value, dropout, seed)
     local rank, size = self._rank, self._size
     local time = tensor.state(query).shape[3]
     local format = tensor.state(query).buffer.dtype
+    local q_heads = tensor.state(query).shape[2]
+    local kv_heads = tensor.state(key).shape[2]
+    local groups = math.floor(q_heads / kv_heads)
     local use_scope = window ~= nil
+    local function block_seed(block)
+        return dropout and (seed + block) % 4294967296 or nil
+    end
+    local function bias_for(block)
+        if not bias_value then return nil end
+        return user_bias_block(bias_value, rank * time + 1, block * time + 1, time, kv_heads, groups)
+    end
     local function mask_for(block)
-        if not use_scope and not global_ids then return nil end
+        if not use_scope and not global_ids and not user_mask then return nil end
         local mask
         if use_scope then mask = scope_block_mask(query, time, rank * time, block * time, window, sinks) end
+        if user_mask then
+            local user = user_mask_block(user_mask, rank * time + 1, block * time + 1, time, format,
+                kv_heads, groups)
+            if mask then
+                mask = op("mul", op("reshape", mask, { 1, 1, 1, time, time }), user)
+            else
+                mask = user
+            end
+        end
         if global_ids then
             local documents = document_block_mask(global_ids, rank * time + 1, block * time + 1, time, format)
             if mask then
-                mask = op("mul", op("reshape", mask, { 1, 1, 1, time, time }), documents)
-            elseif causal and block == rank then
-                local diagonal = op("cast", causal_mask(query, time, time, 0), format)
-                mask = op("mul", documents, op("reshape", diagonal, { 1, 1, 1, time, time }))
+                if #tensor.state(mask).shape == 2 then
+                    mask = op("reshape", mask, { 1, 1, 1, time, time })
+                end
+                mask = op("mul", mask, documents)
             else
                 mask = documents
             end
+        end
+        if causal and block == rank and not use_scope and (user_mask or global_ids) then
+            local diagonal = op("reshape", op("cast", causal_mask(query, time, time, 0), format),
+                { 1, 1, 1, time, time })
+            mask = mask and op("mul", mask, diagonal) or diagonal
         end
         return mask
     end
     local current_key, current_value = key, value
     local output, lse = block_attention(query, current_key, current_value, causal and not use_scope,
-        scale, mask_for(rank))
+        scale, mask_for(rank), bias_for(rank), dropout, block_seed(rank))
     for step = 1, size - 1 do
         local received, keep = pack_exchange(self, { current_key, current_value }, tensor.state(key).shape,
             tensor.state(key).buffer.dtype)
@@ -222,7 +324,7 @@ local function ring_forward(self, query, key, value, causal, scale, window, sink
         local block = (rank - step) % size
         if (not causal) or block <= rank then
             local next_output, next_lse = block_attention(query, current_key, current_value, false,
-                scale, mask_for(block))
+                scale, mask_for(block), bias_for(block), dropout, block_seed(block))
             output, lse = merge_online(output, lse, next_output, next_lse)
         end
         keep = nil
@@ -230,7 +332,8 @@ local function ring_forward(self, query, key, value, causal, scale, window, sink
     return output, lse
 end
 
-local function ring_backward(self, saved, gradient, causal, scale, window, sinks, global_ids)
+local function ring_backward(self, saved, gradient, causal, scale, window, sinks, global_ids, user_mask,
+    bias_value, dropout, seed)
     local query, key, value, output, lse = saved.q, saved.k, saved.v, saved.out, saved.lse
     local grad = contiguous(gradient)
     local q = tensor.state(query)
@@ -241,25 +344,47 @@ local function ring_backward(self, saved, gradient, causal, scale, window, sinks
     local rank, size = self._rank, self._size
     local format = q.buffer.dtype
     local use_scope = window ~= nil
+    local function block_seed(block)
+        return dropout and (seed + block) % 4294967296 or nil
+    end
+    local function bias_for(block)
+        if not bias_value then return nil end
+        return user_bias_block(bias_value, rank * time + 1, block * time + 1, time, kv_heads, groups)
+    end
     local function mask_for(block)
-        if not use_scope and not global_ids then return nil end
+        if not use_scope and not global_ids and not user_mask then return nil end
         local mask
         if use_scope then mask = scope_block_mask(query, time, rank * time, block * time, window, sinks) end
+        if user_mask then
+            local user = user_mask_block(user_mask, rank * time + 1, block * time + 1, time, format,
+                kv_heads, groups)
+            if mask then
+                mask = op("mul", op("reshape", mask, { 1, 1, 1, time, time }), user)
+            else
+                mask = user
+            end
+        end
         if global_ids then
             local documents = document_block_mask(global_ids, rank * time + 1, block * time + 1, time, format)
             if mask then
-                mask = op("mul", op("reshape", mask, { 1, 1, 1, time, time }), documents)
-            elseif causal and block == rank then
-                local diagonal = op("cast", causal_mask(query, time, time, 0), format)
-                mask = op("mul", documents, op("reshape", diagonal, { 1, 1, 1, time, time }))
+                if #tensor.state(mask).shape == 2 then
+                    mask = op("reshape", mask, { 1, 1, 1, time, time })
+                end
+                mask = op("mul", mask, documents)
             else
                 mask = documents
             end
+        end
+        if causal and block == rank and not use_scope and (user_mask or global_ids) then
+            local diagonal = op("reshape", op("cast", causal_mask(query, time, time, 0), format),
+                { 1, 1, 1, time, time })
+            mask = mask and op("mul", mask, diagonal) or diagonal
         end
         return mask
     end
     local delta = op("sum", op("mul", grad, output), 4, true)
     local query_gradient = op("mul", query, 0)
+    local bias_gradient = bias_value and op("mul", bias_value, 0) or nil
     local current_key, current_value = key, value
     local key_gradient, value_gradient = op("mul", key, 0), op("mul", value, 0)
     for step = 0, size - 1 do
@@ -270,6 +395,8 @@ local function ring_backward(self, saved, gradient, causal, scale, window, sinks
             local key5 = op("reshape", current_key, { batch, kv_heads, 1, time, depth })
             local value5 = op("reshape", current_value, { batch, kv_heads, 1, time, depth })
             local scores = op("mul", op("matmul", query5, op("transpose", key5, 4, 5)), scale)
+            local block_bias = bias_for(block)
+            if block_bias then scores = op("add", scores, block_bias) end
             local block_mask = mask_for(block)
             local allowed
             if block_mask then
@@ -294,12 +421,44 @@ local function ring_backward(self, saved, gradient, causal, scale, window, sinks
             else
                 weights = op("exp", op("sub", scores, lse5))
             end
+            local raw_weights = weights
+            if dropout then weights = op("dropout", weights, dropout, block_seed(block)) end
             local grad5 = op("reshape", grad, { batch, kv_heads, groups, time, depth })
             local value_part = op("sum", op("matmul", op("transpose", weights, 4, 5), grad5), 3, false)
             value_gradient = op("add", value_gradient, value_part)
             local probability_gradient = op("matmul", grad5, op("transpose", value5, 4, 5))
             local delta5 = op("reshape", delta, { batch, kv_heads, groups, time, 1 })
-            local score_gradient = op("mul", weights, op("sub", probability_gradient, delta5))
+            local score_gradient
+            if dropout then
+                score_gradient = op("sub", op("mul", weights, probability_gradient),
+                    op("mul", raw_weights, delta5))
+            else
+                score_gradient = op("mul", weights, op("sub", probability_gradient, delta5))
+            end
+            if bias_gradient then
+                local bias_shape = tensor.state(bias_value).shape
+                local total = bias_shape[3]
+                local block_gradient
+                if bias_shape[2] == 1 then
+                    block_gradient = op("sum", op("sum", score_gradient, 2, true), 3, true)
+                    block_gradient = op("reshape", shape_ops.contiguous(block_gradient),
+                        { batch, 1, time, time })
+                else
+                    block_gradient = op("reshape", shape_ops.contiguous(score_gradient),
+                        { batch, heads, time, time })
+                end
+                if bias_shape[1] == 1 and batch > 1 then
+                    block_gradient = op("sum", block_gradient, 1, true)
+                end
+                local query_start = rank * time + 1
+                local key_start = block * time + 1
+                local placed = op("pad", block_gradient, {
+                    0, 0, 0, 0,
+                    query_start - 1, total - (query_start + time - 1),
+                    key_start - 1, total - (key_start + time - 1),
+                }, 0)
+                bias_gradient = op("add", bias_gradient, placed)
+            end
             if scale ~= 1 then score_gradient = op("mul", score_gradient, scale) end
             local query_part = op("matmul", score_gradient, key5)
             query_gradient = op("add", query_gradient,
@@ -313,6 +472,9 @@ local function ring_backward(self, saved, gradient, causal, scale, window, sinks
             current_key, current_value = received[1], received[2]
             key_gradient, value_gradient = received[3], received[4]
         end
+    end
+    if bias_gradient then
+        return query_gradient, key_gradient, value_gradient, bias_gradient
     end
     return query_gradient, key_gradient, value_gradient
 end
@@ -351,18 +513,35 @@ local function gather_time(self, value)
 end
 
 local function all_gather_attention(self, query, key, value, causal, scale, explicit_scale, window, sinks,
-    global_ids)
+    global_ids, user_mask, user_bias, dropout, seed)
     local attention = require("snowmoon.nn.scaled_dot_product_attention")
     local full_key = gather_time(self, key)
     local full_value = gather_time(self, value)
     local config = { causal = causal }
     if explicit_scale then config.scale = scale end
+    if dropout then config.dropout, config.seed = dropout, seed end
+    if user_bias then
+        local time = tensor.state(query).shape[3]
+        config.bias = shape_ops.contiguous(user_bias:slice(3,
+            self._rank * time + 1, self._rank * time + time))
+    end
     if window ~= nil then config.window_size, config.sink_tokens = window, sinks or 0 end
     if causal then config.query_offset = self._rank * tensor.state(query).shape[3] end
-    if global_ids then
+    if global_ids or user_mask then
         local time = tensor.state(query).shape[3]
         local format = tensor.state(query).buffer.dtype
-        local allowed = document_full_mask(global_ids, self._rank * time + 1, time, format)
+        local allowed
+        if user_mask then
+            local mask_state = tensor.state(user_mask)
+            local rows = shape_ops.contiguous(user_mask:slice(3, self._rank * time + 1,
+                self._rank * time + time)):slice(4, 1, time * self._size)
+            allowed = op("cast", comparisons.eq(rows, 0), format)
+            allowed = op("reshape", allowed, { mask_state.shape[1], mask_state.shape[2], time, time * self._size })
+        end
+        if global_ids then
+            local documents = document_full_mask(global_ids, self._rank * time + 1, time, format)
+            allowed = allowed and op("mul", allowed, documents) or documents
+        end
         config.attention_mask = op("sub", 1, allowed)
     end
     return attention.run(query, full_key, full_value, config)
@@ -373,12 +552,21 @@ local function validate_attention(self, query, key, value, options)
     options = options or {}
     for name in pairs(options) do
         assert(name == "causal" or name == "scale" or name == "window_size" or name == "sink_tokens"
-            or name == "document_ids", "unknown context parallel attention option: " .. tostring(name))
+            or name == "document_ids" or name == "attention_mask"
+            or name == "attention_bias" or name == "bias" or name == "dropout" or name == "seed",
+            "unknown context parallel attention option: " .. tostring(name))
     end
     assert(options.causal == nil or type(options.causal) == "boolean",
         "context parallel attention causal must be a boolean")
     assert(options.scale == nil or (type(options.scale) == "number" and math.abs(options.scale) < math.huge),
         "context parallel attention scale must be finite")
+    local dropout, seed = options.dropout, options.seed
+    assert(dropout == nil or (type(dropout) == "number" and dropout >= 0 and dropout < 1),
+        "context parallel attention dropout must be in [0, 1)")
+    assert((seed == nil and (dropout == nil or dropout == 0))
+        or (type(seed) == "number" and seed >= 0 and seed < 2^32 and seed % 1 == 0),
+        "context parallel attention seed must be an unsigned 32-bit integer")
+    local active_dropout = dropout ~= nil and dropout > 0 and dropout or nil
     local window, sinks = options.window_size, options.sink_tokens
     assert(window == nil or (type(window) == "number" and window >= 1 and window < 2^53
         and window == math.floor(window)), "context parallel attention window_size must be a positive exact integer")
@@ -405,13 +593,9 @@ local function validate_attention(self, query, key, value, options)
     local format = q.buffer.dtype
     assert(k.buffer.dtype == format and v.buffer.dtype == format,
         "context parallel attention tensors must share a dtype")
-    if self._mode == "all_gather" then
-        assert(format == "float32", "all_gather context parallel attention supports float32 tensors")
-    else
-        assert(format == "float32" or format == "float64",
-            "ring context parallel attention supports float32 and float64 tensors")
-    end
-    local document_ids = options.document_ids
+    assert(format == "float32" or format == "float64",
+        self._mode .. " context parallel attention supports float32 and float64 tensors")
+    local document_ids, document_format = options.document_ids, 0
     if document_ids ~= nil then
         local document_state = tensor.state(document_ids)
         assert(document_state and (document_state.buffer.dtype == "int32" or document_state.buffer.dtype == "int64")
@@ -420,6 +604,7 @@ local function validate_attention(self, query, key, value, options)
         assert(#document_state.shape == 2 and document_state.shape[1] == batch
             and document_state.shape[2] == time,
             "context parallel document_ids must match query batch and local time")
+        document_format = document_state.buffer.dtype == "int32" and 1 or 2
         local host = document_ids:cast("int64"):to("cpu"):to_table({ flat = true })
         for _, raw in ipairs(host) do
             local value = tonumber(raw)
@@ -427,9 +612,45 @@ local function validate_attention(self, query, key, value, options)
                 "context parallel document_ids must contain non-negative exact integers")
         end
     end
+    local user_mask = options.attention_mask
+    if user_mask ~= nil then
+        user_mask = canonical_attention_mask(self, user_mask, batch, heads, time, format)
+    end
+    assert(not (options.attention_bias ~= nil and options.bias ~= nil),
+        "context parallel attention options cannot include both attention_bias and bias")
+    local user_bias = options.attention_bias or options.bias
+    if user_bias ~= nil then
+        user_bias = canonical_attention_bias(self, user_bias, batch, heads, time, format)
+    end
     local causal = options.causal ~= false
     local scale = options.scale or 1 / math.sqrt(depth)
-    return causal, scale, options.scale ~= nil, window, sinks, document_ids
+    return {
+        causal = causal, scale = scale, explicit_scale = options.scale ~= nil,
+        window = window, sinks = sinks, document_ids = document_ids, user_mask = user_mask, user_bias = user_bias,
+        dropout = active_dropout, seed = seed,
+        layout = { batch, heads, time, depth, k.shape[2],
+            format == "float32" and 1 or 2, document_format, self._mode == "ring" and 1 or 2 },
+    }
+end
+
+local function agree_layout(comm, ok, shape)
+    -- A maximum over each value and its negation checks both ends of the rank range.
+    -- Split exact Lua dimensions into chunks that fit the int32 NCCL control tensor.
+    local values, chunk = { ok and 0 or 1 }, 2^26
+    for index = 1, 8 do
+        local value = ok and shape[index] or 0
+        local low, high = value % chunk, math.floor(value / chunk)
+        values[#values + 1], values[#values + 2] = low, -low
+        values[#values + 1], values[#values + 2] = high, -high
+    end
+    local agreed = protocol.control(comm, values, true)
+    if agreed[0] ~= 0 then return false end
+    for index = 2, #values, 2 do
+        if agreed[index - 1] ~= -agreed[index] then
+            error("context parallel ranks disagree on mode, tensor shapes, dtypes or document IDs layout", 0)
+        end
+    end
+    return true
 end
 
 function context_parallel.new(state, options)
@@ -461,18 +682,42 @@ end
 function methods:attention(query, key, value, options)
     capture.require_eager("context parallel attention")
     replay.reject("context parallel attention")
-    local causal, scale, explicit_scale, window, sinks, document_ids = validate_attention(self, query, key, value, options)
+    local ok, validated = pcall(validate_attention, self, query, key, value, options)
+    if not agree_layout(self._comm, ok, ok and validated.layout) then
+        if not ok then error(validated, 0) end
+        error("another rank has invalid context parallel attention arguments", 0)
+    end
+    local causal, scale, explicit_scale = validated.causal, validated.scale, validated.explicit_scale
+    local window, sinks, document_ids = validated.window, validated.sinks, validated.document_ids
+    local user_mask, user_bias = validated.user_mask, validated.user_bias
+    local dropout, seed = validated.dropout, validated.seed
     local global_ids = document_ids and gather_document_ids(self, document_ids) or nil
     if self._mode == "all_gather" then
-        return all_gather_attention(self, query, key, value, causal, scale, explicit_scale, window, sinks, global_ids)
+        return all_gather_attention(self, query, key, value, causal, scale, explicit_scale, window, sinks,
+            global_ids, user_mask, user_bias, dropout, seed)
+    end
+    if user_bias then
+        local forward = function(query_value, key_value, value_value, bias_arg)
+            local q, k, v = contiguous(query_value), contiguous(key_value), contiguous(value_value)
+            local output, lse = ring_forward(self, q, k, v, causal, scale, window, sinks, global_ids, user_mask,
+                bias_arg, dropout, seed)
+            return output, { q = q, k = k, v = v, out = output, lse = lse, bias = bias_arg }
+        end
+        local backward = function(saved, gradient)
+            return ring_backward(self, saved, gradient, causal, scale, window, sinks, global_ids,
+                user_mask, saved.bias, dropout, seed)
+        end
+        return custom_gradient(forward, backward)(query, key, value, user_bias)
     end
     local forward = function(query_value, key_value, value_value)
         local q, k, v = contiguous(query_value), contiguous(key_value), contiguous(value_value)
-        local output, lse = ring_forward(self, q, k, v, causal, scale, window, sinks, global_ids)
+        local output, lse = ring_forward(self, q, k, v, causal, scale, window, sinks, global_ids, user_mask,
+            nil, dropout, seed)
         return output, { q = q, k = k, v = v, out = output, lse = lse }
     end
     local backward = function(saved, gradient)
-        local dq, dk, dv = ring_backward(self, saved, gradient, causal, scale, window, sinks, global_ids)
+        local dq, dk, dv = ring_backward(self, saved, gradient, causal, scale, window, sinks, global_ids,
+            user_mask, nil, dropout, seed)
         return dq, dk, dv
     end
     return custom_gradient(forward, backward)(query, key, value)

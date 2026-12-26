@@ -35,6 +35,13 @@ local function positive_integer(value, label)
     return value
 end
 
+local function storage_cast(output, input)
+    local storage = precision.activation_storage(input:device(), input:dtype(),
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+    return storage and output:cast(storage) or output
+end
+
 function functional.linear(input, weight, bias)
     local input_state, weight_state = tensor.state(input), tensor.state(weight)
     assert(input_state, "linear expects an input tensor")
@@ -396,7 +403,8 @@ function functional.embedding(input, weight, options)
     assert(input_state.buffer.device == weight_state.buffer.device,
         "embedding input and weight must share a device")
     local format = weight_state.buffer.dtype
-    assert(format == "float32" or format == "bfloat16", "embedding weight must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "embedding weight must be float32 or bfloat16 or float64")
     local zero_padding = options.padding_index == 0
     if format == "bfloat16" then
         local result = zero_padding
@@ -514,7 +522,8 @@ function functional.normalize(input, options)
     end
     local safe = op("where", norm:lt(epsilon), epsilon, norm)
     local output = value / safe
-    return narrow and output:cast("bfloat16") or output
+    if narrow then output = output:cast("bfloat16") end
+    return storage_cast(output, input)
 end
 
 function functional.max_pool1d(input, kernel, options)

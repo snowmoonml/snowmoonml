@@ -157,9 +157,10 @@ for index, parameter in ipairs(stage2_a:parameters()) do
     resume_parameter_error = math.max(resume_parameter_error,
         (parameter - stage2_resumed:parameters()[index]):abs():max():get())
 end
+local tolerance = 1e-5
 assert(initial_b > 0 and resumed_loss ~= nil)
-assert(math.abs(final2 - final_b) <= 1e-5, "resumed stage loss differs from uninterrupted run")
-assert(resume_parameter_error <= 1e-5, "resumed stage parameters differ from uninterrupted run")
+assert(math.abs(final2 - final_b) <= tolerance, "resumed stage loss differs from uninterrupted run")
+assert(resume_parameter_error <= tolerance, "resumed stage parameters differ from uninterrupted run")
 
 -- Persist stage 2 uninterrupted weights, then start stage 3 with fresh schedule.
 local stage2_path = temp_path("abf.chk")
@@ -173,6 +174,6 @@ local optimizer3, initial3, final3, _ = train(stage3, stages[3], 9, 1, stages[3]
 assert(final3 < initial3, "YaRN/NoPE stage did not reduce loss")
 
 for _, path in ipairs(paths) do os.remove(path) end
-print(("STAGE4 context_extension_result passed=true device=%s stages=3 short=%.6g->%.6g abf=%.6g->%.6g yarn_nope=%.6g->%.6g resume_parameter_error=%.9g resume_loss_error=%.9g")
+print(("STAGE4 context_extension_result passed=true device=%s stages=3 short=%.6g->%.6g abf=%.6g->%.6g yarn_nope=%.6g->%.6g resume_parameter_error=%.9g resume_loss_error=%.9g tolerance=%g")
     :format(device, stage_results[1].initial, stage_results[1].final, initial2, final2,
-        initial3, final3, resume_parameter_error, math.abs(final2 - final_b)))
+        initial3, final3, resume_parameter_error, math.abs(final2 - final_b), tolerance))

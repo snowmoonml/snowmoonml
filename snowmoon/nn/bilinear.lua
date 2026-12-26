@@ -34,7 +34,8 @@ function bilinear.Bilinear(in1_features, in2_features, out_features, options)
         local supplied = supplied_weight or supplied_bias
         format = supplied and supplied.buffer.dtype or "float32"
     end
-    assert(format == "float32" or format == "bfloat16", "Bilinear dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "Bilinear dtype must be float32 or bfloat16 or float64")
     local weight_shape = { out_features_count, in1, in2 }
     local weight, bias
     if options.weight ~= nil then
@@ -51,22 +52,12 @@ function bilinear.Bilinear(in1_features, in2_features, out_features, options)
     if not weight then
         local values = {}
         for index = 1, size do values[index] = (2 * draw() - 1) * bound end
-        if format == "bfloat16" then
-            weight = tape.require_grad(tensor.new(values, weight_shape,
-                { device = target, dtype = "bfloat16" }), true)
-        else
-            weight = parameter(values, weight_shape, target)
-        end
+        weight = parameter(values, weight_shape, target, format)
     end
     if not bias and use_bias then
         local values = {}
         for index = 1, out_features_count do values[index] = (2 * draw() - 1) * bound end
-        if format == "bfloat16" then
-            bias = tape.require_grad(tensor.new(values, { out_features_count },
-                { device = target, dtype = "bfloat16" }), true)
-        else
-            bias = parameter(values, { out_features_count }, target)
-        end
+        bias = parameter(values, { out_features_count }, target, format)
     end
     local layer = Module(function(self, input1, input2)
         return bilinear.bilinear(input1, input2, self.weight, self.bias)

@@ -62,7 +62,7 @@ function ops.transfer(output, _, inputs)
         memory.copy(output.buffer.data, to, source.buffer.data + source.offset, from, source.count * format.bytes, source)
     end
     local labels = inputs[1].buffer
-    if labels.index_version == labels.version then
+    if labels.index_version == storage.version(labels) then
         storage.record_index_bounds(output.buffer, labels.has_padding and 0 or 1, labels.index_limit)
     end
 end

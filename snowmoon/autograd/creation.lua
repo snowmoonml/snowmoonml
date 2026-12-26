@@ -98,7 +98,7 @@ local function arange(first, stop, step, options)
     end
     assert(options.requires_grad == nil or type(options.requires_grad) == "boolean",
         "requires_grad must be a boolean")
-    local format = dtype.resolve(options.dtype).name
+    local format = options.dtype == nil and "int64" or dtype.resolve(options.dtype).name
     assert(format ~= "bool", "arange does not support boolean tensors")
     if options.requires_grad then
         assert(dtype.is_floating(format), "arange requires a floating-point dtype when requires_grad is true")

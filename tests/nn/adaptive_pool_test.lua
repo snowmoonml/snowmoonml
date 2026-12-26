@@ -79,15 +79,29 @@ do
         assert((reverse - numeric):abs():max():get() <= (device == "cuda" and 3e-2 or 2e-2),
             "AdaptiveAvgPool higher-order derivative differs from finite difference")
     end
-    check.fails("higher-order differentiation is unavailable for max pooling", function()
-        local layer = sm.nn.AdaptiveMaxPool2d({ 1, 3 })
+    do
         local point = values({ 1, 1, 5, 1 }, 1)
         local direction = values({ 1, 1, 5, 1 }, 5)
-        local first = sm.grad(function(x) return layer(x):sum() end)
-        return sm.grad(function(x)
+        local layer = sm.nn.AdaptiveMaxPool2d({ 1, 3 })
+        local function objective(x)
+            local y = layer(x)
+            return (y * y * y):sum()
+        end
+        local first = sm.grad(objective)
+        local reverse = sm.grad(function(x)
             return (first(x) * direction):sum()
         end)(point)
-    end)
+        local _, mixed = sm.jvp(first, { point }, { direction })
+        assert((reverse - mixed):abs():max():get() <= (device == "cuda" and 1e-4 or 2e-5),
+            "AdaptiveMaxPool jvp(grad) differs from grad(grad)")
+        local _, forward_tangent = sm.jvp(function(x) return layer(x) end, { point }, { direction })
+        assert(forward_tangent:isfinite():all():get() and forward_tangent:shape()[3] == 3,
+            "AdaptiveMaxPool jvp produced an invalid tangent")
+        local step = 1e-2
+        local numeric = (first(point + step * direction) - first(point - step * direction)) / (2 * step)
+        assert((reverse - numeric):abs():max():get() <= (device == "cuda" and 3e-2 or 2e-2),
+            "AdaptiveMaxPool higher-order derivative differs from finite difference")
+    end
 end
 
 print("PASS " .. device .. " adaptive pooling, uneven bins, fixed and preserved axes, gradients, higher-order, and JIT")

@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local capture = require("snowmoon.core.capture")
+local logsumexp = require("snowmoon.ops.composites.logsumexp")
 local cpu = require("snowmoon.backend.cpu.ctc")
 local ctc_shape = require("snowmoon.ops.ctc_shape")
 local dtype = require("snowmoon.core.dtype")
@@ -9,6 +10,7 @@ local layout = require("snowmoon.core.layout")
 local memory = require("snowmoon.core.memory")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
+local op = registry.call
 local cuda = os.getenv("SNOWMOON_CTC_CUDA") == "1" and require("snowmoon.backend.cuda.ctc") or nil
 
 local function shape(inputs, targets, lengths, blank)
@@ -38,13 +40,13 @@ end
 local function ensure_derivatives(input_state, plan)
     if plan.derivatives ~= nil then return end
     local backend = assert(input_state.buffer.device == "cuda" and cuda or cpu, "CTC backend is unavailable")
-    local scratch = tensor.empty({}, input_state.buffer.device, "float32")
+    local scratch = tensor.empty({}, input_state.buffer.device, input_state.buffer.dtype)
     backend.forward_tracked(tensor.state(scratch), plan, { input_state })
 end
 
 local function logit_gradient(input, output, plan, upstream)
     ensure_derivatives(tensor.state(input), plan)
-    local gradient = tensor.full_like(input, 0, "float32")
+    local gradient = tensor.full_like(input, 0, input:dtype())
     if input:device() == "cuda" then
         cuda.gradient(tensor.state(gradient), plan, tensor.state(upstream))
     else
@@ -57,9 +59,10 @@ local function ctc_gradient_forward(output, plan, inputs)
     local input = inputs[1]
     local source = plan.source
     ensure_derivatives(input, source)
-    memory.zero(output.buffer.data, output.buffer.device, output.count * dtype.resolve("float32").bytes, output.buffer)
+    memory.zero(output.buffer.data, output.buffer.device,
+        output.count * dtype.resolve(output.buffer.dtype).bytes, output.buffer)
     if output.buffer.device == "cuda" then
-        local upstream = tensor.full({}, 1, { device = "cuda", dtype = "float32" })
+        local upstream = tensor.full({}, 1, { device = "cuda", dtype = output.buffer.dtype })
         cuda.gradient(output, source, tensor.state(upstream))
     else
         cpu.gradient(output, source, 1)
@@ -67,13 +70,13 @@ local function ctc_gradient_forward(output, plan, inputs)
 end
 
 registry.define{
-    name = "ctc_logit_gradient", arity = 1, parameters = 1, internal = true,
+    name = "ctc_logit_gradient", arity = 1, parameters = 1, internal = true, float64 = true,
     shape = function(inputs, source)
         assert(type(source) == "table" and type(source.frames) == "table",
             "ctc_logit_gradient requires a CTC plan")
         assert(#inputs[1].shape == 3 and source.classes == inputs[1].shape[3]
             and #source.frames == inputs[1].shape[1], "ctc_logit_gradient plan does not match logits")
-        return { shape = layout.copy(inputs[1].shape), dtype = "float32", source = source }
+        return { shape = layout.copy(inputs[1].shape), dtype = inputs[1].buffer.dtype, source = source }
     end,
     forward = { cpu = ctc_gradient_forward, cuda = cuda and ctc_gradient_forward },
     backward = function()
@@ -85,12 +88,12 @@ registry.define{
 }
 
 registry.define{
-    name = "ctc_loss", arity = 1, parameters = 3, internal = true,
+    name = "ctc_loss", arity = 1, parameters = 3, internal = true, float64 = true,
     shape = shape, forward = { cpu = cpu.forward, cuda = cuda and cuda.forward }, save_inputs = { 1 },
     forward_tracked = { cpu = cpu.forward_tracked, cuda = cuda and cuda.forward_tracked },
     jvp = function(tangents, output, plan, input)
         local tangent = tangents[1]
-        if tangent == nil then return tensor.full_like(output, 0, "float32") end
+        if tangent == nil then return tensor.full_like(output, 0, output:dtype()) end
         local gradient = registry.call("ctc_logit_gradient", input, plan)
         return (gradient * tangent):sum()
     end,
@@ -99,11 +102,62 @@ registry.define{
     end,
 }
 
+local function ctc_loss_tensor(logits, targets, lengths, blank)
+    local state = assert(tensor.state(logits), "CTC expects a logits tensor")
+    local plan = shape({ state }, targets, lengths, blank)
+    local log_probs = logits - logsumexp.apply(logits, 3, true)
+    local anchor = log_probs:select(1, 1):select(1, 1):select(1, 1)
+    local zero = op("mul", anchor, 0)
+    local neg_inf = op("sub", zero, math.huge)
+    local batch = #plan.frames
+    local total
+    for b = 1, batch do
+        local sequence, skip, frames = plan.labels[b], plan.skip[b], plan.frames[b]
+        if frames > 0 then
+            local states = #sequence
+            local first_probs = log_probs:select(1, b):select(1, 1)
+            local alpha = {}
+            for s = 1, states do
+                if s == 1 then
+                    alpha[s] = first_probs:select(1, sequence[1] + 1)
+                elseif s == 2 then
+                    alpha[s] = first_probs:select(1, sequence[2] + 1)
+                else
+                    alpha[s] = neg_inf
+                end
+            end
+            for frame = 2, frames do
+                local frame_probs = log_probs:select(1, b):select(1, frame)
+                local next_alpha = {}
+                for s = 1, states do
+                    local path = alpha[s]
+                    if s > 1 then path = op("logaddexp", path, alpha[s - 1]) end
+                    if s > 2 and skip[s] then path = op("logaddexp", path, alpha[s - 2]) end
+                    next_alpha[s] = op("add", path, frame_probs:select(1, sequence[s] + 1))
+                end
+                alpha = next_alpha
+            end
+            local likelihood = states > 1 and op("logaddexp", alpha[states], alpha[states - 1])
+                or alpha[1]
+            local contribution = op("mul", likelihood, -plan.scales[b])
+            total = total and op("add", total, contribution) or contribution
+        else
+            total = total and op("add", total, zero) or zero
+        end
+    end
+    return total or zero
+end
+
 return function(logits, targets, lengths, blank)
-    capture.require_eager("CTC loss with dynamic targets")
+    local record, transform = capture.current()
+    if record then
+        assert(transform == "ONNX export",
+            "CTC loss with dynamic targets is unavailable inside " .. tostring(transform))
+        return ctc_loss_tensor(logits, targets, lengths, blank)
+    end
     local state = assert(tensor.state(logits), "CTC expects a logits tensor")
     local device = state.buffer.device
-    if device == "cuda" and cuda and (state.shape[1] or 0) <= 65535 then
+    if device == "cuda" and cuda and state.buffer.dtype == "float32" and (state.shape[1] or 0) <= 65535 then
         return registry.call("ctc_loss", logits, targets, lengths, blank)
     end
     local host = device == "cpu" and logits or logits:to("cpu")

@@ -1,0 +1,63 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Independent NumPy 2.x DistilBERT encoder/sequence-classifier reference fixture.
+return {
+  config = {
+    model_type = "distilbert",
+    vocab_size = 5,
+    hidden_size = 4,
+    num_hidden_layers = 1,
+    num_attention_heads = 2,
+    intermediate_size = 8,
+    max_position_embeddings = 4,
+    context = 4,
+    sinusoidal_pos_embds = false,
+    dropout = 0.0,
+    attention_dropout = 0.0,
+    qa_dropout = 0.0,
+    seq_classif_dropout = 0.0,
+    activation = "gelu",
+    pad_token_id = 0,
+    num_labels = 3,
+    dtype = "float64",
+    seed = 31,
+    initializer_range = 0.02,
+  },
+  inputs = {
+    ids = { 2.0, 3.0, 4.0, 1.0 },
+    attention_mask = { 0.0, 1.0, 0.0, 0.0 },
+  },
+  tensors = {
+    ["embeddings.word_embeddings.weight"] = { shape = { 5, 4 }, values = { 0.025, 0.2, -0.1, 0.075, -0.225, -0.05, 0.125, -0.175, 0.0, 0.175, -0.125, 0.05, 0.225, -0.075, 0.1, -0.2, -0.025, 0.15, -0.15, 0.025 } },
+    ["embeddings.position_embeddings.weight"] = { shape = { 4, 4 }, values = { 0.2, -0.1, 0.075, -0.225, -0.05, 0.125, -0.175, 0.0, 0.175, -0.125, 0.05, 0.225, -0.075, 0.1, -0.2, -0.025 } },
+    ["embeddings.LayerNorm.weight"] = { shape = { 4 }, values = { 0.15, -0.15, 0.025, 0.2 } },
+    ["embeddings.LayerNorm.bias"] = { shape = { 4 }, values = { -0.1, 0.075, -0.225, -0.05 } },
+    ["transformer.layer.0.attention.q_lin.weight"] = { shape = { 4, 4 }, values = { 0.125, -0.175, 0.0, 0.175, -0.125, 0.05, 0.225, -0.075, 0.1, -0.2, -0.025, 0.15, -0.15, 0.025, 0.2, -0.1 } },
+    ["transformer.layer.0.attention.q_lin.bias"] = { shape = { 4 }, values = { 0.075, -0.225, -0.05, 0.125 } },
+    ["transformer.layer.0.attention.k_lin.weight"] = { shape = { 4, 4 }, values = { -0.175, 0.0, 0.175, -0.125, 0.05, 0.225, -0.075, 0.1, -0.2, -0.025, 0.15, -0.15, 0.025, 0.2, -0.1, 0.075 } },
+    ["transformer.layer.0.attention.k_lin.bias"] = { shape = { 4 }, values = { -0.225, -0.05, 0.125, -0.175 } },
+    ["transformer.layer.0.attention.v_lin.weight"] = { shape = { 4, 4 }, values = { 0.0, 0.175, -0.125, 0.05, 0.225, -0.075, 0.1, -0.2, -0.025, 0.15, -0.15, 0.025, 0.2, -0.1, 0.075, -0.225 } },
+    ["transformer.layer.0.attention.v_lin.bias"] = { shape = { 4 }, values = { -0.05, 0.125, -0.175, 0.0 } },
+    ["transformer.layer.0.attention.out_lin.weight"] = { shape = { 4, 4 }, values = { 0.175, -0.125, 0.05, 0.225, -0.075, 0.1, -0.2, -0.025, 0.15, -0.15, 0.025, 0.2, -0.1, 0.075, -0.225, -0.05 } },
+    ["transformer.layer.0.attention.out_lin.bias"] = { shape = { 4 }, values = { 0.125, -0.175, 0.0, 0.175 } },
+    ["transformer.layer.0.sa_layer_norm.weight"] = { shape = { 4 }, values = { -0.125, 0.05, 0.225, -0.075 } },
+    ["transformer.layer.0.sa_layer_norm.bias"] = { shape = { 4 }, values = { 0.1, -0.2, -0.025, 0.15 } },
+    ["transformer.layer.0.ffn.lin1.weight"] = { shape = { 8, 4 }, values = { -0.15, 0.025, 0.2, -0.1, 0.075, -0.225, -0.05, 0.125, -0.175, 0.0, 0.175, -0.125, 0.05, 0.225, -0.075, 0.1, -0.2, -0.025, 0.15, -0.15, 0.025, 0.2, -0.1, 0.075, -0.225, -0.05, 0.125, -0.175, 0.0, 0.175, -0.125, 0.05 } },
+    ["transformer.layer.0.ffn.lin1.bias"] = { shape = { 8 }, values = { 0.225, -0.075, 0.1, -0.2, -0.025, 0.15, -0.15, 0.025 } },
+    ["transformer.layer.0.ffn.lin2.weight"] = { shape = { 4, 8 }, values = { 0.2, -0.1, 0.075, -0.225, -0.05, 0.125, -0.175, 0.0, 0.175, -0.125, 0.05, 0.225, -0.075, 0.1, -0.2, -0.025, 0.15, -0.15, 0.025, 0.2, -0.1, 0.075, -0.225, -0.05, 0.125, -0.175, 0.0, 0.175, -0.125, 0.05, 0.225, -0.075 } },
+    ["transformer.layer.0.ffn.lin2.bias"] = { shape = { 4 }, values = { 0.1, -0.2, -0.025, 0.15 } },
+    ["transformer.layer.0.output_layer_norm.weight"] = { shape = { 4 }, values = { -0.15, 0.025, 0.2, -0.1 } },
+    ["transformer.layer.0.output_layer_norm.bias"] = { shape = { 4 }, values = { 0.075, -0.225, -0.05, 0.125 } },
+  },
+  head_tensors = {
+    ["pre_classifier.weight"] = { shape = { 4, 4 }, values = { -0.175, 0.0, 0.175, -0.125, 0.05, 0.225, -0.075, 0.1, -0.2, -0.025, 0.15, -0.15, 0.025, 0.2, -0.1, 0.075 } },
+    ["pre_classifier.bias"] = { shape = { 4 }, values = { -0.225, -0.05, 0.125, -0.175 } },
+    ["classifier.weight"] = { shape = { 3, 4 }, values = { 0.0, 0.175, -0.125, 0.05, 0.225, -0.075, 0.1, -0.2, -0.025, 0.15, -0.15, 0.025 } },
+    ["classifier.bias"] = { shape = { 3 }, values = { 0.2, -0.1, 0.075 } },
+  },
+  expected = {
+    sequence = { shape = { 2, 2, 4 }, values = { -0.015738992030005533, -0.24952073211198295, -0.2405056030076997, -0.007843068598444608, -0.08608114426543055, -0.25752603543861197, -0.17750198015719182, 0.038532297677243296, -0.008454964951078725, -0.2506093688843098, -0.22821458313883997, -0.010908123805940056, -0.08662611528571927, -0.25749529399522914, -0.17775340064857392, 0.038892867218609406 } },
+    logits = { shape = { 2, 3 }, values = { 0.18756419543157346, -0.09005135634525877, 0.06007703451788814, 0.18745496771095144, -0.08996397416876115, 0.05994596125314172 } },
+  },
+}

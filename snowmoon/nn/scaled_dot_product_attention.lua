@@ -13,7 +13,9 @@ local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
 local kv_cache = require("snowmoon.nn.kv_cache")
 local layout = require("snowmoon.core.layout")
+local precision = require("snowmoon.core.precision")
 local registry = require("snowmoon.ops.registry")
+local replay = require("snowmoon.core.replay")
 local op = registry.call
 local tensor = require("snowmoon.core.tensor")
 local tape = require("snowmoon.autograd.tape")
@@ -136,11 +138,13 @@ local function validate_options(options)
     return options
 end
 
-local function score_operand(value, shape, device, name)
+local function score_operand(value, shape, device, name, format)
     if value == nil then return nil end
     local input = tensor.state(value)
-    assert(input and input.buffer.device == device and input.buffer.dtype == "float32",
-        "attention " .. name .. " must be an FP32 tensor on the input device")
+    local expected = format == "bfloat16" and "float32" or format
+    local label = expected == "float64" and "FP64" or "FP32"
+    assert(input and input.buffer.device == device and input.buffer.dtype == expected,
+        "attention " .. name .. " must be an " .. label .. " tensor on the input device")
     local dims = input.shape
     local canonical = dims
     if #dims == 2 then canonical = { 1, 1, dims[1], dims[2] }
@@ -162,15 +166,16 @@ local function run(query, key, value, config, cache_offset, key_positions)
     assert(heads % kv_heads == 0, "attention query heads must be a multiple of key/value heads")
     local device, format = q.buffer.device, q.buffer.dtype
     assert(device == k.buffer.device and device == v.buffer.device, "attention tensors must share a device")
-    assert((format == "float32" or format == "bfloat16") and k.buffer.dtype == format and v.buffer.dtype == format,
-        "attention expects matching float32 or bfloat16 Q, K and V")
+    assert((format == "float32" or format == "float64" or format == "bfloat16")
+        and k.buffer.dtype == format and v.buffer.dtype == format,
+        "attention expects matching float32, float64, or bfloat16 Q, K and V")
     local causal = config.causal or cache_offset ~= nil
     assert(not causal or queries == keys or config.query_offset ~= nil or cache_offset ~= nil,
         "causal attention with different query and key lengths requires query_offset")
 
     local score_shape = { batch, heads, queries, keys }
-    local mask = score_operand(config.attention_mask, score_shape, device, "attention_mask")
-    local bias = score_operand(config.bias, score_shape, device, "bias")
+    local mask = score_operand(config.attention_mask, score_shape, device, "attention_mask", format)
+    local bias = score_operand(config.bias, score_shape, device, "bias", format)
     local divisor = math.sqrt(depth)
     local dropout = config.dropout and config.dropout > 0 and config.dropout or nil
     local offset = cache_offset or config.query_offset or 0
@@ -200,18 +205,24 @@ local function run(query, key, value, config, cache_offset, key_positions)
         end
         return softmax(scores, 4):matmul(value)
     end
+    local function score_mask(value)
+        if format == "float64" then return op("cast", value, "float64") end
+        return value
+    end
     local allowed = mask and mask:eq(0)
     if key_positions ~= nil then
         local reflected = position_mask(key_positions, queries, offset, config.window_size,
             config.sink_tokens or 0):reshape({ 1, 1, queries, keys })
-        allowed = intersect(allowed, reflected)
+        allowed = intersect(allowed, score_mask(reflected))
     elseif scoped then
         local reflected = scope_mask(query, queries, keys, offset, config.window_size,
             config.sink_tokens or 0):reshape({ 1, 1, queries, keys })
-        allowed = intersect(allowed, reflected)
+        allowed = intersect(allowed, score_mask(reflected))
     elseif causal and offset < keys - 1 then
-        allowed = intersect(allowed, causal_mask(query, queries, keys, offset):reshape({ 1, 1, queries, keys }))
+        allowed = intersect(allowed,
+            score_mask(causal_mask(query, queries, keys, offset):reshape({ 1, 1, queries, keys })))
     end
+    if allowed ~= nil then allowed = score_mask(allowed) end
     if format == "bfloat16" then value = value:cast("float32") end
     local plan = { divisor = divisor, scale = config.scale, dropout = dropout, seed = config.seed,
         allowed = allowed, bias = bias, score_shape = score_shape }
@@ -242,14 +253,25 @@ local function run_cached(query, key, value, config, project)
     end)
 end
 
+local function storage_cast(input, output)
+    local state = tensor.state(input)
+    if not state or not tensor.state(output) then return output end
+    local storage = precision.activation_storage(state.buffer.device, state.buffer.dtype,
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+    return storage and output:cast(storage) or output
+end
+
 function attention.run(query, key, value, options)
     local config = validate_options(options)
-    if config.cache ~= nil then return run_cached(query, key, value, config) end
-    return run(query, key, value, config)
+    local output
+    if config.cache ~= nil then output = run_cached(query, key, value, config)
+    else output = run(query, key, value, config) end
+    return storage_cast(query, output)
 end
 
 function attention.cached(query, key, value, cache, project)
-    return run_cached(query, key, value, { cache = cache }, project)
+    return storage_cast(query, run_cached(query, key, value, { cache = cache }, project))
 end
 
 return attention

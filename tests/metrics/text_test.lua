@@ -6,6 +6,9 @@ local check = require("tests.check")
 local fixture = require("tests.fixtures.metrics_text")
 local rouge_fixture = require("tests.fixtures.metrics_rouge")
 local rouge_extra = require("tests.fixtures.metrics_rouge_extra")
+local rouge_summaries = require("tests.fixtures.metrics_rouge_summaries")
+local rouge_bootstrap = require("tests.fixtures.metrics_rouge_bootstrap")
+local bleu_tokenizers = require("tests.fixtures.metrics_bleu_tokenizers")
 
 return function(device)
     local placement = { device = device }
@@ -170,6 +173,33 @@ return function(device)
             near(split_score:compute().score, combined:compute().score, "bleu streaming " .. case.name, 1e-9)
         end
     end
+    for _, case in ipairs(bleu_tokenizers.tokenizer_cases) do
+        local metric = sm.metrics.bleu(case.options)
+        metric:update(case.hypotheses, case.references)
+        local result = metric:compute()
+        local expected = case.expected
+        near(result.score, expected.score, "bleu tokenizer score " .. case.name, 1e-9)
+        near(result.bp, expected.bp, "bleu tokenizer bp " .. case.name, 1e-9)
+        assert(result.sys_len == expected.sys_len and result.ref_len == expected.ref_len,
+            "bleu tokenizer lengths " .. case.name)
+        for index = 1, #expected.precisions do
+            near(result.precisions[index], expected.precisions[index],
+                "bleu tokenizer precision " .. case.name .. " " .. index, 1e-9)
+            near(result.counts[index], expected.counts[index],
+                "bleu tokenizer count " .. case.name .. " " .. index, 1e-9)
+            near(result.totals[index], expected.totals[index],
+                "bleu tokenizer total " .. case.name .. " " .. index, 1e-9)
+        end
+        assert(metric:reset():compute().score == 0)
+        if #case.hypotheses > 1 then
+            local split = sm.metrics.bleu(case.options)
+            for index = 1, #case.hypotheses do
+                split:update({ case.hypotheses[index] },
+                    { type(case.references[index]) == "table" and case.references[index] or { case.references[index] } })
+            end
+            near(split:compute().score, result.score, "bleu tokenizer streaming " .. case.name, 1e-9)
+        end
+    end
     local empty_bleu = sm.metrics.bleu():compute()
     assert(empty_bleu.score == 0 and empty_bleu.bp == 1 and #empty_bleu.precisions == 4)
     check.fails("unknown metric option: typo", function() sm.metrics.bleu({ typo = true }) end)
@@ -182,7 +212,9 @@ return function(device)
         sm.metrics.bleu({ effective_order = 1 })
     end)
     check.fails("bleu lowercase must be a boolean", function() sm.metrics.bleu({ lowercase = 1 }) end)
-    check.fails("bleu tokenizer must be 'none'", function() sm.metrics.bleu({ tokenizer = "13a" }) end)
+    check.fails("bleu tokenizer must be 'none', '13a', or 'char'", function()
+        sm.metrics.bleu({ tokenizer = "intl" })
+    end)
     check.fails("bleu update expects at least one hypothesis", function()
         sm.metrics.bleu():update({}, {})
     end)
@@ -268,9 +300,52 @@ return function(device)
     check.fails("rouge use_stemmer must be a boolean", function()
         sm.metrics.rouge({ use_stemmer = 1 })
     end)
-    check.fails("rouge split_summaries=true is not supported", function()
-        sm.metrics.rouge({ split_summaries = true })
-    end)
+    for _, case in ipairs(rouge_summaries.cases) do
+        local metric = sm.metrics.rouge({ split_summaries = true })
+        metric:update({ case.references }, { case.predictions })
+        local result = metric:compute()
+        for name, expected in pairs(case.expected) do
+            near(result[name].precision, expected.precision, "rouge summaries " .. case.name .. " " .. name .. " precision")
+            near(result[name].recall, expected.recall, "rouge summaries " .. case.name .. " " .. name .. " recall")
+            near(result[name].fmeasure, expected.fmeasure, "rouge summaries " .. case.name .. " " .. name .. " fmeasure")
+        end
+    end
+    do
+        local metric = sm.metrics.rouge()
+        for index = 1, #rouge_bootstrap.references do
+            metric:update({ rouge_bootstrap.references[index] }, { rouge_bootstrap.predictions[index] })
+        end
+        local intervals = metric:bootstrap_ci(rouge_bootstrap.options)
+        for name, expected in pairs(rouge_bootstrap.expected) do
+            for _, bound in ipairs({ "low", "mid", "high" }) do
+                for _, measure in ipairs({ "precision", "recall", "fmeasure" }) do
+                    near(intervals[name][bound][measure], expected[bound][measure],
+                        "rouge bootstrap " .. name .. " " .. bound .. " " .. measure, 1e-12)
+                end
+            end
+        end
+        local repeat_intervals = metric:bootstrap_ci(rouge_bootstrap.options)
+        assert(repeat_intervals.rouge1.mid.fmeasure == intervals.rouge1.mid.fmeasure)
+        local empty_intervals = sm.metrics.rouge():bootstrap_ci()
+        assert(empty_intervals.rouge1.low.fmeasure == 0 and empty_intervals.rougeLsum.high.recall == 0)
+        metric:reset()
+        assert(metric:bootstrap_ci({ n_samples = 4, seed = 1 }).rouge1.mid.fmeasure == 0)
+        check.fails("rouge bootstrap_ci n_samples must be a positive exact integer", function()
+            metric:bootstrap_ci({ n_samples = 0 })
+        end)
+        check.fails("rouge bootstrap_ci confidence_interval must be in [0, 1]", function()
+            metric:bootstrap_ci({ confidence_interval = 1.5 })
+        end)
+        check.fails("rouge bootstrap_ci seed must be an unsigned 32-bit integer", function()
+            metric:bootstrap_ci({ seed = -1 })
+        end)
+        check.fails("unknown rouge bootstrap_ci option", function()
+            metric:bootstrap_ci({ extra = 1 })
+        end)
+        check.fails("rouge split_summaries must be a boolean", function()
+            sm.metrics.rouge({ split_summaries = 1 })
+        end)
+    end
     check.fails("rouge rouge_types entries must be", function()
         sm.metrics.rouge({ rouge_types = { "rouge0" } })
     end)
@@ -296,5 +371,5 @@ return function(device)
         sm.metrics.rouge({ typo = true })
     end)
 
-    print("PASS " .. device .. " text metrics: perplexity, BLEU, ROUGE stemmer/rougeN")
+    print("PASS " .. device .. " text metrics: perplexity, BLEU, ROUGE stemmer/rougeN/sentence-split/bootstrap")
 end

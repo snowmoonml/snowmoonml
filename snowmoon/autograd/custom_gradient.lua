@@ -8,6 +8,7 @@ local replay = require("snowmoon.core.replay")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local tape = require("snowmoon.autograd.tape")
+local storage = require("snowmoon.core.storage")
 local tensor = require("snowmoon.core.tensor")
 
 local custom = {}
@@ -33,7 +34,7 @@ local function save_values(name, saved)
         local state = tensor.state(value)
         assert(state or scalar(value), name .. " can save tensors and scalar values in a flat table")
         values[key] = value
-        if state then versions[key] = state.buffer.version end
+        if state then versions[key] = storage.version(state.buffer) end
     end
     return { values = values, versions = versions }
 end

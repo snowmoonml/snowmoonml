@@ -182,8 +182,13 @@ extern "C" __global__ void sm_rope_tables_kernel(const __grid_constant__ sm_rope
         sincos(phase, &sine, &cosine);
         const double attention = args.yarn ? args.attention_factor : 1.0;
         const sm_index output = row * args.width + pair;
-        args.output[output] = (float)(cosine * attention);
-        args.output[output + half] = (float)(sine * attention);
+        if (args.float64) {
+            ((double *)args.output)[output] = cosine * attention;
+            ((double *)args.output)[output + half] = sine * attention;
+        } else {
+            ((float *)args.output)[output] = (float)(cosine * attention);
+            ((float *)args.output)[output + half] = (float)(sine * attention);
+        }
     }
 }
 

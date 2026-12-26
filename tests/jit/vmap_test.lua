@@ -300,6 +300,22 @@ do
     end), labels)
 end
 
+do
+    local scatter_input = tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 })
+    local scatter_mask = sm.tensor({ true, false, true, false, true, false }, { 2, 3 },
+        { device = device, dtype = "bool" })
+    local scatter_source = tensor({ 9, 8, 7, 6, 5, 4 }, { 2, 3 })
+    local mapped = sm.vmap(function(row, row_mask, row_source)
+        return sm.masked_scatter(row, row_mask, row_source)
+    end)(scatter_input, scatter_mask, scatter_source)
+    check.tensor(mapped, { 2, 3 }, { 9, 2, 8, 4, 6, 6 }, 0)
+    local row_mask = sm.tensor({ true, false, true }, { 3 }, { device = device, dtype = "bool" })
+    local broadcast = sm.vmap(function(row, row_source)
+        return sm.masked_scatter(row, row_mask, row_source)
+    end)(scatter_input, scatter_source)
+    check.tensor(broadcast, { 2, 3 }, { 9, 2, 8, 6, 5, 5 }, 0)
+end
+
 -- Unsqueeze/squeeze batching rules preserve mapped axes and unlock linalg composites.
 do
     local squeezed = sm.vmap(function(sample) return sample:squeeze() end)(tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 1, 3, 1 }))
@@ -455,6 +471,120 @@ do
         sm.nn.rope_tables(rope_positions:select(1, 2), { dims = 4, base = 10000, device = device }),
     }, 1)
     equal(mapped_tables, expected_tables, 0)
+end
+
+do
+    local normalized = sm.nn.BatchNorm(2, { device = device, epsilon = 1, momentum = 0.25 }):eval()
+    sm.no_grad(function()
+        normalized.weight:set_(1.5, 1):set_(0.75, 2)
+        normalized.bias:set_(0.25, 1):set_(-0.5, 2)
+        normalized.running_mean:set_(0.5, 1):set_(1, 2)
+        normalized.running_var:set_(2.25, 1):set_(3.75, 2)
+    end)
+    local batch = tensor({ 1, 2, 3, 6, 4, 2, 5, 4 }, { 2, 2, 2 })
+    local mapped = sm.vmap(function(sample) return normalized(sample) end)(batch)
+    for index = 1, 2 do
+        equal(mapped:select(1, index), normalized(batch:select(1, index)), 1e-5)
+    end
+    local weights = tensor({ 1, 2, 3, 4, 5, 6, 2, 1 }, { 2, 2, 2 })
+    local eager_input = batch:select(1, 1):clone():requires_grad_()
+    local eager_loss = (normalized(eager_input) * weights:select(1, 1)):sum()
+    eager_loss:backward()
+    local mapped_input = batch:clone():requires_grad_()
+    local mapped_loss = (sm.vmap(function(sample) return normalized(sample) end)(mapped_input) * weights):sum()
+    mapped_loss:backward()
+    equal(mapped_input.grad:select(1, 1), eager_input.grad, 2e-5)
+end
+
+do
+    local batched = tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }, { 2, 2, 3 })
+    local batched_indices = sm.indices({ 1, 2, 2, 1, 2, 1, 1, 2 }, { 2, 2, 2 }, { device = device })
+    local batched_updates = tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 2, 2, 2 })
+    local batched_rows = sm.indices({ 1, 2, 2, 1 }, { 2, 2 }, { device = device })
+    local batched_columns = sm.tensor({ 10, 20, 30, 40, 50, 60, 70, 80 }, { 2, 2, 2 },
+        { device = device })
+    local function expect_mapped(fn, ...)
+        local inputs = { ... }
+        local expected = {}
+        for example = 1, 2 do
+            local selected = {}
+            for index, value in ipairs(inputs) do
+                selected[index] = value:select(1, example)
+            end
+            expected[example] = fn(unpack(selected))
+        end
+        return sm.stack(expected, 1)
+    end
+    local mapped_gather = sm.vmap(function(values, indices)
+        return sm.gather(values, 2, indices)
+    end)(batched, batched_indices)
+    equal(mapped_gather, expect_mapped(function(values, indices)
+        return sm.gather(values, 2, indices)
+    end, batched, batched_indices), 0)
+    local mapped_take = sm.vmap(function(values, indices)
+        return sm.take_along_axis(values, 2, indices)
+    end)(batched, batched_indices)
+    equal(mapped_take, expect_mapped(function(values, indices)
+        return sm.take_along_axis(values, 2, indices)
+    end, batched, batched_indices), 0)
+    local mapped_scatter = sm.vmap(function(values, indices, updates)
+        return sm.scatter(values, 2, indices, updates)
+    end)(batched, batched_indices, batched_updates)
+    equal(mapped_scatter, expect_mapped(function(values, indices, updates)
+        return sm.scatter(values, 2, indices, updates)
+    end, batched, batched_indices, batched_updates), 0)
+    local mapped_scatter_add = sm.vmap(function(values, indices, updates)
+        return sm.scatter_add(values, 2, indices, updates)
+    end)(batched, batched_indices, batched_updates)
+    equal(mapped_scatter_add, expect_mapped(function(values, indices, updates)
+        return sm.scatter_add(values, 2, indices, updates)
+    end, batched, batched_indices, batched_updates), 0)
+    local mapped_fill = sm.vmap(function(values, indices)
+        return sm.index_fill(values, 2, indices, 9)
+    end)(batched, batched_rows)
+    equal(mapped_fill, expect_mapped(function(values, indices)
+        return sm.index_fill(values, 2, indices, 9)
+    end, batched, batched_rows), 0)
+    local mapped_copy = sm.vmap(function(values, indices, source)
+        return sm.index_copy(values, 2, indices, source)
+    end)(batched, batched_rows, batched_columns)
+    equal(mapped_copy, expect_mapped(function(values, indices, source)
+        return sm.index_copy(values, 2, indices, source)
+    end, batched, batched_rows, batched_columns), 0)
+    local mapped_add = sm.vmap(function(values, indices, source)
+        return sm.index_add(values, 2, indices, source)
+    end)(batched, batched_rows, batched_columns)
+    equal(mapped_add, expect_mapped(function(values, indices, source)
+        return sm.index_add(values, 2, indices, source)
+    end, batched, batched_rows, batched_columns), 0)
+    local tile_input = tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 2, 2, 2 })
+    local mapped_tile = sm.vmap(function(values) return sm.tile(values, { 1, 2 }) end)(tile_input)
+    equal(mapped_tile, expect_mapped(function(values) return sm.tile(values, { 1, 2 }) end, tile_input), 0)
+    local mapped_normalize = sm.vmap(function(values)
+        return sm.nn.functional.normalize(values, { axis = 2, p = 2 })
+    end)(batched)
+    equal(mapped_normalize, expect_mapped(function(values)
+        return sm.nn.functional.normalize(values, { axis = 2, p = 2 })
+    end, batched), 1e-5)
+    local mapped_layer_norm = sm.vmap(function(values)
+        return sm.nn.functional.layer_norm(values, { normalized_shape = 3 })
+    end)(batched)
+    equal(mapped_layer_norm, expect_mapped(function(values)
+        return sm.nn.functional.layer_norm(values, { normalized_shape = 3 })
+    end, batched), 1e-5)
+end
+
+do
+    local matrices = sm.stack({
+        tensor({ 0, 1, 0, 0 }, { 2, 2 }, { device = device, dtype = "float64" }),
+        tensor({ 0, 2, 0, 0 }, { 2, 2 }, { device = device, dtype = "float64" }),
+    }, 1)
+    local mapped = sm.vmap(function(value) return sm.linalg.matrix_exp(value) end)(matrices)
+    local expected = sm.stack({
+        sm.linalg.matrix_exp(matrices:select(1, 1)),
+        sm.linalg.matrix_exp(matrices:select(1, 2)),
+    }, 1)
+    equal(mapped, expected, 1e-10)
 end
 
 print("automatic batching (including spatial conv/pool/fold, linalg, recurrent, masks, RoPE, and C2 movement ops) passed on " .. device)

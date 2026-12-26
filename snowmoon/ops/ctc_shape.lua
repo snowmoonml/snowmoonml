@@ -5,7 +5,8 @@ local layout = require("snowmoon.core.layout")
 
 return function(input, lengths, blank)
     assert(input and #input.shape == 3 and input.shape[1] > 0 and input.shape[3] > 0
-        and input.buffer.dtype == "float32", "CTC expects float32 logits shaped [batch, time, classes]")
+        and (input.buffer.dtype == "float32" or input.buffer.dtype == "float64"),
+        "CTC expects float32 or float64 logits shaped [batch, time, classes]")
     local batch, time, classes = unpack(input.shape)
     if blank == nil then blank = 1 end
     layout.index(blank, classes, "CTC blank")

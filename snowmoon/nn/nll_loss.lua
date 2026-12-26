@@ -36,7 +36,8 @@ function nll.nll_loss(log_probabilities, targets, options)
     end
     local source = assert(tensor.state(log_probabilities), "nll_loss expects a log-probability tensor")
     local format = source.buffer.dtype
-    assert(format == "float32" or format == "bfloat16", "nll_loss supports float32 and bfloat16 tensors")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "nll_loss supports float32, float64, and bfloat16 tensors")
     local rank = #source.shape
     assert(rank >= 2, "nll_loss expects at least two input dimensions")
     local axis = options.axis == nil and rank or options.axis

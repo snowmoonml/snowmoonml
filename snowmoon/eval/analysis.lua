@@ -62,7 +62,7 @@ function analysis.diagnose(options)
     assert(type(options) == "table", "diagnose options must be a table")
     local allowed = { metric = true, observations = true, random_baseline = true,
         max_seed_spread = true, min_above_random = true, monotonicity_tolerance = true,
-        ranking_tolerance = true }
+        ranking_tolerance = true, seed_cohort = true, independent_cohorts = true }
     for key in pairs(options) do
         assert(allowed[key], "unknown diagnose option: " .. tostring(key))
     end
@@ -79,6 +79,22 @@ function analysis.diagnose(options)
     nonnegative(monotonicity_tolerance, "diagnose monotonicity_tolerance")
     local ranking_tolerance = options.ranking_tolerance == nil and 0 or options.ranking_tolerance
     nonnegative(ranking_tolerance, "diagnose ranking_tolerance")
+    local independent = options.independent_cohorts
+    if independent == nil then independent = false end
+    assert(type(independent) == "boolean", "diagnose independent_cohorts must be a boolean")
+    local cohort, cohort_lookup
+    if options.seed_cohort ~= nil then
+        local count = dense_array(options.seed_cohort, "diagnose seed_cohort")
+        assert(count >= 2, "diagnose seed_cohort must contain at least two seeds")
+        cohort, cohort_lookup = {}, {}
+        for index = 1, count do
+            local seed = exact_integer(options.seed_cohort[index], "diagnose seed_cohort[" .. index .. "]", 0)
+            assert(not cohort_lookup[seed], "diagnose seed_cohort contains duplicate seed " .. seed)
+            cohort[#cohort + 1], cohort_lookup[seed] = seed, true
+        end
+        table.sort(cohort)
+        assert(not independent, "diagnose seed_cohort cannot be combined with independent_cohorts")
+    end
 
     local data, seen = {}, {}
     for index = 1, observation_count do
@@ -99,29 +115,65 @@ function analysis.diagnose(options)
         seen[duplicate_key] = true
         local approach_data = data[observation.approach]
         if approach_data == nil then
-            approach_data = { steps = {}, step_values = {} }
+            approach_data = { steps = {}, seeds = {}, step_values = {} }
             data[observation.approach] = approach_data
         end
         local bucket = approach_data.steps[step]
         if bucket == nil then
             bucket = {}
             approach_data.steps[step] = bucket
+            approach_data.seeds[step] = {}
             approach_data.step_values[#approach_data.step_values + 1] = step
         end
         bucket[#bucket + 1] = score
+        approach_data.seeds[step][#approach_data.seeds[step] + 1] = seed
     end
     local approach_names = {}
     for name in pairs(data) do approach_names[#approach_names + 1] = name end
     table.sort(approach_names)
 
-    local approaches = {}
-    local by_name = {}
+    local approaches, coverage_violations = {}, {}
+    local by_name, observed_cohort, observed_cohort_key = {}, nil, nil
     for _, name in ipairs(approach_names) do
         local approach_data = data[name]
         table.sort(approach_data.step_values)
         local steps, step_entries, bucket_by_step = {}, {}, {}
         for _, step in ipairs(approach_data.step_values) do
             local values = approach_data.steps[step]
+            local seeds = approach_data.seeds[step]
+            table.sort(seeds)
+            if #values < 2 then
+                coverage_violations[#coverage_violations + 1] = object({
+                    criterion = "low_noise", approach = name, step = step, seeds = #values,
+                    reason = "fewer than two seeds",
+                })
+            end
+            local seed_key = table.concat(seeds, ",")
+            if not independent then
+                if cohort ~= nil then
+                    local matches = #seeds == #cohort
+                    if matches then
+                        for index = 1, #seeds do
+                            if seeds[index] ~= cohort[index] then matches = false break end
+                        end
+                    end
+                    if not matches then
+                        coverage_violations[#coverage_violations + 1] = object({
+                            criterion = "low_noise", approach = name, step = step,
+                            reason = "seed cohort mismatch",
+                        })
+                    end
+                else
+                    if observed_cohort_key == nil then
+                        observed_cohort_key, observed_cohort = seed_key, seeds
+                    elseif observed_cohort_key ~= seed_key then
+                        coverage_violations[#coverage_violations + 1] = object({
+                            criterion = "low_noise", approach = name, step = step,
+                            reason = "inconsistent seed cohort across decision points",
+                        })
+                    end
+                end
+            end
             local mean, std, minimum, maximum, spread = summarize_scores(values)
             local entry = object({
                 step = step,
@@ -148,6 +200,12 @@ function analysis.diagnose(options)
                     drop = previous.mean - current.mean,
                 })
             end
+        end
+        if #steps < 2 then
+            coverage_violations[#coverage_violations + 1] = object({
+                criterion = "monotonicity", approach = name, steps = #steps,
+                reason = "fewer than two steps",
+            })
         end
         local approach_entry = object({
             approach = name,
@@ -211,6 +269,12 @@ function analysis.diagnose(options)
                 end
             end
             table.sort(shared_steps)
+            if #shared_steps < 2 then
+                coverage_violations[#coverage_violations + 1] = object({
+                    criterion = "ranking_consistency", first = first_name, second = second_name,
+                    shared_steps = #shared_steps, reason = "fewer than two shared steps",
+                })
+            end
             local order, flips = {}, {}
             local initial_sign, initial_step = nil, nil
             for _, step in ipairs(shared_steps) do
@@ -246,6 +310,7 @@ function analysis.diagnose(options)
                 first = first_name,
                 second = second_name,
                 steps = array(order),
+                sufficient = #shared_steps >= 2,
                 passed = passed,
                 violations = array(flips),
             })
@@ -263,12 +328,26 @@ function analysis.diagnose(options)
         passed = monotonic_passed,
         approaches = array(approaches),
     })
+    local reported_cohort = cohort or (independent and nil or observed_cohort)
+    local coverage = object({
+        passed = #coverage_violations == 0,
+        min_steps_per_approach = 2,
+        min_seeds_per_step = 2,
+        min_shared_steps_per_pair = 2,
+        seed_cohort = reported_cohort and array(reported_cohort) or nil,
+        seed_cohort_registered = cohort ~= nil,
+        independent_cohorts = independent,
+        violations = array(coverage_violations),
+    })
     return object({
         schema = "snowmoon.eval.diagnose.v1",
         metric = options.metric,
-        passed = monotonic_passed and low_noise.passed and above_random.passed and ranking_passed,
+        passed = monotonic_passed and low_noise.passed and above_random.passed and ranking_passed
+            and coverage.passed,
+        insufficient_observations = not coverage.passed,
         observation_count = observation_count,
         criteria = object({
+            coverage = coverage,
             monotonicity = monotonicity,
             low_noise = low_noise,
             above_random = above_random,
@@ -282,6 +361,10 @@ local function validate_report(report, label)
         label .. " is not a snowmoon.eval.v1 report")
     assert(type(report.task) == "table", label .. " task metadata is missing")
     assert(type(report.split) == "string", label .. " split is missing")
+    if report.split_fingerprint ~= nil then
+        assert(type(report.split_fingerprint) == "string" and report.split_fingerprint ~= "",
+            label .. " split_fingerprint must be a nonempty string")
+    end
     local count = dense_array(report.metrics, label .. " metrics")
     for index = 1, count do
         local entry = report.metrics[index]
@@ -326,10 +409,21 @@ function analysis.compare(reference, candidate, options)
     assert(reference.split == candidate.split,
         "cannot compare eval reports with different split: "
             .. reference.split .. " vs " .. candidate.split)
+    assert(type(reference.split_fingerprint) == "string" and reference.split_fingerprint ~= ""
+        and type(candidate.split_fingerprint) == "string" and candidate.split_fingerprint ~= "",
+        "cannot compare eval reports without split_fingerprint; re-evaluate legacy report")
+    assert(reference.split_fingerprint == candidate.split_fingerprint,
+        "cannot compare eval reports with different evaluation split or item identity: "
+            .. reference.split_fingerprint .. " vs " .. candidate.split_fingerprint)
     local reference_settings = reference.settings == nil and json.object() or reference.settings
     local candidate_settings = candidate.settings == nil and json.object() or candidate.settings
     assert(json.encode(reference_settings) == json.encode(candidate_settings),
         "cannot compare eval reports with different settings")
+    if reference.task.formulation == "fg" then
+        local recipe = reference_settings.recipe_identity
+        assert(type(recipe) == "string" and recipe:match("%S"),
+            "cannot compare free-form eval reports without recipe_identity; re-evaluate both reports")
+    end
 
     local reference_provenance = reference.provenance or {}
     local candidate_provenance = candidate.provenance or {}
@@ -382,6 +476,7 @@ function analysis.compare(reference, candidate, options)
         schema = "snowmoon.eval.compare.v1",
         task = reference.task,
         split = reference.split,
+        split_fingerprint = reference.split_fingerprint,
         decay_equivalent = true,
         metric_count = #entries,
         entries = array(entries),

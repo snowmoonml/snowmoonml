@@ -9,16 +9,18 @@ local tensor = require("snowmoon.core.tensor")
 
 local function shape(inputs, mode, zero_padding)
     local weight, ids, offsets, samples = unpack(inputs)
-    assert(weight.buffer.dtype == "float32" and #weight.shape == 2
-        and weight.shape[1] > 0 and weight.shape[2] > 0, "EmbeddingBag weight must be a nonempty float32 matrix")
+    assert((weight.buffer.dtype == "float32" or weight.buffer.dtype == "float64") and #weight.shape == 2
+        and weight.shape[1] > 0 and weight.shape[2] > 0,
+        "EmbeddingBag weight must be a nonempty float32 or float64 matrix")
     assert(#ids.shape == 1 and dtype.is_integer(ids.buffer.dtype), "EmbeddingBag expects a flat int32 or int64 ID tensor")
     assert(#offsets.shape == 1 and offsets.shape[1] > 0 and dtype.is_integer(offsets.buffer.dtype),
         "EmbeddingBag expects a nonempty flat int32 or int64 offsets tensor")
     assert(mode == "sum" or mode == "mean", "EmbeddingBag mode must be 'sum' or 'mean'")
     if samples then
         assert(mode == "sum", "EmbeddingBag per-sample weights require sum mode")
-        assert(samples.buffer.dtype == "float32" and #samples.shape == 1 and samples.shape[1] == ids.shape[1],
-            "EmbeddingBag per-sample weights must be flat float32 with one value per ID")
+        assert(samples.buffer.dtype == weight.buffer.dtype and #samples.shape == 1
+            and samples.shape[1] == ids.shape[1],
+            "EmbeddingBag per-sample weights must be flat and match the weight dtype with one value per ID")
     end
     local bags, width = offsets.shape[1] - 1, weight.shape[2]
     return { shape = { bags, width }, bags = bags, classes = weight.shape[1], width = width,
@@ -63,8 +65,8 @@ local function backward(gradient, node)
     local inputs = {}
     for index, value in ipairs(node.arguments) do inputs[index] = tensor.state(value) end
     local device = inputs[1].buffer.device
-    local weight_grad = node.parents[1] and tensor.empty(inputs[1].shape, device, "float32")
-    local sample_grad = node.parents[4] and tensor.empty(inputs[4].shape, device, "float32")
+    local weight_grad = node.parents[1] and tensor.empty(inputs[1].shape, device, inputs[1].buffer.dtype)
+    local sample_grad = node.parents[4] and tensor.empty(inputs[4].shape, device, inputs[4].buffer.dtype)
     local backend = device == "cuda" and cuda or cpu
     backend.backward(tensor.state(weight_grad), tensor.state(sample_grad), node.plan, inputs, tensor.state(gradient))
     return weight_grad, nil, nil, sample_grad
@@ -76,7 +78,7 @@ local function embedding_bag_higher(gradient, node)
     local token_bags = registry.call("embedding_bag_tokens", ids, offsets)
     local token_upstream = registry.call("embedding_lookup", gradient, token_bags)
     local scales = registry.call("embedding_bag_scales", ids, offsets, plan.mean, plan.zero_padding)
-    local scaled = token_upstream * scales:unsqueeze(2)
+    local scaled = token_upstream * scales:cast(token_upstream:dtype()):unsqueeze(2)
     return registry.call("embedding_lookup_transpose", scaled, ids, plan.classes, plan.width, plan.zero_padding),
         nil, nil
 end
@@ -95,7 +97,7 @@ local function weighted_embedding_bag_higher(gradient, node)
 end
 
 local function embedding_bag_jvp(tangents, output, _, weight, ids, offsets, mode, zero_padding)
-    if not tangents[1] then return tensor.full_like(output, 0, "float32") end
+    if not tangents[1] then return tensor.full_like(output, 0, output:dtype()) end
     return registry.call("embedding_bag", tangents[1], ids, offsets, mode, zero_padding)
 end
 
@@ -108,17 +110,17 @@ local function weighted_embedding_bag_jvp(tangents, output, _, weight, ids, offs
         local sample_part = registry.call("weighted_embedding_bag", weight, ids, offsets, tangents[4], mode, zero_padding)
         result = result and result + sample_part or sample_part
     end
-    return result or tensor.full_like(output, 0, "float32")
+    return result or tensor.full_like(output, 0, output:dtype())
 end
 
 registry.define{
-    name = "embedding_bag", arity = 3, parameters = 2, internal = true, mixed_dtypes = true,
+    name = "embedding_bag", arity = 3, parameters = 2, internal = true, mixed_dtypes = true, float64 = true,
     shape = shape, forward = { cpu = cpu.forward, cuda = cuda.forward }, backward = backward,
     save_inputs = { 2, 3 }, jvp = embedding_bag_jvp, higher_order = embedding_bag_higher,
 }
 
 registry.define{
-    name = "weighted_embedding_bag", arity = 4, parameters = 2, internal = true, mixed_dtypes = true,
+    name = "weighted_embedding_bag", arity = 4, parameters = 2, internal = true, mixed_dtypes = true, float64 = true,
     shape = shape, forward = { cpu = cpu.forward, cuda = cuda.forward }, backward = backward,
     jvp = weighted_embedding_bag_jvp, higher_order = weighted_embedding_bag_higher,
     save_inputs = function(parents)

@@ -63,6 +63,20 @@ function methods:unscale(gradients)
     if finite then return results end
 end
 
+local function gradients_are_finite(gradients)
+    local found = false
+    for _, gradient in ipairs(gradients) do
+        if gradient ~= false then
+            found = true
+            local state = assert(tensor.state(gradient), "GradScaler expects tensor gradients")
+            assert(state.buffer.dtype == "float32", "GradScaler expects float32 gradients")
+            if not gradient:isfinite():all():get() then return false end
+        end
+    end
+    assert(found, "GradScaler requires at least one gradient")
+    return true
+end
+
 local function collect_optimizer_gradients(optimizer, name)
     assert(type(optimizer) == "table" and type(optimizer.parameters) == "function",
         name .. " requires a Snowmoon optimizer")
@@ -114,11 +128,7 @@ function methods:update(applied)
     end
 end
 
-function methods:step(optimizer, options)
-    capture.require_eager("applying a scaled optimizer step")
-    replay.reject("applying a scaled optimizer step")
-    assert(type(optimizer) == "table" and type(optimizer.parameters) == "function"
-        and type(optimizer.step_with_grads) == "function", "GradScaler requires a Snowmoon optimizer")
+local function step_options(options)
     assert(options == nil or type(options) == "table", "expected GradScaler step options")
     options = options or {}
     for key, value in pairs(options) do
@@ -136,17 +146,41 @@ function methods:step(optimizer, options)
             "norm_type must be positive finite or math.huge")
         assert(options.max_grad_norm ~= nil, "GradScaler norm_type requires max_grad_norm")
     end
+    return options
+end
+
+local function apply_step(self, optimizer, unscaled, options)
+    if options.max_grad_norm ~= nil then
+        unscaled = clip.clip_by_global_norm(unscaled, options.max_grad_norm, options.norm_type)
+    end
+    if options.max_grad_value ~= nil then
+        unscaled = clip.clip_by_global_value(unscaled, options.max_grad_value)
+    end
+    if not tape.no_grad(gradients_are_finite, unscaled) then
+        self:update(false)
+        return false
+    end
+    optimizer:step_with_grads(unscaled, options.lr)
+    self:update(true)
+    return true
+end
+
+function methods:step(optimizer, options)
+    capture.require_eager("applying a scaled optimizer step")
+    replay.reject("applying a scaled optimizer step")
+    assert(type(optimizer) == "table" and type(optimizer.parameters) == "function"
+        and type(optimizer.step_with_grads) == "function", "GradScaler requires a Snowmoon optimizer")
+    options = step_options(options)
     local gradients = collect_optimizer_gradients(optimizer, "GradScaler")
     local already = self._unscaled and self._unscaled[optimizer]
     local unscaled
     if already ~= nil then
         self._unscaled[optimizer] = nil
-        if not already then
+        if not already or not tape.no_grad(gradients_are_finite, gradients) then
             self:update(false)
             return false
         end
-        unscaled = {}
-        for index, gradient in ipairs(gradients) do unscaled[index] = gradient end
+        unscaled = gradients
     else
         unscaled = self:unscale(gradients)
         if not unscaled then
@@ -154,15 +188,39 @@ function methods:step(optimizer, options)
             return false
         end
     end
-    if options.max_grad_norm ~= nil then
-        unscaled = clip.clip_by_global_norm(unscaled, options.max_grad_norm, norm_type)
+    return apply_step(self, optimizer, unscaled, options)
+end
+
+function methods:step_with_grads(optimizer, gradients, options)
+    capture.require_eager("applying a scaled optimizer step")
+    replay.reject("applying a scaled optimizer step")
+    assert(type(optimizer) == "table" and type(optimizer.parameters) == "function"
+        and type(optimizer.step_with_grads) == "function", "GradScaler requires a Snowmoon optimizer")
+    assert(self._unscaled == nil or self._unscaled[optimizer] == nil,
+        "GradScaler step_with_grads cannot follow unscale_ for the same optimizer")
+    layout.dense_length(gradients, "GradScaler gradients", function(value)
+        return value == false or tensor.state(value)
+    end)
+    options = step_options(options)
+    local parameters = optimizer:parameters()
+    assert(#gradients == #parameters, "GradScaler gradients must match optimizer parameters")
+    for index, parameter in ipairs(parameters) do
+        local value = gradients[index]
+        if value ~= false then
+            local state = assert(tensor.state(value), "expected a gradient tensor or false")
+            local target = assert(tensor.state(parameter), "GradScaler optimizer parameter must be a tensor")
+            assert(state.buffer.dtype == "float32", "GradScaler expects float32 gradients")
+            assert(state.buffer.device == target.buffer.device and state.buffer.dtype == target.buffer.dtype
+                and layout.same_shape(state.shape, target.shape),
+                "gradient must match its optimizer parameter")
+        end
     end
-    if options.max_grad_value ~= nil then
-        unscaled = clip.clip_by_global_value(unscaled, options.max_grad_value)
+    local unscaled = self:unscale(gradients)
+    if not unscaled then
+        self:update(false)
+        return false
     end
-    optimizer:step_with_grads(unscaled, options.lr)
-    self:update(true)
-    return true
+    return apply_step(self, optimizer, unscaled, options)
 end
 
 function methods:state_dict()
@@ -180,7 +238,10 @@ function methods:prepare_load_state_dict(state)
     local scale, tracker = state.scale, state.growth_tracker
     assert(valid_scale(scale) and type(tracker) == "number" and tracker >= 0
         and tracker < self._growth_interval and tracker % 1 == 0, "invalid GradScaler state")
-    return function() self._scale, self._growth_tracker = scale, tracker end
+    return function()
+        self._scale, self._growth_tracker = scale, tracker
+        self._unscaled = nil
+    end
 end
 
 function methods:load_state_dict(state)

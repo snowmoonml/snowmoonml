@@ -60,7 +60,8 @@ local function config(options)
     assert(generator == nil or (dropout > 0 and prng.is_generator(generator)),
         "LoRA generator requires dropout and a random generator")
     local format = options.dtype or "float32"
-    assert(format == "float32" or format == "bfloat16", "LoRA dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "LoRA dtype must be float32 or bfloat16 or float64")
     return { rank = rank, alpha = alpha, dropout = dropout, seed = options.seed, generator = generator,
         dtype = format }
 end
@@ -189,8 +190,9 @@ local function apply(model, modules, names, settings, saved)
             a = raw:detach():cast("bfloat16"):requires_grad_()
             b = tensor.full(b_shape, 0, { device = device, dtype = "bfloat16" }):requires_grad_()
         else
-            a = init.kaiming_uniform(a_shape, { source = prng.fold_in(key, index), gain = 1 / math.sqrt(3), device = device })
-            b = tensor.full(b_shape, 0, { device = device })
+            a = init.kaiming_uniform(a_shape, { source = prng.fold_in(key, index), gain = 1 / math.sqrt(3),
+                device = device, dtype = settings.dtype })
+            b = tensor.full(b_shape, 0, { device = device, dtype = settings.dtype })
             a, b = a:requires_grad_(), b:requires_grad_()
         end
         prepared[index] = adapter(layer, settings, generator, a, b)

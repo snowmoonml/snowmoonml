@@ -7,6 +7,7 @@ ffi.cdef[[
 int mkstemp(char *path);
 int open(const char *path, int flags, ...);
 int close(int fd);
+long read(int fd, void *buffer, size_t count);
 int fsync(int fd);
 int link(const char *from, const char *to);
 int access(const char *path, int mode);
@@ -57,6 +58,17 @@ function checkpoint_file.exists(path)
     return false
 end
 
+function checkpoint_file.is_directory(path)
+    if not checkpoint_file.exists(path) then return false end
+    local fd = ffi.C.open(path, 0)
+    if fd < 0 then return false end
+    local byte = ffi.new("char[1]")
+    local result = ffi.C.read(fd, byte, 1)
+    local reason = ffi.errno()
+    ffi.C.close(fd)
+    return result < 0 and reason == 21
+end
+
 function checkpoint_file.require_new(path)
     if checkpoint_file.exists(path) then
         error(path .. " already exists; pass --overwrite to replace it", 0)
@@ -78,14 +90,14 @@ local function sync_directory(path)
     assert(closed == 0, "cannot close checkpoint directory " .. parent)
 end
 
-function checkpoint_file.atomic_write(path, write, replace, durable)
+function checkpoint_file.atomic_write_with_path(path, write, replace, durable)
     local template = path .. ".partial.XXXXXX"
     local name = ffi.new("char[?]", #template + 1, template)
     local fd = ffi.C.mkstemp(name)
     assert(fd >= 0, "cannot create temporary file for " .. path .. ": " .. ffi.string(ffi.C.strerror(ffi.errno())))
     local temporary = ffi.string(name)
     local ok, problem = pcall(function()
-        checkpoint_file.with_file(temporary, "wb", write)
+        checkpoint_file.with_file(temporary, "wb", function(file) return write(file, temporary) end)
         if durable then sync(fd, temporary) end
         local closed = ffi.C.close(fd)
         fd = -1
@@ -108,6 +120,10 @@ function checkpoint_file.atomic_write(path, write, replace, durable)
         os.remove(temporary)
         error(problem, 0)
     end
+end
+
+function checkpoint_file.atomic_write(path, write, replace, durable)
+    return checkpoint_file.atomic_write_with_path(path, function(file) return write(file) end, replace, durable)
 end
 
 return checkpoint_file

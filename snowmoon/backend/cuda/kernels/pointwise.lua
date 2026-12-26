@@ -1,12 +1,25 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
-return [==[extern "C" __global__ void sm_dropout_kernel(const __grid_constant__ sm_dropout args)
+return [==[__device__ double dropout_load(const void *input, sm_index index, int float64)
+{
+    return float64 ? ((const double *)input)[index] : (double)((const float *)input)[index];
+}
+
+__device__ void dropout_store(void *output, sm_index index, double value, int float64)
+{
+    if (float64) ((double *)output)[index] = value;
+    else ((float *)output)[index] = (float)value;
+}
+
+extern "C" __global__ void sm_dropout_kernel(const __grid_constant__ sm_dropout args)
 {
     const sm_index *shape = args.metadata ? args.metadata : args.inline_metadata;
     SM_GRID_LOOP(i, args.count) {
         const sm_index offset = args.rank == 0 ? i : position(i, shape, shape + args.rank, args.rank);
-        args.output[i] = dropout_keep(i, args.seed, args.threshold) ? args.input[offset] * args.scale : 0.0f;
+        const double value = dropout_keep(i, args.seed, args.threshold)
+            ? dropout_load(args.input, offset, args.float64) * args.scale : 0.0;
+        dropout_store(args.output, i, value, args.float64);
     }
 }
 
@@ -21,7 +34,9 @@ extern "C" __global__ void sm_philox_dropout_kernel(const __grid_constant__ sm_d
             const sm_index i = block * 4 + lane;
             if (i < args.count) {
                 const sm_index offset = args.rank == 0 ? i : position(i, shape, shape + args.rank, args.rank);
-                args.output[i] = words[lane] >= args.threshold ? args.input[offset] * args.scale : 0.0f;
+                const double value = words[lane] >= args.threshold
+                    ? dropout_load(args.input, offset, args.float64) * args.scale : 0.0;
+                dropout_store(args.output, i, value, args.float64);
             }
         }
     }

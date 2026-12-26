@@ -71,7 +71,8 @@ local function constructor(instance, name)
         local supplied = tensor.state(config.weight) or tensor.state(config.bias)
         local format = config.dtype
         if format == nil then format = supplied and supplied.buffer.dtype or "float32" end
-        assert(format == "float32" or format == "bfloat16", name .. " dtype must be float32 or bfloat16")
+        assert(format == "float32" or format == "float64" or format == "bfloat16",
+            name .. " dtype must be float32, float64, or bfloat16")
         local device = binding.device(config.device, config.weight, config.bias)
 
         local layer = Module(forward)

@@ -12,6 +12,7 @@ local function apply(output, plan, inputs, kernel, work)
         output = output.buffer.data, input = input.buffer.data + input.offset,
         count = output.count, threshold = plan.threshold, seed = plan.seed or 0, scale = plan.scale,
         random_offset = plan.position or 0, key_low = plan.key_low or 0, key_high = plan.key_high or 0,
+        float64 = output.buffer.dtype == "float64" and 1 or 0,
     }})
     local metadata
     if not layout.is_contiguous(input) then

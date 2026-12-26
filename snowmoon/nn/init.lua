@@ -115,7 +115,8 @@ local function define(name, family, uniform)
     local function run(shape, options, target, format)
         local _, count = layout.contiguous(shape)
         assert(#shape >= 2, name .. " expects at least two dimensions")
-        assert(format == "float32" or format == "bfloat16", name .. " requires float32 or bfloat16")
+        assert(format == "float32" or format == "float64" or format == "bfloat16",
+            name .. " requires float32, float64, or bfloat16")
         local gain = options.gain
         if gain == nil then gain = family == "kaiming" and gains.relu or 1 end
         assert(type(gain) == "number" and gain >= 0 and dtype.scalar(gain) < math.huge,
@@ -138,7 +139,7 @@ local function define(name, family, uniform)
         else
             result = random.randn(shape, source, { device = target }) * scale
         end
-        if format == "bfloat16" then result = result:cast(format) end
+        if format ~= "float32" then result = result:cast(format) end
         return result
     end
 

@@ -56,7 +56,7 @@ do
     local inferred = sm.nn.Linear(2, 2, { weight = bf_layer.weight:detach(), bias = bf_layer.bias:detach() })
     assert(inferred.weight:dtype() == "bfloat16" and inferred.bias:dtype() == "bfloat16")
     check.fails("dtype must be float32 or bfloat16", function()
-        sm.nn.Linear(2, 2, { seed = 1, dtype = "float64" })
+        sm.nn.Linear(2, 2, { seed = 1, dtype = "int32" })
     end)
 end
 check.fails("positive integer", function() sm.nn.Linear(0, 2) end)

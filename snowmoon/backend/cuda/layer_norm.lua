@@ -65,31 +65,45 @@ end
 
 function layer_norm.forward_weighted_training(output, plan, inputs)
     local rows = output.count / plan.width
-    plan.statistics = memory.allocate(output.count + rows, float32, "cuda")
+    plan.statistics = memory.allocate((plan.recompute and rows or output.count) + rows, float32, "cuda")
     local args = arguments(output, plan, inputs[1])
     args[0].weight = inputs[2].buffer.data + inputs[2].offset
     local kernel = plan.width <= 128 and "sm_layer_norm_forward" or "sm_layer_norm_wide_forward"
     compiler.enqueue(kernel, rows * 32, args, output, { inputs, plan })
 end
 
-function layer_norm.backward_affine_input(output, plan, gradient, weight)
-    local args = arguments(output, plan, gradient)
+function layer_norm.backward_affine_input(output, plan, gradient, weight, original)
+    local args = arguments(output, plan, gradient, original)
     args[0].weight = weight.buffer.data + weight.offset
     local kernel = plan.width <= 128 and "sm_layer_norm_affine_backward"
         or "sm_layer_norm_affine_wide_backward"
-    compiler.enqueue(kernel, plan.rows * 32, args, output, { gradient, weight, plan })
+    local owners = original and { original, gradient, weight, plan } or { gradient, weight, plan }
+    compiler.enqueue(kernel, plan.rows * 32, args, output, owners)
 end
 
-function layer_norm.backward_weight(dweight, dbias, plan, gradient)
+function layer_norm.backward_weight(dweight, dbias, plan, gradient, original)
+    local centered, mean, deviation_offset = nil, nil, plan.count
+    if plan.recompute then
+        mean, deviation_offset = plan.statistics, plan.rows
+    else
+        centered = plan.statistics
+    end
     local args = ffi.new("sm_layer_norm[1]", {{
         output = dweight.buffer.data, input = gradient.buffer.data + gradient.offset,
-        centered = plan.statistics, deviation = plan.statistics + plan.count,
-        dbias = dbias.buffer.data,
+        centered = centered, mean = mean,
+        deviation = plan.statistics + deviation_offset,
+        original = original and (original.buffer.data + original.offset) or nil,
+        dbias = dbias and dbias.buffer.data or nil,
         rows = plan.rows, width = plan.width, row_stride = plan.width, column_stride = 1,
         epsilon = plan.epsilon,
     }})
-    compiler.enqueue("sm_layer_norm_weight_backward", plan.width, args, dweight,
-        { dbias, gradient, plan })
+    local owners
+    if dbias ~= nil then
+        owners = original and { dbias, original, gradient, plan } or { dbias, gradient, plan }
+    else
+        owners = original and { original, gradient, plan } or { gradient, plan }
+    end
+    compiler.enqueue("sm_layer_norm_weight_backward", plan.width, args, dweight, owners)
 end
 
 function layer_norm.backward(output, plan, gradient, original)

@@ -10,10 +10,13 @@ Train a Speech Commands classifier using a prepared feature cache.
   --device cpu|cuda               Training device (default: cpu)
   --steps N                      Optimizer updates (default: 1)
   --eval-split validation|test    Split to score (default: validation)
-  --checkpoint PATH              Save model weights to this file
+  --checkpoint PATH              Save named model+optimizer+training state to this file
+  --resume PATH                  Resume named state or published legacy weights
+  --overwrite                    Replace an existing --checkpoint path
   --logits-out PATH              Save evaluation logits as little-endian float32
   -h, --help                     Show this help and exit
-]], { "data", "steps", "device", "eval-split", "checkpoint", "logits-out" })
+]], { "data", "steps", "device", "eval-split", "checkpoint", "resume", "logits-out" },
+    nil, { overwrite = true })
 
 local options, positional = cli.read(arg)
 local root = options.data or "build/speech-commands/features-v1"
@@ -21,31 +24,64 @@ local steps = cli.integer(options, "steps", positional and 128 or 1)
 local device = cli.device(options.device, "cpu")
 local split = options["eval-split"] or "validation"
 if split ~= "validation" and split ~= "test" then cli.fail("--eval-split must be validation or test") end
-local checkpoint_path, logits_path = options.checkpoint, options["logits-out"]
+local checkpoint_path, resume_path, logits_path =
+    options.checkpoint, options.resume, options["logits-out"]
 if logits_path and logits_path == checkpoint_path then cli.fail("--logits-out needs a separate path") end
+if resume_path and resume_path == checkpoint_path and not options.overwrite then
+    cli.fail("--checkpoint needs --overwrite when resuming from the same path")
+end
 
 local sm = require("snowmoon")
 local speech = require("examples.kws.speech_commands")
 local model = require("examples.kws.kws_model")
 local prediction = require("examples.kws.prediction")
+local kws_checkpoint = require("examples.kws.kws_checkpoint")
+local files = require("snowmoon.core.checkpoint_file")
+local json = require("snowmoon.core.json")
 
-local class_count, batch_size = #speech.classes, 32
+if resume_path and not files.exists(resume_path) then
+    cli.fail("--resume checkpoint does not exist: " .. resume_path)
+end
+
+local class_count, batch_size, seed, learning_rate = #speech.classes, 32, 9137, 0.001
 local train = speech.open(root, "train", device)
 local evaluation = speech.open(root, split, device)
 if split == "test" then assert(evaluation.count == 4890, "expected all 4,890 official test clips") end
 local network = model(speech.bands, class_count, device)
 local parameters = network:parameters()
-local optimizer = sm.optim.AdamW(parameters, { lr = 0.001 })
-local next_batch = train.sample(batch_size, 9137)
+local optimizer = sm.optim.AdamW(parameters, { lr = learning_rate })
+local state = {
+    format = 1, step = 0, seed = seed, batch_size = batch_size, lr = learning_rate,
+    data_identity = train.identity, sampler_version = 1, sampler_state = seed,
+}
+local next_batch, get_sampler_state, set_sampler_state = train.sample(batch_size, seed)
+if resume_path then
+    local loaded, format = kws_checkpoint.load(resume_path, network, optimizer, function(saved)
+        assert(saved.data_identity == train.identity, "KWS checkpoint training data identity mismatch")
+        assert(saved.seed == state.seed and saved.batch_size == state.batch_size
+            and saved.lr == state.lr, "KWS checkpoint training settings do not match current options")
+    end)
+    if format == "named" then
+        state = loaded
+        assert(state.data_identity == train.identity, "KWS checkpoint training data identity mismatch")
+        assert(state.seed == seed and state.batch_size == batch_size and state.lr == learning_rate,
+            "KWS checkpoint training settings do not match current options")
+    else
+        state.step = loaded.step
+        state.sampler_state = train.sampler_state(seed, batch_size, state.step)
+    end
+    set_sampler_state(state.sampler_state)
+end
+assert(state.step <= steps, "checkpoint is already beyond the requested step count")
 local parameter_count = 0
 for _, parameter in ipairs(parameters) do parameter_count = parameter_count + parameter:numel() end
 
 io.stdout:setvbuf("line")
-print(("Speech Commands v0.02 | %s | %d parameters | %d train / %d %s clips")
-    :format(device, parameter_count, train.count, evaluation.count, split))
+print(("Speech Commands v0.02 | %s | %d parameters | %d train / %d %s clips | feature %s")
+    :format(device, parameter_count, train.count, evaluation.count, split, train.identity))
 local interval = math.max(1, math.min(100, math.ceil(steps / 4)))
 local start, total_loss, batches = os.time(), 0, 0
-for step = 1, steps do
+for step = state.step + 1, steps do
     local inputs, targets = next_batch()
     optimizer:zero_grad()
     local loss = sm.nn.cross_entropy(network(inputs), targets)
@@ -53,6 +89,9 @@ for step = 1, steps do
     assert(value >= 0 and value < math.huge, "training loss became non-finite")
     loss:backward()
     optimizer:step()
+    state.step = step
+    state.sampler_state = get_sampler_state()
+    sm.no_grad(function() network.completed_updates:set_(step) end)
 
     total_loss, batches = total_loss + value, batches + 1
     if step % interval == 0 or step == steps then
@@ -64,10 +103,12 @@ end
 train.close()
 
 if checkpoint_path then
-    local checkpoint = require("examples.training_checkpoint")
-    checkpoint.save(checkpoint_path, parameters, nil, steps)
-    network = model(speech.bands, class_count, device)
-    assert(checkpoint.load(checkpoint_path, network:parameters()) == steps)
+    kws_checkpoint.save(checkpoint_path, network, optimizer, state, { overwrite = options.overwrite == true })
+    local restored = model(speech.bands, class_count, device)
+    local restored_optimizer = sm.optim.AdamW(restored:parameters(), { lr = learning_rate })
+    local restored_state = kws_checkpoint.load(checkpoint_path, restored, restored_optimizer)
+    assert(restored_state.step == state.step, "KWS checkpoint step mismatch after save")
+    network = restored
 end
 
 local correct, by_class = 0, {}
@@ -96,6 +137,26 @@ if logits_path then
             assert(file:write(ffi.string(state.buffer.data + state.offset, state.count * ffi.sizeof("float"))))
         end)
     end)
+    local classes = {}
+    for index, class in ipairs(speech.classes) do classes[index] = class end
+    local metadata = {
+        format = 1,
+        logits_format = "float32-le",
+        engine_version = sm.version,
+        model_identity = kws_checkpoint.model_identity(network),
+        split = split,
+        feature_identity = evaluation.identity,
+        classes = setmetatable(classes, json.array),
+        class_count = class_count,
+        clip_count = evaluation.count,
+        batch_size = batch_size,
+        steps = state.step,
+    }
+    local metadata_path = logits_path .. ".json"
+    local destination = files.destination(metadata_path)
+    files.atomic_write(destination, function(file)
+        assert(file:write(json.encode(setmetatable(metadata, json.object)), "\n"))
+    end, true, true)
 else
     sm.no_grad(evaluate)
 end

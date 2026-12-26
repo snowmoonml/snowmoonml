@@ -60,14 +60,18 @@ local function read_index(path)
     return shards, by_name, names, metadata or {}
 end
 
-local function shard_reader(file, shard, widen_half)
-    local read, actual = safetensors.reader(file, widen_half)
+local function check_shard(shard, actual)
     for index, name in ipairs(shard.names) do
         assert(actual[index] == name, "Safetensors index expected tensor " .. name .. " in shard " .. shard.path
             .. ", found " .. (actual[index] or "end of shard"))
     end
     assert(#actual == #shard.names, "unlisted Safetensors tensor " .. (actual[#shard.names + 1] or "")
         .. " in shard " .. shard.path)
+end
+
+local function shard_reader(file, shard, widen_half)
+    local read, actual = safetensors.reader(file, widen_half)
+    check_shard(shard, actual)
     return read
 end
 
@@ -102,6 +106,48 @@ local function with_shards(path, widen_half, operation)
     if not ok then error(result, 0) end
     assert(closed, problem)
     return result
+end
+
+local function with_shards_mmap(path, widen_half, operation)
+    local shards, by_name, names, metadata = read_index(files.destination(path))
+    local readers = {}
+    local ok, result = pcall(function()
+        for _, shard in ipairs(shards) do
+            local read, actual, _, close = safetensors.mmap_reader(shard.path, widen_half)
+            shard.close = close
+            check_shard(shard, actual)
+            readers[shard] = read
+        end
+        local function read(name, options)
+            assert(by_name, "Safetensors reader is closed")
+            assert(type(name) == "string", "expected a Safetensors tensor name")
+            local shard = assert(by_name[name], "missing Safetensors tensor " .. name)
+            return readers[shard](name, options)
+        end
+        return operation(read, names, metadata, shards)
+    end)
+    by_name, readers = nil, nil
+    for _, shard in ipairs(shards) do
+        if shard.close then shard.close() end
+    end
+    if not ok then error(result, 0) end
+    return result
+end
+
+function sharded.read_mmap(path, widen_half)
+    return with_shards_mmap(path, widen_half, function(read, _, metadata, shards)
+        local tensors = {}
+        for _, shard in ipairs(shards) do
+            for _, name in ipairs(shard.names) do tensors[name] = read(name) end
+        end
+        return { tensors = tensors, metadata = metadata }
+    end)
+end
+
+function sharded.with_reader_mmap(path, widen_half, operation)
+    return with_shards_mmap(path, widen_half, function(read, names, metadata)
+        return operation(read, names, metadata)
+    end)
 end
 
 function sharded.read(path, widen_half)
@@ -196,23 +242,11 @@ function sharded.write(path, tensors, options)
     assert(filename:lower():sub(-#suffix) == suffix, "expected a .safetensors.index.json output path")
     local stem = filename:sub(1, #filename - #suffix)
     assert(stem ~= "", "Safetensors index filename must include a prefix")
-    local count = #shards
-    local weight_map, shard_files = {}, {}
-    for index, shard in ipairs(shards) do
-        local shard_name = ("%s-%05d-of-%05d.safetensors"):format(stem, index, count)
-        shard.path = directory .. "/" .. shard_name
-        shard_files[#shard_files + 1] = shard.path
-        for _, name in ipairs(shard.names) do weight_map[name] = shard_name end
-    end
     local overwrite = options.overwrite == true
-    if not overwrite then
+    if overwrite then
+        assert(not files.is_directory(destination), "Safetensors index destination is a directory: " .. destination)
+    else
         files.require_new(destination)
-        for _, shard_path in ipairs(shard_files) do files.require_new(shard_path) end
-    end
-    for _, shard in ipairs(shards) do
-        files.atomic_write(shard.path, function(file)
-            tape.no_grad(safetensors.write, file, shard.tensors, shard_metadata)
-        end, overwrite, true)
     end
     local metadata_entries = {}
     if shard_metadata ~= nil then
@@ -221,14 +255,35 @@ function sharded.write(path, tensors, options)
         end
     end
     metadata_entries[#metadata_entries + 1] = '"total_size":' .. ("%.0f"):format(total_bytes)
-    local weight_entries = {}
-    for _, name in ipairs(names) do
-        weight_entries[#weight_entries + 1] = json.quote(name) .. ":" .. json.quote(weight_map[name])
-    end
-    local contents = '{"metadata":{' .. table.concat(metadata_entries, ",")
-        .. '},"weight_map":{' .. table.concat(weight_entries, ",") .. '}}\n'
-    files.atomic_write(destination, function(file)
-        assert(file:write(contents))
+    files.atomic_write_with_path(destination, function(file, temporary)
+        -- Keep the old index and its immutable shards readable until the new index is published.
+        local prefix = stem
+        if overwrite then prefix = stem .. "-" .. assert(temporary:match("%.partial%.([%w]+)$")) end
+        local weight_map, published = {}, {}
+        for index, shard in ipairs(shards) do
+            local name = ("%s-%05d-of-%05d.safetensors"):format(prefix, index, #shards)
+            shard.path = directory .. "/" .. name
+            files.require_new(shard.path)
+            for _, tensor_name in ipairs(shard.names) do weight_map[tensor_name] = name end
+        end
+        local ok, problem = pcall(function()
+            for _, shard in ipairs(shards) do
+                files.atomic_write(shard.path, function(shard_file)
+                    tape.no_grad(safetensors.write, shard_file, shard.tensors, shard_metadata)
+                end, false, true)
+                published[#published + 1] = shard.path
+            end
+            local weight_entries = {}
+            for _, name in ipairs(names) do
+                weight_entries[#weight_entries + 1] = json.quote(name) .. ":" .. json.quote(weight_map[name])
+            end
+            assert(file:write('{"metadata":{', table.concat(metadata_entries, ","),
+                '},"weight_map":{', table.concat(weight_entries, ","), '}}\n'))
+        end)
+        if not ok then
+            for _, path in ipairs(published) do os.remove(path) end
+            error(problem, 0)
+        end
     end, overwrite, true)
 end
 

@@ -103,7 +103,8 @@ return function(in_channels, out_channels, kernel, options)
         local supplied = supplied_weight or supplied_bias
         format = supplied and supplied.buffer.dtype or "float32"
     end
-    assert(format == "float32" or format == "bfloat16", "Conv2d dtype must be float32 or bfloat16")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "Conv2d dtype must be float32 or bfloat16 or float64")
     local target_device = binding.device(options.device, options.weight,
         type(options.bias) ~= "boolean" and options.bias or nil)
     local kernel_h, kernel_w = spatial.pair(kernel, 1, "Conv2d kernel size")
@@ -126,24 +127,12 @@ return function(in_channels, out_channels, kernel, options)
         local bound = math.sqrt(6 / features)
         local weights = {}
         for i = 1, features * out_channels do weights[i] = (2 * draw() - 1) * bound end
-        if format == "bfloat16" then
-            weight = tape.require_grad(tensor.new(weights, weight_shape,
-                { device = target_device, dtype = "bfloat16" }), true)
-        else
-            weight = parameter(weights, weight_shape, target_device)
-        end
+        weight = parameter(weights, weight_shape, target_device, format)
     end
     if type(options.bias) ~= "boolean" and options.bias ~= nil then
         bias = binding.tensor(options.bias, { out_channels }, target_device, format, "Conv2d bias")
     elseif options.bias ~= false then
-        if format == "bfloat16" then
-            bias = tape.require_grad(tensor.full({ out_channels }, 0,
-                { device = target_device, dtype = "bfloat16" }), true)
-        else
-            local zeros = {}
-            for i = 1, out_channels do zeros[i] = 0 end
-            bias = parameter(zeros, nil, target_device)
-        end
+        bias = tensor.full({ out_channels }, 0, { device = target_device, dtype = format }):requires_grad_()
     end
     local layer = Module(forward):register_parameter("weight", weight)
     if bias then layer:register_parameter("bias", bias) end

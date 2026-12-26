@@ -1,0 +1,105 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local opt = require("examples.opt.opt_model")
+local train_module = require("examples.opt.train")
+
+local device = arg[1] or "cpu"
+local directory, tokenizer_dir, corpus, checkpoint, output = os.tmpname(), os.tmpname(),
+    os.tmpname(), os.tmpname() .. ".chk", os.tmpname()
+local checkpoint64, output64 = os.tmpname() .. ".chk64", os.tmpname()
+local corpus2, relocated, bad_model, bad_tokenizer = os.tmpname(), os.tmpname(), os.tmpname(), os.tmpname()
+for _, path in ipairs({ directory, tokenizer_dir, corpus, output, output64, corpus2, relocated,
+    bad_model, bad_tokenizer }) do os.remove(path) end
+os.remove(checkpoint); os.remove(checkpoint64)
+assert(os.execute("mkdir -p '" .. directory .. "' '" .. tokenizer_dir .. "' '" .. output .. "' '"
+    .. output64 .. "'"))
+local function write(path, content)
+    local file = assert(io.open(path, "wb"))
+    assert(file:write(content))
+    assert(file:close())
+end
+write(tokenizer_dir .. "/vocab.json",
+    '{"<|endoftext|>":0,"a":1,"b":2,"c":3,"d":4,"e":5,"f":6}')
+write(tokenizer_dir .. "/merges.txt", "#version: 0.2\n")
+write(corpus, "abcdefabcdefabcdefabcdefabcdef")
+write(corpus2, "bcdefabcdefabcdefabcdefabcdefa")
+local config = opt.config_from_hf({
+    model_type = "opt", vocab_size = 7, hidden_size = 4, ffn_dim = 6, num_attention_heads = 2,
+    num_hidden_layers = 1, max_position_embeddings = 6, word_embed_proj_dim = 4,
+    do_layer_norm_before = true, activation_function = "relu", enable_bias = true,
+    dtype = "float32", seed = 41,
+})
+local model = opt.new(config, device)
+opt.save_pretrained(model, directory, { overwrite = true })
+assert(train_module._next_random(123456789) == 231794730)
+local runner = arg[-1] or "luajit"
+local function run_cli(extra, data, model_dir, tokenizer_override)
+    local command = string.format(
+        "%s examples/opt/train.lua --model '%s' --tokenizer-dir '%s' --data '%s' --device %s --batch-size 2 --context 4 --lr 0.01 --seed 7 %s 2>&1",
+        runner, model_dir or directory, tokenizer_override or tokenizer_dir, data or corpus, device, extra or "")
+    local handle = assert(io.popen(command, "r"))
+    local result = handle:read("*a")
+    handle:close()
+    return result:find("step=", 1, true) ~= nil, result
+end
+local function train(extra, data, model_dir, tokenizer_override)
+    local success, result = run_cli(extra, data, model_dir, tokenizer_override)
+    assert(success, "OPT training failed: " .. result)
+    assert(result ~= "" and not result:find("traceback", 1, true), "OPT training failed: " .. result)
+    return result
+end
+local function train_fails(expected, extra, data, model_dir, tokenizer_override)
+    local success, result = run_cli(extra, data, model_dir, tokenizer_override)
+    assert(not success, "OPT training unexpectedly succeeded: " .. result)
+    assert(result:find(expected, 1, true), "expected '" .. expected .. "' in: " .. result)
+end
+local uninterrupted_path, resumed_path = checkpoint .. ".uninterrupted", checkpoint .. ".resumed"
+local uninterrupted = train("--steps 4 --checkpoint '" .. uninterrupted_path .. "'")
+local first = train("--steps 2 --checkpoint '" .. checkpoint .. "'")
+local resumed = train("--steps 4 --resume '" .. checkpoint .. "' --checkpoint '" .. resumed_path .. "'")
+assert(resumed == uninterrupted)
+local function contents(path)
+    return require("snowmoon.core.checkpoint_file").with_file(path, "rb",
+        function(file) return assert(file:read("*a")) end)
+end
+assert(contents(resumed_path) == contents(uninterrupted_path))
+os.remove(uninterrupted_path); os.remove(resumed_path)
+assert(os.execute("cp -R '" .. directory .. "' '" .. relocated .. "'"))
+assert(train("--steps 4 --resume '" .. checkpoint .. "'", corpus, relocated) == uninterrupted)
+train_fails("training data identity mismatch", "--steps 4 --resume '" .. checkpoint .. "'", corpus2)
+assert(os.execute("cp -R '" .. directory .. "' '" .. bad_model .. "'"))
+local bad_config = assert(io.open(bad_model .. "/config.json", "rb"))
+local bad_content = bad_config:read("*a")
+bad_config:close()
+write(bad_model .. "/config.json", (bad_content:gsub('"activation_function":"relu"', '"activation_function":"gelu"')))
+train_fails("checkpoint model identity mismatch", "--steps 4 --resume '" .. checkpoint .. "'", corpus, bad_model)
+assert(os.execute("cp -R '" .. tokenizer_dir .. "' '" .. bad_tokenizer .. "'"))
+write(bad_tokenizer .. "/vocab.json",
+    '{"<|endoftext|>":0,"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7}')
+train_fails("checkpoint tokenizer identity mismatch", "--steps 4 --resume '" .. checkpoint .. "'",
+    corpus, nil, bad_tokenizer)
+local saved_output = train("--steps 4 --batch-size 2 --output '" .. output .. "' --overwrite")
+assert(train("--steps 4 --batch-size 2 --output '" .. output .. "' --overwrite") == saved_output)
+local restored = opt.from_pretrained(output, { device = device })
+assert(restored.config.context == 4 and restored.config.model_type == "opt")
+local initial = opt.from_pretrained(directory, { device = device, context = 4 })
+local probe_ids = sm.indices({ 1, 2, 3, 4 }, { 1, 4 }, { device = device })
+assert(restored(probe_ids):isfinite():all():get())
+assert((restored(probe_ids) - initial(probe_ids)):abs():max():get() > 1e-3)
+local float64_uninterrupted = train("--precision float64 --steps 4 --batch-size 2")
+local float64_first = train("--precision float64 --steps 2 --checkpoint '" .. checkpoint64 .. "'")
+local float64_resumed = train("--precision float64 --steps 4 --resume '" .. checkpoint64 .. "'")
+assert(float64_resumed == float64_uninterrupted)
+train_fails("checkpoint model identity mismatch", "--precision float32 --steps 4 --resume '" .. checkpoint64 .. "'")
+train_fails("--precision must be float32 or float64", "--precision bfloat16 --steps 1")
+local float64_saved = train("--precision float64 --steps 4 --batch-size 2 --output '" .. output64 .. "' --overwrite")
+assert(float64_saved == float64_uninterrupted)
+local restored64 = opt.from_pretrained(output64, { device = device })
+assert(restored64.config.dtype == "float64" and restored64.config.context == 4)
+assert(restored64(probe_ids):dtype() == "float64")
+assert(os.execute("rm -rf '" .. directory .. "' '" .. tokenizer_dir .. "' '" .. output .. "' '" .. output64
+    .. "' '" .. corpus .. "' '" .. corpus2 .. "' '" .. checkpoint .. "' '" .. checkpoint64 .. "' '"
+    .. relocated .. "' '" .. bad_model .. "' '" .. bad_tokenizer .. "'"))
+print("PASS " .. device .. " OPT training CLI, exact sampler/identity, bounds, precision resume parity, and model export")

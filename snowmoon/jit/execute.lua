@@ -3,6 +3,7 @@
 
 local registry = require("snowmoon.ops.registry")
 local tape = require("snowmoon.autograd.tape")
+local tensor = require("snowmoon.core.tensor")
 
 local function records_gradients(values)
     if tape.recording() then
@@ -14,6 +15,12 @@ local function records_gradients(values)
 end
 
 return function(graph, values)
+    if graph.constants then
+        for index, constant in ipairs(graph.constants) do
+            local state = tensor.state(constant)
+            values[-index] = tensor.alias(state, state.shape, state.strides, state.offset, state.count)
+        end
+    end
     local regions = not registry.forward_active() and not records_gradients(values) and graph.regions
     local args, index = {}, 1
     while index <= #graph.nodes do

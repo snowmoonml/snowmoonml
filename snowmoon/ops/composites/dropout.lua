@@ -10,9 +10,9 @@ local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
 
 registry.define{
-    name = "dropout", arity = 1, parameters = 2, internal = true, higher_order = true,
+    name = "dropout", arity = 1, parameters = 2, internal = true, float64 = true, higher_order = true,
     shape = function(inputs, probability, seed)
-        return plan.seeded(inputs[1].shape, probability, seed)
+        return plan.seeded(inputs[1].shape, probability, seed, inputs[1].buffer.dtype)
     end,
     forward = { cpu = cpu.seeded, cuda = cuda.seeded },
     jvp = function(d, _, config) return registry.call("dropout", d[1], config.probability, config.seed) end,
@@ -22,9 +22,9 @@ registry.define{
 }
 
 registry.define{
-    name = "philox_dropout", arity = 1, parameters = 4, internal = true, higher_order = true,
+    name = "philox_dropout", arity = 1, parameters = 4, internal = true, float64 = true, higher_order = true,
     shape = function(inputs, probability, low, high, position)
-        local config = plan.make(inputs[1].shape, probability)
+        local config = plan.make(inputs[1].shape, probability, inputs[1].buffer.dtype)
         config.key_low, config.key_high, config.position = low, high, position
         return config
     end,
@@ -45,11 +45,12 @@ local function dropout(input, probability, source)
     plan.validate_probability(probability)
     local state = tensor.state(input)
     local format = state and state.buffer.dtype
-    assert(format == "float32" or format == "bfloat16", "dropout expects a float32 or bfloat16 tensor")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "dropout expects a float32, float64, or bfloat16 tensor")
     local count = probability == 0 and 0 or state.count
     local record, transform = capture.current()
     if record then
-        if transform ~= "sm.jit" then capture.require_eager("keyed dropout") end
+        if transform ~= "sm.jit" and transform ~= "ONNX export" then capture.require_eager("keyed dropout") end
         assert(prng.is_key(source), "dropout inside sm.jit requires an immutable random key")
         if count == 0 then return input end
         local result = tensor.symbolic(state.shape, state.buffer.device, format)

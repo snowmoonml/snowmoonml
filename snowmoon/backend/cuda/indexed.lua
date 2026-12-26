@@ -21,6 +21,7 @@ local function arguments(output, plan, indices, values, columns, row_stride, col
         index_offset = indices.offset, value_offset = values.offset,
         row_stride = row_stride, column_stride = column_stride, by_row = plan.by_row and 1 or 0,
         zero_padding = plan.zero_padding and 1 or 0, index64 = indices.buffer.dtype == "int64" and 1 or 0,
+        float64 = output.buffer.dtype == "float64" and 1 or 0,
     }})
     if rank <= 8 then
         compiler.pack_metadata(args[0].inline_metadata, indices.shape, indices.strides, ...)
@@ -43,8 +44,9 @@ end
 
 function indexed.backward(output, plan, indices, gradient, token_bags, token_scales)
     if output.count == 0 then return end
+    local element_bytes = output.buffer.dtype == "float64" and ffi.sizeof("double") or ffi.sizeof("float")
     if indices.count == 0 then
-        memory.zero(output.buffer.data, "cuda", output.count * ffi.sizeof("float"))
+        memory.zero(output.buffer.data, "cuda", output.count * element_bytes)
         return
     end
     local channel_stride = plan.by_row and 0 or gradient.strides[#gradient.shape]
@@ -52,7 +54,7 @@ function indexed.backward(output, plan, indices, gradient, token_bags, token_sca
         token_bags and gradient.strides[1] or 0, channel_stride, gradient.strides)
     args[0].token_bags, args[0].token_scales = token_bags, token_scales
     if plan.by_row then
-        memory.zero(output.buffer.data, "cuda", output.count * ffi.sizeof("float"))
+        memory.zero(output.buffer.data, "cuda", output.count * element_bytes)
         return compiler.enqueue("sm_indexed_add_kernel", indices.count, args, output, { indices, gradient, metadata })
     end
 

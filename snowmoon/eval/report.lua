@@ -9,6 +9,10 @@ local function validate(value)
     assert(type(value) == "table" and value.schema == "snowmoon.eval.v1",
         "expected a snowmoon.eval.v1 report")
     assert(type(value.task) == "table", "eval report task metadata is missing")
+    if value.split_fingerprint ~= nil then
+        assert(type(value.split_fingerprint) == "string" and value.split_fingerprint ~= "",
+            "eval report split_fingerprint must be a nonempty string")
+    end
     assert(type(value.metrics) == "table" and #value.metrics > 0,
         "eval report metrics must be non-empty")
     return value

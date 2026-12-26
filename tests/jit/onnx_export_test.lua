@@ -97,6 +97,17 @@ local ok, err = pcall(function()
     assert_export("searchsorted", function(sequence, queries) return sm.searchsorted(sequence, queries) end,
         { sorted, sm.tensor({ 0.5, 2.5, 4.5 }, { 3 }, { device = device }) }, { "Less", "Cast" })
     assert_export("one_hot", function(value) return sm.one_hot(value, 4) end, { labels }, { "CumSum", "Equal" })
+    local scatter_mask = sm.tensor({ 1, 0 }, { 2 }, { device = device, dtype = "bool" })
+    local scatter_source = sm.tensor({ 9, 8, 7 }, { 3 }, { device = device })
+    assert_export("masked_scatter", function(value, mask, source)
+        return sm.masked_scatter(value, mask, source)
+    end, { matrix, scatter_mask, scatter_source }, { "NonZero", "ScatterElements" })
+    local scatter_mask_full = sm.tensor({ 0, 1, 1, 0 }, { 2, 2 }, { device = device, dtype = "bool" })
+    assert_export("masked_scatter_float64", function(value, mask, source)
+        return sm.masked_scatter(value, mask, source)
+    end, { sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device, dtype = "float64" }),
+        scatter_mask_full, sm.tensor({ 5, 6, 7, 8 }, { 2, 2 }, { device = device, dtype = "float64" }) },
+        { "NonZero", "ScatterElements" })
     assert_export("float64", function(value) return value * 2 + 1 end,
         { sm.tensor({ 1, 2 }, { 2 }, { device = device, dtype = "float64" }) }, { "Mul", "Add" })
     assert_export("trig_onnx", function(value) return sm.sin(value) + sm.atan(value) end,
@@ -301,6 +312,27 @@ local ok, err = pcall(function()
         return ceil_max(value), ceil_avg(value)
     end, { sm.tensor(ceil_values, { 1, 5, 5, 1 }, { device = device }) },
         { "MaxPool", "AveragePool", "ceil_mode" })
+    do
+    local conv1_grouped = sm.nn.Conv1d(2, 4, 2, { stride = 2, padding = 1, dilation = 2, groups = 2,
+        device = device, seed = 204 })
+    assert_export("conv1d_grouped_options_onnx", function(value)
+        return conv1_grouped(value)
+    end, { sm.tensor({ 1, -2, 3, -4, 5, -6, 7, -8, 9, -10 }, { 1, 5, 2 }, { device = device }) },
+        { "Pad", "Slice", "MatMul" })
+    local conv_transpose1 = sm.nn.ConvTranspose1d(2, 2, 2, { stride = 2, padding = 1, output_padding = 1,
+        groups = 2, device = device, seed = 205 })
+    assert_export("convtranspose1d_options_onnx", function(value)
+        return conv_transpose1(value)
+    end, { sm.tensor({ 1, -2, 3, -4, 5, -6, 7, -8, 9, -10 }, { 1, 5, 2 }, { device = device }) },
+        { "ScatterElements", "MatMul" })
+    assert_export("convtranspose1d_output_size_onnx", function(value)
+        return conv_transpose1(value, 8)
+    end, { sm.tensor({ 1, -2, 3, -4, 5, -6, 7, -8, 9, -10 }, { 1, 5, 2 }, { device = device }) },
+        { "ScatterElements", "MatMul" })
+    assert_export("triangular_indices_constants_onnx", function(value)
+        return sm.tril_indices(3, 3), sm.triu_indices(3, 3, { offset = 1 }), value
+    end, { sm.tensor({ 1, 2 }, { 2 }, { device = device }) }, { "Identity" })
+    end
     local conv1 = sm.nn.Conv1d(1, 2, 2, { device = device, seed = 104 })
     assert_export("conv1d_onnx", function(value)
         return conv1(value)
@@ -556,6 +588,287 @@ local ok, err = pcall(function()
             sm.tensor({ 1, 2 }, { 2, 1 }, { device = device, dtype = "int32" }),
             sm.ones({ 2, 1 }, { device = device }) }, { overwrite = true })
     end)
+
+    local sdpa_input = sm.tensor({ 0.1, -0.2, 0.3, 0.4, -0.5, 0.6 },
+        { 1, 1, 3, 2 }, { device = device })
+    assert_export("sdpa_onnx", function(value)
+        return sm.nn.scaled_dot_product_attention(value, value, value, { causal = true })
+    end, { sdpa_input }, { "Softmax", "MatMul" })
+    assert_export("sdpa_float64_onnx", function(value)
+        return sm.nn.scaled_dot_product_attention(value, value, value, { causal = true })
+    end, { sdpa_input:cast("float64") }, { "MatMul", "Exp", "ReduceSum" })
+    local cosine_a = sm.tensor({ 1, 2, 3, -1, 0.5, 2 }, { 2, 3 }, { device = device })
+    local cosine_b = sm.tensor({ 0.5, -1, 2, 2, 1, -0.5 }, { 2, 3 }, { device = device })
+    local cosine_target = sm.tensor({ 1, -1 }, { 2 }, { device = device })
+    assert_export("cosine_embedding_onnx", function(first, second, target)
+        return sm.nn.cosine_embedding_loss(first, second, target)
+    end, { cosine_a, cosine_b, cosine_target }, { "Equal", "Where" })
+    local constant_input = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device })
+    assert_export("constant_construction_onnx", function(value)
+        local identity = sm.linalg.eye(2, { device = device })
+        local offset = sm.full({ 2, 2 }, 0.5, { device = device })
+        local row = sm.arange(2, { device = device, dtype = "float32" }):reshape({ 1, 2 })
+        return value:matmul(identity) + offset + row
+    end, { constant_input }, { "MatMul", "Add" })
+    local norm64_input = sm.tensor({
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    }, { 2, 2, 4 }, { device = device, dtype = "float64" })
+    local layer_norm64 = sm.nn.LayerNorm(4, { device = device, dtype = "float64" })
+    local group_norm64 = sm.nn.GroupNorm(4, { groups = 2, device = device, dtype = "float64" })
+    local instance_norm64 = sm.nn.InstanceNorm(4, { device = device, dtype = "float64", affine = false })
+    local batch_norm64 = sm.nn.BatchNorm(4, { device = device, dtype = "float64" }):eval()
+    assert_export("float64_normalization_onnx", function(value)
+        return layer_norm64(value), group_norm64(value), instance_norm64(value), batch_norm64(value)
+    end, { norm64_input }, { "ReduceMean", "Sqrt" })
+    local resize64_input = sm.tensor({ 1, 2, 3, 4 }, { 1, 2, 2, 1 },
+        { device = device, dtype = "float64" })
+    assert_export("float64_resize_onnx", function(value)
+        return sm.nn.resize2d(value, { 3, 3 }, { align_corners = true })
+    end, { resize64_input }, { "Gather", "Where" })
+    local f64_options = { device = device, dtype = "float64", seed = 301 }
+    local linear64 = sm.nn.Linear(2, 3, f64_options)
+    local bilinear64 = sm.nn.Bilinear(2, 2, 3, f64_options)
+    local f64_sequence = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 1, 3, 2 },
+        { device = device, dtype = "float64" })
+    local f64_sequence_second = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 1, 3, 2 },
+        { device = device, dtype = "float64" })
+    assert_export("float64_linear_bilinear_onnx", function(first, second)
+        local linear_out = linear64(first)
+        local bilinear_first = first:slice(3, 1, 2)
+        local bilinear_second = second:slice(3, 1, 2)
+        return linear_out, bilinear64(bilinear_first, bilinear_second)
+    end, { f64_sequence, f64_sequence_second }, { "MatMul", "Add" })
+    local embedding64 = sm.nn.Embedding(5, 3, {
+        device = device, dtype = "float64", seed = 302,
+        weight = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
+            { 5, 3 }, { device = device, dtype = "float64" }),
+    })
+    assert_export("float64_embedding_onnx", function(ids)
+        return embedding64(ids)
+    end, { sm.indices({ 1, 3, 2, 5 }, { 2, 2 }, { device = device }) }, { "Gather" })
+    local bag_weight64 = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 },
+        { 4, 3 }, { device = device, dtype = "float64" })
+    local bag64 = sm.nn.EmbeddingBag(4, 3, {
+        device = device, dtype = "float64", seed = 303, weight = bag_weight64, padding_index = 0,
+    })
+    local weighted_bag64 = sm.nn.EmbeddingBag(4, 3, {
+        device = device, dtype = "float64", seed = 304, weight = bag_weight64, padding_index = 0, mode = "sum",
+    })
+    local bag64_ids = sm.indices({ 1, 0, 3, 2, 4 }, { 5 }, { device = device })
+    local bag64_offsets = sm.indices({ 0, 2, 5 }, { 3 }, { device = device })
+    local bag64_samples = sm.tensor({ 1.5, -0.5, 2, 0.25, 0.75 }, { 5 },
+        { device = device, dtype = "float64" })
+    assert_export("float64_embedding_bag_onnx", function(ids, offsets, samples)
+        return bag64(ids, offsets), weighted_bag64(ids, offsets, samples)
+    end, { bag64_ids, bag64_offsets, bag64_samples }, { "Gather", "MatMul", "ReduceSum" })
+    local conv1d64 = sm.nn.Conv1d(2, 2, 2, { device = device, dtype = "float64", seed = 305 })
+    local conv2d64 = sm.nn.Conv2d(2, 2, 2, { device = device, dtype = "float64", seed = 306 })
+    local conv3d64 = sm.nn.Conv3d(1, 2, 2, { device = device, dtype = "float64", seed = 307 })
+    local transpose1d64 = sm.nn.ConvTranspose1d(2, 2, 2, { device = device, dtype = "float64", seed = 308 })
+    local transpose2d64 = sm.nn.ConvTranspose2d(2, 2, 2, { device = device, dtype = "float64", seed = 309 })
+    local transpose3d64 = sm.nn.ConvTranspose3d(1, 2, 2, { device = device, dtype = "float64", seed = 310 })
+    local f64_image = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 1, 2, 2, 2 },
+        { device = device, dtype = "float64" })
+    local f64_volume = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 1, 2, 2, 2, 1 },
+        { device = device, dtype = "float64" })
+    assert_export("float64_convolution_onnx", function(sequence, image, volume)
+        return conv1d64(sequence), conv2d64(image), conv3d64(volume),
+            transpose1d64(sequence), transpose2d64(image), transpose3d64(volume)
+    end, { f64_sequence, f64_image, f64_volume }, { "MatMul", "Reshape" })
+    local max_pool64 = sm.nn.MaxPool2d(2)
+    local avg_pool64 = sm.nn.AvgPool2d(2)
+    local max_pool3d64 = sm.nn.MaxPool3d(2)
+    local adaptive64 = sm.nn.AdaptiveAvgPool2d({ 1, 1 })
+    local lp64 = sm.nn.LPPool2d(2, 2)
+    local unfold64 = sm.nn.Unfold2d({ 2, 2 })
+    local fold64 = sm.nn.Fold2d({ 2, 2 }, { 2, 2 })
+    local f64_pool_image = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 },
+        { 1, 4, 4, 1 }, { device = device, dtype = "float64" })
+    local f64_patches = unfold64(f64_pool_image)
+    assert_export("float64_pooling_windows_onnx", function(image, patches)
+        return max_pool64(image), avg_pool64(image), adaptive64(image), lp64(image),
+            max_pool3d64(f64_volume), unfold64(image), fold64(patches)
+    end, { f64_pool_image, f64_patches }, { "MaxPool", "AveragePool", "Transpose" })
+    local rnn64 = sm.nn.RNN(2, 3, { device = device, dtype = "float64", seed = 311 })
+    local gru64 = sm.nn.GRU(2, 3, { device = device, dtype = "float64", seed = 312 })
+    local lstm64 = sm.nn.LSTM(2, 3, { device = device, dtype = "float64", seed = 313 })
+    assert_export("float64_recurrent_onnx", function(sequence)
+        local rnn_out = rnn64(sequence)
+        local gru_out = gru64(sequence)
+        local lstm_out = lstm64(sequence)
+        return rnn_out, gru_out, lstm_out
+    end, { f64_sequence }, { "MatMul", "Tanh", "Sigmoid" })
+    do
+    local attention64 = sm.nn.Attention(4, { heads = 2, context = 4, device = device, dtype = "float64", seed = 321 })
+    local dropout64 = sm.nn.Dropout(0.5, { seed = 322 }):eval()
+    local attention64_input = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 1, 2, 4 },
+        { device = device, dtype = "float64" })
+    local attention64_mask = sm.tensor({ 0, 1, 0, 0 }, { 1, 2, 2 },
+        { device = device, dtype = "float64" })
+    assert_export("float64_attention_onnx", function(value, mask)
+        return attention64(value, { attention_mask = mask }), dropout64(value)
+    end, { attention64_input, attention64_mask }, { "MatMul" })
+    local encoder64 = sm.nn.TransformerEncoderLayer(4, 2, { device = device, dtype = "float64", seed = 323, dropout = 0 })
+    local decoder64 = sm.nn.TransformerDecoderLayer(4, 2, { device = device, dtype = "float64", seed = 324, dropout = 0 })
+    local transformer64_target = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 1, 2, 4 },
+        { device = device, dtype = "float64" })
+    assert_export("float64_transformer_onnx", function(source_value, target_value)
+        return encoder64(source_value), decoder64(target_value, source_value)
+    end, { attention64_input, transformer64_target }, { "MatMul" })
+    local rope64_positions = sm.indices({ 0, 1 }, { 2 }, { device = device })
+    local rope64_head = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 1, 1, 2, 4 },
+        { device = device, dtype = "float64" })
+    assert_export("float64_rope_onnx", function(positions, head)
+        local tables = sm.nn.rope_tables(positions, { dims = 4, base = 10000, device = device, dtype = "float64" })
+        return tables, sm.nn.rope(head, { tables = tables })
+    end, { rope64_positions, rope64_head }, { "Cos", "Sin", "MatMul" })
+    local loss64_logits = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device, dtype = "float64" })
+    local loss64_targets = sm.indices({ 1, 2 }, { 2 }, { device = device })
+    local loss64_probabilities = sm.tensor({ 0.2, 0.8, 0.5, 0.5 }, { 2, 2 },
+        { device = device, dtype = "float64" })
+    assert_export("float64_losses_onnx", function(logits, targets, probabilities)
+        return sm.nn.cross_entropy(logits, targets), sm.nn.nll_loss(logits, targets),
+            sm.logsumexp(logits, 2), sm.nn.binary_cross_entropy_with_logits(logits, probabilities),
+            sm.nn.huber_loss(logits, probabilities), sm.nn.mse_loss(logits, probabilities)
+    end, { loss64_logits, loss64_targets, loss64_probabilities }, { "Neg", "Where" })
+    local lora64_linear = sm.nn.Linear(2, 2, { device = device, dtype = "float64", seed = 325 })
+    sm.nn.lora.attach(lora64_linear, { rank = 1, alpha = 1, seed = 326, dtype = "float64" })
+    local lora64_input = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device, dtype = "float64" })
+    assert_export("float64_lora_onnx", function(value)
+        return lora64_linear(value)
+    end, { lora64_input }, { "MatMul", "Add" })
+    end
+    do
+        local ctc_logits = sm.tensor({ 0, 0, 0, 0, 0, 0 }, { 1, 3, 2 }, { device = device })
+        assert_export("ctc_loss_onnx", function(logits)
+            return sm.nn.ctc_loss(logits, { { 2 } })
+        end, { ctc_logits }, { "Exp", "Add" })
+        local cdist_input = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 2, 2, 2 }, { device = device })
+        local cdist_second = sm.tensor({ 2, 1, 4, 3, 6, 5, 8, 7 }, { 2, 2, 2 }, { device = device })
+        assert_export("cdist_onnx", function(first, second)
+            return sm.nn.cdist(first, second)
+        end, { cdist_input, cdist_second }, { "Sub", "ReduceSum" })
+        local gather_like = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }, { device = device })
+        local gather_indices = sm.indices({ 1, 2, 1, 2, 3, 1 }, { 2, 3 }, { device = device })
+        assert_export("take_along_axis_onnx", function(value, index_tensor)
+            return sm.take_along_axis(value, 2, index_tensor)
+        end, { gather_like, gather_indices }, { "GatherElements" })
+    end
+    do
+        local linalg_matrix = sm.tensor({ 3, 1, 1, 2 }, { 2, 2 }, { device = device, dtype = "float64" })
+        local linalg_symmetric = sm.tensor({ 2, 1, 1, 2 }, { 2, 2 }, { device = device, dtype = "float64" })
+        assert_export("linalg_values_onnx", function(matrix, symmetric)
+            return sm.linalg.svdvals(matrix), sm.linalg.eigvalsh(symmetric),
+                sm.linalg.matrix_rank(matrix), sm.linalg.cond(matrix),
+                sm.linalg.matrix_norm(matrix, { ord = "nuc" })
+        end, { linalg_matrix, linalg_symmetric }, {})
+        local pad_image = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 },
+            { 1, 2, 4, 2 }, { device = device })
+        assert_export("pad_modes_onnx", function(value)
+            return sm.nn.functional.pad(value, { 1, 1, 1, 1 }, { mode = "reflect" }),
+                sm.nn.functional.pad(value, { 1, 1, 1, 1 }, { mode = "replicate" }),
+                sm.nn.functional.pad(value, { 1, 1, 1, 1 }, { mode = "circular" })
+        end, { pad_image }, {})
+        local mask_values = sm.tensor({ 1, -2, 3, -4 }, { 2, 2 }, { device = device })
+        local mask_bool = sm.tensor({ true, false, false, true }, { 2, 2 }, { device = device, dtype = "bool" })
+        local outer_left = sm.tensor({ 2, 3 }, { 2 }, { device = device })
+        local outer_right = sm.tensor({ 4, 5, 6 }, { 3 }, { device = device })
+        assert_export("masked_fill_outer_meshgrid_onnx", function(values, mask, left, right)
+            local grid_x, grid_y = sm.meshgrid(left, left)
+            return sm.masked_fill(values, mask, 9), sm.outer(left, right), grid_x, grid_y
+        end, { mask_values, mask_bool, outer_left, outer_right }, {})
+    end
+    do
+        check.fails("output size would be non-positive", function()
+            sm.export_onnx(path, function(value) return sm.nn.avg_pool1d(value, 3) end,
+                { sm.ones({ 1, 1, 1 }, { device = device }) }, { overwrite = true })
+        end)
+        check.fails("channels must be divisible", function()
+            sm.export_onnx(path, function(value) return sm.nn.pixel_shuffle(value, 2) end,
+                { sm.ones({ 1, 2, 2, 3 }, { device = device }) }, { overwrite = true })
+        end)
+        check.fails("reading tensor values is unavailable", function()
+            sm.export_onnx(path, function(value)
+                return sm.allclose(value, value) and value or value * 2
+            end, { sm.ones({ 2 }, { device = device }) }, { overwrite = true })
+        end)
+    end
+    do
+        local scan_input = sm.tensor({ 1, 3, 2, 5 }, { 2, 2 }, { device = device })
+        assert_export("cum_extrema_scan_onnx", function(value)
+            return sm.cummax(value, 2), sm.cummin(value, 2), sm.cumsum(value, 2), sm.logcumsumexp(value, 2)
+        end, { scan_input }, {})
+        assert_export("nan_movement_transforms_onnx", function(value)
+            return sm.nan_to_num(value), sm.rot90(value, 1), sm.tile(value, { 2, 1 }),
+                sm.movedim(value, 1, 2)
+        end, { scan_input }, {})
+        local linalg_spd = sm.tensor({ 4, 1, 1, 3 }, { 2, 2 }, { device = device, dtype = "float64" })
+        local linalg_rhs = sm.tensor({ 1, 2 }, { 2 }, { device = device, dtype = "float64" })
+        local linalg_lower = sm.tensor({ 2, 0, 1, 3 }, { 2, 2 }, { device = device, dtype = "float64" })
+        assert_export("linalg_solve_decompose_onnx", function(value, rhs)
+            return sm.linalg.solve(value, rhs), sm.linalg.inv(value), sm.linalg.cholesky(value),
+                sm.linalg.cholesky_solve(value, rhs)
+        end, { linalg_spd, linalg_rhs }, {})
+        assert_export("linalg_triangular_lu_onnx", function(lower, rhs)
+            return sm.linalg.solve_triangular(lower, rhs, { upper = false }), sm.linalg.lu(lower)
+        end, { linalg_lower, linalg_rhs }, {})
+        assert_export("matrix_power_exp_onnx", function(value)
+            return sm.linalg.matrix_exp(value, { scaling = 2, degree = 8 }), sm.linalg.matrix_power(value, 2)
+        end, { linalg_spd }, {})
+    end
+
+    do
+        local volume_values = {}
+        for index = 1, 27 do volume_values[index] = (index % 7 - 3) / 5 end
+        local volume = sm.tensor(volume_values, { 1, 3, 3, 3, 1 }, { device = device })
+        assert_export("average_pool3d_divisor_override_onnx", function(value)
+            return sm.nn.functional.avg_pool3d(value, 2, { stride = 1, divisor_override = 5 })
+        end, { volume }, { "ReduceSum", "Div" })
+        assert_export("average_pool3d_divisor_override_ceil_onnx", function(value)
+            return sm.nn.functional.avg_pool3d(value, 2, { stride = 2, ceil_mode = true, divisor_override = 5 })
+        end, { volume }, { "Pad", "ReduceSum", "Div" })
+    end
+
+    do
+        local drop_input = sm.tensor({ 1, -2, 3, -4, 5, -6, 7, -8 }, { 2, 4 }, { device = device })
+        local drop_key = sm.random.key(456789)
+        assert_export("deterministic_dropout_onnx", function(value)
+            return sm.nn.dropout(value, 0.5, 12345), sm.nn.dropout(value, 0.5, drop_key)
+        end, { drop_input }, { "Mul" })
+    end
+
+    do
+        local matrix = sm.tensor({ 4, 1, 1, 3 }, { 2, 2 }, { device = device, dtype = "float64" })
+        local symmetric = sm.tensor({ 2, 1, 1, 2 }, { 2, 2 }, { device = device, dtype = "float64" })
+        local vector = sm.tensor({ 1, 2 }, { 2 }, { device = device, dtype = "float64" })
+        assert_export("linalg_full_decompositions_onnx", function(value, symmetric_value, vector_value)
+            local u, singular, v = sm.linalg.svd(value)
+            local eigenvalues, eigenvectors = sm.linalg.eigh(symmetric_value)
+            local polar_u, polar_p = sm.linalg.polar(value)
+            return u, singular, v, eigenvalues, eigenvectors, polar_u, polar_p,
+                sm.linalg.vander(vector_value, { N = 3, increasing = true })
+        end, { matrix, symmetric, vector }, {})
+        assert_export("linalg_misc_onnx", function(value, vector_value)
+            local sign, logabs = sm.linalg.slogdet(value)
+            return sm.linalg.det(value), sign, logabs,
+                sm.nn.functional.rms_norm(value, { normalized_shape = 2 })
+        end, { matrix, vector }, {})
+        local left = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }, { device = device })
+        local right = sm.tensor({ 2, 1, 4, 3, 6, 5 }, { 2, 3 }, { device = device })
+        assert_export("similarity_distances_onnx", function(a, b)
+            return sm.nn.functional.cosine_similarity(a, b, { axis = 2 }),
+                sm.nn.functional.pairwise_distance(a, b, { p = 2 })
+        end, { left, right }, {})
+        local logits = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device, dtype = "float64" })
+        local targets = sm.tensor({ 2, 1, 4, 3 }, { 2, 2 }, { device = device, dtype = "float64" })
+        local variances = sm.tensor({ 1, 1, 1, 1 }, { 2, 2 }, { device = device, dtype = "float64" })
+        local third = sm.tensor({ 0, 1, 2, 3 }, { 2, 2 }, { device = device, dtype = "float64" })
+        assert_export("extra_losses_onnx", function(value, target, variance, negative)
+            return sm.nn.gaussian_nll_loss(value, target, variance),
+                sm.nn.kl_div(sm.nn.log_softmax(value, 2), sm.nn.softmax(target, 2)),
+                sm.nn.triplet_margin_loss(value, target, negative)
+        end, { logits, targets, variances, third }, {})
+    end
 
     local gpt2 = require("examples.gpt2.gpt2_model")
     local gpt2_model = gpt2.new(gpt2.config_from_hf({

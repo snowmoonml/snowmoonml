@@ -16,12 +16,10 @@ small fix.
 
 - **The user chooses the priority and approves each increment.** Do not pick
   the next roadmap item automatically after finishing one.
-- **Active order:** (1) audit and freeze a reproducible baseline plus minimal
-  GPT-training and KV-cache inference benchmarks (Phase 0), (2) tensor
-  engine/dispatch/autograd/JIT robustness measured against those benchmarks,
-  (3) profiling, memory and mixed precision measured against those benchmarks,
-  (4) scale/refine the end-to-end training and pretrained inference workloads,
-  (5) distributed training and broader ecosystem parity.
+- **Active order:** Phase 0 is complete. Keep the CPU, installed, clean-bundle,
+  and pinned pretrained gates passing while qualifying the single-GPU release
+  recipes. Use measured bottlenecks and fresh restart evidence to prioritize
+  distributed work. See §3 for current evidence and §8 for acceptance criteria.
 - **Deferred unless the user explicitly asks:** O2/O3 optimizer parity breadth,
   C1 complex tensors, and other broad feature-parity work. Prefer making a few
   real transformer workloads excellent over matching every PyTorch API.
@@ -267,10 +265,338 @@ real responsibility boundary.
 
 ---
 
-## 3. Current baseline (working tree, uncommitted — MUST BE AUDITED FIRST)
+## 3. Current baseline and release risks
 
-**Baseline audit status: 0A COMPLETE; 0B COMPLETE; 0C COMPLETE. Baseline PASSING
-on audited configurations and clean-install checks.** 0A preserved both source snapshots,
+### 2026-12-25 review of engine `ab6a904` and docs `ca346d1`
+
+Snowmoon's workload-first direction is sound for a LuaJIT training and
+inference engine. The tensor, autograd, and backend layers support repeatable
+training, fresh-process resume, and cached generation. Packed data, model
+adapters, evaluation, diagnostics, and NCCL give those workloads room to grow.
+The current release risks are integration coverage and reproducibility of the
+flagship workflows. The recent feature breadth makes these checks more valuable.
+
+| Area | Current evidence and gap |
+| --- | --- |
+| CPU engine | On macOS arm64 27.2.1 with pinned LuaJIT `b82d612`, `make test-ml` stopped at `tests/core/range_test.lua:13`. Running all 334 recipe commands in order with failure collection found that one failure. `make test-rock` and the installed `make test-release` suite passed, including fresh-process AdamW resume. The release suite skipped external ONNX validation because its Python dependencies were unavailable. |
+| Training, data, and runtime | Nine CPU Stage 4 workloads passed, covering TinyGPT training/resume/cache, Llama, packed-document isolation, context extension, attention scope, SFT contracts, evaluation, diagnostics, and infrastructure. TinyGPT validation loss fell from 3.257483 to 2.901936 and the resumed parameters, optimizer state, and losses matched exactly. These workloads establish fixture behavior. The release-quality targets and real-data runs are tracked in [`docs/v1.md`](docs/v1.md#evidence-before-the-release-candidate). |
+| Pretrained models | The pinned TinyStories-1M artifact failed to load in `pretrained.lua`, `pretrained_finetune.lua`, and `pretrained_long.lua`. All three passed their existing reference tolerances with a temporary GPT-Neo config fix. The adapter fixtures in the default suite and the package smoke gate passed on the original checkout. |
+| Docs and release automation | On Node 24.24.0, the Astro build and internal links passed across 369 pages. The docs-to-engine check covered 1,751 symbols and ran 27 Lua examples. Fern 5.252.5 reported zero errors and three warnings. Escaping the literal pipes in the tokenizer table removed its Fern warning and restored the correct Astro cells in a temporary docs copy. Docs CI builds and checks links. The paired engine/example check runs locally, and the engine checkout has no tracked CI workflow. The performance and diagnostics pages still describe packed document IDs as unsupported in context parallelism. The distributed API page and implementation describe their current support. |
+| Accelerator evidence | This review had CPU execution. Metal could load its bridge but had no visible unified-memory GPU. CUDA, NCCL, and ROCm status comes from recorded runs. `benchmarks/phase0b/backend_matrix.json` describes the historical Phase 0 hardware scope. Use the docs support matrix and named workload records for later GPU coverage. |
+
+#### Confirmed blockers and gate gaps
+
+1. **Public `sm.arange` dtype and validation.** The wrapper in
+   `snowmoon/autograd/creation.lua` resolves a missing dtype to `float32`
+   before calling the core constructor. The core, docs, and integer range
+   tests specify `int64`. Restoring the default exposed conflicting assertions
+   for the same unknown-option error in `tests/core/range_test.lua` and
+   `tests/core/like_test.lua`. Keep strict option validation and align both
+   assertions with the chosen error contract.
+2. **Pinned GPT-Neo checkpoint import.** The TinyStories-1M config at
+   `77f1b168e219585646439073245fe87e56b3023e` sets `intermediate_size` to JSON
+   `null`. `examples/tinystories/gpt_neo.lua` sends the JSON sentinel to the
+   positive-integer validator. Treating the field as unset lets the existing
+   model constructor use `4 * hidden_size`. The unmodified pinned artifact
+   then passed cached inference and generation, one-step fine-tune parity,
+   and the 260-token local-attention fixture in the overlay. The adapter
+   needs a fixture that exercises JSON decoding through `from_pretrained`.
+   [Hugging Face GPT-Neo configuration](https://huggingface.co/docs/transformers/model_doc/gpt_neo#transformers.GPTNeoConfig)
+3. **Stage 4 acceptance can pass incomplete or loosened results.**
+   `benchmarks/stage4/regression.lua` checks result categories and each log's
+   reported tolerance. In a local probe, a candidate passed with either
+   `reference_error=100 tolerance=101` or both fields omitted against an
+   accepted `reference_error=0 tolerance=1e-9`. The gate needs required fields,
+   fixed correctness bounds, and matching workload identity before comparing
+   timings. Preserve the separate Phase 0 tolerance policy and accepted logs.
+
+The full CPU recipe passed in a temporary overlay with both code fixes and
+the aligned validation assertion. The original source checkout still
+reproduces the blockers.
+
+### Follow-up source audit of the batch 25 working tree
+
+The engine and docs had pending batch 25 changes over `ab6a904` and
+`ca346d1`. On macOS arm64, the current `make test-ml` still stops at the
+public `arange` assertion. Continuing with failure collection ran all 335
+recipe commands and found that one failure. The new checkpoint format
+compatibility test, infrastructure, weighted accumulation, and packing
+fixtures passed. Node 24.24.0 passed the paired docs check for 1,751 symbols
+and 27 examples. The probes below ran on CPU.
+
+#### Release blockers for zero-copy DLPack export
+
+- `snowmoon/interop/dlpack.lua` allocates an FFI callback for every zero-copy
+  export. Closing the handle removes its owner and frees the managed tensor
+  metadata, but the callback slot remains allocated. The CPU loop completed
+  2,044 export/close pairs and then raised `too many callbacks` on the next
+  export, even with GC after every iteration. A temporary implementation with
+  one shared callback per ABI completed 5,000 exports of each ABI, alternating
+  handle close and transferred-pointer release. Use that evidence for bounded
+  callback reuse. Foreign consumer lifetime and thread behavior still need
+  verification before release.
+  [LuaJIT FFI callback resources](https://luajit.org/ext_ffi_semantics.html)
+- A writable zero-copy round trip shares bytes but creates a separate Snowmoon
+  storage version. A forward pass computed `x*x = 4` at `x=2`. Writing `3`
+  through the alias left the source version at `0`, so backward used the new
+  value and returned `6` instead of `4`. Define the writable-sharing contract
+  for saved tensors and foreign mutations before qualifying the feature.
+  Test a pending backward graph, preserve read-only semantics, and retain the
+  default copy path for independent ownership. Add these probes to the current
+  ownership/strides fixture, which passes on short runs.
+
+#### Packed and distributed training objective
+
+- The current packed-LM workload checks attention isolation by perturbing a
+  document. It still trains on the shifted target at a document boundary.
+  In the fixture the first token of a new document can be predicted by the
+  previous document's separator. This changes the objective even when the
+  attention mask prevents cross-document reads. A two-document CPU Llama
+  probe with reset position IDs, document-aware attention, and same-document
+  target labels matched unpacked loss exactly at four active targets and
+  matched gradients within `1.79e-7`. Including one cross-document target
+  raised the count to five and changed the maximum parameter gradient by
+  `1.76` in the same fixture. Use paired loss/gradient/AdamW parity as the
+  packing gate. Compare throughput and quality at matched active targets and
+  updates. Track intentional EOS supervision and row-cut targets explicitly.
+- `cross_entropy(reduction = "parts")` and `sm.optim.accumulate` already
+  supply the numerator/denominator contract for uneven microbatches on one
+  device. Replicated gradient synchronization averages ranks. A CPU
+  emulation with one and three active targets gave `0.231059` for a shared
+  parameter from averaging rank means, versus `0.481059` from the serial
+  objective. Normalizing the summed gradients by four active targets recovered
+  the serial value. When the collective averages gradients, apply a
+  common scale of world size divided by the global denominator to each rank's
+  summed loss. Use the loss's actual denominator for weighted losses. Include
+  a rank with zero active targets in GPU parity and exercise the same
+  collective sequence on every rank. Skip an all-masked update by common
+  agreement. Current NCCL Llama training fixtures have equal supervision.
+
+#### Evaluation and checkpoint evidence
+
+- `sm.eval.compare` accepted separately generated reports with the same task
+  name, settings, split, and count but different prompt and item IDs. It
+  reported an accuracy delta of `-1` even though the forward function was
+  identical. Pin the exact evaluation split and choice/target identity in
+  comparable reports. Keep the existing decay alignment and metric matrix
+  checks. `sm.eval.diagnose` also passed a pair with zero shared evaluation
+  steps and one seed each. Report insufficient observations when a criterion
+  lacks the coverage required to support a recipe decision.
+- The n-gram audit stores only the first held-out item for each n-gram. With
+  two held-out items and one corpus record sharing the same eight-word
+  phrase, it reported only item one. The default rejection still detects that
+  the split is contaminated, but the removal list is incomplete. Require
+  complete item-to-corpus coverage and describe the scope of the scanned
+  corpus. Ground this check in a pinned corpus and independent fixtures before
+  using the results to exclude evaluation items.
+- Multiple-choice scoring runs one model forward per choice and materializes
+  the full time-by-vocabulary logits as a Lua table. At 2,048 tokens and 50,000
+  vocabulary entries, the FP32 payload alone is about 391 MiB per choice.
+  Establish parity for on-device gathered continuation log-probabilities,
+  then compare memory and time per evaluated item if this path is a measured
+  bottleneck. Verify identical tokenizer boundaries and scoring settings.
+- Checkpoint compatibility and pre-commit validation passed. In a custom
+  component probe, a commit callback raised after an earlier tensor had
+  already been restored. The tensor changed from `99` to `5` despite the load
+  error. Distinguish atomic file publication and validation-before-mutation
+  from failures during application. Specify that a custom commit must apply
+  staged state without failure, and treat a failed application as requiring a
+  fresh process. Define job-level checkpoint publication and verification
+  independently before qualifying distributed recovery.
+
+### Independent verification of the batch 30 working tree
+
+The batch addresses several correctness gaps in the batch 25 audit. On macOS
+arm64 with pinned LuaJIT, 337 of 338 CPU recipe commands passed when run with
+failure collection. The default `make test-ml` still stops at the `arange`
+dtype assertion. The pinned TinyStories import still rejects a JSON-null
+`intermediate_size`. A fresh `make test-release` passed from the rebuilt CPU
+rock, including exact optimizer resume. External ONNX validation was skipped
+because the local Python dependencies were unavailable. Nine Stage 4 CPU
+workloads passed, including exact TinyGPT resume and packed-LM, and the
+regression checker still accepted both omitted and widened correctness
+bounds. The batch 29 GPT-2 and GradScaler issues remain open. The docs built
+and passed link checks across 369 pages on Node 24.24.0. The paired check
+covered 1,751 API symbols and reached 28 executable Lua examples.
+
+| Area | Verified result and remaining acceptance criteria |
+| --- | --- |
+| DLPack ownership and autograd | Independent CPU loops completed 5,000 zero-copy releases for each ABI, alternating handle close and transferred-pointer release. In-process Snowmoon aliases now shared the storage version, and writing through an alias caused backward to reject the stale saved input. A versioned read-only import still lost the read-only flag when re-exported with `copy = false`. Preserve the source storage's read-only status across every zero-copy hop and require the versioned ABI or a copy when the receiving ABI cannot express it. Qualify the consumer lifecycle and release thread before widening support. [DLPack C API](https://dmlc.github.io/dlpack/latest/c_api.html) |
+| Evaluation identity | Changed prompts at equal sample count were rejected, and the decontamination probe reported both held-out items sharing one corpus n-gram. With the forward function and split fixed, reversing only choice token IDs changed accuracy from 1 to 0. In free-form eval, changing only `eos_token_id` moved exact match from 1 to 0 and mean output length from two tokens to one. `sm.eval.compare` accepted both pairs. Record effective scoring settings, including stable tokenizer or encoded-input identity and generation stop behavior. Older `snowmoon.eval.v1` JSON without a split fingerprint now fails to decode. Explicitly support reading those reports with unverified identity or version the schema and provide a migration path. |
+| Evaluation evidence | The coverage gate rejected single-seed observations with no shared evaluation steps. A follow-up with two seeds per point and two common steps passed even though every step and approach used disjoint seeds. For paired recipe decisions, require a registered seed cohort at each decision point, or use a study design that accounts for independent cohorts. Keep the existing count check as the minimum coverage gate. |
+| Packing and distributed loss | Paired packed/unpacked loss, gradients, and AdamW parity passed on CPU. The revised packed-LM smoke reported nine active targets and zero isolation error. The batch's recorded two-rank A10 run adds replicated parity for uneven, empty-rank, and all-masked cases using fixed denominators. A separate CPU probe showed that backpropagating an all-ignored cross-entropy loss produces a zero gradient tensor. An optimizer with existing AdamW state still advanced and changed a weight from 0.945 to 0.906772. Use a common global-denominator check before advancing optimizer or scheduler state. Qualify dynamically counted packed language-model batches on two ranks, and exercise context-parallel backward with the required collectives on every rank. |
+| Direct CPU solves | The triangular, Cholesky, and LU test passed. With two independently pivoted systems and known solutions, the refined solve, LU in both orientations, and refined Cholesky had maximum solution errors of `1.19e-7` in FP32 and `8.88e-16` in FP64. The fixture's single result allocation counts tensors; measure scratch memory and execution time separately for a performance claim. |
+
+The batch's Modal L4 and two-rank A10 logs corroborate its named accelerator
+fixtures. This independent rerun covered CPU and docs. The next release
+milestone is the existing installed training and inference paths with verified
+inputs, resume, and accepted results. Use the packed objective parity as a
+prerequisite for a fixed-active-target training comparison. Measure memory
+and communication at the workload's intended context before selecting further
+parallelism. [The Ultra-Scale Playbook](https://huggingface.co/spaces/nanotron/ultrascale-playbook/blob/main/ultra_blog.md)
+
+### Independent verification of the batches 31–32 working tree
+
+The current CPU suite passed, including the restored default `arange` dtype,
+the DLPack multi-hop read-only fixture, GPT-2 resume and export smoke tests,
+and GradScaler revalidation. The existing pinned TinyStories-1M checkpoint
+passed all three CPU workloads with the original references. The generated
+text and cached paths matched the fixture. Reference logit error was
+`3.62e-5`, fine-tune gradient error was `1.68e-4`, and the 260-token
+workload had zero full-to-cached logit error. Clean CUDA-bundle extraction
+passed its CPU adapter and regression tests.
+
+| Area | Verification and change |
+| --- | --- |
+| Speech Commands cache | A same-length edit to a generated feature file passed the batch 32 cache size and source-manifest checks. The new manifest format identifies generated file content and exact record counts. Preparation verifies each WAV against the source snapshot, publishes feature files under content-specific names, then replaces the manifest. An injected failure publishing the new manifest preserved the last readable cache. Same-size edits now fail both open and verification. The tiny WAV run still resumes exactly in a fresh process. Rebuild caches from earlier formats. The next release workload uses the official split, a named accelerator, and the installed replay path. |
+| Stage 4 regression gate | Batch 31 rejected omitted error fields and widened bounds. It still accepted lexically ordered text as loss and negative time. The gate now requires finite, decreasing numeric losses, nonnegative durations, and positive throughput. Workload records carry backend identity in the timed GPT/Llama and pretrained paths, and the corpus-based GPT records carry a data fingerprint. Thirteen CPU workloads passed and their emitted records passed the schema check. A deliberate CPU/CUDA label mismatch was rejected. Version the accepted logs when the record shape changes and measure timing noise independently. |
+| Evaluation recipe | Batch 31 rejects changed choice tokenization and EOS settings. A same-split, same-model free-form comparison still accepted an accuracy drop from 1 to 0 after changing only the decoder, or after suppressing the preferred token. Reports now retain declarative token constraints and bias. Free-form comparison requires a matching caller-supplied `recipe_identity` for decoding, extraction, and opaque options. Existing reports remain readable. Choice scoring passed its independent fixture at `7.11e-15` maximum error. |
+| Context-parallel validation | The batch 32 error flag propagated invalid local arguments. Valid but mismatched modes, shard shapes, and document-ID presence/dtype could still select different exchanges. The same control reduction now checks the exchange layout. A host-side mock verified rejection before attention communication, and the two-rank test covers mismatched shapes, document-ID presence, and modes. Rerun these new cases on NCCL and include the control cost in scaling measurements. |
+
+The named batch 31 and batch 32 GPU runs establish the recorded fixture scope.
+The independent verification here covers CPU, clean bundle extraction, and
+the paired docs. Full official-set Speech Commands replay, optimizer state
+portability across sharded world sizes, and dynamic global loss denominators
+in a packed language-model recipe remain distinct acceptance criteria.
+
+### Independent verification of the batches 33–34 working tree
+
+The new Llama training CLI covers a useful release workflow. Its small CPU
+and recorded L4 fixtures exercise fresh-process replay and FP64 export. The
+official Speech Commands replay and a sustained single-GPU transformer run
+still define the release workload. The new iterative solvers, text metrics,
+and adapter variants broaden the API surface and rely on their own fixture
+scope.
+
+| Area | Finding and verification |
+| --- | --- |
+| Full CPU suite | The first run stopped at an old `zero_grad` error-string assertion after FP64 was added. The fixture now exercises FP32, FP64, and BF16 clearing while guarding leaf validation. |
+| Iterative solvers | With an identity matrix and RHS magnitude `1e-26` in FP32 or `1e-200` in FP64, both solvers returned zero, zero iterations and zero residual because the squared norm underflowed. They now use scaled residual norms, and BiCGSTAB rescales extreme residuals before forming the Krylov inner products. BiCGSTAB reports the actual residual norm in original units. Both passed tiny and large finite RHS cases on CPU. A separate sweep of 40 scaled nonsymmetric systems per solver had maximum relative solution errors of `5.69e-6` for BiCGSTAB and `1.06e-5` for restarted GMRES. GMRES caps the Arnoldi basis at the system dimension and uses a scaled rotation. |
+| Solver derivatives | For the scalar system `2*x = 3`, both APIs report a matrix gradient of zero while the analytic result is `-0.75`. Their recurrence coefficients are detached. Document that gradient scope and use a dense differentiable solve where feasible. Qualify implicit differentiation separately if training needs it. |
+| Llama export | A directory at `config.json` previously left a new weight file after the export failed. An existing config without a weight file could also be overwritten without `--overwrite`. Llama now checks the config path and stages its write before publishing weights. The CLI and adapter tests pass for fresh export, explicit replacement and sharded output. Atomic replacement of an entire existing model directory remains a separate requirement. |
+| GradScaler | After `unscale_`, a newly nonfinite gradient could reach clipping before the finite check. The scaler now checks it before clipping and again before applying it. Restoring scale state also clears pending unscale bookkeeping. The CPU test covers a clipped infinity and explicit stepping after restore. |
+| Distributed evidence | The recorded two-rank A10 test gathers and restores optimizer tensors on the same topology. Its file fixture saves model state. A release claiming optimizer portability should write both model and optimizer state to disk, restart with a different world size, check per-parameter group membership and settings, then match the next serial update. Context-parallel dropout replay is mode- and topology-specific. Same-shaped ranks using the same seed reuse local mask positions, so use rank-derived seeds for a training recipe. |
+
+The final `make test-ml`, `make test-release`, and clean CUDA bundle check
+passed. The docs built and checked links across 369 pages, covered 1,758 API
+symbols and ran 28 Lua examples. The installed release run skipped external
+ONNX validation because the local Python dependencies were unavailable.
+The CPU Stage 4 runs passed for TinyGPT training and exact resume, packed
+objective isolation, eval, and all three pinned TinyStories paths. Pinned
+inference had reference logit error `3.62e-5`; the 260-token test had zero
+cached logit error. The batch 33 and batch 34 accelerator logs establish
+their named fixture scope. The new changes in this audit were exercised on
+CPU and through the clean CUDA bundle's CPU entry points.
+
+### Independent verification of the batch 35 working tree
+
+Global checkpoint publication and BERT MLM resume support the workload-first
+release plan. The values-only linalg paths, dtype expansion, and compiled
+adapter tests improve engine coverage. A release decision still depends on
+the installed workload, a named accelerator, and a fresh-process replay.
+
+| Area | Finding, fix, and verification |
+| --- | --- |
+| BERT MLM resume | The original fixture had zero dropout. With hidden and attention-weight dropout both set to 0.2, the restarted run ended at loss 1.79022646 versus 1.93085599 uninterrupted. Checkpoints now include the active named dropout generators. The CPU fixture checks nonzero dropout in FP32 and FP64, compares complete FP32 checkpoint bytes, and covers a corpus with exactly one legal window. Earlier checkpoints from runs with active dropout lack the RNG state needed for exact resume. The example uses deterministic random-token replacement. Qualify a real BERT corpus and evaluation recipe separately. |
+| BERT export | The exporter wrote weights before opening `config.json` and could replace an existing config without overwrite permission. It also reused inherited architecture metadata for a new head. It now preflights and stages config publication, respects overwrite, and writes the actual head architecture. CPU fixtures exercise blocked config paths and QA auto-detection when the source metadata named `BertModel`. Whole-directory replacement remains a separate contract. |
+| Values-only CPU linalg | `svdvals` returned zeros for nonzero singular values at input scales `1e-200` and `1e200`. The large-matrix `eigvalsh` path dropped tiny off-diagonal terms at its absolute default threshold. Both direct paths now normalize each matrix and restore the result scale. They passed extreme-scale regressions and independent NumPy sweeps of 60 SVD and 48 symmetric-eigenvalue cases with worst normalized errors of `2.42e-13` and `1.96e-15`. These checks cover the direct CPU values paths. Extreme-scale behavior of full or transformed decompositions needs separate evidence. |
+| Global checkpoint restore | Batch 35 wrote one file and validated its components locally. The load is now collective and validates on every rank before any rank commits. A host-side mock confirmed that peer failure leaves both components untouched, and a two-rank regression uses a mismatched optimizer learning rate on one rank. Run the new case on NCCL. The recorded A10 run verifies publication and same-topology restore. A topology-change test still needs an actual restart and next-step parity. Grouped optimizer checkpoints currently retain local group counts, so exercise changed shard membership explicitly. |
+
+The full CPU suite and installed release check passed. The clean CUDA bundle
+passed its CPU adapter and trainer checks. The docs built 369 pages, checked
+1,758 API symbols, and ran 28 Lua examples. Thirteen
+Stage 4 CPU workloads passed, including the pinned TinyStories inference,
+fine-tuning and cached-context checks. External ONNX validation passed
+114 of 114 graphs. The recorded L4 and A10 logs describe the batch's
+accelerator fixture scope. The independent batch audit ran on CPU. The
+in-tree DLPack producer fixtures passed. The optional LibTorch bridge could
+not load its SDK dependency in this checkout. The values-only paths have
+independent numerical evidence; measure time and scratch memory against the
+full decomposition before using them in performance claims.
+
+### Follow-up on grouped optimizer checkpoint portability
+
+Global optimizer snapshots previously stored rank-local group counts. A
+length-one parameter may have an optimizer shard on rank zero and no shard
+on rank one. The old snapshot rejected the second rank's matching group
+layout because it compared both ranks to the saved count from rank zero.
+The counts also could not distinguish a swap between equally sized groups.
+
+Global snapshots now store parameter membership by name and rebuild the
+group counts for the destination rank's shard allocation. The capture
+collective checks optimizer kind, options, and group membership before
+gathering state. Restore uses the optimizer's existing named checkpoint
+validation for group assignment and options. Snapshots without named
+membership retain their earlier count-based restore behavior.
+
+A CPU transport simulation published and restored grouped AdamW state from
+two ranks to one and back to two. Weights, update counts, and both AdamW
+moments matched the serial reference exactly after the subsequent updates.
+A separate host probe verified empty groups, legacy reads, and rejection
+of mismatched settings and named membership. The native CUDA fixture
+covers same-size restore with empty shards, mismatched rank settings,
+and a two-to-one checkpoint restore followed by a serial update comparison.
+Run it on NCCL before qualifying topology changes for release.
+The full CPU suite, installed release check, clean CUDA-bundle CPU checks,
+and paired docs checks passed. External ONNX validation passed all 114 graphs.
+
+### Independent verification of the batch 36 working tree
+
+Trace export and mapped checkpoints extend existing runtime boundaries. The
+new GPT-Neo trainer and DistilBERT adapter add useful model entry points. The
+release priority remains reproducing an installed end-to-end workload on a
+named accelerator.
+
+| Area | Finding, fix, and verification |
+| --- | --- |
+| JIT trace specialization | Calling a compiled function with shape 2, then shape 3, then shape 2 again exported the cached graph with shape-3 metadata. An exported graph captured with the same object in two argument slots returned 2 on distinct inputs where fresh JIT produced 3. Export now uses the graph and descriptors from the same successful call. Import checks the repeated-argument pattern and requests re-export for older multi-input traces lacking that metadata. Single-input legacy traces still load. A 44-shape probe left 16 live cached graphs, and a serialized immutable-key dropout trace replayed exactly. |
+| Safetensors mapping lifetime | LuaJIT does not run table finalizers for the former retain objects, so the mapping could outlive all tensor views. The reader now gets the size and mapping from a single descriptor. It uses one FFI finalizer shared by the mapped tensors. CPU tests verified that an existing alias reads the original bytes after atomically replacing and removing the path and that the final mapping is released after collection. Treat mapped file contents as immutable for the life of the views. |
+| Model export | GPT-Neo and DistilBERT wrote weights before checking `config.json` and could overwrite an existing config without permission. Both now stage configuration, honor overwrite settings, and reject a config destination that is a directory. DistilBERT exports the architecture of the instantiated head, so a classifier created from base-model metadata reloads as a classifier. Directory-wide atomic replacement remains a separate contract. |
+| Values-only routing | Independent FP64 probes used matrices scaled to `1e-200` and `1e200`. Rank, condition number, and nuclear norm matched their analytic values through the new routing. This verifies values at those scales for the direct CPU path. Benchmark the routing with matched shapes before making throughput or scratch-memory claims. |
+
+The full CPU suite, installed release, clean CUDA-bundle CPU checks, and
+13 Stage 4 CPU workloads passed. The docs built 369 pages, checked 1,760 API
+symbols, and ran 28 Lua examples. All 117 ONNX graphs passed external
+validation. The recorded L4 runs cover the batch's named CUDA fixtures. The
+independent audit ran on CPU. Keep the grouped optimizer NCCL
+topology-restart test and official Speech Commands replay in the GPU
+qualification queue.
+
+### Follow-up verification of the batch 36 working tree
+
+The latest changes extend the same checkpoint and JIT entry points and reduce
+temporary tensor allocations on CPU solves. Keep the release sequence centered
+on a reproducible installed workload, using the existing evaluation and
+checkpoint contracts to compare changes. The current CUDA work still needs
+fresh workload-level timings and restart evidence before expanding the
+parallelism surface.
+
+| Area | Finding and verified correction |
+| --- | --- |
+| JIT module export | Training BatchNorm recorded its running-stat update under a distinct node name and passed the export guard. The guard now rejects it. Passing a registered tensor as a user argument could turn a multiply by a frozen weight into a square after import. Export rejects that specialization and succeeds after a call with distinct inputs. Referenced weights are snapshotted at export, strided storage round-trips without exposing unrelated backing bytes, and imported aliases preserve read-only storage across calls. Tests cover a trainable input, a strided buffer with holes, frozen output isolation, and omission of unused state. |
+| JIT random replay | A symbolic `fold_in` recorded an exact uint64 operand that the export initially rejected. Serialized keyed dropout, `fold_in`, and bounded integer sampling now round-trip bit for bit, including large unsigned identifiers and outputs outside the exact Lua-number range. |
+| Sharded Safetensors | Interrupting a same-count overwrite after one shard left the previous index readable with mixed-generation weights. An overwrite now writes disjoint shard paths and publishes the index last. Injected interruption preserved both old tensors and removed the staged shard. A streaming reader opened before publication and a mapped view both retained their original values. Earlier shards remain on disk so existing readers can finish. Current shards are identified by `weight_map`. |
+| Triangular and Cholesky solves | A shared square right-hand side with a matching matrix batch extent lost its batch dimension in `solve_triangular(left = false)`. The right-side path now applies matrix-specific broadcast rules before the transpose solve. Eager and JIT regression cases check the exact shape and values. The CPU tests also check one result allocation and residual parity for direct LU and refined Cholesky solves. |
+
+The full CPU suite, installed release, and clean CUDA-bundle CPU checks
+passed. The installed release validated 117 ONNX graphs externally. All 13
+Stage 4 CPU workloads passed their correctness checks, including three runs
+against the pinned TinyStories artifact. An independent solve probe covered
+24 FP32 and FP64 cases with a maximum absolute residual of `2.39e-7`. Two
+concurrent shard writers and 200 streaming and mapped reads showed consistent
+generations. A CPU transport simulation reproduced the next grouped AdamW
+updates across 2-to-1-to-2 ranks. This candidate still needs a fresh NCCL
+topology restart and official Speech Commands training, restart, and replay
+on the release hardware. The docs passed 369 rendered pages, 1,760 API
+checks, and 28 runnable examples. Escaping the tokenizer table's literal
+pipes restored the default and description cells in Astro and cleared Fern's
+MDX warning. Fern reported zero errors and two warnings for redirects and
+theme contrast.
+
+### Historical Phase 0 baseline
+
+**Baseline audit status: 0A COMPLETE, 0B COMPLETE, 0C COMPLETE.** The frozen
+Phase 0 snapshot passed on its audited configurations. 0A preserved both source snapshots,
 rebuilt LuaJIT from a fresh fetch, verified the engine snapshot passes
 `make test-ml` / layers and reconstructed docs checks, and reran the existing
 CPU/docs/Modal L4 gates on the working tree (no test failures). Snapshot
@@ -288,8 +614,8 @@ measured 3-run noise thresholds from separate accepted/candidate records,
 verified clean-install (`install --check-build` and `make test-rock` after
 synchronizing 75 missing rockspec module entries), and established the backend
 support matrix; artifacts are in `build/baseline/0C/manifest.json` with safe
-copy at `/path/to/workspace/projects/snowmoon-baseline-0C/`. The working tree remains
-uncommitted. Phase 0 checkpoints and definitions of done:
+copy at `/path/to/workspace/projects/snowmoon-baseline-0C/`. Phase 0 checkpoints
+and definitions of done:
 
 | Checkpoint | Definition of done (separate audit result from pass/fail status) |
 | --- | --- |
@@ -300,8 +626,7 @@ uncommitted. Phase 0 checkpoints and definitions of done:
 Keep two statuses separate: **audit complete** vs **baseline passing**. A 0A
 audit may finish with discovered failures; establish exactly what is known to
 work and obtain approval for targeted fixes before proceeding with affected
-work. The counts below are from latest working-tree verification and replace
-older conflicting counts in this file.
+work. Use the dated review above for current checkout status.
 
 Reproduce the baseline with:
 
@@ -352,8 +677,8 @@ Updating the manifest (or adding new comments to it) must not alter the recorded
 source snapshot identity; regenerate the snapshot hashes only when source files
 themselves change. See Git diff documentation for tracked/staged behavior.
 
-All of the following changes are currently in the working tree (mostly
-uncommitted). Confirm with `git status` before starting new work.
+The inventory below records earlier completed batches. Use `git status` and
+the current commit IDs to establish which changes are present in a checkout.
 
 Completed feature batches since the earlier notebook/landing/docs/Transformer
 baseline:
@@ -696,7 +1021,7 @@ documented limits, `[?]` needs design/research.
 
 ### Active execution stages (priority order — user approves scopes; agents own approved scope)
 
-#### Stage 1 / Phase 0A — Preserve and audit the existing engine (ACTIVE FIRST)
+#### Stage 1 / Phase 0A — Preserve and audit the existing engine (complete)
 - Capture a reproducible source snapshot and manifest (§3): `git rev-parse HEAD`,
   tracked patches via `git diff --binary HEAD` (staged+unstaged), preserved
   intentional untracked files + hashes, toolchain/dependency/hardware data.
@@ -706,7 +1031,7 @@ documented limits, `[?]` needs design/research.
 - Record the current dirty-tree state and propose logical commit checkpoints;
   commit only when the user explicitly asks.
 
-#### Stage 1 / Phase 0B — Create reference workloads using existing capabilities
+#### Stage 1 / Phase 0B — Create reference workloads using existing capabilities (complete)
 - Build minimal small-GPT training + checkpoint-resume and KV-cache inference
   benchmarks only with functionality Snowmoon already supports.
 - If a workload needs missing functionality, record it as an explicit blocker
@@ -714,7 +1039,7 @@ documented limits, `[?]` needs design/research.
 - Record baseline correctness, latency/tokens-per-second, peak memory and CPU/
   GPU differences in the manifest.
 
-#### Stage 1 / Phase 0C — Establish continuous verification
+#### Stage 1 / Phase 0C — Establish continuous verification (complete)
 - Add clean-install/package smoke checks (clean-tree build/install/test).
 - Start/maintain the backend support matrix with explicit status per
   hardware/software configuration and operation: **verified on named config**,
@@ -2801,6 +3126,116 @@ behavior alone does not prove native mixed-precision acceleration.
   and CPU/CUDA evidence in `/path/to/workspace/projects/snowmoon-stage4-long-context-l2/`.
   Full checkpoint 10 passed in `/path/to/workspace/projects/snowmoon-stage4-full-checkpoint10/`.
 
+#### Transformer scaling follow-up on batch 28
+
+Measure prefill, decode, evaluation, and training independently. They have
+different memory and latency bottlenecks. Fresh results in this review are
+macOS arm64 CPU diagnostics. The CUDA plans below use the recorded GPU traces.
+The pinned TinyStories checkpoint still needs the JSON-null import repair.
+Its measurements used a temporary overlay for that repair and the output-row
+experiment. No engine implementation changes were applied by this review.
+
+| Path | Measured behavior | Next acceptance check |
+| --- | --- | --- |
+| Prefill output projection | TinyStories-1M emits 50,257 FP32 values per token. At a 512-token prefill the output logits alone occupy 98.16 MiB. A temporary one-row projection used about 196 KiB, matched last-row logits within `5.25e-6` at that length, and generated the same eight greedy token IDs in the 256-token probe. This experiment gave no 512-token wall-time improvement. | Gate this as a prefill memory improvement. Keep full logits for training and likelihood scoring. Test the correct final valid row for padded batches, cache lengths, and greedy and sampled generation before adopting any public API. [Transformers Llama output-row selection](https://huggingface.co/docs/transformers/model_doc/llama#transformers.LlamaForCausalLM.forward) |
+| Beam cache reorder | With 16 populated positions, batch 4, four heads, key width 32 and value width 24, the current dense reorder took approximately 10 ms at capacity 64 and 1,394 ms at capacity 8,192. The implementation gathers over the allocation's full time dimension. A temporary implementation gathered the live prefix and copied it into the existing allocation. It took about 4–5 ms across those capacities. Duplicate beam parents, unequal key/value widths, append, KV-cache tests, and generation tests passed on CPU. | Make reorder work proportional to the populated length. Verify duplicated and identity parents, empty or truncated state, invalid-index rejection before mutation, and CUDA copy order. Benchmark at fixed populated length and increasing capacity as well as at fixed capacity and increasing populated length. |
+| Sliding-window decode | With a 64-token window, four sink tokens and identical Q/K/V, the compact cache kept 68 positions and produced exact CPU parity with the windowed dense cache. At prefixes 128, 512, and 1,024, dense attention took about 0.25, 0.59, and 1.05 ms per token. Compact took about 3.34, 3.31, and 3.35 ms. Compact append concatenates and copies retained K/V and rebuilds position IDs. | Use compact cache as a bounded-memory mode. Measure capacity, retained bytes, copied bytes, allocation count, and decode latency independently. Consider in-place ring or segment-aware reads only when scoped decode profiling justifies them. Preserve chunked prefill, sink behavior, truncation, and beam reorder semantics. [Transformers cache strategies](https://huggingface.co/docs/transformers/kv_cache) |
+| Greedy token selection | The TinyStories CLI converts the last vocabulary row into a Lua table before choosing greedily. On the same 50,257-element row, table creation and a Lua maximum scan took about 0.31 ms. Tensor argmax and one scalar read took about 0.06 ms and chose the same ID. Both Llama and TinyStories CLIs compute an additional cached forward when the length budget ends the loop. In the TinyStories probe, skipping that forward reduced calls from two to one at a one-token budget and from five to four at a four-token budget, with identical text. | Consider tensor-side selection for eligible greedy requests and skip the unused final forward. Check finite-value and tie policy, token processors, padding, EOS and explicit stop criteria, and exact seeded generation. Measure this change in the real consumer path before claiming throughput. |
+
+The tiled CUDA implementation measured in the Shakespeare benchmark is an
+explicit path for a narrow causal training shape. The layer requires FP32
+inputs, CUDA on Ampere or newer, and head width 64. It can use BF16 matmul
+arithmetic internally. Document masks, scoped windows, GQA through the
+generic scaled-dot-product path, and eval-mode execution can take different
+paths. The fused FP32 CUDA inference path for qualifying 513–1,024-token
+causal rows still allocates a dense score scratch tensor. Gate the executed
+kernel path, dtype, and mask kind for each benchmark configuration. A
+windowed mask constrains visibility, while dense score construction still
+scales with the tensor's query and key dimensions. In the separate CPU
+TinyStories probe around its local-attention window boundary, median prefill
+was 779 ms at 256 tokens and 785 ms at 257, with overlapping timing ranges.
+This observation gives little evidence for prioritizing that boundary over
+the longer-context path as a whole.
+
+Use a memory budget for the requested model before selecting a scaling
+strategy. For an illustrative batch-one model with 32 query heads, one FP32
+dense score tensor costs 8 GiB at 8,192 tokens and 128 GiB at 32,768 tokens.
+Splitting into four equal contiguous context shards leaves an 8 GiB
+`local_time × local_time` FP32 ring block per rank at 32k, before probability,
+mask, and backward storage. With 32 layers, eight KV heads, width 128 per KV
+head, and BF16 cache storage, retained K/V occupy 1 GiB at 8k and 4 GiB at
+32k for one request. A 3B-parameter model with FP32 parameters, gradients,
+and both AdamW moments uses 44.7 GiB for those tensors alone. These estimates
+describe different phases. Measure device and allocator peaks, live buffers,
+and the actual dtype policy on the workload before deciding between tiled
+attention, recomputation, and sharding.
+
+For CUDA training, start with a refreshed matched 1,024-token trace. The
+archived register-reuse run measured a 407.10 ms Snowmoon GPU span and
+299.40 ms for the native LibTorch FlashAttention reference, with about 111 ms
+of BF16 cuBLAS work in each. The benchmark-only compensated one-pass
+candidate improved its separate 128-update Snowmoon run from 166,383 to
+175,727 tokens/s at the same peak allocation and reservation. Carry that
+candidate forward only after the release recipe passes independent per-step
+parity, held-out evaluation, same-seed restart, and repeated end-to-end
+throughput and memory comparisons. Prioritize cache reorder for beam use,
+output projection for prefill memory, and memory-efficient attention for
+long-context training as independent increments.
+[Matched training trace](benchmarks/shakespeare_char/README.md#matched-training-profile-after-register-reuse)
+· [Compensated one-pass experiment](benchmarks/shakespeare_char/README.md#compensated-one-pass-attention)
+
+#### Training numerics and GPT-2 resume follow-up on batch 29
+
+Fresh CPU checks ran 338 commands from the `test-ml` recipe with failure
+collection. The existing `arange` failure was the only failure. Focused
+GPT-2 resume, FP64 modules, BERT, clipping, loss scaling, master weights,
+and weighted accumulation checks passed. Docs checked 1,751 engine symbols
+and ran 28 Lua examples. The following probes exercised additional failure
+cases in the new trainer and the optimizer boundary.
+
+| Contract | Evidence and release gate |
+| --- | --- |
+| GPT-2 window bounds and placement | A corpus with exactly five tokens and context four has one legal next-token window. The trainer selected one position beyond it for 84 of 200 tested seeds. The public CPU CLI failed at seed zero. The last valid zero-based start is `#tokens - context - 1`. Source inspection also shows both batch tensors default to CPU because the batch constructor omits `options.device`, even when the model is requested on CUDA. Test the minimum valid corpus, both endpoints, and a real CUDA update before certifying the CUDA command. |
+| Data identity on resume | Four uninterrupted CPU updates matched a 2+2 fresh-process resume byte for byte on the tiny fixed model. The trainer accepted a changed corpus of the same token count and produced a different final checkpoint, with logged loss changing from 2.09099030 to 3.64365530. A temporary overlay fixed the window bound and validated a corpus-and-token-stream identity. It completed the minimum-length case, preserved exact replay within that overlay, and rejected the replacement corpus. Pin the model configuration, tokenizer or encoded stream, and sampler version in the real recipe. Allow relocation when the artifact identity matches. |
+| Sampler arithmetic | The GPT-2 window sampler multiplies Lua numbers outside the exact integer range. For input state `123456789`, the implemented recurrence produced `231794736` and exact integer evaluation of the same recurrence produced `231794730`. Across the first draw of 4,096 steps, the resulting values occupied 290 of 1,024 residues modulo 1,024. The exact recurrence occupied all 1,024. This is a bounded training-window coverage probe. Use an existing exact generator or exact arithmetic, version the sampler, and require explicit handling of checkpoints produced under the earlier order. |
+| GPT-2 artifact publication | `save_pretrained` publishes weights before directly opening `config.json`. It replaced an existing config on a run without `--overwrite` when the weights file was absent. When the config path was a directory, the export failed and left new weights behind. Verify the complete output set before publication, respect overwrite for every member, and test a failed export against a prior valid model directory. Validate training checkpoint and inference artifact identifiers independently. |
+
+FP64 SGD and AdamW accepted FP64 leaf parameters. A four-update FP64 AdamW
+probe matched an independent scalar calculation exactly and kept both moments
+in FP64. The tiny FP64 GPT-2 CLI fixture also kept model weights and both
+moments in FP64 and produced byte-identical checkpoints for four uninterrupted
+updates and a 2+2 restart. `GradScaler` and the weighted accumulation helper
+still use FP32 loss contracts. The wider model/operator surface and the FP16
+training recipe have distinct qualification requirements.
+
+For mixed precision, the supported CPU-only control used BF16 model storage,
+FP32 masters and optimizer state, weighted microbatches, and an injected
+overflow. The skipped attempt held the master and successful-update counter
+fixed and backed off the scale. Restarting a fresh process after the skip
+reproduced the logged update sequence and final checkpoint bytes. This proves
+checkpoint and update bookkeeping for that fixture. Qualify native CUDA FP16
+kernel behavior on a named device and base schedules on successful updates.
+Use one loss scale per effective batch, with normalization by its actual
+supervised denominator. [PyTorch AMP accumulation examples](https://docs.pytorch.org/docs/2.16/notes/amp_examples.html#gradient-accumulation)
+
+The in-place unscale path caches a finite flag per optimizer. When the
+unscaled gradient was modified to NaN before `GradScaler:step`, the optimizer
+reported success and the weight became NaN. The ordinary scaling path skipped
+the same invalid gradient and halved the scale. Define the supported edits
+between unscale and step, and verify the gradients that will actually be
+applied. Include in-place clipping, modified values, replaced gradients,
+no-gradient steps, and checkpoint restore at the update boundary.
+
+The default L2 clip handled a finite FP32 `1e20` gradient and normalized it
+to `1` in the CPU probe. The generic `p=3` norm hit FP32 intermediate overflow
+and rejected the same input. The infinity-norm path reported `0` for a
+NaN-only gradient and returned it unchanged. Give every norm a coherent
+nonfinite-input policy and use stable accumulation for finite extreme values.
+Separately, a finite `1e20` gradient passed the scaler check and produced an
+infinite FP32 AdamW second moment without clipping. L2 clipping at `1`
+preserved finite state in the same fixture. Treat scaled-gradient checks,
+gradient normalization, and finite optimizer state as separate gates.
+
 #### Long-context workload track (proposed from Smol Training Playbook review)
 
 Reference: Hugging Face, *The Smol Training Playbook*
@@ -3261,9 +3696,10 @@ the user prioritizes them):
   not thresholds). Documented explicit limits on the API diagnostics page and
   performance docs: CUDA evidence limited to NVIDIA L4/driver 620.70.10 unless
   separately qualified; other CUDA GPUs/drivers, Metal, and ROCm unverified;
-  context parallelism/ring attention (`S2`) not implemented so multi-device
-  32k/64k+ playbook long-context training is not claimable; temporary-file and
-  pageable-host-buffer probes are not persistent-storage or pinned-DMA peaks.
+  context parallelism was outside this probe. Subsequent `S2` work added
+  multi-GPU ring and all-gather attention with separate small-model evidence.
+  The storage and transfer probes cover temporary files and pageable host
+  buffers. Production 32k/64k+ long-context training needs its own evidence.
   Evidence in `/path/to/workspace/projects/snowmoon-stage4-pb6-infrastructure/`.
 
 Guardrails: these are proposed, not auto-prioritized. The playbook's exact
@@ -3275,15 +3711,52 @@ workload-driven proposal, independent reference source, config/evidence
 provenance, focused tests, and user approval.
 
 #### Stage 5 — Distributed training and broader ecosystem parity (deferred unless needed)
-- `S2` distributed/FSDP/ZeRO/multi-node, remaining `C5` breadth, `O2`/`O3`
-  optimizer extensions, `C1` complex tensors, and full `E1`–`E4` are scheduled
-  only when the user prioritizes them or workloads require them. Basic release
-  hardening (`R2`–`R4`, baseline revision capture in `R1`) runs continuously
-  from Stages 1–3; full release policy waits for a release milestone.
-- **Explicitly deferred by default:** broad optimizer/complex-tensor/ONNX/DLPack/
-  Safetensors parity. Keep the LuaJIT/no-Python-runtime identity as a tested
-  advantage (startup time, deployment size, embedding simplicity, runtime
-  overhead) alongside training/inference performance.
+
+The engine already has NCCL replicated data parallelism, parameter and
+optimizer sharding with full model materialization for the callback, and
+first-order context parallelism with ring and all-gather K/V. The latter
+supports GQA, sliding window, sink tokens, and packed document IDs. Recorded
+evidence includes 2/4-rank parity and a tiny two-layer Llama step up to 8,192
+global tokens on four A10Gs. Ring uses contiguous shards, allocates quadratic
+local score blocks, and supports FP32/FP64. Qualifying BF16, real long-context
+quality, restart behavior, and production-size memory needs targeted runs.
+
+Apply the Ultra-Scale ordering to a named model and hardware setup. First fit
+the training step. Then match the global effective batch. Then measure
+throughput and find the dominant time or memory cost. SmolLM3's chosen
+parallel layout reflects its model, batch, and interconnect. Snowmoon should
+choose from its own curves and start with one topology change at a time.
+[The Ultra-Scale Playbook](https://nanotron-ultrascale-playbook.static.hf.space/index.html#finding_the_best_training_configuration)
+
+- If the workload fits on one device and needs more throughput, compare
+  replicated 1/2/4-GPU DP at a fixed global batch and data order. Record
+  per-update wall time from the slowest rank, useful tokens/s, scaling
+  efficiency, and exposed collective time with GPU completion included.
+  Report the workload FLOP estimate and hardware peak behind any MFU number.
+  For long contexts, account for attention work or label the `6ND` estimate
+  explicitly so MFU remains interpretable as sequence length changes.
+- If parameters or optimizer state dominate, compare replicated and sharded
+  memory by phase, including full-weight materialization and communication
+  buffers. Consider layer-granular sharding only if the measured peak blocks
+  the chosen workload. For long-sequence activation pressure, compare single
+  GPU, all-gather, and ring at matched global context wherever each fits.
+  Profile per-rank forward/backward, communication, masking, and actual peak
+  live/reserved and device memory. A rank imbalance points to head-tail
+  placement. Materialized score blocks point to tiled or fused attention.
+- Preserve the serial objective in every distributed comparison. With uneven
+  padding or assistant-only labels, weight by the global count of active
+  targets across ranks and accumulation microbatches. Averaging local means is
+  correct when each local mean has the same active-target count. Cover unequal
+  counts and an all-masked rank against serial loss, gradients, and an AdamW
+  update. Pin model, data, and dropout RNG policies by their purpose and verify
+  next sample IDs and updates on restart.
+- Before advertising a fault-tolerant distributed recipe, exercise bounded
+  group abort and fresh-process recovery after one rank fails during training
+  and during checkpoint publication. Select the last complete checkpoint set
+  with an atomically published manifest of the update and all rank files.
+  Compare the restored run with an uninterrupted run on the same world size.
+  Resharding, multi-node, TP, PP, expert parallelism, full FSDP/ZeRO parity,
+  and broad optimizer/complex/interop parity remain workload-gated backlog.
 
 ### Detailed capability backlog (reference inventory — NOT execution priority)
 
@@ -4301,7 +4774,28 @@ above and wait for user selection before implementing an item.
   Householder QR least-squares (`backend/cpu/lstsq.lua`) and SVD-backed direct
   CPU pseudoinverse (`backend/cpu/pinv.lua`) fast paths with allocation,
   rank/option fallback, batched, float32/float64, gradient, and JIT parity
-  tests; remaining C3: pivoted/iterative scalability for large matrices.
+  tests; batch 25 added direct CPU triangular-factor `linalg.cholesky_inverse`
+  (`backend/cpu/cholesky.lua`, one-output-allocation fast path with
+  composition fallback); batch 26 added direct eager CPU batched
+  `linalg.cholesky_solve` (factors the SPD matrix and solves vector/matrix
+  right-hand sides into one result allocation, float32/float64, with
+  composition fallback for upper/broadcast/tracked/transform/non-contiguous/
+  CUDA inputs); batch 29 added optional `linalg.cholesky_solve`
+  `options.refine` residual-correction iterations reusing the factor via the
+  composition path with JIT/gradient parity; batch 30 added direct one-allocation
+  CPU factorization+refinement for `linalg.solve`/`linalg.cholesky_solve` and
+  direct CPU `linalg.lu_solve` (batched/vector/matrix/transpose, float32/64);
+  batch 33 added eager float32/float64 CPU/CUDA `linalg.bicgstab`/`sm.bicgstab`/
+  `Tensor:bicgstab` for general non-symmetric square systems with warm starts,
+  Jacobi/callable preconditioners, residual/iteration reporting, and breakdown
+  validation; batch 34 added restarted right-preconditioned `linalg.gmres`/
+  `sm.gmres`/`Tensor:gmres` with `restart`, warm starts, Jacobi/callable
+  preconditioners, and breakdown checks; batch 35 added direct CPU values-only
+  Householder/Jacobi/QL `eigvalsh` and Jacobi/Gram `svdvals` paths skipping
+  eigenvector construction; batch 37 added direct CPU upper/refined
+  cholesky_solve; batch 38 added direct CPU right-side triangular substitution
+  with one-allocation batch-matched solves; remaining C3: pivoted/iterative
+  scalability for larger matrices.
 - [~] **C4 Autograd/JIT robustness.** Higher-order gradients through more
   primitives/composites, `vmap` coverage, remat interaction, control-flow and
   masked ops under replay, custom op inference, saved-tensor version handling,
@@ -4392,7 +4886,10 @@ above and wait for user selection before implementing an item.
   gradients) and made functional `unfold1d/fold1d/unfold2d/fold2d/unfold3d/
   fold3d` lower directly to primitives for JIT/vmap/ONNX composition. Remaining
   C4: higher-order coverage for remaining custom/internal ops and broader
-  control-flow interactions. Added `sm.vmap` autograd-transform fallback for
+  control-flow interactions; batch 35 added `sm.vmap` batching for
+  `masked_scatter`; batch 38 added per-example vmap fallback for automatic
+  matrix exponential scaling and compiled-module/random-key trace
+  serialization. Added `sm.vmap` autograd-transform fallback for
   mapped callbacks invoking `sm.grad`/`sm.value_and_grad` (including inline
   gradients and outer `sm.grad` composition): symbolic tracing still handles
   ordinary tensor callbacks, while autograd callbacks run per example and stack
@@ -4441,8 +4938,9 @@ above and wait for user selection before implementing an item.
   Added separable differentiable higher-order adjoints for average `pool3d` and
   `adaptive_pool3d` (per-axis window/divisor matrices covering ceil_mode,
   count_include_pad, divisor_override, and uneven adaptive bins), with CPU/CUDA
-  HVP/finite-difference tests for pool3d and adaptive 2D/3D pooling; max-pooling
-  higher-order remains explicitly rejected. Fixed training-mode `BatchNorm`
+  HVP/finite-difference tests for pool3d and adaptive 2D/3D pooling; batch 33
+  added max-pool JVP/higher-order (pool2d/pool3d/adaptive) and ceil-mode
+  average-pool2d higher-order via separable matrices. Fixed training-mode `BatchNorm`
   forward-mode/higher-order failure by suspending tangent recording around its
   non-differentiable in-place running-stat updates, preserving single forward
   statistics updates and output derivatives; added CPU/CUDA JVP finite-difference
@@ -4468,6 +4966,14 @@ above and wait for user selection before implementing an item.
 - **C4 GPT-2 compiled module coverage (uncommitted):** Verified
   `sm.jit(gpt2_model)` captures module parameters/buffers and matches eager
   logits on CPU/CUDA, extending GPT-2 JIT/docs coverage.
+- **C4 float64 attention and weighted recompute (uncommitted):** Extended
+  `scaled_dot_product_attention` to matching float64 Q/K/V, masks, and bias
+  with float64 outputs/gradients and ONNX fixtures; enabled float64
+  context-parallel all-gather; added weighted CUDA LayerNorm recompute op
+  honoring single-use/remat policy, fixed nil-dbias and weighted recompute
+  backward kernels, and added CPU/CUDA float64 normalization tests.
+- **C4 vmap eval-mode module reads (uncommitted):** Allowed `Module:training_mode()` reads during `sm.vmap` capture (matching ONNX export), so eager modules with a preset mode (for example `BatchNorm:eval()` with affine or plain parameters) can be mapped over examples with output/gradient parity against per-example calls; documented in module-execution docs and covered by CPU/CUDA `tests/jit/vmap_test.lua`.
+- **C4 float64 transformer/loss higher-order coverage (uncommitted):** Fixed `select_class` higher-order zero allocation dtype for float64, extended binary cross-entropy-with-logits float64 composition/JVP path, and added CPU/CUDA float64 JVP/higher-order checks for cross-entropy, dropout, RoPE, attention/transformer, embedding, and losses.
 - [~] **C5 Interop completeness.** Safetensors sharding/loading edge cases,
   DLPack revisions/devices, ONNX export coverage and validation, checkpoint
   resharding, dtype preservation. Progress: added sharded Safetensors writing
@@ -4514,8 +5020,38 @@ above and wait for user selection before implementing an item.
   batch 22 with traceable `index_fill`, `cholesky_inverse`, and fixed-length
   `bincount` ONNX fixtures, plus DLPack versioned flag semantics (read-only,
   copied, sub-byte rejection); expanded to 92/92 in batch 23 with a tiny
-  GPT-2 forward export fixture. Remaining C5: broader DLPack revision edges,
-  additional ONNX ops, and checkpoint compatibility tests.
+  GPT-2 forward export fixture. Batch 25 added zero-copy CPU/CUDA DLPack export
+  (`to_dlpack(..., { copy = false })` with versioned flags 0 and owner lifetime),
+  checkpoint format/header/malformed/depth/atomic compatibility tests, and
+  SDPA float32/float64 ONNX fixtures (94/94 graphs externally validated).
+  Batch 26 added ONNX export for `cosine_embedding_loss` (host binary-target
+  validation is skipped during capture/replay), explicit constant construction
+  inside exported closures (`sm.tensor`/`sm.full`/`sm.arange`/`sm.linalg.eye`
+  become static initializers), and float64 LayerNorm/GroupNorm/InstanceNorm/
+  BatchNorm plus bilinear `resize2d` export fixtures (98/98 graphs externally
+  validated). Batch 27 added float64 Linear/Bilinear/Embedding/EmbeddingBag/
+  Conv1d/2d/3d/ConvTranspose1d/2d/3d/pooling/unfold/fold/RNN/GRU/LSTM ONNX
+  fixtures and float64 embedding_bag lowering (104/104 graphs externally
+  validated). Batch 28 added ONNX fixtures for float64 Attention/Transformer
+  layers/RoPE/losses/LoRA (109/109 graphs externally validated) and fixed ONNX
+  attention causal/scope mask lookup dtype lowering; added versioned
+  `read_only = true` DLPack export flags (`1` zero-copy, `3` copied, rejected
+  for legacy) with import/read-only-flag tests. Batch 29 added static-target
+  CTC loss ONNX composition/export plus `cdist` and `take_along_axis` fixtures
+  (112/112 graphs externally validated). Batch 30 bounded zero-copy DLPack
+  exports to one shared native deleter per ABI (5000 repeated close/transfer
+  cycles) and made re-imported zero-copy Snowmoon aliases share storage versions
+  so alias writes invalidate saved backward tensors (foreign/third-party writes
+  remain outside version tracking and are documented). Batch 31 preserved
+  read-only storage across zero-copy DLPack re-exports (`READ_ONLY` flags on
+  every versioned hop; legacy zero-copy rejects read-only storage while legacy
+  copies remain independent). Batch 33 added ONNX `masked_scatter` lowering
+  (dynamic `NonZero`+`Range`+`Gather`+`ScatterElements`, broadcast masks and
+  unused source tails, float32/float64 fixtures; 114/114 externally validated).
+  Batch 35 added copied CPU DLPack widening for signed/unsigned 8/16/32-bit
+  integers and sharded global checkpoint publication/load through the standard
+  checkpoint codec. Remaining C5: broader DLPack revision edges, additional
+  ONNX ops, and further checkpoint compatibility cases.
 
 - **Next-ten C5/E1/C3 batch (uncommitted):** Added direct ONNX `isnan`/
   `isinf`/`isfinite` and `logaddexp` lowerings with deterministic export tests;
@@ -5235,6 +5771,873 @@ above and wait for user selection before implementing an item.
   GPT-2 JIT/generation). Evidence in
   `/path/to/workspace/projects/snowmoon-stage-next-ten-batch24/`.
 
+- **Next-ten C3/C4/C5/E1/E4/S2/S3 batch 25 (uncommitted):**
+  1. **S3 LayerNorm float64 and CUDA recompute fix:** `sm.nn.LayerNorm`
+     accepts float64 dtype/inputs/weights with CPU/CUDA forward, gradient, JVP/
+     HVP/JIT parity; added weighted CUDA recompute op honoring single-use/remat
+     policy and fixed nil-dbias and recompute backward kernels.
+  2. **S3 GroupNorm/InstanceNorm float64:** float64 inputs, weights, modules,
+     gradients, mixed-weight casting, and JIT parity on CPU/CUDA.
+  3. **S3 remaining elementwise activation storage:** extended CUDA activation
+     storage to softplus/log_sigmoid/hardtanh/hardswish/mish/softsign/
+     tanhshrink/hardsigmoid/glu/threshold/softshrink/celu/relu6/hardshrink/
+     softmin/prelu/swiglu/local_response_norm with FP32 backward and
+     autocast-safe composite formulas.
+  4. **C3 direct CPU cholesky inverse:** added triangular-factor direct inverse
+     in `backend/cpu/cholesky.lua` (lower/upper, batched, float32/64, single
+     output allocation) with tracked/transform/non-contiguous/CUDA fallbacks
+     and allocation/parity tests.
+  5. **C5 DLPack zero-copy export:** `to_dlpack(tensor, { copy = false })`
+     exports zero-copy CPU/CUDA views preserving shape/strides/byte offset,
+     versioned flags 0, owner lifetime/deleter retention, legacy read-only
+     import behavior, and invalid-option/close checks; docs and CPU/CUDA tests.
+  6. **S2/C4 SDPA and CP all-gather float64:** `scaled_dot_product_attention`
+     supports matching FP64 Q/K/V, masks, and bias with FP64 outputs/gradients;
+     CP `mode = "all_gather"` supports float64; 2-rank Modal parity and tests.
+  7. **E4 BLEU 13a/char tokenizers:** implemented SacreBLEU 2.6.0 `13a`
+     punctuation/entity and `char` Unicode tokenizers with generated fixture
+     parity, streaming, lowercase, multi-reference, and validation tests.
+  8. **E1 CSV skip_rows:** added non-negative exact `skip_rows` before header/
+     first record respecting quoted newlines/blank/comment settings with
+     cursor, fingerprint, checkpoint/restore, and error tests.
+  9. **C5 checkpoint compatibility tests:** added raw format tests for stable
+     header, value/tensor roundtrips, version/magic/trailing/truncation/tag/
+     duplicate-key/nonfinite/depth/component rejection, and atomic load.
+ 10. **C5 ONNX SDPA fixtures:** added float32 and float64 causal
+     `scaled_dot_product_attention` exports validated externally (94/94).
+  Focused verification passed: `tests/nn/layer_norm_test.lua`,
+  `tests/nn/group_norm_test.lua cpu`, `tests/precision.lua cpu`,
+  `tests/nn/activation_modules_test.lua cpu`,
+  `tests/nn/scaled_dot_product_attention_test.lua`,
+  `tests/ops/diagonal_norm_test.lua cpu`, `tests/interop/dlpack_test.lua cpu`,
+  `tests/data/csv_test.lua`, `tests/checkpoint/compatibility_test.lua`,
+  `tests/metrics/text_test.lua`, `tests/jit/onnx_export_test.lua cpu`,
+  `tests/autograd/remat_test.lua cpu`, `tests/autograd/saved_versions_stress.lua cpu`,
+  layers (413 Lua files), rockspec coverage (412 modules), docs API check
+  (1,751 symbols), ONNX external checker/ReferenceEvaluator (94/94 graphs,
+  max_float_abs_error=3.81469727e-06), Modal L4 CUDA (`[private Modal run]`:
+  precision activations, LayerNorm, GroupNorm/InstanceNorm, remat, DLPack), and
+  Modal A10 2-rank CP (`[private Modal run]`). Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch25/`.
+
+- **Next-ten S2/S3/C3/C4/C5/E1/E2 batch 26 (uncommitted):**
+  1. **S3 bilinear `resize2d` float64:** accepts float64 HWC/NHWC inputs on
+     CPU/CUDA, preserves float64 output/gradient dtype, lookup plan dtype, JIT/
+     vmap parity, and ONNX export; tests and spatial docs.
+  2. **S3 `BatchNorm` float64:** modules/functional accept float64 inputs,
+     weights/bias, and float64 running statistics; module dtype/running buffers
+     match float64, train/eval outputs/gradients/state restore verified on CPU/
+     CUDA, plus docs.
+  3. **C3 direct CPU `linalg.cholesky_solve`:** batched factorization/solve
+     backend in `backend/cpu/cholesky.lua` and `linalg_direct.cholesky_solve`
+     with one-result allocation for contiguous untracked CPU lower vector/
+     matrix RHS, float32/float64, and composition fallback for upper/broadcast/
+     transforms/CUDA/non-contiguous; allocation/parity tests.
+  4. **C5 ONNX `cosine_embedding_loss`:** skip host binary-target validation
+     during capture/replay so the differentiable cosine/where graph exports;
+     deterministic fixture and external validation.
+  5. **S2 context-parallel shared user `attention_mask`:** canonical global
+     mask validation (`float32`/`float64`, CUDA, 2D/3D/4D shared-head),
+     per-block ring slicing and all-gather row slicing composed with causal/
+     window/sink/document masks, Llama `attention_mask` integration removing
+     the old rejection; CPU argument checks, Modal A10 2-rank ring/all_gather/
+     Llama mask parity, and docs.
+  6. **C5 ONNX float64 normalization/resize fixtures:** float64 LayerNorm/
+     GroupNorm/InstanceNorm/BatchNorm and bilinear `resize2d` export fixtures,
+     externally validated (98/98 graphs).
+  7. **E1 `log_mel` channels:** validated `channels` option (1..65535) averages
+     interleaved frame channels before framing, enforces sample-count multiple,
+     computes mono frame count; tests/docs.
+  8. **E2 Llama/TinyStories CLI context overrides:** `--context N` option on
+     both cached generation CLIs; TinyStories `from_pretrained` validates
+     positive context within `max_positions`, Llama keeps its existing
+     `max_position_embeddings` check; CLI success/error tests.
+  9. **C4 `sm.vmap` eval-mode module reads:** allow `Module:training_mode()`
+     reads during `sm.vmap` capture (like ONNX export), enabling mapped
+     BatchNorm/other preset-mode modules with gradient parity; CPU/CUDA tests
+     and module-execution docs.
+ 10. **C5 ONNX constant construction:** allow `tensor.new`/`full`/`arange` and
+     `linalg.eye` during ONNX export so explicit static tensor construction
+     becomes initializers; deterministic fixture and external validation.
+  Focused verification passed: `tests/nn/resize2d_test.lua`,
+  `tests/nn/batch_norm_test.lua`, `tests/ops/triangular_solve_test.lua`,
+  `tests/data/audio.lua`, `tests/nn/llama_generate_test.lua cpu`,
+  `tests/nn/tinystories_generate_test.lua cpu`, `tests/jit/onnx_export_test.lua cpu`,
+  `tests/jit/vmap_test.lua cpu`, `tests/distributed/context_parallel_test.lua cpu`,
+  `tests/nn/llama_model_test.lua` (`require(...)("cpu")`),
+  `tests/nn/gpt_neo_test.lua` (`require(...)("cpu")`),
+  `tests/nn/similarity_loss_test.lua`, `tests/nn/functional_more_namespace_test.lua`,
+  `tests/nn/group_norm_test.lua cpu`, layers (413 Lua files), rockspec coverage
+  (412 modules), docs API check (1,751 symbols), ONNX external
+  checker/ReferenceEvaluator (98/98 graphs, max_float_abs_error=3.81469727e-6),
+  and Modal A10 2-rank (`[private Modal run]`) CUDA BatchNorm/resize2d/
+  vmap plus 2-rank ring/all_gather user-mask/document/Llama CP parity. Evidence
+  in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch26/`.
+
+- **Next-ten S3/C5/S2/R1 batch 27 (uncommitted):**
+  1. **S3 Linear and Bilinear float64:** parameter helper accepts dtype; modules
+     accept `dtype = "float64"`, create FP64 parameters/bias, preserve FP64
+     outputs/gradients through eager, JIT, and vmap; functional float64 checked.
+  2. **S3 Embedding float64:** module/functional and `embedding_lookup`/
+     `embedding_lookup_transpose` support float64 CPU/CUDA (double CUDA indexed
+     kernels, zero-padding, JVP/higher-order, JIT); doc updates.
+  3. **S3 EmbeddingBag float64:** module/functional/primitives support float64
+     weights and matching per-sample weights, CPU/CUDA double kernels, JVP/
+     higher-order, JIT/vmap, and float64 ONNX lowering.
+  4. **S3 spatial unfold/fold float64:** unfold1d/2d/3d and fold2d/3d accept
+     float64 with dtype-aware padding/zeroing and CUDA double kernels; CPU/CUDA
+     gradients and JIT parity.
+  5. **S3 pooling float64:** pool2d/pool3d/adaptive/LP pooling support float64
+     CPU/CUDA kernels with FP64 outputs/gradients, higher-order/JVP paths, and
+     module functional support.
+  6. **S3 convolution float64:** Conv1d/Conv2d/Conv3d and ConvTranspose1d/2d/3d
+     accept float64 parameters/inputs with CPU/CUDA composition, grouped/dilated
+     padding, gradients, and ONNX export.
+  7. **S3 recurrent float64:** RNN/GRU/LSTM and their cells/stacked layers
+     support float64 inputs, states, parameters, gradients, and zero states.
+  8. **C5 float64 ONNX module fixtures:** added six multi-output float64 ONNX
+     fixtures (Linear/Bilinear, Embedding, EmbeddingBag mean/weighted,
+     convolution/transposed convolution, pooling/LP/unfold/fold, RNN/GRU/LSTM)
+     validated externally (104/104 graphs, max abs error 3.81469727e-6).
+  9. **S2 per-head context-parallel attention masks:** rank-4 masks accept
+     head dimension `1` or query-head count, reshape to GQA groups in ring mode,
+     pass through SDPA in all-gather, with 2-rank A10 float32/float64 parity.
+ 10. **R1 version consistency:** `sm.version` now matches
+     `require("snowmoon.version")`/rockspec `0.1.0-1`; metadata test and docs
+     updated.
+  Focused verification passed: dedicated `tests/nn/float64_modules_test.lua`
+  CPU/CUDA, existing linear/bilinear/embedding/embedding_bag/conv1d/conv2d/
+  conv_transpose/conv_transpose3d/pool1d/pool2d/volume/adaptive_pool/fold/
+  lp_pool/recurrent/recurrent_stacked/bf16-parameter tests, `tests/jit/onnx_export_test.lua cpu`
+  with external ONNX checker/ReferenceEvaluator (104/104 graphs), and Modal L4
+  CUDA regression suite plus Modal A10 2-rank CP. Modal sandboxes:
+  L4 `[private Modal run]`, A10 2-rank `[private Modal run]`.
+  Evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch27/`.
+
+- **Next-ten S3/C4/C5 batch 28 (uncommitted):**
+  1. **S3 float64 dropout:** `dropout`/`philox_dropout` CPU/CUDA kernels with
+     dtype-aware scale and CUDA double stores; Dropout/Dropout1d/2d/3d accept
+     float64 with seeded/keyed/JVP parity, while Alpha/FeatureAlphaDropout
+     float64 paths remain covered.
+  2. **S3 float64 log-sum-exp, cross-entropy, and NLL:** float64 logits,
+     probability targets and validation tolerance, class/sample weights, masks
+     and ignore indices, FP64 select-class higher-order zeros, boolean
+     predicates/all/any float64 CUDA support, and JVP/higher-order checks.
+  3. **S3 float64 regression, distribution, and margin losses:** shared
+     `loss.inputs` float64 dtype checks; MSE/L1/Huber/SmoothL1/KL/BCE/
+     BCE-with-logits/Hinge/SoftMargin/MultiLabel/Poisson/Gaussian/MarginRanking/
+     HingeEmbedding/Triplet/MultiMargin float64 support and gradients.
+  4. **S3 float64 RoPE:** `rope_tables` `dtype="float64"` option and CUDA
+     double table kernel, FP64 table validation in `rope`, application/JIT/
+     JVP/higher-order preserving float64.
+  5. **S3 float64 KV cache:** `KVCache` accepts float64 storage and preserves
+     float64 append/cache parity with Attention.
+  6. **S3 float64 Attention:** constructor dtype, FP64/FP32 mask acceptance,
+     causal/scope mask dtype matching anchors, cached mask dtype casting,
+     FP64-dropout paths, JIT and gradient coverage; tiled attention remains
+     float32-only.
+  7. **S3 float64 Transformer stack:** encoder/decoder layers and fused
+     wrappers accept float64 parameters, activations, FP64/bool masks, and
+     produce FP64 outputs/gradients with Xavier initialization.
+  8. **S3 float64 LoRA and initializers:** LoRA adapters accept float64 factors
+     (init/forward/grad/merge/unmerge), and all initializer factories/in-place
+     helpers preserve float64.
+  9. **C4/C5 float64 higher-order and ONNX coverage:** added six float64
+     Attention/Transformer/RoPE/loss/LoRA ONNX fixture groups (109/109 external
+     graphs) and fixed ONNX attention causal/scope mask dtype lowering.
+ 10. **C5 DLPack read-only export edge:** `to_dlpack(..., { read_only = true })`
+     sets versioned `READ_ONLY` flags (`1` zero-copy, `3` copied), rejects
+     legacy combination, and round-trips read-only import checks.
+  Focused verification passed: dedicated `tests/nn/float64_modules_test.lua`
+  CPU/CUDA, dropout/KV/RoPE/attention/transformer/LoRA/init/loss CPU tests,
+  ONNX export test plus external checker/ReferenceEvaluator (109/109 graphs),
+  DLPack CPU test with native bridge, and Modal L4 CUDA regression suite plus
+  Modal A10 2-rank CP. Modal sandboxes: L4 `[private Modal run]`,
+  A10 2-rank `[private Modal run]`. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch28/`.
+
+- **Next-ten C3/C5/E2/E3/S2/S3 batch 29 (uncommitted):**
+  1. **S3 float64 CTC loss and decode:** `ctc_shape`/`ctc_loss`/`ctc_logit_gradient`
+     accept float64 logits with FP64 outputs/gradients/JVP on CPU/CUDA fallback
+     and float64 greedy decoding.
+  2. **S3 float64 Llama model and CLI:** config/weights/rope tables/KV cache
+     accept float64 with `generate.lua --precision float64` (CPU/CUDA).
+  3. **S3 float64 GPT-2 model and CLI:** config/weights/masks/cache float64 and
+     `generate.lua --precision float64`, including HF checkpoint casting.
+  4. **S3 float64 GPT-Neo model and CLI:** config/weights/masks/cache float64 and
+     `generate.lua --precision float64`.
+  5. **E3 GPT-2 training/resume CLI:** new `examples/gpt2/train.lua` deterministic
+     next-token trainer with AdamW, data-window seeding, atomic
+     model/optimizer/step checkpointing, resume parity, and `save_pretrained`
+     export; new CPU test wired into Makefile.
+  6. **C3 `linalg.cholesky_solve` refinement:** optional `options.refine`
+     residual-correction steps reusing the Cholesky factor, composition/JIT
+     fallback, direct allocation unchanged at refine=0, validation/tests.
+  7. **S2 context-parallel attention bias:** constant non-differentiable global
+     `attention_bias`/`bias` (shared/per-head, float32/float64, mask-order
+     composition, ring block slices and all-gather query-row slices) with
+     2-rank parity tests and error checks.
+  8. **C5/C3 ONNX additional ops:** static-target CTC loss symbolic composition
+     supporting ONNX export plus `ctc_loss_onnx`, `cdist_onnx`, and
+     `take_along_axis_onnx` fixtures; external validation now 112/112 graphs.
+  9. **E2 BERT encoder adapter:** new `examples/bert/bert_model.lua` with HF
+     config mapping, embeddings, bidirectional post-LayerNorm attention blocks,
+     GELU/SiLU/ReLU variants, key-padding/pairwise masks, pooler, HF state
+     mapping/save/from_pretrained, float64/float32 support, and independent
+     NumPy reference fixture.
+ 10. **E2 BERT MLM head:** `bert.new_mlm` with nested transform dense/LayerNorm,
+     tied word-embedding decoder and prediction bias, HF `cls.predictions.*`
+     mapping, masked-LM loss/gradient, and safetensors persistence tests.
+  Focused verification passed: `tests/nn/float64_modules_test.lua` CPU/CUDA,
+  `tests/nn/bert_model_test.lua` CPU/CUDA, `tests/nn/gpt2_train_test.lua`,
+  `tests/nn/{llama_model,gpt2,gpt_neo}_test.lua`, generated CLI tests,
+  `tests/ops/triangular_solve_test.lua`, `tests/jit/onnx_export_test.lua` with
+  external checker/ReferenceEvaluator (112/112 graphs), and Modal L4 CUDA suite
+  plus Modal A10 2-rank CP. Modal sandboxes: L4 `[private Modal run]`,
+  A10 2-rank `[private Modal run]`. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch29/`.
+
+- **Next-ten C3/C5/S2/E1/E3/E4 batch 30 (uncommitted):**
+  1. **C3 direct CPU `linalg.solve` refinement:** contiguous untracked CPU
+     refine paths factor once, apply N residual-correction iterations reusing
+     the LU factors, and return one result allocation; vector/matrix/batched
+     vector/matrix inputs with float32/float64 and JIT/gradient composition
+     fallback retained.
+  2. **C3 direct CPU `linalg.cholesky_solve` refinement:** lower-factor direct
+     solve now factors once, performs N refinements, and allocates one result;
+     upper/transformed/tracked/broadcast/CUDA inputs keep differentiable
+     composition fallback.
+  3. **C3 direct CPU `linalg.lu_solve`:** dense P/L/U solve (normal/transposed,
+     vector/matrix, batched, float32/float64) returns one result allocation;
+     tracked/transform/non-contiguous/CUDA paths remain differentiable.
+  4. **C5/R DLPack bounded native callbacks:** zero-copy exports reuse one
+     shared FFI deleter per ABI instead of allocating a callback per export;
+     5000 alternating handle-close/transferred-pointer release cycles tested.
+  5. **C5/R DLPack shared zero-copy versions:** zero-copy Snowmoon aliases
+     re-imported from the same managed pointer/handle share storage version
+     tracking; writes through either alias invalidate saved tensors in pending
+     backward graphs while read-only exports remain immutable. Direct foreign/
+     third-party writes are explicitly outside version tracking.
+  6. **E4/E1 complete decontamination coverage:** `sm.eval.decontaminate`
+     indexes every evaluation item per n-gram instead of only the first, emits
+     all evaluation/corpus item pairs, and reports matched index lists/counts
+     plus normalized scope metadata; task contamination checks retain those
+     fields.
+  7. **E4 evaluation split identity:** evaluation reports include a deterministic
+     ordered `split_fingerprint` over task/formulation/split/items
+     (IDs/prompts/modes/choices/answers/targets); `report_json`/`report_decode`
+     validate it and `sm.eval.compare` rejects same-count reports with different
+     prompt/choice/answer/item identity.
+  8. **E4 diagnose coverage gate:** `sm.eval.diagnose` adds a `coverage`
+     criterion with minimum steps/seeds/shared-pair-steps, records
+     insufficient observations explicitly, and fails overall support instead of
+     passing sparse one-seed/zero-shared-step comparisons.
+  9. **E3/E1 packed-LM boundary objective gate:** paired packed-vs-unpacked
+     Llama loss, gradient, and AdamW parity with reset per-document position
+     IDs, document masks, and explicit masking of cross-document, padding, and
+     separator targets; negative control shows cross-document supervision
+     changes the objective. `benchmarks/stage4/packed_lm.lua` applies the same
+     document-aware label mask.
+ 10. **S2 uneven/zero-active/all-masked replicated training:** 2-rank NCCL
+     tests for uneven 2+1 supervision with world-size-scaled local losses,
+     one rank with zero active targets executing identical collectives, and an
+     all-masked update skipped by common agreement without parameter or
+     optimizer-state changes; docs describe denominator scaling.
+  Focused verification passed: `tests/ops/triangular_solve_test.lua`,
+  `tests/interop/dlpack_test.lua cpu/cuda`, `tests/eval/eval_harness_test.lua`,
+  `tests/nn/packed_documents_test.lua cpu/cuda`, `benchmarks/stage4/packed_lm.lua
+  cpu/cuda`, decompositions/linalg_rank_cond/linalg/lstsq/pack_sequences/
+  document_mask/saved_versions/higher_order CPU tests, Modal L4 (`[private Modal run]`)
+  CUDA suite, and Modal A10 2-rank `tests/distributed/data_parallel.sh`
+  (`[private Modal run]`). Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch30/`.
+
+- **Next-ten R2/E2/E3/S3/E4/C5 batch 31 (uncommitted):**
+  1. **Public `sm.arange` restoration:** missing `dtype` now defaults to
+     `int64` per core/docs, fractional default errors guide explicit float
+     dtype, and the public unknown-option assertion uses the wrapper's
+     `unknown arange option` contract; range/like/creation tests pass.
+  2. **GPT-Neo JSON-null config:** `config_from_hf` treats JSON `null`
+     `intermediate_size` as unset (default `4 * hidden_size`), exercised through
+     `json.decode` + `from_pretrained` with logits parity.
+  3. **Stage 4 regression gate hardening:** required error/tolerance metrics,
+     fixed tolerance bound `1e-3`, finite-only fields, no widened candidate
+     tolerances, exact field/category sets, workload identity field matching,
+     paired result/timing identities; regression release test adds missing
+     tolerance/metric, widened tolerance, nonfinite, and identity negative
+     controls. Stage 4 attention-scope/context-extension/packed-LM scripts emit
+     tolerance and error fields.
+  4. **GPT-2 trainer bounds and device placement:** corrected window limit
+     (`#tokens - context - 1`), verified minimum `context + 1` corpus and seed
+     zero, built input/target tensors on `--device`, and added CUDA CLI parity.
+  5. **GPT-2 sampler and artifact identity:** replaced overflowing Lua-number
+     window LCG with exact FFI uint64 arithmetic (sampler version 2, verified
+     known vector and full 1024-residue coverage), hashed model config,
+     tokenizer state, raw corpus + token stream into checkpoint validation,
+     rejected legacy checkpoints/mismatched model/tokenizer/data, allowed
+     directory relocation when identity matches.
+  6. **GPT-2 atomic `save_pretrained`:** preflights all intended outputs
+     (single/sharded weights, index, config), rejects directory targets and
+     overwrite-disabled collisions before writing, preserves existing valid
+     model directories on failure, and atomically publishes config after
+     weights; `checkpoint_file.is_directory` added for path preflight.
+  7. **DLPack read-only re-export:** versioned zero-copy export of read-only
+     storage forces `READ_ONLY` flags (`1`), preserving read-only semantics
+     across hops; legacy zero-copy read-only export raises explicit error while
+     legacy copies remain independent; CPU/CUDA tests cover multi-hop views.
+  8. **Evaluation scoring identity and legacy reports:** reports record
+     encoded-input identity and effective generation token/stop settings
+     (`eos_token_id`, forced/pad/token settings, early stopping, stop criteria/
+     processor presence); tokenizer mapping and EOS changes reject compare.
+     Legacy `snowmoon.eval.v1` JSON without `split_fingerprint` decodes and
+     re-serializes but compare rejects with a re-evaluation instruction.
+  9. **Evaluation seed-cohort coverage:** `sm.eval.diagnose` enforces a matched
+     seed cohort across approach/step groups by default, accepts explicit
+     `seed_cohort` registrations, supports explicit `independent_cohorts=true`,
+     rejects contradictory options and missing/duplicate cohort seeds, and
+     reports cohort metadata/violations.
+ 10. **Mixed-precision/clipping finite gates:** `GradScaler:step` revalidates
+     gradients actually queued for application after `unscale_` edits,
+     replacements, or clipping and skips/backs off on nonfinite values; non-L2
+     gradient norms use max-scaled accumulation (finite `1e20` p=3 stable) and
+     infinite norm rejects NaN/Inf explicitly.
+  Focused verification passed: range/like/creation CPU, GPT-Neo CPU/CUDA,
+  Stage 4 regression release test, GPT-2 train/model CPU/CUDA,
+  DLPack CPU/CUDA, eval harness CPU/CUDA, GradScaler/gradient-clipping
+  CPU/CUDA, Stage 4 packed-LM/attention-scope/context-extension smoke runs,
+  layers (413 Lua files), and docs check (1,751 symbols, 369 pages). Modal L4
+  (`[private Modal run]`) passed the named CUDA suite. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch31/`.
+
+- **Next-ten R3/E3/E4/S2/C5 batch 32 (uncommitted):**
+  1. **R3 clean CUDA bundle closure:** added Llama/GPT-2/TinyStories/BERT
+     adapter trees and `benchmarks/stage4/regression.lua` to `cuda-bundle`; new
+     `tests/release/cuda_bundle_test.sh` extracts the archive in a clean tree
+     and runs their CPU checks plus the Stage 4 regression release test
+     (`make test-cuda-bundle`).
+  2. **E3/E1 KWS feature-cache manifests:** `speech.prepare` hashes ordered
+     relative source paths and WAV file content with split/class-order/feature
+     recipe into `<split>.manifest.json`; stale same-content-count replacements,
+     reordered source lists, and missing manifests trigger complete atomic
+     split rebuild, while matching manifests reuse validated caches. Synthetic
+     WAV fixture tests same-size content replacement, reorder detection, and
+     reuse.
+  3. **E3 KWS cache open/verify identity:** `speech.open` requires a valid
+     manifest and matching class/file counts, exposes `identity`/manifest on the
+     dataset, and `speech.verify(features, source, split)` rechecks source
+     identity; missing manifests and tampered cache files fail explicitly.
+  4. **E3 KWS named checkpoint/resume and legacy weights:** new
+     `examples/kws/kws_checkpoint.lua` saves model+AdamW+training state
+     (step, feature identity, sampler version/state, deterministic data
+     settings), CLI `--resume`/`--checkpoint`/`--overwrite` supports exact
+     fresh-process resume and rejects changed feature identity; published
+     legacy weights-only checkpoints remain readable with reconstructed sampler
+     state, and `project.lua` uses the shared loader.
+  5. **E4 KWS logits metadata identity:** `--logits-out` writes a `.json`
+     sidecar with model state identity, split, feature-cache identity,
+     class/clip counts, layout, version, and step; `benchmarks/kws/project.lua`
+     rejects missing/mismatched model/split/feature/clip metadata before logits
+     comparison, and Modal artifact copying includes the sidecar.
+  6. **R3 installed build identity:** `make rock` generates
+     `snowmoon/build_identity.lua` from package version, Git source revision
+     (dirty-marked), canonical Lua/rockspec SHA-256 checksum, LuaJIT revision,
+     platform, and docs revision; `make test-rock` verifies it, `doctor --json`
+     exposes `build`, human doctor shows build ID, and provenance defaults to
+     the installed source revision.
+  7. **C5 checkpoint application contract:** added compatibility tests proving
+     all custom components prepare/validate before any commit runs and that a
+     raised custom commit propagates; docs specify commits must apply staged
+     state without failure and a failed application requires a fresh restore.
+  8. **E4 evaluation continuation log-probability path:** multiple-choice
+     scoring now slices only continuation logit rows and computes FP64
+     cross-entropy on the evaluation device, preserving fixture parity (tested
+     CPU/CUDA) without materializing full `time × vocab` tables in Lua.
+  9. **S2 context-parallel failure propagation:** CP attention performs a
+     pre-collective all-rank validation status exchange so rank-local invalid
+     options/tensors fail every rank with an explicit error instead of hanging
+     in ring/all-gather collectives; 2-rank A10 test injects one-rank invalid
+     options.
+ 10. **S2 sharded global checkpoint reshard:** `ShardedModule:global_state_dict`
+     all-gathers full parameters/buffers with a topology-independent schema;
+     `prepare_load_state_dict`/`load_state_dict` accept global state and slice
+     rank-local shards, while rank-sharded checkpoints keep strict rank/world
+     checks. 2-rank A10 tests validate global state, file save/load via a
+     component wrapper, buffers, and inference parity.
+  Focused verification passed: KWS cache/CLI synthetic tests, checkpoint
+  compatibility, eval harness CPU/CUDA, diagnostics CPU, CP argument checks,
+  clean bundle extraction, `make test-rock`, layers (414 Lua files), rockspec
+  coverage (413 modules), docs check (1,751 symbols, 369 pages), Modal L4
+  (`[private Modal run]`) and Modal A10 2-rank distributed suite
+  (`[private Modal run]`). Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch32/`.
+
+- **Next-ten C3/C4/C5/E1/E2/E3/E4/S2/S3 batch 33 (uncommitted):**
+  1. **E4 ROUGE sentence splitting and bootstrap CIs:** `split_summaries=true`
+     now uses a deterministic sentence boundary splitter matching rouge-score
+     0.1.2/NLTK 3.10.4 Punkt on the six summary fixture cases (abbreviations,
+     decimals, quotes, line breaks, ellipses); added `ROUGE:bootstrap_ci` with
+     deterministic Park-Miller resampling, linear percentiles, `low`/`mid`/
+     `high` bounds per selected ROUGE type, and strict `n_samples`/
+     `confidence_interval`/`seed` validation; independent Python fixture.
+  2. **E1 JSONL `skip_rows`:** added non-negative exact `skip_rows` skipping
+     complete JSONL records before decoding, rejecting cursors before the
+     skipped boundary, raising `JSONL skip_rows exceeds available records` when
+     exhausted, and including `skip_rows` in the source fingerprint; tests cover
+     cursor restore/relocation and validation.
+  3. **C4 max and adaptive pooling JVP/higher-order:** `pool2d`, `pool3d`, and
+     `adaptive_pool3d` max pooling now support forward-mode JVP (gather input
+     tangents at saved winners) and higher-order reverse-mode (differentiable
+     `scatter_add` to input positions); registry forward tracking now enables
+     `forward_tracked` cached winners during JVP; CPU/CUDA finite-difference,
+     mixed JVP/reverse, max-pool2d/3d, and adaptive max tests pass.
+  4. **C4 ceil-mode average pooling higher-order:** replaced the unfold/fold
+     higher-order path in `pool2d` with separable height/width window matrices
+     honoring `ceil_mode`, `count_include_pad`, and clipped divisors, removing
+     the explicit ceil-mode rejection; CPU/CUDA `jvp(grad)`/`grad(grad)` and
+     finite-difference checks pass.
+  5. **S3 float64 gradient clipping and zeroing:** `clip_grad_norm_`,
+     `grad_norm`, `clip_grad_value_`, `clip_by_global_norm`,
+     `clip_by_global_value`, and `zero_grad` now accept FP64 leaf
+     parameters/gradients and preserve gradient dtype; CUDA `sm_grad_clip`
+     kernels add FP64 branches using double accumulation for norms and
+     clipping; CPU/CUDA tests cover FP64 scaling, value clipping, huge-range
+     double norms, dtype mismatch rejection, and optimizer parity.
+  6. **S2 differentiable context-parallel attention bias:** `attention_bias`/
+     `bias` may now require gradients; all-gather mode differentiates through
+     sliced SDPA bias, and ring mode returns rank-local query-row bias gradients
+     from unscaled score gradients via differentiable padding/accumulation,
+     reducing broadcast batch/head axes for shared bias tensors. Two-rank A10
+     parity tests cover output, q/k/v, bias gradients, shared/per-head,
+     float32/float64, causal/non-causal in both ring and all-gather modes.
+  7. **C5 ONNX `masked_scatter`:** `masked_scatter` records a traceable ONNX op
+     instead of requiring eager `nonzero`; lowering uses dynamic
+     `NonZero`+`Range`+`Gather`+`ScatterElements` on flattened targets while
+     preserving static output shape and supporting broadcast masks/unused
+     source tails; float32/float64 fixtures externally validate at **114/114**
+     graphs (max float error `3.81e-6`).
+  8. **C3 non-symmetric iterative solver `linalg.bicgstab`:** added
+     `snowmoon/ops/composites/linalg_iterative.lua` (and top-level/Tensor
+     aliases) implementing eager BiCGSTAB with `max_iterations`, `tolerance`,
+     `x0`, `"jacobi"`/callable preconditioners, breakdown errors, initial
+     converged warm-start handling, and residual reporting; CPU/CUDA float32/
+     float64 tests cover solves, iterations, residuals, preconditioners,
+     gradients, validation, and JIT rejection; layers now 415 Lua files and
+     rockspec 414 modules.
+  9. **E3 GPT-2 trainer precision and resume identity:** added `--precision
+     float32|float64` to `examples/gpt2/train.lua`, model load dtype override
+     when requested, config-default dtype handling with explicit rejection of
+     non-FP32/FP64 training, `precision` in training checkpoints with mismatch
+     rejection, and FP64 training/resume/export CLI parity; focused CPU/CUDA
+     test covers FP64 fresh/resumed/exported models and precision mismatch.
+ 10. **E2 BERT sequence-classification adapter:** added `num_labels` config
+     handling, `bert.new_for_sequence_classification(config, device)` with
+     pooler dropout and Linear classifier returning logits/pooled output,
+     `bert.`/`classifier.` HF tensor mapping, architecture persistence/detection
+     (`BertForSequenceClassification` or `sequence_classification=true`), and
+     NumPy-derived classifier fixture plus roundtrip/from_pretrained/error
+     coverage; works on CPU/CUDA with float32/float64/BF16 adapter dtypes.
+  Focused verification passed: ROUGE text metrics CPU, JSONL CPU, pool2d/
+  adaptive/volume/ceil pooling CPU/CUDA, forward autodiff CPU/CUDA, grad-clip
+  CPU/CUDA, bicgstab CPU/CUDA, CP argument checks CPU and two-rank A10, GPT-2
+  trainer CLI CPU/CUDA, BERT adapter CPU/CUDA, ONNX export + external
+  validation 114/114, layers 415 files, rockspec 414 modules, docs check 1,754
+  symbols. Modal L4 (`[private Modal run]`) passed the named CUDA suite;
+  Modal A10 2-rank (`[private Modal run]`) passed CP ring/all-gather and
+  differentiable bias gradients. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch33/`.
+
+- **Next-ten C3/E1/E2/E3/S2/S3/S4 batch 34 (uncommitted):**
+  1. **S2 context-parallel attention dropout:** added `dropout`/`seed` options
+     to CP attention. All-gather forwards them to SDPA over local query rows and
+     full keys; ring applies deterministic per-block masks (`seed + block`
+     modulo `2^32`) after block softmax and recomputes the same masks with
+     dropout-aware score gradients (`dropped_weights*gV - raw_weights*delta`)
+     in backward. Two-rank A10 tests cover deterministic replay, seed
+     sensitivity, all-gather SDPA parity, q/k/v gradients, finite-difference
+     query gradients, and validation.
+  2. **S2 sharded global optimizer-state resharding:** added
+     `ShardedModule:global_optimizer_state_dict(optimizer)`,
+     `prepare_load_optimizer_state_dict(optimizer, state)`, and
+     `load_optimizer_state_dict(optimizer, state)`. Saving broadcasts rank-0
+     schema metadata, validates presence/fields across ranks, gathers full-length
+     tensor state fields keyed by parameter name, and broadcasts scalar state
+     fields; loading validates exact parameter names/shapes and slices full
+     tensors to local shards. Handles empty rank shards (e.g. scalar parameters)
+     and rejects mismatched schema/presence across ranks. 2-rank A10 tested.
+  3. **C3 GMRES iterative solver:** added `sm.linalg.gmres`/`sm.gmres`/
+     `Tensor:gmres` in `linalg_iterative.lua` with restarted Arnoldi, right
+     preconditioning (`"jacobi"` or callable), `max_iterations`, `restart`,
+     `tolerance`, `x0`, breakdown errors, and approximate eager gradients;
+     CPU/CUDA float32/float64 tests cover solve parity, restarts, warm starts,
+     preconditioners, gradients, validation, and JIT rejection.
+  4. **E3 Llama next-token training CLI:** added `examples/llama/train.lua`
+     with deterministic exact uint64 sampler v2, model config/tokenizer/corpus
+     identity, precision pinning, `--checkpoint`/`--resume`/`--output`, warm
+     fresh-process parity and relocation, and context-preserving
+     `save_pretrained`; CPU/CUDA CLI tests cover identity mismatches and FP64
+     fresh/resume/export parity.
+  5. **E2 BERT token classification:** added
+     `bert.new_for_token_classification`, per-token dropout/classifier head
+     returning logits and hidden sequence, `bert.`/`classifier.` HF mapping,
+     `BertForTokenClassification` architecture persistence/detection with
+     `token_classification=true`, and an independent NumPy-derived fixture;
+     CPU/CUDA float64 tests cover logits, roundtrip, persistence, gradients, and
+     validation.
+  6. **E1 CSV column projection:** added `columns` option requiring
+     `header=true`; selects/reorders fields by unique names, projects header and
+     records, rejects missing/ambiguous/short columns, includes columns in the
+     fingerprint, and composes with stream cursors/restore.
+  7. **E1 JSONL field projection:** added `fields` option selecting/reordering
+     top-level JSON object fields with required-field and object-record checks,
+     fingerprint identity, and checkpoint/stream tests.
+  8. **S3 BatchNorm activation storage:** `BatchNorm` module and functional
+     paths cast eligible CUDA FP32 outputs under `sm.autocast` activation
+     storage while keeping FP32 gradients; CUDA precision tests cover
+     train/eval module and functional paths.
+  9. **S3 GradScaler explicit gradients:** added
+     `GradScaler:step_with_grads(optimizer, gradients, options)` applying
+     scaling/unscaling, clipping, finite checks, backoff, and `lr` override to
+     explicit gradient arrays without modifying inputs; rejects pending
+     `unscale_` and validates counts/shapes/dtypes.
+ 10. **S4 profiling memory and remat mode:** `sm.profile` now reports Lua heap
+     `before`/`after`/`delta` KB samples; `profile_cuda` additionally reports
+     `memory_before`/`memory_after` allocator snapshots (allocated/reserved/peak
+     counters). Added explicit `layer_norm` remat policy mode alongside auto/
+     gelu/relu/silu/batch_norm/off.
+  Focused verification passed: CSV/JSONL projection, GMRES, Llama training,
+  BERT, GradScaler, precision, profiling, remat, layers (415 Lua files),
+  rockspec (414 modules), docs check (1,758 symbols). Modal L4
+  (`[private Modal run]`) passed CUDA precision/BatchNorm, GMRES, Llama
+  training, BERT, GradScaler, profiling, and remat tests; Modal A10 2-rank
+  (`[private Modal run]`) passed CP dropout and sharded global
+  model/optimizer resharding + data-parallel suites. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch34/`.
+
+- **Next-ten C3/C4/C5/E2/E3/S2/S3/S4 batch 35 (uncommitted):**
+  1. **S3 MasterWeights float64 masters:** added `options.dtype = "float32"|"float64"`
+     to `sm.optim.MasterWeights`, generalized source/gradient/master conversion and
+     checkpoint dtype validation, supported float64 sources with float64 masters,
+     and rejected dtype mismatches on restore; CPU/CUDA tests cover parity and
+     checkpoints.
+  2. **S3 SDPA activation storage:** direct `scaled_dot_product_attention` run and
+     cached paths cast eligible CUDA FP32 outputs under `sm.autocast` activation
+     storage while preserving FP32 gradients; CUDA precision tests cover dtype,
+     approximate eager parity, and backward.
+  3. **C5 DLPack widened integer import:** copied CPU DLPack imports widen
+     kDLInt 8/16-bit and kDLUInt 8/16-bit to `int32` and kDLUInt 32-bit to
+     `int64` with byte-offset/stride/alignment validation; zero-copy widening
+     and CUDA widened import raise explicit errors; tests cover all widened
+     dtypes and producer release.
+  4. **E2 BERT question answering:** added
+     `bert.new_for_question_answering` (pooler-hidden dropout and linear
+     start/end span logits), `qa_outputs.` HF tensor mapping,
+     `BertForQuestionAnswering` architecture persistence/detection with
+     `question_answering = true`, NumPy-derived fixture, HF roundtrip, and
+     CPU/CUDA JIT tests.
+  5. **E3 BERT MLM training CLI:** added `examples/bert/train_mlm.lua` with
+     deterministic masked-token batches (`--mask-prob`), exact uint64 sampler
+     v2, model/tokenizer/data/precision/mask-prob identity pinning, fresh-process
+     resume/relocation, MLM head persistence, and FP64 parity; also fixed
+     float64 `cross_entropy` ignore-index active-mask dtype casting exposed by
+     the trainer; CPU/CUDA CLI tests pass.
+  6. **S2/C5 global checkpoint publication:** added
+     `ShardedModule:publish_global_checkpoint(path, optimizer, options)` and
+     `load_global_checkpoint(path, optimizer)` using rank-0 atomic codec
+     publication with cross-rank status propagation and validated two-component
+     restore; 2-rank A10 tests cover model/optimizer state roundtrip and invalid
+     options.
+  7. **C4 vmap masked scatter:** `masked_scatter` now records a batchable
+     extension during `sm.vmap`, with a batching rule that slices mapped
+     input/mask/source operands and stacks per-example eager results; CPU/CUDA
+     vmap tests cover mapped and broadcast-mask cases.
+  8. **S4 compiled module coverage:** added `sm.jit` parity tests for Llama,
+     GPT-Neo, and BERT sequence/token/QA heads on CPU/CUDA, confirming
+     captured parameter/buffer modules match eager forwards.
+  9. **C3 CPU values-only SVD path:** added `cpu_svd.values` with Jacobi and
+     Gram eigenvalues-only paths (reusing value-only symmetric eigensolver) and
+     wired `linalg.svdvals` direct eager CPU path with tracked/CUDA fallback;
+     CPU/CUDA tests cover small/large/batched parity and gradients.
+ 10. **C3 CPU values-only eigensolver:** added `cpu_eigh.values` and
+     `cpu_eigh.symmetric_values` skipping eigenvector rotation/reordering and
+     wired `linalg.eigvalsh` direct eager CPU path (falling back for `uplo`,
+     tracked, transformed, non-finite, or non-symmetric inputs); tests cover
+     small/large/batched parity and gradients.
+  Focused verification passed: MasterWeights, precision, DLPack, BERT QA/MLM,
+  vmap masked scatter, Llama/GPT-Neo/BERT compiled parity, values-only
+  svdvals/eigvalsh, cross-entropy, layers (416 Lua files), rockspec (415
+  modules), docs check (1,758 symbols). Modal L4
+  (`[private Modal run]`) passed CUDA MasterWeights/precision/BERT
+  QA/MLM/vmap/values/Llama/GPT-Neo/cross-entropy suites; Modal A10 2-rank
+  (`[private Modal run]`) passed sharded global checkpoint
+  publication/load and data-parallel suites. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch35/`.
+
+- **Next-ten C3/C4/C5/E1/E2/E3/S4 batch 36 (uncommitted):**
+  1. **C3 linalg values-only routing:** `linalg.matrix_rank`, `linalg.cond`, and
+     `linalg.matrix_norm(ord="nuc")` now request `linalg.svdvals` instead of
+     full `svd` when only singular values are required, preserving tracked/CUDA
+     fallbacks and adding direct-path/ONNX tests.
+  2. **C5 ONNX value-only/padding coverage:** added external ONNX fixtures for
+     `svdvals`/`eigvalsh`/`matrix_rank`/`cond`/`matrix_norm(ord="nuc")`,
+     reflection/replication/circular `pad`, `masked_fill`, `outer`, and
+     `meshgrid`; external validation now passes 117/117 graphs.
+  3. **C4 vmap indexing coverage:** added batched parity tests for
+     `gather`, `take_along_axis`, `scatter`/`scatter_add`, `index_fill`,
+     `index_copy`, `index_add`, `tile`, `normalize`, and `layer_norm` using
+     valid mapped per-example shapes and options; existing batching rules pass
+     without new rule changes.
+  4. **E1 JSONL nested field projection:** `fields` accepts dot-separated nested
+     object paths with prefix-conflict validation, nested output construction,
+     missing/non-object path errors naming the byte offset, and fingerprint
+     identity; tests cover nested selection/reordering and strict failures.
+  5. **E2 DistilBERT adapter:** added `examples/bert/distilbert_model.lua` with
+     HF config/state mapping, embeddings (word plus learned/sinusoidal
+     positions), post-LayerNorm attention, FFN activations, sequence
+     classification head, `distilbert.`/`pre_classifier.`/`classifier.`
+     persistence, an independent NumPy-derived fixture, and CPU/CUDA tests
+     covering parity, masks, float64 JIT, roundtrip, and gradients.
+  6. **E3 GPT-Neo training CLI:** added `examples/tinystories/train.lua` with
+     the exact uint64 sampler v2, model/tokenizer/data/precision identity
+     pinning, relocated fresh-process resume/export, context preservation, and
+     CPU/CUDA CLI tests analogous to the Llama/GPT-2/BERT trainers.
+  7. **S4 CPU tensor allocation statistics:** CPU storage tracks allocated/peak
+     bytes, live/total allocations, and frees through a finalizer tracker;
+     `sm.diagnostics.memory("cpu")` exposes the counters and tests verify
+     allocation/peak activity inside `sm.memory.scope`.
+  8. **C5 Safetensors mmap reader:** added `snowmoon.core.mapped_file` and
+     `sm.checkpoint.read_tensors(path, { mmap = true })` returning read-only
+     zero-copy CPU views for aligned native tensors, copied fallback for
+     unaligned/widened/converted tensors, mapping lifetime retained across file
+     deletion, rejects sharded indexes/`with_tensors`, and tests cover offsets,
+     read-only writes, F16 widening, and cleanup.
+  9. **C4 CPU/JIT trace serialization:** added `sm.jit_export(compiled)` /
+     `sm.jit_import(serialized)` with versioned JSON trace, input
+     device/dtype/shape/stride validation, autograd replay, deterministic
+     output/trace checks, and explicit rejection of compiled modules, uncaptured
+     traces, malformed payloads, and nested capture/export calls.
+ 10. **C5 DLPack nonzero byte-offset coverage:** widened copied DLPack imports
+     now tested with nonzero `byte_offset` for U8/U16, plus explicit rejection
+     of misaligned offsets and unaligned addresses without consuming the
+     producer; existing native nonzero-offset ownership tests remain green.
+  Focused verification passed: linalg values/rank-cond/aliases, vmap,
+  JSONL, DistilBERT, GPT-Neo train, diagnostics, Safetensors, DLPack, trace
+  serialization, layers (419 Lua files), and rockspec (418 modules). Docs
+  check passed for 1,760 symbols across 369 pages. External ONNX validation
+  passed 117/117 graphs (max float error `3.81469727e-06`). `make
+  test-cuda-bundle` and `make test-rock` passed (installed build identity
+  `2e7fb298fbc049b27833bcb7cc29bae6f58bb1fdf2e9c68e4b0ab663425b02ed`).
+  Modal L4 (`[private Modal run]`) passed CUDA Safetensors, DistilBERT,
+  GPT-Neo training, JIT trace serialization, and linalg values tests. Evidence
+  in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch36/`.
+
+- **Next-ten C3/C4/C5/E2/E3 batch 37 (uncommitted):**
+  1. **C5 sharded Safetensors mmap:** `read_tensors(index, { mmap = true })`
+     maps each index shard, validates index/shard tensor names and order, and
+     returns read-only zero-copy CPU views with per-view mapping lifetimes;
+     CPU tests cover shard validation, metadata, deletion lifetime, and
+     overlapping copies.
+  2. **C5 Safetensors mmap streaming APIs:** `with_tensors(path, fn, { mmap = true })`
+     and `read_tensor(path, name, { mmap = true })` now stream mapped files or
+     shards, returning read-only zero-copy views with copied conversion fallback
+     and closing readers after callbacks; tests cover callback closure and
+     invalid option values.
+  3. **C3 direct CPU upper cholesky_solve:** removed the upper-option
+     composition fallback so contiguous untracked CPU `linalg.cholesky_solve`
+     uses one output allocation for `upper=true` and `upper=true, refine>0`
+     while preserving lower-triangle factorization and JIT/autograd fallbacks;
+     tests cover allocation counts and non-symmetric lower/upper equivalence.
+  4. **C4 JIT module trace serialization:** compiled modules now export their
+     last successful graph with snapshotted module parameters/buffers as
+     read-only typed constants (preserving shape/dtype/device/strides),
+     rejecting stateful buffer updates and aliased user/state inputs; imported
+     callables replay on user inputs with input gradients and read-only state.
+  5. **C4 JIT captured random keys:** trace serialization encodes captured
+     immutable random keys as exact low/high uint32 words and reconstructs them
+     on import (including folded uint64 keys); deterministic dropout and
+     integer random fixtures replay exactly.
+  6. **E2 Qwen2 adapter support:** Llama-family config/state mapping now accepts
+     HuggingFace Qwen2 configs with required q/k/v projection biases and no
+     o_proj bias, model_type persistence, compiled forward parity, and an
+     independent NumPy logits fixture.
+  7. **E2 Mistral adapter support:** added Mistral config mapping (no projection
+     biases, explicit head_dim, full causal attention matching Transformers
+     eager/SDPA), sliding_window config persistence, validation rejecting
+     unsupported bias/sliding-window combinations, and independent NumPy logits
+     fixture.
+  8. **C5 ONNX conv option parity:** added externally validated ONNX fixtures
+     for grouped/dilated/strided/padded Conv1d and ConvTranspose1d options plus
+     ConvTranspose1d output_size and triangular-index constant outputs; external
+     validation now passes 121/121 graphs.
+  9. **C5/E4 ONNX and pooling validation audit:** 1D max/average pooling now
+     reject non-positive output extents before ONNX export; export tests assert
+     explicit errors for non-positive pooling, invalid pixel_shuffle channels,
+     and host-value allclose reads while triangular-index constants export.
+ 10. **E3 BERT classifier trainer:** added deterministic
+     `examples/bert/train_classifier.lua` (`label<TAB>text`, zero-based labels,
+     `pad_token_id=0`, context truncation, exact sampler v2, model/tokenizer/
+     data/precision/num_labels identity pinning, active-dropout generator
+     checkpoints, context and architecture-preserving export); CPU/CUDA CLI
+     tests cover fresh/resumed checkpoint bytes, relocation, mismatches, and
+     FP64 parity.
+  Focused verification passed: Safetensors mmap/read-tensor, triangular/Cholesky
+  solves, JIT trace serialization, Qwen2/Mistral adapter, Llama model/trainer,
+  ONNX export, pool1d, BERT classifier training, layers (419 Lua files), and
+  rockspec (418 modules). Docs check passed for 1,760 symbols across 369 pages.
+  External ONNX validation passed 121/121 graphs (max float error
+  `3.81469727e-06`). `make test-cuda-bundle` and `make test-rock` passed
+  (installed build identity
+  `1f593efaa34329fe6694e050531b3ff76281be1b3e295b0363640a2b282ea474`).
+  Modal L4 (`[private Modal run]`, driver `620.70.10`) passed CUDA
+  Safetensors, JIT trace serialization, Qwen2/Mistral, Llama model/training,
+  and BERT classifier training tests. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch37/`.
+
+- **Next-ten C3/C4/C5/E2/E3/S3/S4 batch 38 (uncommitted):**
+  1. **C3 direct CPU right triangular solve:** `linalg.solve_triangular(...,
+     { left = false })` now performs direct CPU forward/back substitution for
+     contiguous untracked batch-matched matrix right-hand sides in one result
+     allocation, preserving composition fallback for broadcast/tracked/CUDA
+     calls; tests cover single/batched/unit/lower/upper allocation and values.
+  2. **S3 activation storage expansion:** `sm.nn.functional.normalize`/
+     `Normalize` and `pixel_shuffle`/`pixel_unshuffle`/`channel_shuffle` now
+     cast eligible CUDA FP32 outputs to the autocast activation storage dtype
+     while preserving FP32 gradients; CUDA precision coverage added.
+  3. **S4 CUDA graph pooling:** `sm.cuda.graph` accepts `pool2d`, `pool3d`, and
+     `adaptive_pool3d` kernels; CUDA graph tests cover 2D/3D max/average/adaptive
+     pooling replay parity and resource cleanup.
+  4. **S4 CPU peak reset:** `sm.memory.reset_peak("cpu")` resets the CPU tensor
+     peak allocation counter reported by `sm.diagnostics.memory("cpu")` without
+     altering live allocation or cumulative counters; diagnostics tests cover
+     reset and invalid device validation.
+  5. **E2/E3 DistilBERT classifier trainer:** `examples/bert/train_classifier.lua`
+     auto-detects BERT vs DistilBERT model directories and trains/resumes
+     `DistilBertForSequenceClassification` with identical padding, identity,
+     precision, and architecture-preserving export contracts; CPU/CUDA CLI
+     tests added.
+  6. **E2 Qwen2/Mistral cached inference:** added KV-cache prefill/decode parity
+     tests for Qwen2/Mistral projection-bias configs against full-sequence
+     independent NumPy logits.
+  7. **C5 ONNX scan/movement coverage:** added externally validated ONNX
+     fixtures for `cummax`/`cummin`/`cumsum`/`logcumsumexp`, `nan_to_num`,
+     `rot90`, `tile`, and `movedim`.
+  8. **C5 ONNX linalg coverage:** added externally validated fixtures for
+     `solve`, `inv`, `cholesky`, `cholesky_solve`, `solve_triangular`, `lu`,
+     explicit-scaling `matrix_exp`, and `matrix_power`; external validation now
+     passes 126/126 graphs.
+  9. **E2/E3 Qwen2/Mistral CLI integration:** verified `examples/llama/train.lua`
+     fresh/resume/export/identity and `examples/llama/generate.lua` cached
+     greedy generation with saved Qwen2 and Mistral model directories,
+     preserving projection-bias layout through export.
+ 10. **C4 vmap automatic matrix exponential:** `sm.vmap` now falls back to
+     per-example execution for eager automatic-scaling `linalg.matrix_exp`
+     while explicit-scaling tracing remains batched; vmap parity tests added.
+  Focused verification passed: triangular/Cholesky solves, precision CPU,
+  diagnostics, BERT/DistilBERT classifier trainers, Qwen2/Mistral model/CLI,
+  vmap, ONNX export, layers (419 Lua files), and rockspec (418 modules). Docs
+  check passed for 1,760 symbols across 369 pages. External ONNX validation
+  passed 126/126 graphs (max float error `3.81469727e-06`). `make
+  test-cuda-bundle` and `make test-rock` passed (installed build identity
+  `c7b24b75084748937dc8b7031257c87cc7e0f26dd22afb5cc2689adc638358f3`).
+  Modal L4 passed the core CUDA suite (`[private Modal run]`: precision,
+  CUDA graph pooling, Qwen2/Mistral, vmap) and trainer suite
+  (`[private Modal run]`: BERT and DistilBERT classifier trainers),
+  driver `620.70.10`. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch38/`.
+
+- **Next-ten C3/C4/C5/E1/E2/E3/S4 batch 39 (uncommitted):**
+  1. **C5 ONNX deterministic dropout:** seeded primitive and keyed dropout now
+     export to ONNX by folding exact static masks from the explicit seed or
+     immutable random key; external validation covers both.
+  2. **E1 tokenizer overflowing windows:** `encode_batch` supports
+     `return_overflowing_tokens` and `stride` with explicit max-length/truncation
+     validation, one-based `overflow_to_sample_mapping`, tensor-mode fields, and
+     tests; docs updated.
+  3. **E2 GPT-J adapter:** added `examples/gptj/gptj_model.lua` with HF config/
+     state mapping, interleaved partial RoPE, parallel attention/MLP blocks,
+     biased head, tied/untied embeddings, KV-cache parity, compiled forwards,
+     persistence, and independent NumPy fixture/tests.
+  4. **E2/E3 GPT-J generate CLI:** added `examples/gptj/generate.lua` with
+     cached greedy/sampling generation, precision/context options, and CPU/CUDA
+     CLI tests.
+  5. **E3 GPT-J train CLI:** added `examples/gptj/train.lua` with exact uint64
+     sampler v2, model/tokenizer/data/precision identity pinning, fresh/resume
+     checkpoint bytes, relocation, and context-preserving export tests.
+  6. **C3 direct CPU lstsq refinement:** QR factorization reflectors are reused
+     for one-allocation direct CPU refined least-squares solves; tests cover
+     allocation counts, vector/matrix/batched parity, JIT, and gradients.
+  7. **C3 direct CPU right triangular broadcasts:** direct CPU right-side
+     substitution now handles shared/broadcast batch right-hand sides in one
+     result allocation; tests cover broadcast and shared RHS cases.
+  8. **C5 ONNX average pool3d divisor override:** average pool3d
+     `divisor_override` lowers through unfold3d/ReduceSum/Div with external
+     validation (128/128 graphs); native path remains for standard pools.
+  9. **S4 CUDA graph volume windows:** `sm.cuda.graph` accepts `unfold3d` and
+     `fold3d`; CUDA graph tests cover unfold/fold replay parity.
+ 10. **S4 CPU memory reporting:** `sm.memory.stats("cpu")` and
+     `sm.memory.snapshot("cpu")` expose CPU tensor allocation counters and a
+     CPU snapshot with backend/device markers; diagnostics tests cover both.
+  Focused verification passed: tokenizer overflow, GPT-J model/generation/
+  training, linalg lstsq/right-triangular direct paths, diagnostics CPU memory
+  stats, ONNX export, layers (421 Lua files), and rockspec (420 modules). Docs
+  check passed for 1,760 symbols across 369 pages. External ONNX validation
+  passed 128/128 graphs (max float error `3.81469727e-06`). `make
+  test-cuda-bundle` and `make test-rock` passed (installed build identity
+  `4c58b769bf041efc6ab8978a0dfaf582689f363bcc492bd1a69b80ff7aa94fc5`).
+  Modal L4 passed the core suite (`[private Modal run]`: CUDA graph
+  unfold/fold, GPT-J model/generation) and trainer suite
+  (`[private Modal run]`: GPT-J training), driver `620.70.10`. Evidence
+  in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch39/`.
+
+- **Next-ten C3/C4/C5/E1/E2/E3/S4 batch 40 (uncommitted):**
+  1. **E2 OPT adapter:** added `examples/opt/opt_model.lua` with HuggingFace
+     OPT config/state mapping, learned positional embeddings using the OPT
+     offset, `word_embed_proj_dim` input/output projections, pre-LayerNorm
+     decoder layers, tied/untied heads, padding masks, KV-cache prefill/decode,
+     compiled forwards, persistence, and an independent NumPy fixture/tests.
+  2. **E2/E3 OPT generate CLI:** added `examples/opt/generate.lua` with cached
+     greedy/sampling generation, precision/context validation, and CPU/CUDA
+     CLI tests.
+  3. **E3 OPT train CLI:** added `examples/opt/train.lua` with exact uint64
+     sampler v2, model/tokenizer/data/precision identity pinning, fresh/resume
+     checkpoint byte parity, relocation, and context-preserving export tests.
+  4. **C3 direct CPU solve broadcasts:** contiguous untracked CPU `solve`
+     accepts shared/broadcast right-hand sides through the direct solver with
+     one result allocation; tests cover batch-refined/shared-RHS allocations
+     and parity.
+  5. **C3 direct CPU cholesky_solve broadcasts:** contiguous untracked CPU
+     `cholesky_solve` accepts shared/broadcast right-hand sides with one result
+     allocation and parity tests.
+  6. **C4/C5 JIT trace numeric constants:** trace serialization now preserves
+     non-finite node arguments (`nan`, `inf`, `-inf`) as tagged JSON values
+     instead of rejecting them, enabling export/import replay parity for
+     OPT/GPT-J compiled attention modules; trace tests cover special numbers
+     and module trace export parity.
+  7. **C5 ONNX linalg/decomposition fixture expansion:** external ONNX fixtures
+     now cover full SVD/EIGH/polar/vander, slogdet/det, rms_norm,
+     cosine_similarity/pairwise_distance, and gaussian_nll/kl_div/triplet
+     losses (validation passes 132/132 graphs).
+  8. **C5 ONNX pool3d ceil_mode divisor override:** average pool3d
+     `divisor_override` with `ceil_mode` now exports via explicit zero `Pad`
+     extension and unfold3d/ReduceSum/Div; external validation passes 133/133
+     graphs.
+  9. **S4 profile CPU tensor counters:** `sm.profile` reports process CPU tensor
+     storage allocated/peak/allocations before/after/delta around profiled
+     calls; profiling tests and docs updated.
+ 10. **C5 DLPack CUDA offset coverage:** CUDA DLPack tests export zero-copy
+     nonzero-`byte_offset` sliced views, verify copied and aliased imports,
+     pointer offset, and storage mutations; DLPack CUDA suite passes.
+  Focused verification passed: OPT model/generation/training, GPT-J model,
+  triangular/Cholesky/LU solves, linalg batch/more/core/lstsq, profiling,
+  trace serialization, ONNX export, layers (421 Lua files), and rockspec (420
+  modules). Docs check passed for 1,760 symbols across 369 pages. External ONNX
+  validation passed 133/133 graphs (max float error `3.81469727e-06`). `make
+  test-cuda-bundle` and `make test-rock` passed (installed build identity
+  `97209fed525b9d7565a24ab7b77cf13f4775d15d07e84e11ffd8a23f52ef05a7`).
+  Modal L4 passed the core suite (`[private Modal run]`: OPT
+  model/generation, DLPack CUDA offsets) and trainer suite
+  (`[private Modal run]`: OPT training), driver `620.70.10`. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch40/`.
+
 ### Phase 3 — Scale, performance, and distributed training
 
 - [~] **S1 Performance kernels and profiling (moved earlier in active stages).** Prioritize measured bottlenecks
@@ -5244,13 +6647,37 @@ above and wait for user selection before implementing an item.
 - [~] **S2 Distributed training.** Data-parallel replicate/gradient all-reduce,
   sharded AdamW, eager context-parallel ring/all-gather attention (including
   sliding-window/sink scope masks, NaN-safe partially/fully blocked rows, and
-  document-ID mask composition with ID-0 blocked rows), and Llama local-shard
-  training with CP document IDs are implemented and two-/four-GPU tested.
-  Remaining: multi-node/FSDP/ZeRO, zigzag/head-tail CP balance, fused ring
-  kernel, general CP user masks, deterministic checkpoint save/load/reshard
-  across CP/FSDP topologies, and failure handling. Read PyTorch distributed, JAX
-  sharding, Meta Shampoo distributors; test with mock process groups and Modal
-  multi-GPU if available.
+  document-ID mask composition with ID-0 blocked rows, and shared global
+  user `attention_mask` composition in ring/all-gather), and Llama local-shard
+  training with CP document IDs/attention masks are implemented and
+  two-/four-GPU tested. Context-parallel all-gather now supports float32 and
+  float64 tensors. Batch 26 added global user masks (`[time,time]`,
+  `[batch,time,time]`, or `[batch,head_dim,time,time]`, matching input dtype,
+  zero allowed/nonzero blocked) composed with causal/window/sink and document
+  masks in both ring and all-gather modes, plus Llama `attention_mask` parity
+  with context parallelism. Batch 27 extended rank-4 user masks to per-head
+  query-head masks (reshaped to GQA groups for ring, passed directly to SDPA
+  for all-gather) with float32/float64 parity. Batch 29 added global
+  `attention_bias`/`bias` support (shared/per-head, float32/float64, composed
+  before masks, ring block slices and all-gather query-row slices) with 2-rank
+  parity tests; batch 33 made biases differentiable, returning rank-local
+  query-row bias gradients in ring mode and SDPA bias gradients in all-gather
+  mode with shared-head/batch broadcast reductions. Batch 30 added 2-rank NCCL
+  replicated parity for uneven supervision (2+1 samples with world-size-scaled
+  losses), zero-active-target ranks executing the same collectives, and
+  all-masked update skipping by common agreement. Batch 32 propagated CP
+  rank-local validation failures through a pre-collective status agreement so
+  every rank errors instead of hanging, and added sharded
+  `global_state_dict`/global-load resharding with deterministic all-gather and
+  rank-local slicing; batch 33 added differentiable context-parallel attention
+  bias gradients; batch 34 added deterministic CP attention dropout
+  (`dropout`/`seed`) and topology-independent sharded global optimizer-state
+  resharding with schema/presence validation across ranks; batch 35 added
+  rank-0 atomic global checkpoint publication/load with cross-rank status and
+  validated model+optimizer restore. Remaining: multi-node/FSDP/ZeRO,
+  zigzag/head-tail CP balance, fused ring kernel. Read PyTorch
+  distributed, JAX sharding, Meta Shampoo
+  distributors; test with mock process groups and Modal multi-GPU if available.
 - [~] **S3 Mixed precision expansion.** Broader autocast policies, master
   weights/state, gradient scaling across optimizers, dtype fallbacks, and CPU
   reference behavior; validate against PyTorch/JAX. Progress: added combined
@@ -5259,15 +6686,46 @@ above and wait for user selection before implementing an item.
   log_softmax, convolution/transposed-convolution, LayerNorm/RMSNorm/
   GroupNorm/InstanceNorm, pooling/adaptive/LP pooling, `resize2d`, and both
   GELU approximations on CUDA with FP32 gradients; added RMSNorm float64
-  forward/gradient/JIT support on CPU/CUDA; remaining broader dtype policies,
-  optimizer integration, and CPU reference coverage.
+  forward/gradient/JIT support on CPU/CUDA; batch 25 added LayerNorm/
+  GroupNorm/InstanceNorm float64 CPU/CUDA support, activation storage for
+  remaining elementwise activations (softplus, hardswish, mish, softsign,
+  hardtanh, hardsigmoid, tanhshrink, celu, softshrink, hardshrink, relu6,
+  threshold, glu, softmin, prelu, swiglu, local_response_norm), weighted CUDA
+  LayerNorm recompute support, and fixed activation-storage-safe composite
+  formulas; batch 26 added float64 BatchNorm (FP64 running statistics/parameters)
+  and bilinear `resize2d` (FP64 output/gradients, JIT/vmap parity) on CPU/CUDA;
+  batch 27 added float64 Linear/Bilinear/Embedding/EmbeddingBag/Conv1d/2d/3d/
+  ConvTranspose1d/2d/3d/RNN/GRU/LSTM and cells plus unfold/fold/pooling/LP
+  pooling functional paths with CPU/CUDA kernels and JIT/vmap/ONNX coverage;
+  batch 28 added float64 Dropout/ND dropout, LogSumExp/cross-entropy/NLL and
+  the regression/distribution/margin/triplet/multi-margin/BCE loss suite,
+  RoPE `dtype="float64"` tables/application, KV cache, Attention, Transformer
+  layers/wrappers/containers, LoRA adapters, and initializers with CPU/CUDA
+  kernels, mask/state dtype validation, JVP/higher-order and ONNX coverage;
+  batch 29 added float64 CTC loss/decode, float64 Llama/GPT-2/GPT-Neo model
+  configs/weights/caches, and `--precision float64` generation CLI paths;
+  batch 31 revalidated GradScaler gradients after unscale edits/replacements/
+  clipping and stabilized non-L2/infinite gradient-norm accumulation with
+  NaN/Inf rejection; batch 33 extended gradient clipping/zeroing/global norms
+  to float64 parameters and gradients on CPU/CUDA with double-precision
+  accumulation and dtype-preserving functional outputs; batch 34 added
+  BatchNorm CUDA activation storage under autocast and
+  `GradScaler:step_with_grads` explicit-gradient scaling/clipping; batch 35
+  added `MasterWeights` float64 master dtype, SDPA activation storage under
+  autocast, and fixed float64 `cross_entropy` ignore-index active-mask dtype
+  handling; remaining broader dtype policies, optimizer integration, and CPU
+  reference coverage.
 - [~] **S4 Memory and compilation.** Offload/rematerialization options,
   allocator tuning, compiled module coverage, profiling hooks, and memory
   accounting; keep eager fallbacks transparent. Progress: added
   `sm.memory.reset_peak` to reset CUDA pool/bin high-water marks with mock and
   real CUDA tests; exposed top-level `sm.profile`/`sm.profile_cuda` profiling
-  aliases with docs/tests; remaining offload/rematerialization/profiling
-  breadth.
+  aliases with docs/tests; batch 34 added Lua-heap and CUDA allocator memory
+  snapshots to profiling reports and explicit `layer_norm` remat policy mode;
+  batch 35 added CPU/CUDA compiled `sm.jit` parity coverage for Llama,
+  GPT-Neo, and BERT classifier/token/QA heads; batch 37/38 added CPU peak
+  reset, CUDA graph pooling coverage, and sharded/mmap checkpoint reads;
+  remaining offload/rematerialization/profiling breadth.
 
 ### Phase 4 — Ecosystem, models, and data
 
@@ -5279,7 +6737,15 @@ above and wait for user selection before implementing an item.
   fingerprint/checkpoint/stream integration and read-only zero-copy typed tensor
   views with source-close lifetime; extended WAV decode/encode/info/load to
   mono or multichannel interleaved audio with channels/block/byte-rate
-  validation; remaining hub/Parquet-ish breadth.
+  validation; batch 25 added CSV `skip_rows` before header/first data record
+  with cursor/fingerprint/checkpoint validation; batch 26 added `channels`
+  option to `log_mel` with validated interleaved multichannel averaging and
+  frame-count tests; batch 30 verified packed-document causal-LM target
+  boundary masking with reset positions (`pack_sequences` document IDs and
+  positions, `document_mask`, ignored cross-document/separator/padding
+  targets); batch 33 added JSONL `skip_rows` cursor/fingerprint/error support;
+  batch 34 added CSV `columns` and JSONL `fields` projection with
+  fingerprint/cursor/validation coverage; remaining hub/Parquet-ish breadth.
 - [~] **E2 Pretrained model state mapping.** Documented HuggingFace/PyTorch
   config-to-Snowmoon model constructors and weight mapping/loading (Safetensors),
   including tied weights and sharded indexes; validate on small real configs.
@@ -5288,41 +6754,211 @@ above and wait for user selection before implementing an item.
   Safetensors, independent NumPy logits fixture, ONNX export, cached
   greedy/sampling generation CLI (`examples/gpt2/generate.lua` with context
   override and CUDA precision modes), and `sm.jit(model)` compiled-forward
-  coverage; existing Llama/GPT-Neo mappings remain verified. Remaining broader
-  model/config coverage and real pretrained checkpoint runs.
-- [ ] **E3 Training recipes.** Mature reference examples beyond toy sizes where
+  coverage; existing Llama/GPT-Neo mappings remain verified. Batch 26 added
+  `--context N` CLI overrides with max-position validation for the Llama and
+  TinyStories generators. Batch 29 added float64 model/config/cache support
+  across Llama/GPT-2/GPT-Neo and a `examples/bert/bert_model.lua` adapter with
+  HF BERT encoder/pooler, BertForMaskedLM tied head, key-padding/pairwise
+  masks, Safetensors pretrained persistence, and an independent NumPy fixture.
+  Batch 31 fixed GPT-Neo HuggingFace config JSON-null `intermediate_size`
+  (`4 * hidden_size` default) with a from_pretrained fixture. Batch 33 added
+  `BertForSequenceClassification` (`bert.new_for_sequence_classification`,
+  pooler dropout/classifier head, `bert.`/`classifier.` HF mapping,
+  architecture persistence/detection, NumPy-derived fixture) with CPU/CUDA
+  float64 tests; batch 34 added `BertForTokenClassification`
+  (`bert.new_for_token_classification`, per-token head, HF mapping/persistence,
+  NumPy fixture) with CPU/CUDA tests; batch 35 added
+  `BertForQuestionAnswering` start/end head with HF mapping/persistence and
+  JIT coverage; batch 37 extended the Llama-family adapter to Qwen2/Mistral
+  configs/projection biases with independent NumPy fixtures and added a
+  deterministic BERT sequence-classification trainer CLI; batch 38 added
+  Qwen2/Mistral cached inference and training/generation CLI integration plus
+  DistilBERT classifier training. Remaining broader model/config coverage and
+  real pretrained checkpoint runs.
+- [~] **E3 Training recipes.** Mature reference examples beyond toy sizes where
   hardware allows: small GPT, Llama-style, seq2seq, speech, vision; track
-  convergence/parity and performance.
+  convergence/parity and performance. Progress: batch 29 added deterministic
+  `examples/gpt2/train.lua` next-token training with AdamW, atomic
+  model+optimizer+step checkpointing, fresh-process resume parity, HF export,
+  and a CLI regression test; batch 30 added paired packed-vs-unpacked Llama
+  loss/gradient/AdamW parity with reset positions and boundary target masking,
+  plus a negative control in `benchmarks/stage4/packed_lm.lua`; batch 31 fixed
+  GPT-2 trainer window bounds, CUDA batch placement, exact uint64 sampler v2,
+  model/tokenizer/data/checkpoint identity with relocation, legacy checkpoint
+  rejection, and atomic preflight `save_pretrained` publication; batch 32 added
+  KWS feature-cache manifests (ordered relative source paths/content
+  fingerprints, split/class/recipe identity, stale/reordered full-split
+  rebuild), named KWS model+optimizer+sampler/data-identity checkpoints with
+  legacy weights reading, and logits metadata sidecars for model/split/feature
+  replay identity; batch 33 added GPT-2 trainer `--precision float32|float64`
+  with checkpoint precision pinning and FP64 fresh/resume/export parity;
+  batch 34 added deterministic `examples/llama/train.lua` next-token
+  training/resume with model/tokenizer/data/precision identity and
+  context-preserving export on CPU/CUDA; batch 35 added deterministic BERT MLM
+  training/resume CLI (`examples/bert/train_mlm.lua`) with masking identity
+  and FP64 parity; batch 37 added `examples/bert/train_classifier.lua` with
+  padded labeled TSV batches, context truncation, identity pinning, and FP64
+  resume/export parity; larger/measured recipes remain.
 - [~] **E4 Docs, Notebook, landing integration.** Keep public docs examples
   executable, API coverage complete, Notebook/browser regressions tested,
   landing/docs palettes consistent. Progress: ROUGE Porter stemmer (`use_stemmer`)
   and arbitrary `rouge1`..`rouge9` types with official rouge-score 0.1.2
-  fixtures, docs, and API coverage checks; remaining sentence-split ROUGE and
-  continued docs/browser breadth.
+  fixtures, docs, and API coverage checks; batch 25 added SacreBLEU 2.6.0
+  `tokenizer = "13a"` and `"char"` BLEU tokenization with fixture parity and
+  streaming tests; batch 30 hardened evaluation hygiene/reporting:
+  `decontaminate` now emits every evaluation/corpus item pair sharing an
+  n-gram with matched indices and scope metadata; reports pin ordered split/item
+  prompt/choice/answer/target identity via `split_fingerprint` and
+  `sm.eval.compare` rejects same-count mismatches; `sm.eval.diagnose` adds a
+  coverage criterion and marks insufficient observations false; batch 31 added
+  encoded prompt/choice generation-input identity and effective generation
+  stop/token settings, legacy-report decode with compare rejection, and
+  default/registered/independent seed-cohort coverage enforcement; batch 32
+  changed multiple-choice scoring to slice continuation rows and compute FP64
+  continuation cross-entropy on the evaluation device instead of materializing
+  full `time × vocab` logits in Lua; batch 33 added ROUGE `split_summaries=true`
+  sentence splitting and deterministic `ROUGE:bootstrap_ci` confidence
+  intervals with independent fixtures, plus docs updates for batch 33 APIs.
+  Remaining ROUGE sentence splitting is a lightweight fixture-matched splitter
+  rather than full Punkt model loading; continued docs/browser breadth.
 
 ### Phase 5 — Release hardening
 
 - [~] **R1 Versioning and deprecation policy.** Stable public API, documented
   breaking changes, compatibility tests for checkpoints/Safetensors/ONNX.
   Baseline revision/manifest capture starts in Stage 1; full policy work waits
-  for release milestones.
+  for release milestones. Batch 27 aligned `sm.version` with the package/rockspec
+  version (`0.1.0-1`) and added a metadata assertion.
 - [~] **R2 Backend support matrix (continuous from Stage 1).** Explicitly verify
   CPU/CUDA/Metal/ROCm support per op and document limits; add skip/error tests
   rather than silent assumptions.
 - [~] **R3 Packaging and clean-install tests (continuous from Stage 1).**
   Add clean-tree build/install/package smoke tests immediately; extend
   `make test-rock`/`test-release`/install checks for new modules and docs/API
-  symbols continuously.
+  symbols continuously. Batch 32 added generated installed
+  `snowmoon/build_identity.lua` (build ID/source revision/checksum/LuaJIT
+  revision/platform/package/docs revision) verified by `make test-rock` and
+  exposed through `doctor --json` and default provenance revision, closed the
+  CUDA bundle with Llama/GPT-2/TinyStories/BERT adapters and Stage 4 regression
+  dependency, and added clean-extraction `make test-cuda-bundle` coverage.
 - [~] **R4 Performance baseline CI (continuous from Stage 1/2).** Establish
   minimal workload benchmarks and saved thresholds in Stage 1; run Modal
   benchmarks consistently and guard against regressions as development proceeds.
+  Batch 31 hardened `benchmarks/stage4/regression.lua` to require finite
+  correctness metrics and tolerances within fixed bounds, reject missing or
+  widened tolerances/nonfinite values, compare workload/performance identity
+  fields, require paired timing/result records, and added tolerance/error fields
+  to attention-scope, context-extension, and packed-LM workloads.
 
 ---
 
-## 7. Competitive maturity audit (multi-framework)
+## 7. Product strategy and competitive evidence
 
-Read actual sources and executable behavior across ecosystems before selecting
-the next work batch:
+### The v1 workload and audience
+
+The strongest v1 direction is a compact LuaJIT engine for developers who
+want to write a training loop, run it on CPU or a named NVIDIA GPU, resume it
+in a fresh process, and use the resulting model from the same runtime. The
+README and docs already expose the pieces. A release needs an end-to-end
+path that a new user can complete from an installed package. Notebook is a
+way to run and inspect that workflow. The CLI, checkpoints, and independent
+references make it reproducible outside Notebook. Measure adoption of the
+workflow on clean hosts before generalizing to other audiences.
+
+| Workflow | Credible evidence | Product decision |
+| --- | --- | --- |
+| Small-model training and CPU inference | The Speech Commands project recorded 88.49% on all 4,890 official test clips after GPU training on L4. A fresh CPU process agreed with all CUDA labels and reproduced eight WAV feature-to-prediction checks. The reported 25 seconds covers training and evaluation with prepared features. | Use this as the first public train-to-inference example. Publish setup, feature preparation, model artifact, CPU replay, and metrics as one reproducible workflow. [Keyword spotting project](benchmarks/kws/README.md#l4-project-result) |
+| Reproducible decoder training | Six-layer Shakespeare at context 256 replayed 500 updates and the final checkpoint byte for byte across a fresh-process restart on A10G. The separate paired precision run reached 1.45688 held-out loss after 1,750 BF16 updates. | Use Shakespeare to qualify training, memory, deterministic resume, and time to a held-out target. Pin one recipe and repeat it from the release candidate. [Checkpoint replay](benchmarks/shakespeare_char/README.md#full-size-shakespeare-checkpoint-replay) · [Matched convergence](benchmarks/shakespeare_char/README.md#matched-convergence-through-update-1750) |
+| Pretrained transformer | The published SmolLM2-135M checkpoint ran a fixed FP32 update at 2.86e-5 relative L2 error on the tied embedding gradient against LibTorch. The BF16 projection run exceeded the existing gradient and update gates. The TinyStories import failure in §3 still reproduces from the batch 26 checkout. | Use TinyStories for the fast import, generation, and cache gate. Use a pinned checkpoint at SmolLM2 scale for a meaningful inference or adaptation run, with precision-qualified evidence, independent logits, and held-out quality. [SmolLM2 verification](benchmarks/smollm2/README.md#verified-results) |
+| GPU throughput | A historical 512-token BF16 match put Snowmoon tiled at 129,114 tokens/s and the shared-dropout eager LibTorch reference at 104,222. Separate zero-dropout trials measured 131,484 versus 216,374 tokens/s at 512 tokens with native LibTorch FlashAttention, and 104,093 versus 222,123 at 1,024. The latter is an eight-update feasibility run. | Retain both references and their exact settings. Measure time to a validation target, validation latency, and training and device memory on the same release candidate. These records establish configuration-specific tradeoffs. [Matched eager reference](benchmarks/shakespeare_char/README.md#matched-libtorch-throughput-at-512-tokens) · [Native FlashAttention reference](benchmarks/shakespeare_char/README.md#native-flashattention-reference-and-phase-memory) · [1,024-token pilot](benchmarks/shakespeare_char/README.md#1024-token-feasibility-run) |
+
+### Measured runtime footprint
+
+The batch 26 working tree built a 1,263,009-byte macOS arm64 binary rock.
+The measured rock's SHA-256 was
+`74949f419f7f6ff4f86265da62cc007c0054349917b6288ca6034efa9f599f99`.
+The runnable payload was 4,814,737 bytes, including the 626,104-byte pinned
+LuaJIT interpreter and native bridges. A fresh consumer directory outside
+the checkout ran the CPU quickstart and `snowmoon doctor` with only `dirname`
+and `uname` on `PATH`. The payload excludes checkpoints, datasets, Notebook,
+build tools, LuaRocks metadata, and system libraries. A source build and an
+NVIDIA deployment still need their documented toolchain and GPU libraries.
+
+On this host, 25 fresh processes per case with warm filesystem caches gave
+medians of 5 ms for a standalone LuaJIT no-op, 22 ms for the installed
+launcher no-op, 129 ms to launch and construct a tensor, and 160 ms to launch
+and complete the installed two-row training quickstart. These are local
+startup baselines. In particular, package size and interpreter launch time
+do not predict checkpoint loading or first-token latency. The paired docs
+build, links, 1,751 API symbols, and 27 Lua examples also passed on the batch
+26 checkout. The rock's normal consumer smoke run passed fresh-process
+grouped AdamW checkpoint resume.
+
+### Release workflow rehearsal on batch 27
+
+The current macOS arm64 rock installed offline and ran the Speech Commands
+recipe outside the engine checkout with the example files copied beside the
+consumer. The fixture used 23 synthetic training WAVs and 12 validation WAVs
+across the expected classes. The shipped preparation and training scripts
+completed four CPU updates and wrote validation logits and a legacy weights
+file. A fresh process recovered all logits exactly. Loading those weights
+and resaving through `sm.checkpoint.save` produced an 88,913-byte named
+artifact, compared with 285,358 bytes for the legacy text file. A second
+fresh process reproduced the logits from the named artifact exactly. This is
+workflow and serialization evidence from synthetic audio. The official-set
+quality result remains the separate L4 run in the table above.
+
+| Release risk | Observed behavior | Acceptance check |
+| --- | --- | --- |
+| Training resume | The public KWS `--checkpoint` writes a weights-only file and the CLI rejected `--resume`. A temporary recipe using named components and persisted sampler state matched eight uninterrupted updates against a 4+4 fresh-process restart. Logged losses, sampler state, and final checkpoint bytes matched. A different supplied dataset identity was rejected. | Adopt the existing named checkpoint API for recoverable training state. Include the model, optimizer moments, sampler state, completed update, and exact dataset identity. Keep a compatible read path for the published legacy KWS weights. Qualify the public command through batch order, losses, optimizer state, and final bytes. |
+| Feature and evaluation identity | Replacing one WAV without changing the class count left the cached feature record byte-identical after preparation. A clean build produced different features. The stale cached logits differed from raw WAV inference by up to `1.48879` on the changed clip. Rebuilt cache and raw WAV logits matched exactly. | Pin the ordered relative source paths, source content, split, label order, and feature recipe in the cache manifest. Reuse only a complete cache generation that matches this identity. Add same-count replacement and reorder cases. Require exact model and split IDs before comparing GPU logits with CPU replay. |
+| Build provenance | The batch 26 and 27 rocks contained different engine source files and both displayed `0.1.0-1`. Batch 27 emitted `unrecorded` for the engine revision when the caller omitted it from provenance. | Bind the installed artifact to a build ID and source identity. Include its checksum, LuaJIT revision, platform, and the paired docs revision in release evidence. Expose the installed build identity through `doctor` or an accompanying manifest. Keep the API version stable across development builds as appropriate. |
+| Clean CUDA preparation | The Modal image preparation runs `test-ml` from the `cuda-bundle` extraction. The archive omits the Llama, GPT-2, and GPT-Neo adapters and `benchmarks/stage4/regression.lua`. Their four CPU checks failed after a clean extraction and passed after supplying those files in the temporary extraction. | Validate the archive's test dependency closure in a clean directory before image preparation. The full CPU suite must pass from that bundle after the `arange` blocker is repaired. Keep bundled recipe sources, runtime binaries, and upstream datasets identifiable by artifact. |
+
+Give new users a short offline inference path from a pinned model and a small
+input fixture. Give contributors a separate end-to-end smoke recipe that
+can prepare a tiny fixture, train, resume, and score it in minutes. Retain
+the official download and GPU training as the release quality run. The
+TensorFlow Datasets catalog lists a 2.37 GiB download for Speech Commands.
+Record download, extraction, feature preparation, GPU training, and CPU
+inference independently. The archived 25-second L4 figure starts with the
+features prepared. [Speech Commands dataset](https://www.tensorflow.org/datasets/catalog/speech_commands)
+
+On the batch 27 source checkout, running 336 CPU recipe commands with
+failure collection still found one failure, the public `arange` test.
+The pinned TinyStories import error also reproduced. The fresh docs build,
+links across 369 pages, checks for 1,751 APIs, and 27 examples passed.
+
+### Where to benchmark the competition
+
+- For training, use PyTorch/LibTorch as a numerical reference plus a tuned
+  backend for the performance comparison. Hold model, initial weights, data
+  order, batch, context, precision, and evaluation fixed. Distinguish exact
+  resume on a pinned configuration from checkpoint load compatibility across
+  release versions and numerical parity across devices. Use the named GPU
+  tests to qualify each supported configuration. For time-to-quality, include
+  validation and checkpoint stalls alongside training time and identify any
+  preprocessing or installation time measured separately.
+  [PyTorch reproducibility](https://docs.pytorch.org/docs/2.16/notes/randomness.html)
+- For local pretrained inference, measure model bytes, load time, time to
+  first token, prefill throughput, decode throughput, and peak memory. Use
+  an equivalent checkpoint and output-quality check, including representative
+  prompts for quantization. Pick an appropriate local inference reference for
+  the OS and device. Multi-request serving needs a separate workload with
+  concurrent requests, latency percentiles, and scheduling and cache behavior.
+  [llama-bench](https://github.com/ggml-org/llama.cpp/tree/master/tools/llama-bench) · [MLX](https://ml-explore.github.io/mlx/build/html/index.html) · [vLLM serving](https://docs.vllm.ai/en/latest/)
+- The Smol Training Playbook motivates a separate decision to invest in a
+  full model recipe, based on data, evaluations, adaptation baselines, and
+  budget. Treat that as a product objective in its own right. For engine v1,
+  tie feature breadth, precision work, and parallelism to a measurable gap
+  on the chosen workloads. Keep the detailed operator and ecosystem backlog
+  as a source of implementation options.
+  [The Smol Training Playbook](https://huggingface.co/spaces/HuggingFaceTB/smol-training-playbook)
+
+### Historical implementation references
+
+The earlier framework audit used these sources for individual API contracts.
+Use the current evidence above and §3 to set priorities.
 
 - **Meta Optimizers** (`facebookresearch/optimizers` commit `2837ffc`):
   `distributed_shampoo/shampoo_types.py`,
@@ -5357,78 +6993,88 @@ the next work batch:
   **safetensors** format README, and **Keras master**
   `dtype_policies/dtype_policy.py`.
 
-Competitive findings and priorities:
+## 8. Next increments and acceptance criteria
 
-1. **Core execution/transforms:** Snowmoon matches mature frameworks on strict
-   validation, deterministic custom operators, reverse/higher-order gradients,
-   linear spatial JVP, and spatial vmap. Remaining high-leverage gaps are
-   complex tensors/autograd/einsum/linalg (C1), advanced linalg surface and
-   convergence/scalability (C3), and transform composability (`vmap(grad)`,
-   control flow, checkpoint hooks) (C4).
-2. **Optimizer maturity:** Snowmoon has broad coverage (Adam family, Adafactor
-   HF, Muon, SOAP, Shampoo) with native/Meta trajectory fixtures. Remaining
-   Shampoo gaps are eigenvalue-corrected SOAP/KL/spectral/sign-descent modes,
-   iterate averaging (classic/GPA/schedule-free), symmetric packing,
-   Newton/Newton-Schulz/QR root solvers, and distributed Shampoo; PyTorch
-   optimizer infrastructure hooks/foreach/fused/capturable/differentiable are
-   also absent.
-3. **Interop and dtypes:** Safetensors read/write/sharded resharding and ONNX
-   opset-18 C2 composites are now validated, but Safetensors lacks unsigned/
-   int8/int16/FP8 dtype codes, DLPack export always snapshots CPU instead of
-   zero-copy CUDA and ignores newer read-only/sub-byte flags/device kinds, and
-   ONNX lacks conv/pool/norm/attention/Resize/GatherND/ScatterND/dynamic shape
-   coverage.
-4. **Scale and ecosystem:** Distributed support is single-host/sharded AdamW
-   rather than FSDP/ZeRO/multi-node; mixed precision lacks Keras-style
-   variable/compute policies, master weights, and GradScaler integration across
-   optimizers; data lacks streaming/sharded/checkpointable iterable datasets;
-   pretrained loading lacks HF config-to-model/tied-weight/device-map mapping;
-   full release versioning/policy remains a milestone concern, while basic
-   backend-matrix, clean-install, and performance-regression checks are moved
-   into the active baseline/development stages.
+1. **Keep the restored public and pretrained contracts in the candidate
+   gate.** Run `make test-ml`, the installed release check, and the three
+   Stage 4 TinyStories workloads with the pinned artifact. The batches 31–32
+   CPU run verified the default `arange` dtype and JSON-null import. Rerun the
+   matching CUDA cases for the candidate. Keep the DLPack multi-hop read-only
+   and saved-version tests, and qualify the external consumer lifecycle
+   before expanding zero-copy support. Run the GPT-2 recipe through a real
+   data update and fresh-process resume on the candidate GPU. Qualify
+   publication of its entire model directory when overwriting an existing
+   artifact. The Llama exporter now stages config and respects overwrite for
+   that file. GPT-Neo and DistilBERT use the same publication order. Keep the
+   no-clobber checks in the clean bundle. Keep the interrupted sharded-weight
+   publication and frozen module trace tests in the installed release gate.
+2. **Maintain the accepted workload records and automate the candidate
+   gates.** Stage 4 now checks required metrics, numeric loss, error bounds,
+   duration and throughput, and recorded workload identity. Re-accept
+   changed schemas using fresh matched runs and set timing allowances from
+   measured noise. Automate the
+   CPU/package check and a paired engine/docs smoke gate. Build fresh docs
+   before checking rendered links and use the pinned Node version. Record
+   both Git revisions, model/data/fixture fingerprints, command, backend,
+   precision, and the actual status of each test. Publish durable evidence
+   with the run. Preserve scoring settings, free-form recipe identity, legacy
+   report reads, and matched seed cohorts before using checkpoint deltas to
+   select recipes (§3). Preserve the tokenizer table's escaped literal pipes
+   and check its rendered cells. Recheck the clean CUDA archive and installed build
+   identity for the candidate. Include native source and launcher contents
+   when qualifying the package source checksum.
+3. **Qualify one real single-GPU training recipe and one pretrained inference
+   path.** Ship and replay the existing Speech Commands train-to-inference
+   example as the product demonstration. Make first inference possible from
+   an installed package, recipe bundle, pinned weights, and a small input
+   fixture. The synthetic Speech Commands fixture verifies exact
+   fresh-process resume and cache identity. Rebuild the official feature
+   manifests, run training and restart on the chosen GPU, and replay its
+   logits with matching model and feature identities before publishing
+   official-set results.
+   Keep measured startup and payload size as release evidence. Use the
+   existing six-layer Shakespeare recipe and the 256/512/1024
+   sweeps in [`docs/v1.md`](docs/v1.md#release-checklist). At the longest
+   context run at least 100 updates on distinct batches and repeat with a
+   fresh-process restart across a schedule boundary. Record held-out loss,
+   time to the existing validation target when reached, input and active
+   tokens/s, and device and allocator peaks. Pin data order, expected update
+   count, effective batch, precision, and evaluation cadence. Compare BF16,
+   microbatch size, and recomputation only where the measured memory or
+   throughput warrants it. Retain the TinyStories import, reference logits,
+   generation, prefill, and decode as the pretrained path. Use warm/cold and
+   prefill/decode measurements independently, with identical prompts and
+   checkpoint revision across comparative runs. Check the executed attention
+   path and separately gate live-prefix cache reorder and prefill output
+   allocation where they affect the workload (§6 scaling follow-up).
+4. **Move from fixture correctness to recipe decisions.** Choose one question
+   the current workload can answer, such as packing at a fixed active-token
+   budget or a short-to-long context extension. Use the same starting
+   checkpoint, held-out split with a contamination check, and comparable
+   evaluation cadence and seed policy. Report optimizer update counts and
+   active targets for every arm. Keep the batch 30 paired packed/unpacked
+   parity gate, re-accept the packed-LM baseline for the revised objective,
+   and validate dynamic global supervision in the distributed recipe. The
+   current SFT fixture used 16 unpacked updates and 1,056 active targets
+   versus four packed updates and 1,048 active targets. Match both counts
+   before ranking packing.
+   For long-context quality, add a length-swept retrieval probe and a short
+   task to detect regressions. For a new model recipe, confirm promising small
+   ablations on the target model before adopting defaults. The Smol Training
+   Playbook motivates early downstream checks (PDF pp. 17–18, 95–98), staged
+   context extension (pp. 100–102), and explicit packing comparisons
+   (pp. 124–125). [The Smol Training Playbook](https://huggingface.co/spaces/HuggingFaceTB/smol-training-playbook)
+5. **Scale only after identifying the bottleneck.** Use Stage 5's measured
+   single-node comparisons. Add collective timing, per-rank peaks, and
+   same-world-size recovery evidence before broadening distributed support.
+   For global sharded optimizer state, run the collective restore rejection
+   and grouped two-to-one cases on NCCL. Reproduce next-update parity after
+   a fresh-process restart across different world sizes, including parameter
+   groups and uneven shards. Choose the next engine, kernel, or parallelism
+   change from those results.
 
-Revised execution priority from this audit (user-driven, decision at each
-step): **Phase 0 split 0A snapshot/audit → 0B minimal workloads → 0C continuous
-verification**, then tensor engine/dispatch/autograd/JIT robustness, then
-profiling/memory/mixed precision, then scaled training/resume/KV-cache
-workloads, then distributed/ecosystem breadth. Keep the LuaJIT/no-Python-runtime
-identity quantified (startup, deployment size, embedding simplicity, runtime
-overhead). O2/O3 optimizer breadth and C1 complex tensors are **deferred** unless
-the user explicitly prioritizes them. Maturity is measured by real-workload
-correctness, tokens/sec, peak memory, and CPU/GPU reliability—not API counts or
-feature parity breadth. Canvas every change as a small approved increment; do
-not auto-advance.
-
-## 8. Recommended next actions for the next session
-
-1. **Execute Phase 0 in order: 0A → 0B → 0C, each independently verified.**
-   0A: preserve both repositories and reconstruct/build the snapshot elsewhere;
-   run existing CPU/CUDA/docs tests without adding features; document failures
-   and exact known-working status (audit complete ≠ baseline passing); reconcile
-   roadmap status. 0B: measure minimal GPT train/resume, KV-cache inference and
-   a microbenchmark suite using existing capabilities; record missing features
-   as explicit blockers. 0C: automate clean-install/package checks, backend
-   support matrix with honest verification statuses, repeatable benchmarks and
-   noise-based regression thresholds. Audit tensor storage/views/dispatch/
-   memory lifetime next; use benchmark evidence to choose the next engineering
-   task. Commit only when explicitly asked.
-2. **After baseline acceptance:** maintain a short prioritized queue driven by
-   the user and the active stages in §6. Start with measured tensor-engine/
-   dispatch/autograd/JIT improvements, then profiling/memory/mixed precision,
-   then the end-to-end small-GPT train/resume and pretrained-KV-cache workloads.
-   Keep O2/O3 optimizer breadth and C1 complex tensors deferred unless selected.
-3. **Working rhythm:** propose one meaningful verifiable increment -> wait for
-   scope approval -> work independently through implementation, debugging,
-   tests, and docs within that scope -> run proportionate verification -> report
-   what changed, evidence, limits, and uncommitted status -> stop and wait.
-   Request a new decision only if scope/contract changes materially; never
-   auto-advance to another feature after finishing one.
-4. **Research depth follows risk tier (§4):** mechanical fixes need only local
-   code/tests and one authoritative reference when needed; semantic/API changes
-   use a primary source plus cross-ecosystem checks and independent fixtures;
-   major architecture/workload changes use deeper multi-source research and
-   benchmark evidence. Do not burn context rereading this entire file or doing
-   three-framework research for trivial edits.
+Use §4 for scope approval and risk-tiered verification. Keep the Phase 0
+snapshot as historical evidence and record current candidate results separately.
 
 ---
 
@@ -5436,14 +7082,10 @@ not auto-advance.
 
 Use this when starting/handing off a session:
 
-> Read the "Start here" dashboard and current baseline section of `plan.md`,
-> plus only the task-relevant sections — do not reread the entire file
-> unnecessarily. Execute Phase 0 checkpoints 0A → 0B → 0C with separate
-> acceptance criteria and keep audit completion separate from baseline pass
-> status: 0A preserves/reconstructs the snapshot and reruns existing tests
-> (documenting failures); 0B measures available workloads and records missing
-> capabilities as blockers; 0C automates clean-install/package/backend-matrix/
-> benchmark regression checks. Do not add features inside Phase 0. The user drives scope: propose one meaningful
+> Read the "Start here" dashboard, the latest review in §3, the next increments
+> in §8, and the sections relevant to the task. Phase 0 is completed historical
+> evidence. Verify the current candidate against the checks for its workload.
+> The user drives scope. Propose one meaningful
 > increment with problem, files/scope, reference/oracle, verification and risks,
 > then wait for approval. Once approved, own implementation, debugging, tests,
 > and proportionate docs independently within that scope; request new approval

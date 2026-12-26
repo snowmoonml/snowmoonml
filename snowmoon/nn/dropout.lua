@@ -16,7 +16,8 @@ local function forward(self, input, source)
     local mode = self:training_mode()
     local state = tensor.state(input)
     local format = state and state.buffer.dtype
-    assert(format == "float32" or format == "bfloat16", "Dropout expects a float32 or bfloat16 tensor")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "Dropout expects a float32, float64, or bfloat16 tensor")
     if mode == false or self.probability == 0 or state.count == 0 then return input end
     if source ~= nil then
         assert(prng.is_key(source) or prng.is_generator(source), "Dropout expects a random generator or key")

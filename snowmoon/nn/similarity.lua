@@ -2,10 +2,12 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local Module = require("snowmoon.nn.module")
+local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local loss = require("snowmoon.nn.loss")
 local op = require("snowmoon.ops.registry").call
+local replay = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
 
 local similarity = {}
@@ -161,8 +163,10 @@ local function check_binary_target(target, shape, name, device)
         name .. " supports float32, float64, and bfloat16 targets")
     assert(layout.same_shape(state.shape, shape), name .. " target shape must match leading input dimensions")
     local value = format == "bfloat16" and target:cast("float32") or target
-    local valid = op("where", value:eq(1), 1, op("where", value:eq(-1), 1, 0))
-    assert(valid:sum():get() == value:numel(), name .. " target must contain only 1 or -1")
+    if not capture.current() and not replay.current() then
+        local valid = op("where", value:eq(1), 1, op("where", value:eq(-1), 1, 0))
+        assert(valid:sum():get() == value:numel(), name .. " target must contain only 1 or -1")
+    end
     return value
 end
 

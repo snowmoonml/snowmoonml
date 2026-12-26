@@ -20,6 +20,34 @@ local logsumexp = require("snowmoon.ops.composites.logsumexp").apply
 local pad = require("snowmoon.ops.primitives.pad")
 local activation = {}
 
+local function storage_cast(output, state, format)
+    if format ~= "float32" then return output end
+    local output_state = tensor.state(output)
+    if not output_state or output_state.buffer.dtype ~= "float32" then return output end
+    local storage = precision.activation_storage(state.buffer.device, "float32",
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+    return storage and output:cast(storage) or output
+end
+
+local function sigmoid_wide(wide)
+    local negative = registry.call("neg", wide)
+    local absolute = registry.call("abs", wide)
+    local tail = registry.call("exp", registry.call("neg", absolute))
+    local denominator = registry.call("add", 1, tail)
+    return registry.call("where", registry.call("lt", wide, 0),
+        registry.call("div", tail, denominator), registry.call("div", 1, denominator))
+end
+
+local function tanh_wide(wide)
+    local absolute = registry.call("abs", wide)
+    local decay = registry.call("exp", registry.call("mul", absolute, -2))
+    local magnitude = registry.call("div", registry.call("sub", 1, decay),
+        registry.call("add", 1, decay))
+    return registry.call("where", registry.call("lt", wide, 0),
+        registry.call("neg", magnitude), magnitude)
+end
+
 local function lrn_settings(options, require_size)
     if options == nil then options = {} end
     assert(type(options) == "table", "LocalResponseNorm options must be a table")
@@ -74,7 +102,8 @@ function activation.local_response_norm(input, options)
     local denominator = k + (alpha / size) * total
     local scale = registry.call("pow", denominator, -beta)
     local output = value * scale
-    return narrow and output:cast("bfloat16") or output
+    if narrow then return output:cast("bfloat16") end
+    return storage_cast(output, state, format)
 end
 
 function activation.LocalResponseNorm(size, options)
@@ -166,13 +195,15 @@ function activation.swiglu(gate, up)
         and layout.is_contiguous(gate_state) and layout.is_contiguous(up_state)
         and gate_state.count > 0 and not capture.current() and not replay.current()
         and not registry.higher_order() and not registry.forward_active() then
-        return registry.call("swiglu", gate, up)
+        return storage_cast(registry.call("swiglu", gate, up), gate_state, gate_state.buffer.dtype)
     end
     if gate_state and up_state and gate_state.buffer.dtype == "bfloat16"
         and up_state.buffer.dtype == "bfloat16" then
         return activation.swiglu(gate:cast("float32"), up:cast("float32")):cast("bfloat16")
     end
-    return silu(gate) * up
+    local output = gate * sigmoid_wide(gate) * up
+    if gate_state then return storage_cast(output, gate_state, gate_state.buffer.dtype) end
+    return output
 end
 
 local function typed(input, name, operation)
@@ -181,7 +212,9 @@ local function typed(input, name, operation)
     local format = state.buffer.dtype
     assert(format == "float32" or format == "float64" or format == "bfloat16" or format == "float16",
         name .. " expects a floating-point tensor")
-    if format == "float32" or format == "float64" then return operation(input) end
+    if format == "float32" or format == "float64" then
+        return storage_cast(operation(input), state, format)
+    end
     local wide = input:cast("float32")
     return operation(wide):cast(format)
 end
@@ -215,7 +248,11 @@ end
 
 function activation.mish(input)
     return typed(input, "mish", function(wide)
-        return registry.call("mul", wide, registry.call("tanh", registry.call("softplus", wide)))
+        local positive = registry.call("softplus", wide)
+        local decay = registry.call("exp", registry.call("mul", positive, -2))
+        local tanh_positive = registry.call("div", registry.call("sub", 1, decay),
+            registry.call("add", 1, decay))
+        return registry.call("mul", wide, tanh_positive)
     end)
 end
 
@@ -247,7 +284,7 @@ function activation.prelu(input, weight)
     if format == "bfloat16" then
         return compute(input:cast("float32"), weight:cast("float32")):cast("bfloat16")
     end
-    return compute(input, weight)
+    return storage_cast(compute(input, weight), input_state, format)
 end
 
 function activation.softsign(input)
@@ -259,7 +296,7 @@ end
 
 function activation.tanhshrink(input)
     return typed(input, "tanhshrink", function(wide)
-        return registry.call("sub", wide, registry.call("tanh", wide))
+        return registry.call("sub", wide, tanh_wide(wide))
     end)
 end
 
@@ -282,7 +319,7 @@ function activation.glu(input, axis)
     return typed(input, "glu", function(wide)
         local first = wide:slice(axis, 1, half)
         local second = wide:slice(axis, half + 1, extent)
-        return registry.call("mul", first, registry.call("sigmoid", second))
+        return registry.call("mul", first, sigmoid_wide(second))
     end)
 end
 

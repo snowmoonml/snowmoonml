@@ -59,6 +59,6 @@ check.fails("finite Lua numbers", function() sm.arange(math.huge, fp32) end)
 check.fails("finite Lua numbers", function() sm.arange(0, 1, 0 / 0, fp32) end)
 check.fails("range values exceed int32", function() sm.arange(2147483648, 2147483649, int32) end)
 check.fails("range length exceeds exact integer range", function() sm.arange(minimum, maximum, options) end)
-check.fails("unknown tensor option", function() sm.arange(1, { option = true }) end)
+check.fails("unknown arange option", function() sm.arange(1, { option = true }) end)
 
 print("PASS " .. device .. " half-open ranges, full-width integer arithmetic, and GPT position IDs")

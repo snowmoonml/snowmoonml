@@ -2,9 +2,20 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local Module = require("snowmoon.nn.module")
+local capture = require("snowmoon.core.capture")
+local precision = require("snowmoon.core.precision")
+local registry = require("snowmoon.ops.registry")
+local replay = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
 
 local pixel = {}
+
+local function storage_cast(output, input)
+    local storage = precision.activation_storage(input:device(), input:dtype(),
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+    return storage and output:cast(storage) or output
+end
 
 local function factor(value)
     assert(type(value) == "number" and value >= 1 and value < 2^51 and value % 1 == 0,
@@ -33,7 +44,8 @@ function pixel.pixel_shuffle(input, upscale_factor)
         :permute({ 1, 2, 5, 3, 6, 4 })
         :contiguous()
         :reshape({ batch, height * scale, width * scale, out_channels })
-    return narrow and output:cast("bfloat16") or output
+    if narrow then output = output:cast("bfloat16") end
+    return storage_cast(output, input)
 end
 
 function pixel.pixel_unshuffle(input, downscale_factor)
@@ -49,7 +61,8 @@ function pixel.pixel_unshuffle(input, downscale_factor)
         :permute({ 1, 2, 4, 6, 3, 5 })
         :contiguous()
         :reshape({ batch, out_height, out_width, channels * scale * scale })
-    return narrow and output:cast("bfloat16") or output
+    if narrow then output = output:cast("bfloat16") end
+    return storage_cast(output, input)
 end
 
 function pixel.PixelShuffle(upscale_factor)
@@ -76,7 +89,8 @@ function pixel.channel_shuffle(input, groups)
     for axis = 1, rank - 1 do order[#order + 1] = axis end
     order[#order + 1], order[#order + 2] = rank + 1, rank
     local output = value:reshape(first):permute(order):contiguous():reshape(current.shape)
-    return narrow and output:cast("bfloat16") or output
+    if narrow then output = output:cast("bfloat16") end
+    return storage_cast(output, input)
 end
 
 function pixel.ChannelShuffle(groups)

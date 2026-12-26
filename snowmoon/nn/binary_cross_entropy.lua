@@ -102,9 +102,10 @@ registry.define{
 
 local function float32(value, name)
     local state = tensor.state(value)
-    assert(state and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16"),
-        "binary cross-entropy " .. name .. " must be a float32 or bfloat16 tensor")
-    return state.buffer.dtype == "float32" and value or value:cast("float32")
+    assert(state and (state.buffer.dtype == "float32" or state.buffer.dtype == "float64"
+        or state.buffer.dtype == "bfloat16"),
+        "binary cross-entropy " .. name .. " must be a float32, float64, or bfloat16 tensor")
+    return state.buffer.dtype == "bfloat16" and value:cast("float32") or value
 end
 
 local function weight_argument(value, name)
@@ -130,9 +131,29 @@ return function(logits, targets, options)
     assert(reduction == "none" or reduction == "sum" or reduction == "mean",
         "binary cross-entropy reduction must be 'none', 'sum', or 'mean'")
 
-    local losses = registry.call("binary_cross_entropy_elements", float32(logits, "logits"),
-        float32(targets, "targets"), weight_argument(options.weight, "weight"),
-        weight_argument(options.pos_weight, "pos_weight"))
+    local wide_logits, wide_targets = float32(logits, "logits"), float32(targets, "targets")
+    local weight, positive = weight_argument(options.weight, "weight"), weight_argument(options.pos_weight, "pos_weight")
+    local losses
+    local logits_state, targets_state = tensor.state(logits), tensor.state(targets)
+    if logits_state.buffer.dtype == "float64" or targets_state.buffer.dtype == "float64" then
+        assert(logits_state.buffer.dtype == "float64" and targets_state.buffer.dtype == "float64",
+            "binary cross-entropy float64 tensors must share dtype")
+        if type(weight) == "table" and tensor.state(weight) then
+            assert(tensor.state(weight).buffer.dtype == "float64", "binary cross-entropy weight must be float64")
+        end
+        if type(positive) == "table" and tensor.state(positive) then
+            assert(tensor.state(positive).buffer.dtype == "float64", "binary cross-entropy pos_weight must be float64")
+        end
+        local negative_term = registry.call("mul", weight,
+            registry.call("mul", registry.call("sub", 1, wide_targets), registry.call("softplus", wide_logits)))
+        local positive_term = registry.call("mul", weight,
+            registry.call("mul", registry.call("mul", positive, wide_targets),
+                registry.call("softplus", registry.call("neg", wide_logits))))
+        losses = registry.call("add", negative_term, positive_term)
+    else
+        losses = registry.call("binary_cross_entropy_elements", wide_logits,
+            wide_targets, weight, positive)
+    end
     if reduction == "none" then return losses end
     if reduction == "sum" then return losses:sum() end
     return losses:mean()

@@ -305,6 +305,169 @@ local function gram_run(input, left, singular, right_transposed, batches, input_
     return true
 end
 
+local function jacobi_values(input, singular, batches, input_rows, input_columns, sweeps, tolerance, scales)
+    local source, source_offset = input.buffer.data, input.offset
+    local transposed = input_rows < input_columns
+    local rows = transposed and input_columns or input_rows
+    local columns = transposed and input_rows or input_columns
+    local singular_data, singular_offset = singular.buffer.data, singular.offset
+    for batch = 0, batches - 1 do
+        local base = source_offset + batch * input_rows * input_columns
+        local scale = scales[batch + 1]
+        local matrix = {}
+        if not transposed then
+            for row = 0, rows - 1 do
+                for column = 0, columns - 1 do
+                    matrix[row * columns + column + 1] = source[base + row * input_columns + column] / scale
+                end
+            end
+        else
+            for row = 0, rows - 1 do
+                for column = 0, columns - 1 do
+                    matrix[row * columns + column + 1] = source[base + column * input_columns + row] / scale
+                end
+            end
+        end
+        for _ = 1, sweeps do
+            for first = 1, columns - 1 do
+                local first0 = first - 1
+                for second = first + 1, columns do
+                    local second0 = second - 1
+                    local alpha, beta, gamma = 0, 0, 0
+                    for row = 0, rows - 1 do
+                        local row_base = row * columns
+                        local a, b = matrix[row_base + first0 + 1], matrix[row_base + second0 + 1]
+                        alpha = alpha + a * a
+                        beta = beta + b * b
+                        gamma = gamma + a * b
+                    end
+                    local c, s = rotation(alpha, beta, gamma)
+                    if s ~= 0 then
+                        for row = 0, rows - 1 do
+                            local row_base = row * columns
+                            local a, b = matrix[row_base + first0 + 1], matrix[row_base + second0 + 1]
+                            matrix[row_base + first0 + 1] = c * a - s * b
+                            matrix[row_base + second0 + 1] = s * a + c * b
+                        end
+                    end
+                end
+            end
+            if tolerance ~= nil then
+                local off_max, diagonal_max = 0, 0
+                for first = 1, columns - 1 do
+                    for second = first + 1, columns do
+                        local dot = 0
+                        for row = 0, rows - 1 do
+                            local row_base = row * columns
+                            dot = dot + matrix[row_base + first] * matrix[row_base + second]
+                        end
+                        dot = math.abs(dot)
+                        if dot > off_max then off_max = dot end
+                    end
+                end
+                for column = 1, columns do
+                    local norm = 0
+                    for row = 0, rows - 1 do
+                        local value = matrix[row * columns + column]
+                        norm = norm + value * value
+                    end
+                    if norm > diagonal_max then diagonal_max = norm end
+                end
+                if off_max <= math.max((tolerance / scale) / scale, tolerance * diagonal_max) then break end
+            end
+        end
+        local spectral = {}
+        for column = 1, columns do
+            local norm = 0
+            for row = 0, rows - 1 do
+                local value = matrix[row * columns + column]
+                norm = norm + value * value
+            end
+            spectral[column] = { math.sqrt(norm), column }
+        end
+        table.sort(spectral, function(first, second)
+            if first[1] == second[1] then return first[2] < second[2] end
+            return first[1] > second[1]
+        end)
+        local zero_threshold = (input.buffer.dtype == "float32" and 1e-6 or 1e-12) * spectral[1][1]
+        local value_base = singular_offset + batch * columns
+        for column = 1, columns do
+            local value = spectral[column][1]
+            if value <= zero_threshold then value = 0 end
+            singular_data[value_base + column - 1] = value * scale
+        end
+    end
+end
+
+local function gram_values(input, singular, batches, input_rows, input_columns, sweeps, scales)
+    local source, source_offset = input.buffer.data, input.offset
+    local transposed = input_rows < input_columns
+    local rows = transposed and input_columns or input_rows
+    local columns = transposed and input_rows or input_columns
+    local singular_data, singular_offset = singular.buffer.data, singular.offset
+    local ratio_limit = input.buffer.dtype == "float32" and 1e-5 or 1e-11
+    local matrix = {}
+    for batch = 0, batches - 1 do
+        local base = source_offset + batch * input_rows * input_columns
+        local scale = scales[batch + 1]
+        if not transposed then
+            for row = 0, rows - 1 do
+                for column = 0, columns - 1 do
+                    matrix[row * columns + column] = source[base + row * input_columns + column] / scale
+                end
+            end
+        else
+            for row = 0, rows - 1 do
+                for column = 0, columns - 1 do
+                    matrix[row * columns + column] = source[base + column * input_columns + row] / scale
+                end
+            end
+        end
+        local gram = {}
+        for first = 0, columns - 1 do
+            for second = 0, first do
+                local sum = 0
+                for row = 0, rows - 1 do
+                    local row_base = row * columns
+                    sum = sum + matrix[row_base + first] * matrix[row_base + second]
+                end
+                gram[first * columns + second] = sum
+                gram[second * columns + first] = sum
+            end
+        end
+        local eigenvalues = cpu_eigh.symmetric_values(gram, columns, sweeps, 1e-15)
+        if not eigenvalues then return false end
+        local largest, smallest = eigenvalues[columns], eigenvalues[1]
+        if largest <= 0 or smallest <= largest * ratio_limit then return false end
+        local value_base = singular_offset + batch * columns
+        for output = 1, columns do
+            singular_data[value_base + output - 1] = math.sqrt(eigenvalues[columns - output + 1]) * scale
+        end
+    end
+    return true
+end
+
+function cpu.values(input, singular, batches, input_rows, input_columns, sweeps, tolerance)
+    local source, source_offset = input.buffer.data, input.offset
+    local scales = {}
+    for batch = 0, batches - 1 do
+        local base = source_offset + batch * input_rows * input_columns
+        local scale = 0
+        for index = 0, input_rows * input_columns - 1 do
+            local value = source[base + index]
+            if value ~= value or value == math.huge or value == -math.huge then return false end
+            scale = math.max(scale, math.abs(value))
+        end
+        scales[batch + 1] = scale == 0 and 1 or scale
+    end
+    local columns = math.min(input_rows, input_columns)
+    if columns > 8 and gram_values(input, singular, batches, input_rows, input_columns, sweeps, scales) then
+        return true
+    end
+    jacobi_values(input, singular, batches, input_rows, input_columns, sweeps, tolerance, scales)
+    return true
+end
+
 function cpu.run(input, left, singular, right_transposed, batches, input_rows, input_columns, sweeps, tolerance)
     local source = input.buffer.data
     local source_offset = input.offset

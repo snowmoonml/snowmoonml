@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local capture = require("snowmoon.core.capture")
+local engine_version = require("snowmoon.version")
 local dtype = require("snowmoon.core.dtype")
 local tensor = require("snowmoon.core.tensor")
 local memory = require("snowmoon.core.memory")
@@ -426,8 +427,8 @@ tensor.bind("selu", activations.selu)
 local function empty_cache() capture.require_eager("empty_cache"); cuda.empty_cache() end
 local function set_memory_limit(bytes) capture.require_eager("setting the CUDA pool limit"); return cuda.set_limit(bytes) end
 
-local function memory_snapshot() capture.require_eager("reading CUDA memory usage"); return cuda.snapshot() end
-local function memory_reset_peak() capture.require_eager("resetting CUDA memory peak"); return cuda.reset_peak() end
+local function memory_stats(device) capture.require_eager("reading memory usage"); if device == "cpu" then local stats = require("snowmoon.core.storage").cpu_stats(); stats.backend = "cpu"; return stats end; assert(device == nil or device == "cuda", "memory.stats expects cuda or cpu"); return cuda.stats() end; local function memory_snapshot(device) capture.require_eager("reading memory usage"); if device == "cpu" then return { backend = "cpu", pool = memory_stats("cpu"), bins = {}, device = { available = false } } end; assert(device == nil or device == "cuda", "memory.snapshot expects cuda or cpu"); return cuda.snapshot() end
+local function memory_reset_peak(device) capture.require_eager("resetting memory peak"); if device == "cpu" then require("snowmoon.core.storage").reset_cpu_peak(); return end; assert(device == nil or device == "cuda", "memory.reset_peak expects cuda or cpu"); return cuda.reset_peak() end
 
 local function autocast(dtype, fn, ...)
     if type(dtype) == "table" then
@@ -457,7 +458,7 @@ local randn_like, logspace, linspace = creation.randn_like, creation.logspace, c
 local geomspace = creation.geomspace
 
 local api = registry.export({
-    version = "0.1.0",
+    version = engine_version,
     tensor = function(values, shape, options) return construct(tensor.new, values, shape, options) end,
     shape = inspect.shape, size = inspect.size, stride = inspect.stride,
     numel = inspect.numel, device = inspect.device, dtype = inspect.dtype,
@@ -609,7 +610,7 @@ local api = registry.export({
     vander = linalg_ops.vander, polar = linalg_ops.polar,
     outer = linalg_ops.outer, dot = linalg_ops.dot, cross = linalg_ops.cross, norm = linalg_ops.vector_norm,
     vecdot = linalg_ops.vecdot, matrix_transpose = linalg_ops.matrix_transpose,
-    cg = linalg_ops.cg, cov = linalg_ops.cov, corrcoef = linalg_ops.corrcoef,
+    cg = linalg_ops.cg, bicgstab = linalg_ops.bicgstab, gmres = linalg_ops.gmres, cov = linalg_ops.cov, corrcoef = linalg_ops.corrcoef,
     addmm = linear_extra.addmm, addmv = linear_extra.addmv, addbmm = linear_extra.addbmm,
     cdist = linear_extra.cdist, tensordot = linear_extra.tensordot,
     addr = linear_extra.addr, kron = linear_extra.kron, block_diag = linear_extra.block_diag,
@@ -622,8 +623,8 @@ local api = registry.export({
         multinomial = random.categorical },
     grad = functional.grad, value_and_grad = functional.value_and_grad,
     jvp = function(fn, primals, tangents) return forward.jvp(tape.forward_input, fn, primals, tangents) end,
-    vmap = require("snowmoon.jit.vmap"),
-    no_grad = tape.no_grad, custom_gradient = custom_gradient, register_op = register_op, jit = compile,
+    vmap = require("snowmoon.jit.vmap"), no_grad = tape.no_grad, custom_gradient = custom_gradient, register_op = register_op,
+    jit = compile, jit_export = require("snowmoon.jit.serialize").export, jit_import = require("snowmoon.jit.serialize").import,
     export_onnx = require("snowmoon.jit.onnx"),
     to_dlpack = dlpack.export, from_dlpack = dlpack.import,
     matmul_precision = cuda_matmul.with_precision, autocast = autocast,
@@ -990,7 +991,7 @@ local api = registry.export({
     metal = { is_available = metal.is_available, synchronize = metal.synchronize, stats = metal.stats,
         set_memory_limit = metal.set_memory_limit },
     rocm = { is_available = rocm.is_available, synchronize = rocm.synchronize, stats = rocm.stats, info = rocm.info },
-    memory = { stats = cuda.stats, scope = memory.scope, empty_cache = empty_cache,
+    memory = { stats = memory_stats, scope = memory.scope, empty_cache = empty_cache,
         set_limit = set_memory_limit, snapshot = memory_snapshot, reset_peak = memory_reset_peak },
 })
 

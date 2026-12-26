@@ -22,7 +22,8 @@ end
 local function logsumexp(value, axis, keepdim)
     local input = assert(tensor.state(value), "logsumexp expects a tensor")
     local kind = input.buffer.dtype
-    assert(kind == "float32" or kind == "bfloat16", "logsumexp expects float32 or bfloat16")
+    assert(kind == "float32" or kind == "float64" or kind == "bfloat16",
+        "logsumexp expects float32, float64, or bfloat16")
     local plan = reduction(input, axis, keepdim)
     if kind == "bfloat16" then value = value:cast("float32") end
     if plan.axes and #plan.axes == 0 then return value end

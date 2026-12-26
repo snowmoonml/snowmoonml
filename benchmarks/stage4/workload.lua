@@ -284,8 +284,8 @@ local function run_resume(precision, label, tolerance_override)
     local passed = step_a == TRAIN_STEPS and parameter_error <= tolerance
         and optimizer_error <= tolerance and loss_error <= tolerance and validation_error <= tolerance
         and scale_error <= tolerance and tracker_error <= tolerance
-    print(("STAGE4 %s passed=%s precision=%s steps=%d fresh_process_workers=3 parameter_max_error=%.9g optimizer_max_error=%.9g loss_error=%.9g validation_error=%.9g scale_error=%.9g growth_tracker_error=%.9g tolerance=%g")
-        :format(label, tostring(passed), precision or "float32", step_a, parameter_error,
+    print(("STAGE4 %s passed=%s device=%s precision=%s dataset_identity=%s steps=%d fresh_process_workers=3 parameter_max_error=%.9g optimizer_max_error=%.9g loss_error=%.9g validation_error=%.9g scale_error=%.9g growth_tracker_error=%.9g tolerance=%g")
+        :format(label, tostring(passed), device, precision or "float32", shakespeare(corpus_path):fingerprint(), step_a, parameter_error,
             optimizer_error, loss_error, validation_error, scale_error, tracker_error, tolerance))
     for _, path in ipairs({ final_uninterrupted, mid, final_resumed, result_uninterrupted, result_resumed,
         prefix .. ".part1.result", final_uninterrupted .. ".scaler", mid .. ".scaler", final_resumed .. ".scaler" }) do
@@ -317,8 +317,9 @@ local function run_train()
     print(("STAGE4 train device=%s dtype=float32 config=context:%d,width:%d,heads:%d,batch:%d,steps:%d,lr:%g,seed:%d corpus_bytes:%d vocabulary:%d")
         :format(device, TRAIN_CONTEXT, TRAIN_WIDTH, TRAIN_HEADS, TRAIN_BATCH, TRAIN_STEPS, TRAIN_LR,
             TRAIN_DATA_SEED, data.training_bytes + data.validation_bytes, data.vocabulary))
-    print(("STAGE4 train_result passed_loss_decrease=%s validation_initial=%.6f validation_final=%.6f train_initial_avg=%.6f train_final_avg=%.6f")
-        :format(tostring(passed), initial_loss, final_loss, initial_train_avg, final_train_avg))
+    print(("STAGE4 train_result passed_loss_decrease=%s device=%s precision=float32 dataset_identity=%s steps=%d validation_initial=%.6f validation_final=%.6f train_initial_avg=%.6f train_final_avg=%.6f")
+        :format(tostring(passed), device, data:fingerprint(), TRAIN_STEPS, initial_loss, final_loss,
+            initial_train_avg, final_train_avg))
     print(("STAGE4 train_timing_median_ms forward=%.3f backward=%.3f optimizer=%.3f total_step=%.3f tokens_per_sec=%.2f")
         :format(median(forward_samples), median(backward_samples), median(optimizer_samples),
             median(forward_samples) + median(backward_samples) + median(optimizer_samples),
@@ -395,8 +396,9 @@ local function run_precision_training(precision, label, resume_label, tone_toler
         :format(label, device, autocast_label, matmul_label, activation_label,
             scaler and "GradScaler" or "none", TRAIN_CONTEXT, TRAIN_WIDTH,
             TRAIN_HEADS, TRAIN_BATCH, TRAIN_STEPS, TRAIN_LR, TRAIN_DATA_SEED, probe:dtype()))
-    print(("STAGE4 %s_result passed_loss_decrease=%s validation_initial=%.6f validation_final=%.6f train_initial_avg=%.6f train_final_avg=%.6f")
-        :format(label, tostring(passed), initial_loss, final_loss, initial_train_avg, final_train_avg))
+    print(("STAGE4 %s_result passed_loss_decrease=%s device=%s precision=%s dataset_identity=%s steps=%d validation_initial=%.6f validation_final=%.6f train_initial_avg=%.6f train_final_avg=%.6f")
+        :format(label, tostring(passed), device, precision, data:fingerprint(), TRAIN_STEPS,
+            initial_loss, final_loss, initial_train_avg, final_train_avg))
     print(("STAGE4 %s_timing_median_ms forward=%.3f backward=%.3f optimizer=%.3f total_step=%.3f tokens_per_sec=%.2f")
         :format(label, median(forward_samples), median(backward_samples), median(optimizer_samples),
             median(forward_samples) + median(backward_samples) + median(optimizer_samples),
@@ -498,9 +500,9 @@ local function run_inference()
     local masked_parity_error = max_abs_diff(values(masked_cached:contiguous()), values(masked_full:contiguous()))
     local passed = parity_error <= tolerance and reference_error <= tolerance and reset_error <= tolerance
         and masked_parity_error <= tolerance and masked_prefix_error <= tolerance
-    print(("STAGE4 inference_result passed=%s config=batch:2,context:%d,width:%d,heads:%d,sequence:%d,prefill:%d,capacity:%d parity_max_error=%.9g reference_max_error=%.9g reset_max_error=%.9g masked_parity_error=%.9g" ..
+    print(("STAGE4 inference_result passed=%s device=%s precision=float32 config=batch:2,context:%d,width:%d,heads:%d,sequence:%d,prefill:%d,capacity:%d parity_max_error=%.9g reference_max_error=%.9g reset_max_error=%.9g masked_parity_error=%.9g" ..
         " masked_prefix_error=%.9g tolerance=%g")
-        :format(tostring(passed), INFER_CONTEXT, INFER_WIDTH, INFER_HEADS, INFER_SEQUENCE, INFER_PREFILL,
+        :format(tostring(passed), device, INFER_CONTEXT, INFER_WIDTH, INFER_HEADS, INFER_SEQUENCE, INFER_PREFILL,
             INFER_CONTEXT, parity_error, reference_error, reset_error, masked_parity_error,
             masked_prefix_error, tolerance))
 

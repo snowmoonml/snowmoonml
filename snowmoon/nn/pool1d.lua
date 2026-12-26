@@ -12,6 +12,7 @@ local function expanded(self, input)
     local current = assert(tensor.state(input), self.name .. " expects a tensor")
     assert(#current.shape == 3, self.name .. " expects a {batch, time, channels} tensor")
     local output = self.inner(input:unsqueeze(2):unsqueeze(3))
+    assert(output:shape()[4] > 0, self.name .. " output size would be non-positive")
     return output:squeeze(3):squeeze(2)
 end
 

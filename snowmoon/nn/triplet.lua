@@ -16,9 +16,15 @@ local function inputs(anchor, positive, negative, name)
     local third = assert(tensor.state(negative), name .. " expects anchor, positive, and negative tensors")
     for _, current in ipairs({ first, second, third }) do
         local format = current.buffer.dtype
-        assert(format == "float32" or format == "bfloat16", name .. " expects float32 or bfloat16 tensors")
+        assert(format == "float32" or format == "float64" or format == "bfloat16",
+            name .. " expects float32, float64, or bfloat16 tensors")
         assert(current.buffer.device == first.buffer.device, "tensor devices must match")
         assert(layout.same_shape(first.shape, current.shape), name .. " requires matching shapes")
+    end
+    if first.buffer.dtype == "float64" or second.buffer.dtype == "float64"
+        or third.buffer.dtype == "float64" then
+        assert(first.buffer.dtype == "float64" and second.buffer.dtype == "float64"
+            and third.buffer.dtype == "float64", name .. " float64 tensors must share dtype")
     end
     assert(#first.shape >= 2, name .. " expects at least two dimensions")
     local function wide(value, current)

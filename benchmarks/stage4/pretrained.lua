@@ -399,8 +399,8 @@ local passed = tokenizer_ids_match and generated_match and prompt_error <= toler
     and generation_single_match and generation_batch_cache_parity
     and generation_batch_row1_match and generation_batch_row2_match
     and generation_beam_cache_parity and generation_batch_beam_cache_parity
-print(("STAGE4 pretrained_result passed=%s model=%s revision=%s tokens=%d generated=%s tokenizer_ids_match=%s prompt_max_error=%.9g cached_max_error=%.9g padded_max_error=%.9g padded_cached_max_error=%.9g reference_max_error=%.9g generation_single_match=%s generation_batch_cache_parity=%s generation_batch_row1_match=%s generation_batch_row2_match=%s generation_beam_cache_parity=%s generation_batch_beam_cache_parity=%s tolerance=%g")
-    :format(tostring(passed), reference.model, reference.revision, #first_ids,
+print(("STAGE4 pretrained_result passed=%s device=%s model=%s revision=%s tokens=%d generated=%s tokenizer_ids_match=%s prompt_max_error=%.9g cached_max_error=%.9g padded_max_error=%.9g padded_cached_max_error=%.9g reference_max_error=%.9g generation_single_match=%s generation_batch_cache_parity=%s generation_batch_row1_match=%s generation_batch_row2_match=%s generation_beam_cache_parity=%s generation_batch_beam_cache_parity=%s tolerance=%g")
+    :format(tostring(passed), device, reference.model, reference.revision, #first_ids,
         tostring(generated_match), tostring(tokenizer_ids_match), prompt_error, cached_error,
         padded_error, padded_cached_error, reference_error, tostring(generation_single_match),
         tostring(generation_batch_cache_parity), tostring(generation_batch_row1_match),

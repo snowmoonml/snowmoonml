@@ -38,7 +38,8 @@ local function new_bleu(options)
     if lowercase == nil then lowercase = false end
     assert(type(lowercase) == "boolean", "bleu lowercase must be a boolean")
     local tokenizer = options.tokenizer == nil and "none" or options.tokenizer
-    assert(tokenizer == "none", "bleu tokenizer must be 'none' (whitespace tokenization)")
+    assert(tokenizer == "none" or tokenizer == "13a" or tokenizer == "char",
+        "bleu tokenizer must be 'none', '13a', or 'char'")
     local counts, totals = {}, {}
     for index = 1, order do counts[index], totals[index] = 0, 0 end
     return setmetatable({
@@ -73,8 +74,70 @@ local function check_segment_references(value, index, prefix)
     return copy
 end
 
-local function tokens_of(segment, lowercase)
+local function separator_13a(byte)
+    return (byte >= 32 and byte <= 38)
+        or (byte >= 40 and byte <= 43)
+        or byte == 47
+        or (byte >= 58 and byte <= 64)
+        or (byte >= 91 and byte <= 96)
+        or (byte >= 123 and byte <= 126)
+end
+
+local function tokenize_13a(segment)
+    segment = segment:gsub("<skipped>", "")
+    segment = segment:gsub("-\n", "")
+    segment = segment:gsub("\n", " ")
+    if segment:find("&", 1, true) then
+        segment = segment:gsub("&quot;", '"')
+        segment = segment:gsub("&amp;", "&")
+        segment = segment:gsub("&lt;", "<")
+        segment = segment:gsub("&gt;", ">")
+    end
+    local line = " " .. segment .. " "
+    local separated = {}
+    for index = 1, #line do
+        local byte = line:byte(index)
+        if separator_13a(byte) then
+            separated[#separated + 1] = " "
+            separated[#separated + 1] = string.char(byte)
+            separated[#separated + 1] = " "
+        else
+            separated[#separated + 1] = string.char(byte)
+        end
+    end
+    line = table.concat(separated)
+    line = line:gsub("([^0-9])([.,])", "%1 %2 ")
+    line = line:gsub("([.,])([^0-9])", " %1 %2")
+    line = line:gsub("([0-9])(%-)", "%1 %2 ")
+    return line
+end
+
+local function utf8_chars(text)
+    local chars = {}
+    local index = 1
+    while index <= #text do
+        local byte = text:byte(index)
+        local width = 1
+        if byte >= 192 and byte < 224 then width = 2
+        elseif byte >= 224 and byte < 240 then width = 3
+        elseif byte >= 240 and byte < 248 then width = 4 end
+        chars[#chars + 1] = text:sub(index, index + width - 1)
+        index = index + width
+    end
+    return chars
+end
+
+local function tokens_of(segment, lowercase, tokenizer)
     if lowercase then segment = segment:lower() end
+    if tokenizer == "char" then
+        local tokens = {}
+        for _, char in ipairs(utf8_chars(segment)) do
+            if not char:match("^%s$") then tokens[#tokens + 1] = char end
+        end
+        return tokens
+    end
+    segment = segment:gsub("%s+$", "")
+    if tokenizer == "13a" then segment = tokenize_13a(segment) end
     local tokens = {}
     for token in segment:gmatch("%S+") do tokens[#tokens + 1] = token end
     return tokens
@@ -137,12 +200,12 @@ function bleu_methods:update(hypotheses, references)
         local hypothesis = hypotheses[segment]
         assert(type(hypothesis) == "string", "bleu hypotheses must be strings")
         local refs = check_segment_references(references[segment], segment, "bleu")
-        local hyp_tokens = tokens_of(hypothesis, self._lowercase)
+        local hyp_tokens = tokens_of(hypothesis, self._lowercase, self._tokenizer)
         local hyp_ngrams = {}
         add_ngrams(hyp_ngrams, hyp_tokens, order, 1, 1)
         local ref_ngrams, ref_lengths = {}, {}
         for ref_index = 1, #refs do
-            local ref_tokens = tokens_of(refs[ref_index], self._lowercase)
+            local ref_tokens = tokens_of(refs[ref_index], self._lowercase, self._tokenizer)
             ref_lengths[ref_index] = #ref_tokens
             local current = {}
             for n = 1, order do

@@ -20,7 +20,13 @@ mkdir -p "$project/clips"
 ```
 
 Set `SNOWMOON_OPENBLAS` to a compatible OpenBLAS library to accelerate the CPU
-replay. The project output contains `kws.chk`, `predictions.tsv`, and `clips/`.
+replay. The project output contains `kws.chk`, `kws-test-logits.f32`,
+`kws-test-logits.f32.json`, `predictions.tsv`, and `clips/`. The replay
+requires the `.json` metadata to match the current model identity, test split,
+feature-cache manifest identity, class count, and clip count before comparing
+logits. Rebuild earlier feature-cache formats with `make kws-features` and
+regenerate the logits metadata against the rebuilt cache. The current
+manifest includes the generated feature bytes as part of its identity.
 Use that directory as the workspace for `examples/speech-commands.ipynb` from
 the Snowmoon Notebook checkout. The notebook loads the checkpoint, recomputes
 predictions from the WAVs, and lets you play the three misclassified clips.

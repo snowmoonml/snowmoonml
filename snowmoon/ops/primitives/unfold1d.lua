@@ -100,7 +100,7 @@ local function higher_order(g, node)
 end
 
 registry.define{
-    name = "unfold1d", arity = 1, parameters = 4, shape = shape, backward = backward, higher_order = higher_order,
+    name = "unfold1d", arity = 1, parameters = 4, shape = shape, backward = backward, higher_order = higher_order, float64 = true,
     jvp = function(d, _, _, _, ...) return registry.call("unfold1d", d[1], ...) end,
     forward = { cpu = cpu, cuda = forward(cuda.operation("identity"), cuda.copy) },
 }

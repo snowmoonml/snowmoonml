@@ -10,6 +10,7 @@ local precision = require("snowmoon.core.precision")
 local prng = require("snowmoon.core.prng")
 local replay_guard = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
+local registry = require("snowmoon.jit.registry")
 
 local cache_limit = 16
 
@@ -33,7 +34,7 @@ local function signature(inputs, count)
         end
         parts[#parts + 1] = ";"
     end
-    return table.concat(parts)
+    return table.concat(parts), aliases
 end
 
 return function(fn, options)
@@ -46,7 +47,9 @@ return function(fn, options)
     end
     local cache, keys, next_slot = {}, {}, 1
     local previous_guards = {}
-    return function(...)
+    local info = { module = module }
+    local compiled
+    compiled = function(...)
         capture.require_eager("calling sm.jit")
         replay_guard.reject("calling sm.jit")
         assert(precision.get("autocast") == "float32", "BF16 autocast is currently eager-only")
@@ -63,19 +66,41 @@ return function(fn, options)
             arity, mode_key = count + #state, modes .. ":" .. count .. ":"
             callable = function(...) return forward(count, ...) end
         end
-        local key = mode_key .. signature(inputs, arity)
-        local graph = cache[key]
-        if graph then
-            return replay(graph, inputs)
-        end
-        graph = capture_graph(callable, inputs)
-        graph.regions = fusion(graph)
-        local function save(...)
-            if keys[next_slot] then cache[keys[next_slot]] = nil end
-            cache[key], keys[next_slot] = graph, key
-            next_slot = next_slot % cache_limit + 1
+        local specialization, aliases = signature(inputs, arity)
+        local key = mode_key .. specialization
+        local entry = cache[key]
+        local function completed(...)
+            if cache[key] == nil then
+                if keys[next_slot] then cache[keys[next_slot]] = nil end
+                cache[key], keys[next_slot] = entry, key
+                next_slot = next_slot % cache_limit + 1
+            end
+            info.last = entry
             return ...
         end
-        return save(replay(graph, inputs))
+        if not entry then
+            local graph = capture_graph(callable, inputs)
+            graph.regions = fusion(graph)
+            entry = { graph = graph, user_count = module and count or arity }
+            local descriptors = {}
+            for index = 1, arity do
+                local input = inputs[index]
+                local state = tensor.state(input)
+                if state then
+                    descriptors[index] = { kind = "tensor", device = state.buffer.device, dtype = state.buffer.dtype,
+                        shape = layout.copy(state.shape), strides = layout.copy(state.strides), alias = aliases[input] }
+                else
+                    descriptors[index] = { kind = "key", alias = aliases[input] }
+                end
+            end
+            entry.inputs = descriptors
+            if module then
+                entry.state_tensors = {}
+                for index = count + 1, arity do entry.state_tensors[#entry.state_tensors + 1] = inputs[index] end
+            end
+        end
+        return completed(replay(entry.graph, inputs))
     end
+    registry[compiled] = info
+    return compiled
 end

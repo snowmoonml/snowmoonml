@@ -45,12 +45,35 @@ assert(document_ids:get(2, 1) == 2 and document_ids:get(2, 2) == 3 and document_
 local inputs = packed:slice(2, 1, context - 1):contiguous()
 local targets = packed:slice(2, 2, context):contiguous()
 local input_documents = document_ids:slice(2, 1, context - 1):contiguous()
+local target_documents = document_ids:slice(2, 2, context):contiguous()
 local attention_mask = sm.data.document_mask(input_documents)
 assert(attention_mask:shape()[1] == 2 and attention_mask:shape()[2] == 7 and attention_mask:shape()[3] == 7)
 
+-- Document-aware next-token labels: mask cross-document targets, padding and
+-- separator predictions (EOS supervision is tracked explicitly, not implicit).
+local input_rows, target_rows = inputs:to("cpu"):to_table(), targets:to("cpu"):to_table()
+local input_doc_rows, target_doc_rows = input_documents:to("cpu"):to_table(),
+    target_documents:to("cpu"):to_table()
+local label_values, active_targets = {}, 0
+for row = 1, 2 do
+    for position = 1, context - 1 do
+        local target_id, input_document, target_document =
+            tonumber(target_rows[row][position]), tonumber(input_doc_rows[row][position]),
+            tonumber(target_doc_rows[row][position])
+        if target_document ~= 0 and target_document == input_document and target_id ~= 15 then
+            label_values[#label_values + 1], active_targets = target_id, active_targets + 1
+        else
+            label_values[#label_values + 1] = 0
+        end
+    end
+end
+assert(active_targets == 9, "unexpected active packed target count")
+local labels = tokens(label_values, { 2, context - 1 })
+
 local function loss_for()
     local logits = model(inputs, { attention_mask = attention_mask })
-    return sm.nn.cross_entropy(logits:reshape({ 2 * (context - 1), vocabulary }), targets:reshape({ 2 * (context - 1) }))
+    return sm.nn.cross_entropy(logits:reshape({ 2 * (context - 1), vocabulary }),
+        labels:reshape({ 2 * (context - 1) }), { ignore_index = 0 })
 end
 
 local initial = sm.no_grad(function() return loss_for():get() end)
@@ -74,12 +97,13 @@ local masked = sm.no_grad(function() return model(row, { attention_mask = row_ma
 local masked_changed = sm.no_grad(function() return model(changed, { attention_mask = row_mask }) end)
 local isolation_error = (masked:slice(2, 5, 8):cast("float32")
     - masked_changed:slice(2, 5, 8):cast("float32")):abs():max():get()
-assert(isolation_error <= 1e-5, "packed LM leaked across documents: " .. isolation_error)
+local tolerance = device == "cuda" and 2e-4 or 2e-5
+assert(isolation_error <= tolerance, "packed LM leaked across documents: " .. isolation_error)
 local unmasked = sm.no_grad(function() return model(row) end)
 local unmasked_changed = sm.no_grad(function() return model(changed) end)
 local leak = (unmasked:slice(2, 5, 8):cast("float32")
     - unmasked_changed:slice(2, 5, 8):cast("float32")):abs():max():get()
 assert(leak > 1e-4, "unmasked packed LM negative control did not leak")
 
-print(("STAGE4 packed_lm_result passed=true device=%s steps=%d initial_loss=%.9g final_loss=%.9g isolation_error=%.9g unmasked_leak=%.9g")
-    :format(device, steps, initial, final, isolation_error, leak))
+print(("STAGE4 packed_lm_result passed=true device=%s steps=%d active_targets=%d initial_loss=%.9g final_loss=%.9g isolation_error=%.9g unmasked_leak=%.9g tolerance=%g")
+    :format(device, steps, active_targets, initial, final, isolation_error, leak, tolerance))

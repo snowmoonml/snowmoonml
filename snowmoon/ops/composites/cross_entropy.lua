@@ -133,7 +133,7 @@ end
 
 local function validate_probabilities(targets, active, target_dtype)
     capture.require_eager("cross_entropy target validation")
-    local tolerance = target_dtype == "bfloat16" and 0.004 or 1e-5
+    local tolerance = target_dtype == "bfloat16" and 0.004 or (target_dtype == "float64" and 1e-12 or 1e-5)
     local detached = targets:detach()
     local in_range = (op("le", 0, detached) * op("le", detached, 1)):cast("bool"):all(2)
     local unit_mass = op("le", (detached:sum(2) - 1):abs(), tolerance)
@@ -188,18 +188,20 @@ end
 local function loss_weight(value, shape, device, name)
     if value == nil then return nil end
     local state = tensor.state(value)
-    assert(state and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
+    assert(state and (state.buffer.dtype == "float32" or state.buffer.dtype == "float64"
+        or state.buffer.dtype == "bfloat16")
         and state.buffer.device == device and layout.same_shape(state.shape, shape),
-        "cross_entropy " .. name .. " must be an FP32 or BF16 tensor of the expected shape on the logits device")
+        "cross_entropy " .. name .. " must be an FP32, FP64, or BF16 tensor of the expected shape on the logits device")
     value = value:detach()
-    return state.buffer.dtype == "float32" and value or value:cast("float32")
+    return state.buffer.dtype == "bfloat16" and value:cast("float32") or value
 end
 
 return function(logits, targets, options)
     local scores, labels = tensor.state(logits), tensor.state(targets)
     assert(scores and #scores.shape >= 1 and scores.count > 0, "cross_entropy expects non-empty logits with a class axis")
-    assert(scores.buffer.dtype == "float32" or dtype.is_narrow_float(scores.buffer.dtype),
-        "cross_entropy logits must be float32, bfloat16, or float16")
+    assert(scores.buffer.dtype == "float32" or scores.buffer.dtype == "float64"
+        or dtype.is_narrow_float(scores.buffer.dtype),
+        "cross_entropy logits must be float32, bfloat16, float16, or float64")
     local rank = #scores.shape
     local reduction, axis, ignore, mask, smoothing, validate, normalization = loss_options(options, rank)
     local weight_mean = (reduction == "mean" or reduction == "parts") and normalization == "weight_sum"
@@ -214,7 +216,8 @@ return function(logits, targets, options)
     local label_type = labels.buffer.dtype
     local dense = not dtype.is_integer(label_type) and layout.same_shape(labels.shape, scores.shape)
     if dense then
-        assert(label_type == "float32" or label_type == "bfloat16", "cross_entropy probability targets must be float32 or bfloat16")
+        assert(label_type == "float32" or label_type == "float64" or label_type == "bfloat16",
+            "cross_entropy probability targets must be float32, float64, or bfloat16")
         assert(ignore == nil, "cross_entropy ignore_index applies only to integer targets; use mask for probabilities")
     else
         assert(layout.same_shape(labels.shape, target_shape),
@@ -226,8 +229,9 @@ return function(logits, targets, options)
     if mask ~= nil then
         local state = tensor.state(mask)
         assert(state and layout.same_shape(state.shape, target_shape) and state.buffer.device == scores.buffer.device
-            and (state.buffer.dtype == "float32" or state.buffer.dtype == "bool"),
-            "cross_entropy mask must be FP32 or bool and match the target shape and logits device")
+            and (state.buffer.dtype == "float32" or state.buffer.dtype == "float64"
+                or state.buffer.dtype == "bool"),
+            "cross_entropy mask must be FP32, FP64, or bool and match the target shape and logits device")
     end
 
     local classes = scores.shape[axis]
@@ -256,13 +260,18 @@ return function(logits, targets, options)
     if ignore ~= nil or mask ~= nil then
         if mask then mask = packed_reshape(mask, { samples }) end
         if dense then
-            if mask:dtype() == "bool" then mask = mask:cast("float32") end
+            if mask:dtype() == "bool" then mask = mask:cast(scores.buffer.dtype) end
             active = 1 - mask:eq(0)
+            if active:dtype() ~= tensor.state(targets).buffer.dtype then
+                active = active:cast(tensor.state(targets).buffer.dtype)
+            end
             targets = op("where", active:reshape({ samples, 1 }), targets, 0)
         else
             active = op("cross_entropy_targets", targets, mask or 1, ignore, true)
             targets = op("cross_entropy_targets", targets, mask or 1, ignore, false)
         end
+        local logits_format = tensor.state(logits).buffer.dtype
+        if active:dtype() ~= logits_format then active = active:cast(logits_format) end
         -- Remove excluded scores before normalizing so even non-finite padding has zero gradient.
         logits = op("where", active:reshape({ samples, 1 }), logits, 0)
     end

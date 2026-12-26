@@ -80,7 +80,7 @@ function tensor.assert_writable(state)
 end
 
 function tensor.bump(state)
-    state.buffer.version = state.buffer.version + 1
+    storage.bump(state.buffer)
 end
 
 local function extra_value(name)
@@ -105,8 +105,13 @@ local function creation_options(options, default_dtype)
     return dtype.resolve(name), device.normalize(options.device)
 end
 
+local function allow_construction()
+    local _, transform = capture.current()
+    if transform ~= "ONNX export" then capture.require_eager("tensor construction") end
+end
+
 local function new(values, shape, options)
-    capture.require_eager("tensor construction")
+    allow_construction()
     local dtype_name = type(options) == "table" and options.dtype
     local length = layout.dense_length(values, "values", extra_value(dtype_name))
     if shape == nil then
@@ -129,7 +134,7 @@ function tensor.new(values, shape, options)
 end
 
 function tensor.full(shape, value, options)
-    capture.require_eager("tensor construction")
+    allow_construction()
     layout.dense_length(shape, "shape")
     local format, device_name = creation_options(options)
     assert(accepts_scalar(format.name, value), "fill value must be a number or a scalar matching the dtype")
@@ -137,7 +142,7 @@ function tensor.full(shape, value, options)
 end
 
 function tensor.arange(first, stop, step, options)
-    capture.require_eager("tensor construction")
+    allow_construction()
     if type(stop) == "table" and step == nil and options == nil then
         options, stop = stop, nil
     elseif type(step) == "table" and options == nil then
@@ -218,7 +223,7 @@ end
 
 function methods:version()
     capture.require_eager("reading tensor versions")
-    return views[self].buffer.version
+    return storage.version(views[self].buffer)
 end
 
 return tensor

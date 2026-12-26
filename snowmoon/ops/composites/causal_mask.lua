@@ -17,17 +17,19 @@ local function fill(data, shape, offset)
 end
 
 registry.define{
-    name = "attention_causal_mask", arity = 1, parameters = 3, internal = true, bfloat16 = true,
+    name = "attention_causal_mask", arity = 1, parameters = 3, internal = true, bfloat16 = true, float64 = true,
     jvp = false,
-    shape = function(_, queries, keys, offset)
-        return { shape = { queries, keys }, offset = offset, dtype = "float32" }
+    shape = function(inputs, queries, keys, offset)
+        local format = inputs[1].buffer.dtype == "float64" and "float64" or "float32"
+        return { shape = { queries, keys }, offset = offset, dtype = format }
     end,
     forward = {
         cpu = function(output, plan) fill(output.buffer.data, plan.shape, plan.offset) end,
         cuda = function(output, plan)
-            local host = memory.allocate(output.count, float32, "cpu")
+            local format = dtype.resolve(plan.dtype)
+            local host = memory.allocate(output.count, format, "cpu")
             fill(host, plan.shape, plan.offset)
-            memory.copy(output.buffer.data, "cuda", host, "cpu", output.count * float32.bytes)
+            memory.copy(output.buffer.data, "cuda", host, "cpu", output.count * format.bytes)
         end,
     },
 }

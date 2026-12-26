@@ -91,8 +91,8 @@ end
 local tolerance = device == "cuda" and 3e-4 or 1e-4
 local passed = reference_logits_error <= tolerance and reference_loss_error <= tolerance
     and cached_prefix_error <= tolerance
-print(("STAGE4 long_context_result passed=%s reference_logits_error=%.9g reference_loss_error=%.9g cached_prefix_error=%.9g tolerance=%g")
-    :format(tostring(passed), reference_logits_error, reference_loss_error, cached_prefix_error, tolerance))
+print(("STAGE4 long_context_result passed=%s device=%s reference_logits_error=%.9g reference_loss_error=%.9g cached_prefix_error=%.9g tolerance=%g")
+    :format(tostring(passed), device, reference_logits_error, reference_loss_error, cached_prefix_error, tolerance))
 print(("STAGE4 long_context_timing_median_ms context16=%.4f context32=%.4f context64=%.4f")
     :format(timings[16], timings[32], timings[64]))
 print(("STAGE4 long_context_noise context16_min_ms=%.4f context16_max_ms=%.4f context32_min_ms=%.4f context32_max_ms=%.4f context64_min_ms=%.4f context64_max_ms=%.4f")

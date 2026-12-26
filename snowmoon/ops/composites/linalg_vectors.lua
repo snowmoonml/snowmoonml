@@ -12,6 +12,8 @@ local pad = require("snowmoon.ops.primitives.pad")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
 
+local linalg_direct = require("snowmoon.ops.composites.linalg_direct")
+
 local linalg = {}
 
 local function normalize_axis(value, rank)
@@ -547,7 +549,7 @@ function linalg.matrix_norm(input, options)
     end
     if ord == "nuc" or ord == 2 or ord == -2 then
         local linalg_main = require("snowmoon.ops.composites.linalg")
-        local _, values = linalg_main.svd(source)
+        local values = linalg_main.svdvals(source)
         local singular_axis = rank - 1
         local result
         if ord == "nuc" then
@@ -634,7 +636,7 @@ local function prefix_compatible(shape, prefix, batch_shape)
     return true
 end
 
-local function broadcast_rhs(state, batch_shape, n, right_hand_side, name)
+local function broadcast_rhs(state, batch_shape, n, right_hand_side, name, matrix_only)
     local rhs = assert(tensor.state(right_hand_side), name .. " expects a tensor right-hand side")
     assert(rhs.buffer.dtype == "float32" or rhs.buffer.dtype == "float64",
         name .. " supports float32 and float64 tensors")
@@ -643,7 +645,7 @@ local function broadcast_rhs(state, batch_shape, n, right_hand_side, name)
     local shape = rhs.shape
     local rank = #shape
     local b = #batch_shape
-    local vector_core = rank >= 1 and shape[rank] == n
+    local vector_core = not matrix_only and rank >= 1 and shape[rank] == n
     local matrix_core = rank >= 2 and shape[rank - 1] == n
     local vector_ok = vector_core and prefix_compatible(shape, rank - 1, batch_shape)
     local matrix_ok = matrix_core and prefix_compatible(shape, rank - 2, batch_shape)
@@ -684,10 +686,7 @@ local function broadcast_rhs(state, batch_shape, n, right_hand_side, name)
         if rhs_dimension ~= batch_shape[axis] then need_expand = true end
     end
     local expanded = right_hand_side
-    if need_expand then
-        expanded = expanded:expand(target)
-        if not layout.is_contiguous(tensor.state(expanded)) then expanded = expanded:contiguous() end
-    end
+    if need_expand then expanded = expanded:expand(target) end
     return expanded, tensor.state(expanded), vector, width
 end
 
@@ -714,33 +713,63 @@ linalg._broadcast_rhs = broadcast_rhs
 local function upper_option(options, name)
     if options == nil then options = {} end
     assert(type(options) == "table", name .. " options must be a table")
+    local refine = 0
     for key in pairs(options) do
-        assert(key == "upper", "unknown " .. name .. " option: " .. tostring(key))
+        assert(key == "upper" or (key == "refine" and name == "linalg.cholesky_solve"),
+            "unknown " .. name .. " option: " .. tostring(key))
     end
     local upper = options.upper
     if upper == nil then upper = false end
     assert(type(upper) == "boolean", name .. " upper must be a boolean")
-    return upper
+    if name == "linalg.cholesky_solve" and options.refine ~= nil then
+        refine = options.refine
+        assert(type(refine) == "number" and refine >= 0 and refine < 2^53 and refine % 1 == 0,
+            "linalg.cholesky_solve refine must be a non-negative exact integer")
+    end
+    return upper, refine
 end
 
 function linalg.cholesky_solve(matrix, right_hand_side, options)
-    local state = square_arguments(matrix, right_hand_side, "linalg.cholesky_solve")
-    local upper = upper_option(options, "linalg.cholesky_solve")
+    local state, n, batch_shape, rhs_state, vector, width, expanded =
+        square_arguments(matrix, right_hand_side, "linalg.cholesky_solve")
+    local upper, refine = upper_option(options, "linalg.cholesky_solve")
+    local direct = linalg_direct.cholesky_solve(matrix, right_hand_side, state, rhs_state, n,
+        batch_shape, vector, width, expanded, upper, refine)
+    if direct ~= nil then return direct end
     local linalg_main = require("snowmoon.ops.composites.linalg")
     local factor = linalg_main.cholesky(matrix, { upper = upper })
     local rank = #state.shape
     local transpose = factor:transpose(rank - 1, rank)
-    if upper then
-        local intermediate = linalg_main.solve_triangular(transpose, right_hand_side, { upper = false })
-        return linalg_main.solve_triangular(factor, intermediate, { upper = true })
+    local function factor_solve(rhs)
+        if upper then
+            local intermediate = linalg_main.solve_triangular(transpose, rhs, { upper = false })
+            return linalg_main.solve_triangular(factor, intermediate, { upper = true })
+        end
+        local intermediate = linalg_main.solve_triangular(factor, rhs, { upper = false })
+        return linalg_main.solve_triangular(transpose, intermediate, { upper = true })
     end
-    local intermediate = linalg_main.solve_triangular(factor, right_hand_side, { upper = false })
-    return linalg_main.solve_triangular(transpose, intermediate, { upper = true })
+    local solution = factor_solve(right_hand_side)
+    if refine > 0 then
+        local expanded_rhs, _, vector_rhs = broadcast_rhs(
+            state, batch_shape, n, right_hand_side, "linalg.cholesky_solve")
+        for _ = 1, refine do
+            local predicted
+            if vector_rhs then
+                predicted = matrix:matmul(solution:unsqueeze(#batch_shape + 2)):squeeze(#batch_shape + 2)
+            else
+                predicted = matrix:matmul(solution)
+            end
+            solution = solution + factor_solve(expanded_rhs - predicted)
+        end
+    end
+    return solution
 end
 
 function linalg.cholesky_inverse(factor, options)
-    local state, n = square_arguments(factor, nil, "linalg.cholesky_inverse")
+    local state, n, batch_shape = square_arguments(factor, nil, "linalg.cholesky_inverse")
     local upper = upper_option(options, "linalg.cholesky_inverse")
+    local direct_inverse = linalg_direct.cholesky_inverse(factor, state, n, batch_shape, upper)
+    if direct_inverse ~= nil then return direct_inverse end
     local linalg_main = require("snowmoon.ops.composites.linalg")
     local identity = matrix_identity(factor, n, state.buffer.dtype)
     local rank = #state.shape

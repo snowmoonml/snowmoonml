@@ -125,6 +125,8 @@ function provenance.memory(device)
     assert(device == "cpu" or device == "cuda", "memory device must be cpu or cuda")
     local lua_kb = collectgarbage("count")
     if device == "cpu" then
+        local storage = require("snowmoon.core.storage")
+        local stats = storage.cpu_stats()
         return object({
             device = "cpu",
             backend = "lua-heap",
@@ -132,6 +134,13 @@ function provenance.memory(device)
             current_lua_heap_bytes = lua_kb * 1024,
             peak_available = false,
             peak_scope = "current-lua-heap-sample",
+            tensor_allocated_bytes = stats.allocated_bytes,
+            tensor_peak_allocated_bytes = stats.peak_allocated_bytes,
+            tensor_allocations = stats.allocations,
+            tensor_live_allocations = stats.live_allocations,
+            tensor_frees = stats.frees,
+            tensor_peak_available = true,
+            tensor_peak_scope = "process-cumulative-cpu-storage",
         })
     end
     local cuda = require("snowmoon.backend.cuda.device")
@@ -219,7 +228,15 @@ function provenance.provenance(options)
         local env = os.getenv("SNOWMOON_ENGINE_REVISION")
         if env ~= nil and env ~= "" then revision = env end
     end
-    if revision == nil then revision = "unrecorded" end
+    if revision == nil then
+        local build = require("snowmoon.build_identity")
+        if type(build.source_revision) == "string" and build.source_revision ~= ""
+            and build.source_revision ~= "unrecorded" then
+            revision = build.source_revision
+        else
+            revision = "unrecorded"
+        end
+    end
     assert(type(revision) == "string" and revision ~= "",
         "provenance engine_revision must be a nonempty string")
 

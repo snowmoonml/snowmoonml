@@ -12,8 +12,8 @@ local cpu_layer_norm = require("snowmoon.backend.cpu.layer_norm")
 local cpu_plain = require("snowmoon.backend.cpu.group_norm_plain")
 local cuda_group_norm = require("snowmoon.backend.cuda.group_norm")
 
-local function float32(value)
-    return value:dtype() == "float32" and value or value:cast("float32")
+local function wide_value(value)
+    return value:dtype() == "bfloat16" and value:cast("float32") or value
 end
 
 local function storage_cast(output, input_state)
@@ -25,10 +25,11 @@ end
 
 local function channel_parameter(value, affine_shape, channels, device, name)
     local state = tensor.state(value)
-    assert(state and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
+    assert(state and (state.buffer.dtype == "float32" or state.buffer.dtype == "float64"
+            or state.buffer.dtype == "bfloat16")
         and state.buffer.device == device and layout.same_shape(state.shape, { channels }),
-        name .. " must be a per-channel float32 or bfloat16 tensor on the input device")
-    local wide = float32(value)
+        name .. " must be a per-channel float32, float64, or bfloat16 tensor on the input device")
+    local wide = wide_value(value)
     if not layout.is_contiguous(tensor.state(wide)) then
         wide = wide:clone({ memory_format = "contiguous" })
     end
@@ -184,7 +185,8 @@ registry.define{
 return function(input, channels, groups, axis, epsilon, weight, bias, name)
     local state = tensor.state(input)
     local format = state and state.buffer.dtype
-    assert(format == "float32" or format == "bfloat16", name .. " input must be a float32 or bfloat16 tensor")
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        name .. " input must be a float32, float64, or bfloat16 tensor")
     local shape, minimum_rank = state.shape, groups and 2 or 3
     assert(#shape >= minimum_rank, name .. " expects a batched tensor of rank at least " .. minimum_rank)
     axis = axis or #shape
@@ -211,10 +213,12 @@ return function(input, channels, groups, axis, epsilon, weight, bias, name)
     if weight ~= nil then weight = channel_parameter(weight, affine, width, device, name .. " weight") end
     if bias ~= nil then bias = channel_parameter(bias, affine, width, device, name .. " bias") end
 
-    local wide = float32(input)
+    local wide = wide_value(input)
     if not layout.is_contiguous(tensor.state(wide)) then
         wide = wide:clone({ memory_format = "contiguous" })
     end
+    if weight ~= nil and weight:dtype() ~= wide:dtype() then weight = weight:cast(wide:dtype()) end
+    if bias ~= nil and bias:dtype() ~= wide:dtype() then bias = bias:cast(wide:dtype()) end
     local group_width = width / groups * after
     local row_width = before * group_width
     local output
@@ -231,8 +235,8 @@ return function(input, channels, groups, axis, epsilon, weight, bias, name)
         output = registry.call(device == "cuda" and "group_norm_affine_cuda_rows"
             or "group_norm_affine_cpu_rows", wide, weight, bias, epsilon,
             groups, width, before, after)
-        if format == "float32" then return storage_cast(output, state) end
-        return output:cast("bfloat16")
+        if format == "bfloat16" then return output:cast("bfloat16") end
+        return storage_cast(output, state)
     end
     if (device == "cpu" or device == "cuda")
         and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
@@ -242,8 +246,8 @@ return function(input, channels, groups, axis, epsilon, weight, bias, name)
         and not registry.higher_order() and not registry.forward_active() then
         output = registry.call(device == "cuda" and "group_norm_plain_cuda_rows"
             or "group_norm_plain_cpu_rows", wide, epsilon, groups, width, before, after)
-        if format == "float32" then return storage_cast(output, state) end
-        return output:cast("bfloat16")
+        if format == "bfloat16" then return output:cast("bfloat16") end
+        return storage_cast(output, state)
     end
     if before == 1 or groups == 1 then
         output = normalize_rows(wide:reshape({ batch * groups, row_width }), 2, row_width, epsilon)
@@ -258,6 +262,6 @@ return function(input, channels, groups, axis, epsilon, weight, bias, name)
     output = output:reshape(shape)
     if weight then output = output * weight end
     if bias then output = output + bias end
-    if format == "float32" then return storage_cast(output, state) end
-    return output:cast("bfloat16")
+    if format == "bfloat16" then return output:cast("bfloat16") end
+    return storage_cast(output, state)
 end

@@ -1,9 +1,11 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local concatenate = require("snowmoon.ops.primitives.concat")
 local layout = require("snowmoon.core.layout")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
+local transforms = require("snowmoon.ops.composites.transforms")
 
 local op = registry.call
 local rules = {}
@@ -335,6 +337,17 @@ end
 
 function rules.recurrent_zero_states(node, args, mapped, size)
     return recurrent_zero(node, args, mapped, size, true)
+end
+
+function rules.masked_scatter(node, args, mapped, size)
+    local outputs = {}
+    for example = 1, size do
+        local input = mapped[1] and args[1]:select(1, example) or args[1]
+        local mask = mapped[2] and args[2]:select(1, example) or args[2]
+        local source = mapped[3] and args[3]:select(1, example) or args[3]
+        outputs[example] = transforms.masked_scatter(input, mask, source)
+    end
+    return concatenate.stack(outputs, 1)
 end
 
 local random = { dropout = true, philox_dropout = true }
