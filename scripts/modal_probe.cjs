@@ -20,9 +20,21 @@ function option(name, fallback) {
 const command = option("--command", null);
 if (!command) throw Error("usage: scripts/modal_probe.cjs --command '...' [--timeout 160] [--path PATH]...");
 const timeout = Number(option("--timeout", "160"));
+const gpu = option("--gpu", "L4");
 if (!Number.isFinite(timeout) || timeout < 1) throw Error("timeout must be positive");
 
 const root = path.resolve(__dirname, "..");
+let engineRevision = process.env.SNOWMOON_ENGINE_REVISION;
+if (!engineRevision) {
+    try {
+        engineRevision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+        const dirty = execFileSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" }).trim();
+        if (dirty) engineRevision += "-dirty";
+    } catch {
+        engineRevision = "unrecorded";
+    }
+}
+engineRevision = String(engineRevision).replace(/[^A-Za-z0-9._+-]/g, "_");
 const archivePaths = ["Makefile", "snowmoon.lua", "snowmoon", "examples", "tests", "third-party/luajit.commit"];
 for (let index = 0; index < process.argv.length; index += 1) {
     if (process.argv[index] !== "--path") continue;
@@ -47,7 +59,7 @@ async function main() {
     const app = await client.apps.fromName("snowmoon-cuda-check", { createIfMissing: false });
     const image = await client.images.fromId("im-gulT1e0xhyyZG2UvnCUqVf");
     sandbox = await client.sandboxes.create(app, image, {
-        gpu: "L4", runtime: "gvisor", blockNetwork: true, timeoutMs: Math.max(180000, (timeout + 30) * 1000),
+        gpu, runtime: "gvisor", blockNetwork: true, timeoutMs: Math.max(180000, (timeout + 30) * 1000),
         command: ["sleep", String(Math.max(180, timeout + 30))],
     });
     console.log("Started " + sandbox.sandboxId);
@@ -57,6 +69,7 @@ async function main() {
             'work=$(mktemp -d)',
             'tar -xzf /tmp/engine-tests.tar.gz -C "$work"',
             'cd "$work"',
+            "export SNOWMOON_ENGINE_REVISION='" + engineRevision + "'",
             'export NVIDIA_TF32_OVERRIDE=0 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1',
             'runner="/opt/snowmoon/build/luajit/$(cat third-party/luajit.commit)/install/bin/luajit"',
             'export LJ="$runner"',

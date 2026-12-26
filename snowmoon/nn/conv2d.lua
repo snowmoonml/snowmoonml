@@ -4,10 +4,12 @@
 local Module = require("snowmoon.nn.module")
 local binding = require("snowmoon.nn.parameter_binding")
 local depthwise = require("snowmoon.ops.primitives.depthwise2d")
+local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
 local parameter = require("snowmoon.nn.parameter")
 local random = require("snowmoon.core.random")
 local registry = require("snowmoon.ops.registry")
+local replay = require("snowmoon.core.replay")
 local spatial = require("snowmoon.nn.spatial")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
@@ -66,6 +68,13 @@ local function compute(self, input, weight_matrix, bias_vector)
 end
 
 
+local function storage_cast(output, input)
+    local storage = precision.activation_storage(input:device(), input:dtype(),
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+    return storage and output:cast(storage) or output
+end
+
 local function forward(self, input)
     local weight, bias = self.weight, self.bias
     if weight:dtype() == "bfloat16" then weight = weight:cast("float32") end
@@ -74,7 +83,7 @@ local function forward(self, input)
         and (input:device() == "cpu" or precision.get("autocast") == "float32") then
         return compute(self, input:cast("float32"), weight, bias):cast("bfloat16")
     end
-    return compute(self, input, weight, bias)
+    return storage_cast(compute(self, input, weight, bias), input)
 end
 
 return function(in_channels, out_channels, kernel, options)

@@ -693,4 +693,166 @@ function ranking.precision_recall_curve(options)
     return new(options, "precision_recall_curve")
 end
 
+
+local discounted_methods = {}
+
+local function new_discounted(options, normalized, label)
+    assert(options == nil or type(options) == "table", "expected metric options table")
+    options = options or {}
+    for name in pairs(options) do
+        assert(name == "k", "unknown metric option: " .. tostring(name))
+    end
+    local k = options.k
+    if k ~= nil then k = common.positive_integer(k, label .. " k") end
+    return setmetatable({ _k = k, _sum = 0, _weight = 0, _normalized = normalized, _label = label },
+        { __index = discounted_methods })
+end
+
+local function ndcg_discount(rank)
+    return 1 / math.log(rank + 1, 2)
+end
+
+local function discounted_row(active, scores, targets, k)
+    if #active == 0 then return 0, 0 end
+    local items = {}
+    local total_relevance = 0
+    for _, index in ipairs(active) do
+        local relevance = targets[index]
+        items[#items + 1] = { score = scores[index], relevance = relevance, index = index }
+        total_relevance = total_relevance + relevance
+    end
+    if total_relevance == 0 then return 0, 0 end
+    table.sort(items, function(left, right)
+        if left.score ~= right.score then return left.score > right.score end
+        return left.index < right.index
+    end)
+    local dcg, position = 0, 1
+    local cursor = 1
+    while cursor <= #items do
+        local group_score = items[cursor].score
+        local stop = cursor
+        while stop + 1 <= #items and items[stop + 1].score == group_score do stop = stop + 1 end
+        local group_size = stop - cursor + 1
+        local relevance_sum, discount_sum = 0, 0
+        for offset = 0, group_size - 1 do
+            relevance_sum = relevance_sum + items[cursor + offset].relevance
+            local rank = position + offset
+            if k == nil or rank <= k then discount_sum = discount_sum + ndcg_discount(rank) end
+        end
+        dcg = dcg + (relevance_sum / group_size) * discount_sum
+        position = position + group_size
+        cursor = stop + 1
+    end
+    local ideal = {}
+    for _, index in ipairs(active) do ideal[#ideal + 1] = targets[index] end
+    table.sort(ideal, function(left, right) return left > right end)
+    local count = k == nil and #ideal or math.min(k, #ideal)
+    local idcg = 0
+    for rank = 1, count do idcg = idcg + ideal[rank] * ndcg_discount(rank) end
+    return dcg, idcg
+end
+
+function discounted_methods:update(predictions, targets, options)
+    capture.require_eager("updating a metric")
+    replay.reject("updating a metric")
+    assert(options == nil or type(options) == "table", "expected metric update options table")
+    options = options or {}
+    for name in pairs(options) do
+        assert(name == "mask" or name == "sample_weight", "unknown metric update option: " .. tostring(name))
+    end
+    local label = self._label
+    local prediction_state = tensor.state(predictions)
+    local target_state = tensor.state(targets)
+    assert(prediction_state and dtype.is_floating(prediction_state.buffer.dtype),
+        label .. " expects floating-point prediction scores")
+    assert(target_state and (dtype.is_floating(target_state.buffer.dtype)
+        or dtype.is_integer(target_state.buffer.dtype)), label .. " expects numeric relevance targets")
+    local device = common.validate_metric_device(target_state.buffer.device)
+    assert(prediction_state.buffer.device == device, "metric tensors must share a device")
+    assert(layout.same_shape(prediction_state.shape, target_state.shape),
+        label .. " predictions and targets must have the same shape")
+    local rank = #target_state.shape
+    assert(rank >= 1 and target_state.shape[rank] > 0, label .. " expects a non-empty final item axis")
+    local items, rows = target_state.shape[rank], 1
+    local leading_shape = {}
+    for axis = 1, rank - 1 do
+        leading_shape[axis] = target_state.shape[axis]
+        rows = rows * target_state.shape[axis]
+    end
+    assert(rows > 0, label .. " leading dimensions must be positive")
+    local scores_raw = prediction_state.shape
+    local predicted = predictions:detach():contiguous():to_table({ flat = true })
+    local expected = targets:detach():contiguous():to_table({ flat = true })
+    local scores, relevances = {}, {}
+    for index = 1, prediction_state.count do
+        local score, relevance = tonumber(predicted[index]), tonumber(expected[index])
+        assert(score == score and math.abs(score) < math.huge, label .. " prediction scores must be finite")
+        assert(relevance == relevance and math.abs(relevance) < math.huge and relevance >= 0,
+            label .. " targets must be finite and non-negative")
+        scores[index], relevances[index] = score, relevance
+    end
+    local mask = common.mask_flags(options.mask, target_state, device)
+    local weights
+    if options.sample_weight ~= nil then
+        local weight_state = tensor.state(options.sample_weight)
+        assert(weight_state and weight_state.buffer.device == device
+            and (dtype.is_floating(weight_state.buffer.dtype) or dtype.is_integer(weight_state.buffer.dtype)),
+            label .. " sample_weight must be a numeric tensor")
+        local function weight_shape_matches()
+            if rank == 1 and (weight_state.count == 1) then return true end
+            return layout.same_shape(weight_state.shape, leading_shape)
+        end
+        assert(weight_shape_matches(), label .. " sample_weight must match leading target dimensions")
+        local flat = options.sample_weight:detach():contiguous():to_table({ flat = true })
+        weights = {}
+        for index = 1, rows do
+            local weight = tonumber(flat[index])
+            assert(weight == weight and math.abs(weight) < math.huge and weight >= 0,
+                label .. " sample_weight must be finite and non-negative")
+            weights[index] = weight
+        end
+    end
+    local sum, weight_sum = self._sum, self._weight
+    for row = 1, rows do
+        local weight = weights and weights[row] or 1
+        if weight > 0 then
+            local offset = (row - 1) * items
+            local active = {}
+            for item = 1, items do
+                local index = offset + item
+                if mask == nil or mask[index] then active[#active + 1] = index end
+            end
+            local dcg, idcg = discounted_row(active, scores, relevances, self._k)
+            local value = self._normalized and (idcg > 0 and dcg / idcg or 0) or dcg
+            sum = sum + weight * value
+            weight_sum = weight_sum + weight
+        end
+    end
+    self._sum, self._weight = sum, weight_sum
+    return self
+end
+
+function discounted_methods:compute()
+    return self._weight > 0 and self._sum / self._weight or 0
+end
+
+function discounted_methods:reset()
+    capture.require_eager("resetting a metric")
+    replay.reject("resetting a metric")
+    self._sum, self._weight = 0, 0
+    return self
+end
+
+function ranking.ndcg(options)
+    return new_discounted(options, true, "ndcg")
+end
+
+ranking.ndcg_score = ranking.ndcg
+
+function ranking.dcg(options)
+    return new_discounted(options, false, "dcg")
+end
+
+ranking.dcg_score = ranking.dcg
+
 return ranking

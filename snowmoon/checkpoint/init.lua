@@ -3,6 +3,8 @@
 
 local capture = require("snowmoon.core.capture")
 local checkpoint_file = require("snowmoon.core.checkpoint_file")
+local device_module = require("snowmoon.core.device")
+local dtype_module = require("snowmoon.core.dtype")
 local codec = require("snowmoon.checkpoint.codec")
 local components_io = require("snowmoon.checkpoint.components")
 local lora = require("snowmoon.nn.lora")
@@ -81,23 +83,47 @@ function checkpoint.save_weights(path, model, options)
     return checkpoint.save(path, { model = model }, options)
 end
 
-local function tensor_read_options(path, options)
+local function tensor_read_options(path, options, allow_device)
     local format = weight_path(path)
     assert(options == nil or type(options) == "table", "expected Safetensors read options")
+    local widen_half, target, target_dtype = false, "cpu", nil
     for key, value in pairs(options or {}) do
-        assert(key == "float16" and value == "float32", "invalid Safetensors read option: " .. tostring(key))
+        if key == "float16" then
+            assert(value == "float32", "invalid Safetensors read option: " .. tostring(key))
+            widen_half = true
+        elseif key == "device" and allow_device then
+            assert(type(value) == "string" and value ~= "", "invalid Safetensors read option: device")
+            local ok, normalized = pcall(device_module.normalize, value)
+            assert(ok, "invalid Safetensors read option: device")
+            target = normalized
+        elseif key == "dtype" and allow_device then
+            assert(type(value) == "string" and value ~= "", "invalid Safetensors read option: dtype")
+            local ok, resolved = pcall(dtype_module.resolve, value)
+            assert(ok and dtype_module.is_floating(resolved.name), "invalid Safetensors read option: dtype")
+            target_dtype = resolved.name
+        else
+            error("invalid Safetensors read option: " .. tostring(key), 0)
+        end
     end
-    return options and options.float16 == "float32", format
+    return widen_half, target, format, target_dtype
 end
 
 function checkpoint.read_tensors(path, options)
     capture.require_eager("reading Safetensors")
-    local widen_half, format = tensor_read_options(path, options)
+    local widen_half, target, format, target_dtype = tensor_read_options(path, options, true)
     local saved
     if format == "sharded" then
         saved = sharded.read(path, widen_half)
     else
         saved = checkpoint_file.with_file(path, "rb", function(file) return safetensors.read(file, widen_half) end)
+    end
+    for name, value in pairs(saved.tensors) do
+        local current = value
+        if target_dtype and dtype_module.is_floating(current:dtype()) and current:dtype() ~= target_dtype then
+            current = current:cast(target_dtype)
+        end
+        if target ~= "cpu" then current = current:to(target) end
+        saved.tensors[name] = current
     end
     return saved.tensors, saved.metadata
 end
@@ -105,7 +131,7 @@ end
 function checkpoint.with_tensors(path, operation, options)
     capture.require_eager("reading Safetensors")
     assert(type(operation) == "function", "expected a Safetensors reader callback")
-    local widen_half, format = tensor_read_options(path, options)
+    local widen_half, _, format = tensor_read_options(path, options, false)
     if format == "sharded" then return sharded.with_reader(path, widen_half, operation) end
     return checkpoint_file.with_file(path, "rb", function(file)
         return operation(safetensors.reader(file, widen_half))

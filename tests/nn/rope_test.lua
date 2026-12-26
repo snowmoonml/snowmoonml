@@ -3,6 +3,7 @@
 
 local sm = require("snowmoon")
 local check = require("tests.check")
+local scaling_fixture = require("tests.fixtures.rope_scaling")
 local rope, tables = sm.nn.rope, sm.nn.rope_tables
 
 return function(device)
@@ -106,6 +107,102 @@ return function(device)
     end
     check.tensor(rope(sm.zeros({ 1, 1, 0, 4 }, { device = device })), { 1, 1, 0, 4 }, {})
 
+    do
+        local fixture = scaling_fixture
+        for _, case in ipairs(fixture.cases) do
+            local positions = positions(case.positions, { #case.positions }, "int32")
+            local options = { dims = case.width, base = case.base, device = device }
+            if case.scaling ~= nil then options.scaling = case.scaling end
+            local actual = tables(positions, options)
+            local actual_shape = actual:shape()
+            assert(#actual_shape == 2 and actual_shape[1] == #case.positions and actual_shape[2] == case.width,
+                "scaling fixture shape " .. case.name)
+            for row = 1, #case.positions do
+                for column = 1, case.width do
+                    local expected = case.expected[row][column]
+                    local value = actual:get(row, column)
+                    local delta = math.abs(value - expected)
+                    assert(delta <= case.tolerance,
+                        ("rope scaling fixture %s row %d col %d: expected %.9g got %.9g"):format(
+                            case.name, row, column, expected, value))
+                end
+            end
+        end
+
+        local yarn = { type = "yarn", factor = 2, original_max_position_embeddings = 16 }
+        local yarn_positions = positions({ 0, 1, 7, 16 }, { 4 }, "int64")
+        local direct_tables = tables(yarn_positions, { dims = 8, base = 10000, scaling = yarn, device = device })
+        local from_scaling = tables(yarn_positions,
+            { dims = 8, base = 10000, scaling = yarn, device = device })
+        close(from_scaling, direct_tables)
+        local linear_tables = tables(yarn_positions, { dims = 8, base = 10000, scaling_factor = 2, device = device })
+        local linear_config = tables(yarn_positions,
+            { dims = 8, base = 10000, scaling = { type = "linear", factor = 2 }, device = device })
+        close(linear_tables, linear_config)
+        local default_alias = tables(yarn_positions,
+            { dims = 8, base = 10000, scaling = { rope_type = "default" }, device = device })
+        close(default_alias, tables(yarn_positions, { dims = 8, base = 10000, device = device }))
+        local yarn_alias = tables(yarn_positions,
+            { dims = 8, base = 10000, scaling = { rope_type = "yarn", factor = 2,
+                original_max_position_embeddings = 16 }, device = device })
+        close(yarn_alias, from_scaling)
+
+        local scaled_input = input({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24 }, { 1, 1, 3, 8 })
+        local scaled_by_tables = rope(scaled_input, { tables = direct_tables:slice(1, 1, 3) })
+        local scaled_direct = rope(scaled_input, { positions = positions({ 0, 1, 7 }, { 3 }, "int64"),
+            dims = 8, base = 10000, scaling = yarn })
+        close(scaled_direct, scaled_by_tables)
+        local scaled_grad = sm.grad(function(value)
+            return (rope(value, { positions = positions({ 0, 1, 7 }, { 3 }, "int64"),
+                dims = 8, base = 10000, scaling = yarn }) * scaled_input):sum()
+        end)(scaled_input)
+        local table_grad = sm.grad(function(value)
+            return (rope(value, { tables = direct_tables:slice(1, 1, 3) }) * scaled_input):sum()
+        end)(scaled_input)
+        close(scaled_grad, table_grad)
+        local compiled_scaling = sm.jit(function(value, position)
+            return rope(value, { positions = position, dims = 8, base = 10000, scaling = yarn })
+        end)
+        local jit_positions = positions({ 2, 3, 16 }, { 3 }, "int64")
+        close(compiled_scaling(scaled_input, jit_positions),
+            rope(scaled_input, { positions = jit_positions, dims = 8, base = 10000, scaling = yarn }))
+
+        check.fails("scaling and scaling_factor are mutually exclusive", function()
+            tables(yarn_positions, { dims = 8, scaling_factor = 2, scaling = yarn })
+        end)
+        check.fails("rope scaling must be an object", function()
+            tables(yarn_positions, { dims = 8, scaling = "yarn" })
+        end)
+        check.fails("type is unsupported", function()
+            tables(yarn_positions, { dims = 8, scaling = { type = "dynamic", factor = 2 } })
+        end)
+        check.fails("type and rope_type must match", function()
+            tables(yarn_positions, { dims = 8, scaling = { type = "yarn", rope_type = "linear", factor = 2 } })
+        end)
+        check.fails("original_max_position_embeddings is required", function()
+            tables(yarn_positions, { dims = 8, scaling = { type = "yarn", factor = 2 } })
+        end)
+        check.fails("factor must be finite and at least 1", function()
+            tables(yarn_positions, { dims = 8, scaling = { type = "yarn", factor = 0.5,
+                original_max_position_embeddings = 16 } })
+        end)
+        check.fails("beta_fast must be at least beta_slow", function()
+            tables(yarn_positions, { dims = 8, scaling = { type = "yarn", factor = 2,
+                original_max_position_embeddings = 16, beta_fast = 2, beta_slow = 4 } })
+        end)
+        check.fails("attention_factor must be finite and greater than 0", function()
+            tables(yarn_positions, { dims = 8, scaling = { type = "yarn", factor = 2,
+                original_max_position_embeddings = 16, attention_factor = 0 } })
+        end)
+        check.fails("base greater than 1", function()
+            tables(yarn_positions, { dims = 8, base = 1, scaling = { type = "yarn", factor = 2,
+                original_max_position_embeddings = 16 } })
+        end)
+        check.fails("already encode base and positions", function()
+            rope(scaled_input, { tables = direct_tables:slice(1, 1, 3), scaling = yarn })
+        end)
+    end
+
     check.fails("positive even integer", function() rope(head) end)
     check.fails("fit the input head width", function() rope(head, { dims = 6 }) end)
     check.fails("rope layout", function() rope(two, { layout = false }) end)
@@ -163,5 +260,5 @@ return function(device)
             assert((reverse - mixed):abs():max():get() <= 1e-5)
         end
     end
-    print("PASS " .. device .. " RoPE layouts, tables, offsets, explicit positions, BF16, JIT, and gradients")
+    print("PASS " .. device .. " RoPE layouts, tables, offsets, explicit positions, BF16, JIT, scaling, and gradients")
 end

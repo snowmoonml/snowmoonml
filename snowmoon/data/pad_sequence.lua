@@ -8,7 +8,7 @@ local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
 local fields = { padding_value = true, padding_side = true, return_lengths = true, return_mask = true,
-    pad_to_multiple_of = true }
+    pad_to_multiple_of = true, max_length = true, truncation_side = true }
 
 return function(sequences, options)
     capture.require_eager("padding sequences")
@@ -42,6 +42,14 @@ return function(sequences, options)
         assert(type(multiple) == "number" and multiple >= 1 and multiple < 2^53 and multiple % 1 == 0,
             "pad_sequence pad_to_multiple_of must be a positive exact integer")
     end
+    local max_length_limit = options.max_length
+    if max_length_limit ~= nil then
+        assert(type(max_length_limit) == "number" and max_length_limit >= 1 and max_length_limit < 2^53
+            and max_length_limit % 1 == 0, "pad_sequence max_length must be a positive exact integer")
+    end
+    local truncation_side = options.truncation_side or "right"
+    assert(truncation_side == "right" or truncation_side == "left",
+        "pad_sequence truncation_side must be 'right' or 'left'")
     local first = assert(tensor.state(sequences[1]), "pad_sequence expects tensors")
     local rank = #first.shape
     assert(rank >= 1, "pad_sequence expects sequences with at least one dimension")
@@ -57,8 +65,10 @@ return function(sequences, options)
         for axis = 2, rank do
             assert(state.shape[axis] == trailing[axis - 1], "pad_sequence trailing dimensions must match")
         end
-        lengths[index] = state.shape[1]
-        if state.shape[1] > max_length then max_length = state.shape[1] end
+        local effective = state.shape[1]
+        if max_length_limit ~= nil and effective > max_length_limit then effective = max_length_limit end
+        lengths[index] = effective
+        if effective > max_length then max_length = effective end
     end
     if multiple ~= nil and max_length > 0 then
         max_length = math.ceil(max_length / multiple) * multiple
@@ -72,10 +82,16 @@ return function(sequences, options)
     tape.no_grad(function()
         for index = 1, count do
             local sequence = sequences[index]
-            local length = sequence:shape()[1]
+            local original = sequence:shape()[1]
+            local length = lengths[index]
             if length > 0 then
+                local source = sequence
+                if original > length then
+                    local first = truncation_side == "left" and (original - length + 1) or 1
+                    source = sequence:slice(1, first, first + length - 1)
+                end
                 local start = padding_side == "left" and (max_length - length + 1) or 1
-                output:select(1, index):slice(1, start, start + length - 1):copy_(sequence)
+                output:select(1, index):slice(1, start, start + length - 1):copy_(source)
                 if mask then
                     mask:select(1, index):slice(1, start, start + length - 1):copy_(
                         tensor.full({ length }, true, { device = first.buffer.device, dtype = "bool" }))

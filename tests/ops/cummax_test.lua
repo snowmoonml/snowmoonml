@@ -27,4 +27,24 @@ assert(grad:shape()[1] == 2 and grad:shape()[2] == 3)
 check.fails("axis must be an exact integer", function() sm.cummax(x, 1.5) end)
 check.fails("out of range", function() sm.cummax(x, 4) end)
 check.fails("floating-point tensor", function() sm.cummax(sm.tensor({ 1, 2 }, { 2 }, { dtype = "int64" }), 1) end)
-print("PASS cummax/cummin values, indices, methods, BF16, gradients, and validation")
+do
+    local eager_v, eager_i = sm.cummax(x, 2)
+    local jit_v, jit_i = sm.jit(function(value)
+        local v, i = sm.cummax(value, 2)
+        return v, i
+    end)(x)
+    check.tensor(jit_v, eager_v:shape(), eager_v:to_table({ flat = true }), 0)
+    check.tensor(jit_i:cast("float32"), eager_v:shape(), eager_i:cast("float32"):to_table({ flat = true }), 0)
+    local mapped_v, mapped_i = sm.vmap(function(row)
+        local v, i = sm.cummax(row, 1)
+        return v, i
+    end)(x)
+    assert(table.concat(mapped_v:shape(), "x") == "2x3" and table.concat(mapped_i:shape(), "x") == "2x3")
+    local single_values, single_indices = sm.jit(function(value)
+        local v, i = sm.cummax(value, 1)
+        return v, i
+    end)(sm.tensor({ 5 }, { 1 }))
+    check.tensor(single_values, { 1 }, { 5 }, 0)
+    check.tensor(single_indices:cast("float32"), { 1 }, { 1 }, 0)
+end
+print("PASS cummax/cummin values, indices, methods, BF16, gradients, JIT/vmap, and validation")

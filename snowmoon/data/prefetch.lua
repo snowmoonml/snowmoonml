@@ -103,6 +103,16 @@ local function next_batch(self)
     return unpack(result, 1, result.n)
 end
 
+function methods:reset()
+    idle(self, "resetting prefetch loader")
+    stop(self)
+    local commit = self._loader:prepare_load_state_dict(copy_state(self._initial, 0))
+    assert(type(commit) == "function", "prefetch source must prepare a restore function")
+    commit()
+    self._state, self._finished = copy_state(self._initial, 0), false
+    return self
+end
+
 function methods:next()
     idle(self, "reading a prefetched batch")
     self._busy = true
@@ -189,8 +199,10 @@ return function(loader, options)
     local runner = options.runner
     if runner == nil then runner = os.getenv("SNOWMOON_LUAJIT") or current_runner() end
     assert(valid_string(runner), "prefetch runner must be a LuaJIT executable path")
+    local initial = snapshot(loader)
     return setmetatable({ _loader = loader, _map = options.map, _map_id = map_id, _runner = runner,
         _workers = integer(workers, 1, 2^31 - 1, "prefetch workers"),
         _limit = integer(limit, 1024, 2^31 - 1, "prefetch max_batch_bytes"), _timeout = timeout,
-        _pool = {}, _pending = {}, _state = snapshot(loader), _finished = false }, metatable)
+        _pool = {}, _pending = {}, _initial = copy_state(initial, 0), _state = initial,
+        _finished = false }, metatable)
 end

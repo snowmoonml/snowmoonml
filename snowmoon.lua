@@ -86,6 +86,8 @@ local ctc_loss = require("snowmoon.ops.composites.ctc")
 local ctc_decode = require("snowmoon.nn.ctc_decode")
 local dropout = require("snowmoon.ops.composites.dropout")
 local Dropout = require("snowmoon.nn.dropout")
+local alpha_dropout = require("snowmoon.nn.alpha_dropout")
+local lp_pool = require("snowmoon.nn.lp_pool")
 local dropout_nd = require("snowmoon.nn.dropout_nd")
 local gelu = require("snowmoon.ops.composites.gelu")
 local silu = require("snowmoon.ops.primitives.silu")
@@ -114,6 +116,8 @@ local hamming_metric = require("snowmoon.metrics.hamming")
 local multilabel_metrics = require("snowmoon.metrics.multilabel")
 local standard_metrics = require("snowmoon.metrics.standard")
 local text_metrics = require("snowmoon.metrics.text")
+local evaluation = require("snowmoon.eval.init")
+local diagnostics = require("snowmoon.diagnostics.init")
 local tokenizer = require("snowmoon.data.tokenizer")
 local generation = require("snowmoon.generation.init")
 local einsum = require("snowmoon.ops.composites.einsum")
@@ -123,6 +127,7 @@ local statistics_extra = require("snowmoon.ops.composites.statistics_extra")
 local indexing_extra = require("snowmoon.ops.composites.indexing_extra")
 local transformer = require("snowmoon.nn.transformer")
 local batches = require("snowmoon.data.batches")
+local chat_data = require("snowmoon.data.chat")
 local wav = require("snowmoon.data.wav")
 local log_mel = require("snowmoon.data.log_mel")
 local word_errors = require("snowmoon.data.word_errors")
@@ -275,11 +280,12 @@ tensor.bind("index_copy", indexing_extra.index_copy)
 tensor.bind("index_copy_", indexing_extra.index_copy_)
 tensor.bind("index_fill", indexing_extra.index_fill)
 tensor.bind("index_fill_", indexing_extra.index_fill_)
+tensor.bind("gather_nd", indexing_extra.gather_nd); tensor.bind("scatter_nd", indexing_extra.scatter_nd)
 tensor.bind("normalize_", normalize_nn.normalize_)
 tensor.bind("sign_", inplace.sign_)
 tensor.bind("tril_", inplace.tril_)
 tensor.bind("triu_", inplace.triu_)
-tensor.bind("kthvalue", statistics_extra.kthvalue)
+tensor.bind("kthvalue", statistics_extra.kthvalue); tensor.bind("quantile", statistics_extra.quantile); tensor.bind("lu", linalg_ops.lu)
 tensor.bind("trapezoid", statistics_extra.trapezoid)
 tensor.bind("cumulative_trapezoid", statistics_extra.cumulative_trapezoid)
 tensor.bind("atleast_1d", shape_ops.atleast_1d)
@@ -349,6 +355,8 @@ tensor.bind("vander", linalg_ops.vander)
 tensor.bind("solve_triangular", linalg_ops.solve_triangular)
 tensor.bind("cholesky_solve", linalg_ops.cholesky_solve)
 tensor.bind("cholesky_inverse", linalg_ops.cholesky_inverse)
+tensor.bind("cov", linalg_ops.cov)
+tensor.bind("corrcoef", linalg_ops.corrcoef)
 tensor.bind("svd", linalg_ops.svd)
 tensor.bind("eigh", linalg_ops.eigh)
 tensor.bind("svdvals", linalg_ops.svdvals)
@@ -407,6 +415,7 @@ tensor.bind("pixel_unshuffle", pixel.pixel_unshuffle)
 tensor.bind("cosine_similarity", similarity.cosine_similarity)
 tensor.bind("cosine_embedding_loss", similarity.cosine_embedding_loss)
 tensor.bind("triplet_margin_loss", triplet_nn.triplet_margin_loss)
+tensor.bind("triplet_margin_with_distance_loss", triplet_nn.triplet_margin_with_distance_loss)
 tensor.bind("multi_margin_loss", multi_margin_nn.multi_margin_loss)
 tensor.bind("scaled_dot_product_attention", scaled_dot_product_attention)
 tensor.bind("embedding_bag", embedding.apply_bag)
@@ -414,32 +423,29 @@ tensor.bind("leaky_relu", activations.leaky_relu)
 tensor.bind("elu", activations.elu)
 tensor.bind("selu", activations.selu)
 
-local function empty_cache()
-    capture.require_eager("empty_cache")
-    cuda.empty_cache()
-end
+local function empty_cache() capture.require_eager("empty_cache"); cuda.empty_cache() end
+local function set_memory_limit(bytes) capture.require_eager("setting the CUDA pool limit"); return cuda.set_limit(bytes) end
 
-local function set_memory_limit(bytes)
-    capture.require_eager("setting the CUDA pool limit")
-    return cuda.set_limit(bytes)
-end
-
-local function memory_snapshot()
-    capture.require_eager("reading CUDA memory usage")
-    return cuda.snapshot()
-end
+local function memory_snapshot() capture.require_eager("reading CUDA memory usage"); return cuda.snapshot() end
+local function memory_reset_peak() capture.require_eager("resetting CUDA memory peak"); return cuda.reset_peak() end
 
 local function autocast(dtype, fn, ...)
     if type(dtype) == "table" then
         for field in pairs(dtype) do
-            assert(field == "activations", "unknown autocast option: " .. tostring(field))
+            assert(field == "activations" or field == "matmul", "unknown autocast option: " .. tostring(field))
         end
-        return precision.activation_scope(dtype.activations, fn, ...)
+        local activations, matmul = dtype.activations, dtype.matmul
+        if matmul == nil then return precision.activation_scope(activations, fn, ...) end
+        if matmul == "bfloat16" then
+            assert(cuda_matmul.supports_fast_bfloat16(), "BF16 matmul training requires CUDA compute capability 8.0 or newer")
+        end
+        return cuda_matmul.with_precision(matmul, function(...)
+            if activations == nil then return fn(...) end
+            return precision.activation_scope(activations, fn, ...)
+        end, ...)
     end
     if dtype == "float16" then return precision.activation_scope(dtype, fn, ...) end
-    if dtype == "bfloat16" then
-        assert(cuda_matmul.supports_fast_bfloat16(), "BF16 autocast requires CUDA compute capability 8.0 or newer")
-    end
+    if dtype == "bfloat16" then assert(cuda_matmul.supports_fast_bfloat16(), "BF16 autocast requires CUDA compute capability 8.0 or newer") end
     return precision.scope("autocast", dtype, fn, ...)
 end
 
@@ -448,6 +454,7 @@ local construct, full, like_options = creation.construct, creation.full, creatio
 local filled_like, zeros_like, ones_like = creation.filled_like, creation.zeros_like, creation.ones_like
 local full_like, sampled_like, rand_like = creation.full_like, creation.sampled_like, creation.rand_like
 local randn_like, logspace, linspace = creation.randn_like, creation.logspace, creation.linspace
+local geomspace = creation.geomspace
 
 local api = registry.export({
     version = "0.1.0",
@@ -467,6 +474,7 @@ local api = registry.export({
     full = full,
     zeros_like = zeros_like, ones_like = ones_like, full_like = full_like,
     rand_like = rand_like, randn_like = randn_like, linspace = linspace, logspace = logspace,
+    geomspace = geomspace,
     clamp = transforms.clamp, clip = transforms.clip,
     clamp_min = transforms.clamp_min, clamp_max = transforms.clamp_max,
     clip_min = transforms.clip_min, clip_max = transforms.clip_max,
@@ -540,7 +548,7 @@ local api = registry.export({
     pixel_shuffle = pixel.pixel_shuffle, pixel_unshuffle = pixel.pixel_unshuffle,
     cosine_similarity = similarity.cosine_similarity,
     cosine_embedding_loss = similarity.cosine_embedding_loss,
-    triplet_margin_loss = triplet_nn.triplet_margin_loss,
+    triplet_margin_loss = triplet_nn.triplet_margin_loss, triplet_margin_with_distance_loss = triplet_nn.triplet_margin_with_distance_loss,
     multi_margin_loss = multi_margin_nn.multi_margin_loss,
     scaled_dot_product_attention = scaled_dot_product_attention,
     embedding_bag = embedding.apply_bag,
@@ -559,14 +567,15 @@ local api = registry.export({
     searchsorted = movement.searchsorted, bucketize = movement.bucketize,
     rot90 = movement.rot90, tril_indices = movement.tril_indices, triu_indices = movement.triu_indices,
     unflatten = shape_ops.unflatten, take = movement.take,
-    median = statistics_extra.median, kthvalue = statistics_extra.kthvalue,
+    median = statistics_extra.median, kthvalue = statistics_extra.kthvalue, quantile = statistics_extra.quantile,
     index_add = indexing_extra.index_add, index_add_ = indexing_extra.index_add_,
     index_copy = indexing_extra.index_copy, index_copy_ = indexing_extra.index_copy_,
     index_fill = indexing_extra.index_fill, index_fill_ = indexing_extra.index_fill_,
+    gather_nd = indexing_extra.gather_nd, scatter_nd = indexing_extra.scatter_nd,
     normalize_ = normalize_nn.normalize_, sign_ = inplace.sign_, tril_ = inplace.tril_, triu_ = inplace.triu_,
     trapezoid = statistics_extra.trapezoid, cumulative_trapezoid = statistics_extra.cumulative_trapezoid,
     cartesian_prod = movement.cartesian_prod, one_hot = movement.one_hot, bincount = movement.bincount,
-    arange = tensor.arange,
+    arange = creation.arange,
     logsumexp = logsumexp,
     cumsum = cumsum,
     clone = transfer.clone, to_table = transfer.to_table,
@@ -586,7 +595,7 @@ local api = registry.export({
     eye = linalg_ops.eye, diag = linalg_ops.diag, trace = linalg_ops.trace,
     qr = linalg_ops.qr, cholesky = linalg_ops.cholesky,
     solve = linalg_ops.solve, inv = linalg_ops.inv,
-    det = linalg_ops.det, pinv = linalg_ops.pinv, svd = linalg_ops.svd,
+    det = linalg_ops.det, pinv = linalg_ops.pinv, svd = linalg_ops.svd, lu = linalg_ops.lu,
     eigh = linalg_ops.eigh, lstsq = linalg_ops.lstsq,
     matrix_rank = linalg_ops.matrix_rank, cond = linalg_ops.cond,
     svdvals = linalg_ops.svdvals, eigvalsh = linalg_ops.eigvalsh,
@@ -595,11 +604,12 @@ local api = registry.export({
     diagonal = linalg_ops.diagonal, diagflat = linalg_ops.diagflat,
     matrix_power = linalg_ops.matrix_power, matrix_exp = linalg_ops.matrix_exp,
     matrix_norm = linalg_ops.matrix_norm, vector_norm = linalg_ops.vector_norm,
-    cholesky_solve = linalg_ops.cholesky_solve, solve_triangular = linalg_ops.solve_triangular,
+    cholesky_solve = linalg_ops.cholesky_solve, solve_triangular = linalg_ops.solve_triangular, lu_solve = linalg_ops.lu_solve,
     cholesky_inverse = linalg_ops.cholesky_inverse, slogdet = linalg_ops.slogdet,
     vander = linalg_ops.vander, polar = linalg_ops.polar,
     outer = linalg_ops.outer, dot = linalg_ops.dot, cross = linalg_ops.cross, norm = linalg_ops.vector_norm,
-    cg = linalg_ops.cg,
+    vecdot = linalg_ops.vecdot, matrix_transpose = linalg_ops.matrix_transpose,
+    cg = linalg_ops.cg, cov = linalg_ops.cov, corrcoef = linalg_ops.corrcoef,
     addmm = linear_extra.addmm, addmv = linear_extra.addmv, addbmm = linear_extra.addbmm,
     cdist = linear_extra.cdist, tensordot = linear_extra.tensordot,
     addr = linear_extra.addr, kron = linear_extra.kron, block_diag = linear_extra.block_diag,
@@ -626,7 +636,7 @@ local api = registry.export({
         QuantizedLinear = require("snowmoon.nn.quantized_linear").new,
         quantize_linear = require("snowmoon.nn.quantized_linear").from_weight,
         init = require("snowmoon.nn.init"),
-        lora = { attach = lora.attach, parameters = lora.parameters },
+        lora = { attach = lora.attach, merge = lora.merge, unmerge = lora.unmerge, parameters = lora.parameters },
         Module = Module, Sequential = container.Sequential, ModuleList = container.ModuleList,
         Identity = container.Identity, Flatten = container.Flatten,
         ParameterList = container.ParameterList, ParameterDict = container.ParameterDict,
@@ -644,8 +654,8 @@ local api = registry.export({
         circular_pad3d = require("snowmoon.nn.functional").circular_pad3d,
         bilinear = bilinear.bilinear, Bilinear = bilinear.Bilinear,
         normalize = normalize_nn.normalize, Normalize = normalize_nn.Normalize,
-        triplet_margin_loss = triplet_nn.triplet_margin_loss,
-        TripletMarginLoss = triplet_nn.TripletMarginLoss,
+        triplet_margin_loss = triplet_nn.triplet_margin_loss, triplet_margin_with_distance_loss = triplet_nn.triplet_margin_with_distance_loss,
+        TripletMarginLoss = triplet_nn.TripletMarginLoss, TripletMarginWithDistanceLoss = triplet_nn.TripletMarginWithDistanceLoss,
         multi_margin_loss = multi_margin_nn.multi_margin_loss,
         MultiMarginLoss = multi_margin_nn.MultiMarginLoss,
         layer_norm = require("snowmoon.nn.functional").layer_norm,
@@ -655,10 +665,10 @@ local api = registry.export({
         conv_transpose1d = require("snowmoon.nn.functional").conv_transpose1d,
         conv_transpose2d = require("snowmoon.nn.functional").conv_transpose2d,
         conv_transpose3d = require("snowmoon.nn.functional").conv_transpose3d,
-        unfold2d = require("snowmoon.nn.functional").unfold2d,
-        fold2d = require("snowmoon.nn.functional").fold2d,
-        unfold = require("snowmoon.nn.functional").unfold,
-        fold = require("snowmoon.nn.functional").fold,
+        unfold1d = require("snowmoon.nn.functional").unfold1d, fold1d = require("snowmoon.nn.functional").fold1d,
+        unfold2d = require("snowmoon.nn.functional").unfold2d, fold2d = require("snowmoon.nn.functional").fold2d,
+        unfold3d = require("snowmoon.nn.functional").unfold3d, fold3d = require("snowmoon.nn.functional").fold3d,
+        unfold = require("snowmoon.nn.functional").unfold, fold = require("snowmoon.nn.functional").fold,
         embedding = require("snowmoon.nn.functional").embedding,
         ReLU = activation.ReLU, LeakyReLU = activation.LeakyReLU, ELU = activation.ELU, SELU = activation.SELU,
         GELU = activation.GELU, SiLU = activation.SiLU, Sigmoid = activation.Sigmoid, Tanh = activation.Tanh,
@@ -668,7 +678,7 @@ local api = registry.export({
         LogSumExp = activation.LogSumExp,
         LocalResponseNorm = activation.LocalResponseNorm,
         local_response_norm = activation.local_response_norm,
-        pairwise_distance = similarity.pairwise_distance,
+        pairwise_distance = similarity.pairwise_distance, PairwiseDistance = similarity.PairwiseDistance,
         one_hot = movement.one_hot, cdist = linear_extra.cdist,
         batch_norm = batch_norm_fn,
         RReLU = rrelu_nn.RReLU, rrelu = rrelu_nn.rrelu,
@@ -690,10 +700,12 @@ local api = registry.export({
         RNN = recurrent.RNN, RNNCell = recurrent.RNNCell,
         ConvTranspose1d = conv_transpose.ConvTranspose1d, ConvTranspose2d = conv_transpose.ConvTranspose2d,
         ConvTranspose3d = conv_transpose.ConvTranspose3d,
-        Unfold2d = fold.Unfold2d, Fold2d = fold.Fold2d,
-        Unfold = fold.Unfold2d, Fold = fold.Fold2d,
+        Unfold1d = fold.Unfold1d, Fold1d = fold.Fold1d, Unfold2d = fold.Unfold2d, Fold2d = fold.Fold2d,
+        Unfold3d = fold.Unfold3d, Fold3d = fold.Fold3d, Unfold = fold.Unfold2d, Fold = fold.Fold2d,
         MaxPool2d = pooling.MaxPool2d, AvgPool2d = pooling.AvgPool2d, resize2d = resize2d,
+        LPPool2d = lp_pool.LPPool2d,
         MaxPool3d = volume_pooling.MaxPool3d, AvgPool3d = volume_pooling.AvgPool3d,
+        LPPool3d = lp_pool.LPPool3d,
         AdaptiveMaxPool2d = volume_pooling.AdaptiveMaxPool2d, AdaptiveAvgPool2d = volume_pooling.AdaptiveAvgPool2d,
         AdaptiveMaxPool3d = volume_pooling.AdaptiveMaxPool3d, AdaptiveAvgPool3d = volume_pooling.AdaptiveAvgPool3d,
         cross_entropy = cross_entropy, binary_cross_entropy_with_logits = binary_cross_entropy_with_logits,
@@ -719,8 +731,10 @@ local api = registry.export({
         BCEWithLogitsLoss = criteria.BCEWithLogitsLoss, KLDivLoss = criteria.KLDivLoss,
         CTCLoss = criteria.CTCLoss,
         Dropout = Dropout, Dropout1d = dropout_nd.Dropout1d, Dropout2d = dropout_nd.Dropout2d,
-        Dropout3d = dropout_nd.Dropout3d,
-        dropout = dropout,
+        Dropout3d = dropout_nd.Dropout3d, AlphaDropout = alpha_dropout.AlphaDropout,
+        FeatureAlphaDropout = alpha_dropout.FeatureAlphaDropout,
+        dropout = dropout, alpha_dropout = alpha_dropout.alpha_dropout,
+        feature_alpha_dropout = alpha_dropout.feature_alpha_dropout,
         dropout1d = nn_functional.dropout1d, dropout2d = nn_functional.dropout2d,
         dropout3d = nn_functional.dropout3d,
         Embedding = embedding.Embedding, EmbeddingBag = embedding.EmbeddingBag, embedding_bag = embedding.apply_bag,
@@ -761,17 +775,17 @@ local api = registry.export({
         pixel_shuffle = pixel.pixel_shuffle, pixel_unshuffle = pixel.pixel_unshuffle,
         PixelShuffle = pixel.PixelShuffle, PixelUnshuffle = pixel.PixelUnshuffle,
         channel_shuffle = pixel.channel_shuffle, ChannelShuffle = pixel.ChannelShuffle,
-        MaxPool1d = pool1d.MaxPool1d, AvgPool1d = pool1d.AvgPool1d,
+        MaxPool1d = pool1d.MaxPool1d, AvgPool1d = pool1d.AvgPool1d, LPPool1d = lp_pool.LPPool1d,
         AdaptiveMaxPool1d = pool1d.AdaptiveMaxPool1d, AdaptiveAvgPool1d = pool1d.AdaptiveAvgPool1d,
-        max_pool1d = require("snowmoon.nn.functional").max_pool1d,
+        max_pool1d = require("snowmoon.nn.functional").max_pool1d, lp_pool1d = require("snowmoon.nn.functional").lp_pool1d,
         avg_pool1d = require("snowmoon.nn.functional").avg_pool1d,
         adaptive_max_pool1d = require("snowmoon.nn.functional").adaptive_max_pool1d,
         adaptive_avg_pool1d = require("snowmoon.nn.functional").adaptive_avg_pool1d,
-        max_pool2d = require("snowmoon.nn.functional").max_pool2d,
+        max_pool2d = require("snowmoon.nn.functional").max_pool2d, lp_pool2d = require("snowmoon.nn.functional").lp_pool2d,
         avg_pool2d = require("snowmoon.nn.functional").avg_pool2d,
         adaptive_max_pool2d = require("snowmoon.nn.functional").adaptive_max_pool2d,
         adaptive_avg_pool2d = require("snowmoon.nn.functional").adaptive_avg_pool2d,
-        max_pool3d = require("snowmoon.nn.functional").max_pool3d,
+        max_pool3d = require("snowmoon.nn.functional").max_pool3d, lp_pool3d = require("snowmoon.nn.functional").lp_pool3d,
         avg_pool3d = require("snowmoon.nn.functional").avg_pool3d,
         adaptive_max_pool3d = require("snowmoon.nn.functional").adaptive_max_pool3d,
         adaptive_avg_pool3d = require("snowmoon.nn.functional").adaptive_avg_pool3d,
@@ -808,7 +822,7 @@ local api = registry.export({
         clip_grad_value_ = grad_clip.clip_grad_value_,
         clip_by_global_value = grad_clip.clip_by_global_value,
         accumulate_gradients = accumulate_gradients },
-    data = { batches = batches, stream = require("snowmoon.data.stream"), lines = require("snowmoon.data.lines"),
+    data = { batches = batches, stream = require("snowmoon.data.stream"), lines = require("snowmoon.data.lines"), mmap = require("snowmoon.data.memmap"),
         jsonl = require("snowmoon.data.jsonl"), csv = require("snowmoon.data.csv"),
         shard = require("snowmoon.data.shard"), shuffle = require("snowmoon.data.shuffle"),
         slice = require("snowmoon.data.slice"), map = require("snowmoon.data.map"),
@@ -838,9 +852,18 @@ local api = registry.export({
         pad_sequence = require("snowmoon.data.pad_sequence"),
         pack_sequences = require("snowmoon.data.pack_sequences"),
         document_mask = require("snowmoon.ops.composites.document_mask"),
-        prefetch = require("snowmoon.data.prefetch"),
+        select = require("snowmoon.data.select"),
+        json_write = require("snowmoon.data.writers").json_write,
+        jsonl_write = require("snowmoon.data.writers").jsonl_write,
+        csv_write = require("snowmoon.data.writers").csv_write,
+        tsv_write = require("snowmoon.data.writers").tsv_write,
+        lines_write = require("snowmoon.data.writers").lines_write, bytes_write = require("snowmoon.data.writers").bytes_write,
+        chat = chat_data,
+        bytes = require("snowmoon.data.bytes"), prefetch = require("snowmoon.data.prefetch"),
         wav = wav, log_mel = log_mel, word_errors = word_errors },
     tokenizer = tokenizer,
+    eval = evaluation,
+    diagnostics = diagnostics,
     metrics = { accuracy = classification_metrics.accuracy, iou = classification_metrics.iou,
         precision = classification_metrics.precision, recall = classification_metrics.recall,
         f1 = classification_metrics.f1, specificity = classification_metrics.specificity,
@@ -872,7 +895,7 @@ local api = registry.export({
         negative_predictive_value_score = classification_metrics.negative_predictive_value,
         confusion_matrix = confusion_metrics.confusion_matrix,
         roc_auc = ranking_metrics.roc_auc, average_precision = ranking_metrics.average_precision,
-        roc_curve = ranking_metrics.roc_curve, precision_recall_curve = ranking_metrics.precision_recall_curve,
+        roc_curve = ranking_metrics.roc_curve, precision_recall_curve = ranking_metrics.precision_recall_curve, ndcg = ranking_metrics.ndcg, ndcg_score = ranking_metrics.ndcg, dcg = ranking_metrics.dcg, dcg_score = ranking_metrics.dcg,
         balanced_accuracy = standard_metrics.balanced_accuracy,
         mcc = standard_metrics.mcc, matthews_corrcoef = standard_metrics.matthews_corrcoef,
         calibration_error = standard_metrics.calibration_error,
@@ -889,8 +912,10 @@ local api = registry.export({
         character_error_rate = text_metrics.character_error_rate,
         wer = text_metrics.word_error_rate, cer = text_metrics.character_error_rate,
         bleu_score = text_metrics.bleu, rouge_score = text_metrics.rouge,
-        perplexity_score = text_metrics.perplexity,
+        perplexity_score = text_metrics.perplexity, chrf = text_metrics.chrf, chrf_score = text_metrics.chrf,
         accuracy_score = classification_metrics.accuracy,
+        categorical_accuracy = classification_metrics.accuracy,
+        sparse_categorical_accuracy = classification_metrics.accuracy,
         precision_score = classification_metrics.precision,
         recall_score = classification_metrics.recall,
         f1_score = classification_metrics.f1,
@@ -925,12 +950,13 @@ local api = registry.export({
         rmsle = regression_metrics.root_mean_squared_log_error,
         max_error = regression_metrics.max_error,
         maxerr = regression_metrics.max_error,
+        hamming = hamming_metric,
         hamming_loss = hamming_metric,
         hamming_error = hamming_metric,
         error_rate = hamming_metric,
         misclassification_rate = hamming_metric,
         zero_one_loss = hamming_metric,
-        multilabel_hamming = multilabel_metrics.multilabel_hamming,
+        multilabel_hamming = multilabel_metrics.multilabel_hamming, multilabel_fbeta = multilabel_metrics.multilabel_fbeta, multilabel_subset_accuracy = multilabel_metrics.multilabel_subset_accuracy, multilabel_confusion_matrix = multilabel_metrics.multilabel_confusion_matrix,
         dice = classification_metrics.f1, dice_score = classification_metrics.f1,
         dice_coefficient = classification_metrics.f1,
         jaccard = classification_metrics.iou, jaccard_score = classification_metrics.iou,
@@ -946,6 +972,16 @@ local api = registry.export({
             assert(type(options) == "table" and options.top_k ~= nil,
                 "top_k_accuracy_score requires an options table with top_k")
             return classification_metrics.accuracy(options)
+        end,
+        top_k_categorical_accuracy = function(options)
+            assert(type(options) == "table" and options.top_k ~= nil,
+                "top_k_categorical_accuracy requires an options table with top_k")
+            return classification_metrics.accuracy(options)
+        end,
+        sparse_top_k_categorical_accuracy = function(options)
+            assert(type(options) == "table" and options.top_k ~= nil,
+                "sparse_top_k_categorical_accuracy requires an options table with top_k")
+            return classification_metrics.accuracy(options)
         end },
     cuda = { graph = require("snowmoon.jit.cuda_graph"), is_available = cuda.is_available, deterministic = precision.deterministic,
         Stream = streams.new, Event = streams.event, current_stream = streams.current, default_stream = streams.default,
@@ -955,7 +991,7 @@ local api = registry.export({
         set_memory_limit = metal.set_memory_limit },
     rocm = { is_available = rocm.is_available, synchronize = rocm.synchronize, stats = rocm.stats, info = rocm.info },
     memory = { stats = cuda.stats, scope = memory.scope, empty_cache = empty_cache,
-        set_limit = set_memory_limit, snapshot = memory_snapshot },
+        set_limit = set_memory_limit, snapshot = memory_snapshot, reset_peak = memory_reset_peak },
 })
 
 require("snowmoon.testing.aliases")(api)

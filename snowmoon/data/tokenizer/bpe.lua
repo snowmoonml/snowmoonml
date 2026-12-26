@@ -8,6 +8,8 @@ local cp_to_byte = text.cp_to_byte
 local build_literal_entries = common.build_literal_entries
 local build_vocab = common.build_vocab
 local check_options = common.check_options
+local normalize_id_input = common.normalize_id_input
+local normalize_id_batch = common.normalize_id_batch
 local copy_added_tokens = common.copy_added_tokens
 local copy_pairs = common.copy_pairs
 local copy_strings = common.copy_strings
@@ -159,6 +161,11 @@ local function merge_symbols(symbols, rank)
     return symbols
 end
 
+function methods_bpe:normalize(text)
+    assert(type(text) == "string", "BPE normalize expects a string")
+    return self._normalizer and self._normalizer.literal(text) or text
+end
+
 function methods_bpe:tokenize(text)
     assert(type(text) == "string", "BPE tokenize expects a string")
     local tokens, first_segment = {}, true
@@ -207,6 +214,16 @@ function methods_bpe:get_vocab()
     return result
 end
 
+function methods_bpe:tokenize_batch(texts)
+    assert(type(texts) == "table", "BPE tokenize_batch expects a text array")
+    local result = {}
+    for index = 1, #texts do
+        assert(type(texts[index]) == "string", "BPE tokenize_batch texts must be strings")
+        result[index] = self:tokenize(texts[index])
+    end
+    return result
+end
+
 function methods_bpe:convert_tokens_to_ids(tokens)
     assert(type(tokens) == "table", "convert_tokens_to_ids expects a token array")
     local ids = {}
@@ -224,7 +241,7 @@ function methods_bpe:convert_tokens_to_ids(tokens)
 end
 
 function methods_bpe:convert_ids_to_tokens(ids)
-    assert(type(ids) == "table", "convert_ids_to_tokens expects an ID array")
+    ids = normalize_id_input(ids, "convert_ids_to_tokens")
     local tokens = {}
     for index = 1, #ids do tokens[index] = self:id_to_token(ids[index]) end
     return tokens
@@ -264,7 +281,7 @@ function methods_bpe:encode_batch(texts, options)
 end
 
 function methods_bpe:decode(ids, options)
-    assert(type(ids) == "table", "BPE decode expects an ID array")
+    ids = normalize_id_input(ids, "BPE decode")
     options = check_options(options, { skip_special_tokens = true }, "BPE decode")
     assert(options.skip_special_tokens == nil or type(options.skip_special_tokens) == "boolean",
         "BPE decode skip_special_tokens must be a boolean")
@@ -296,11 +313,13 @@ function methods_bpe:decode(ids, options)
 end
 
 function methods_bpe:decode_batch(id_lists, options)
-    assert(type(id_lists) == "table", "BPE decode_batch expects an ID array array")
+    id_lists = normalize_id_batch(id_lists, "BPE decode_batch")
     local result = {}
     for index = 1, #id_lists do result[index] = self:decode(id_lists[index], options) end
     return result
 end
+
+methods_bpe.batch_decode = methods_bpe.decode_batch
 
 function methods_bpe:state_dict()
     local special_tokens = {}

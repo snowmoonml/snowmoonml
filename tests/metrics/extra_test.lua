@@ -138,6 +138,23 @@ return function(device)
         sm.metrics.confusion_matrix({ num_classes = 3, normalize = "row" })
     end)
 
+    -- Confusion matrix label selection preserves requested order and drops other samples.
+    local selected = sm.metrics.confusion_matrix({ num_classes = 4, labels = { 3, 1 } })
+    selected:update(sm.indices({ 3, 1, 2, 4, 3 }), sm.indices({ 3, 1, 1, 4, 1 }))
+    expect_matrix(selected:compute(), { { 1, 0 }, { 1, 1 } }, "label subset")
+    local selected_norm = sm.metrics.confusion_matrix({ num_classes = 4, labels = { 1, 3 }, normalize = "true" })
+    selected_norm:update(sm.indices({ 1, 3 }), sm.indices({ 1, 1 }))
+    expect_matrix(selected_norm:compute(), { { 0.5, 0.5 }, { 0, 0 } }, "label subset normalize")
+    check.fails("non-empty dense array", function()
+        sm.metrics.confusion_matrix({ num_classes = 4, labels = {} })
+    end)
+    check.fails("must be unique", function()
+        sm.metrics.confusion_matrix({ num_classes = 4, labels = { 1, 1 } })
+    end)
+    check.fails("outside the class range", function()
+        sm.metrics.confusion_matrix({ num_classes = 4, labels = { 5 } })
+    end)
+
     -- Ranking fixture parity.
     for _, case in ipairs(fixture.ranking_cases) do
         local metric = sm.metrics[case.mode](case.options)
@@ -397,5 +414,86 @@ return function(device)
             sm.indices({ 1, 2 }, { 2 }, placement),
             { sample_weight = sm.tensor({ 1, 2 }, { 2 }, { device = device, dtype = "float32" }) })
     end)
-    print("PASS " .. device .. " confusion matrix, ROC AUC, average precision, OVO/micro, streaming, masks, and validation")
+    do
+        local placement = { device = device, dtype = "float64" }
+        local targets = sm.tensor({ 3, 2, 1, 0, 2, 1 }, { 2, 3 }, placement)
+        local scores = sm.tensor({ 0.1, 0.9, 0.4, 0.8, 0.1, 0.2 }, { 2, 3 }, placement)
+        local function near(actual, expected, label)
+            assert(math.abs(actual - expected) <= 1e-9, ("%s: %.12g vs %.12g"):format(label, actual, expected))
+        end
+        near(sm.metrics.ndcg():update(scores, targets):compute(), 0.7437048629267515, "ndcg all")
+        near(sm.metrics.ndcg_score({ k = 2 }):update(scores, targets):compute(), 0.4285660740369103, "ndcg k2")
+        local streamed = sm.metrics.ndcg()
+        streamed:update(scores:select(1, 1):reshape({ 1, 3 }), targets:select(1, 1):reshape({ 1, 3 }))
+        streamed:update(scores:select(1, 2):reshape({ 1, 3 }), targets:select(1, 2):reshape({ 1, 3 }))
+        near(streamed:compute(), 0.7437048629267515, "ndcg stream")
+        near(sm.metrics.ndcg():update(
+            sm.tensor({ 0.5, 0.5, 0.1, 0, 0, 0 }, { 2, 3 }, placement),
+            sm.tensor({ 2, 1, 0, 0, 0, 0 }, { 2, 3 }, placement)):compute(),
+            0.46492967496305, "ndcg ties")
+        near(sm.metrics.ndcg():update(sm.ones({ 1, 3 }, placement), sm.zeros({ 1, 3 }, placement)):compute(),
+            0, "ndcg zero relevance")
+        local mask = sm.tensor({ true, true, true, false, false, false }, { 2, 3 }, { device = device, dtype = "bool" })
+        near(sm.metrics.ndcg():update(scores, targets, { mask = mask }):compute(),
+            0.43375174628471863, "ndcg mask")
+        local weights = sm.tensor({ 3, 1 }, { 2 }, placement)
+        near(sm.metrics.ndcg():update(scores, targets, { sample_weight = weights }):compute(),
+            0.8056041777480943, "ndcg sample_weight")
+        local reset = sm.metrics.ndcg():update(scores, targets)
+        assert(reset:reset() == reset and reset:compute() == 0)
+        check.fails("unknown metric option: extra", function() sm.metrics.ndcg({ extra = 1 }) end)
+        check.fails("ndcg k must be a positive integer", function() sm.metrics.ndcg({ k = 0 }) end)
+        check.fails("must have the same shape", function()
+            sm.metrics.ndcg():update(scores, sm.tensor({ 1, 2 }, { 2 }, placement))
+        end)
+        check.fails("ndcg expects floating-point prediction scores", function()
+            sm.metrics.ndcg():update(sm.indices({ 1, 2 }, { 1, 2 }, { device = device, dtype = "int64" }), targets:select(1, 1):reshape({ 1, 3 }))
+        end)
+        check.fails("ndcg targets must be finite and non-negative", function()
+            sm.metrics.ndcg():update(scores, sm.tensor({ -1, 2, 3, 0, 1, 2 }, { 2, 3 }, placement))
+        end)
+        check.fails("ndcg prediction scores must be finite", function()
+            sm.metrics.ndcg():update(sm.tensor({ 0 / 0, 2, 3, 0, 1, 2 }, { 2, 3 }, placement), targets)
+        end)
+        check.fails("sample_weight must match leading target dimensions", function()
+            sm.metrics.ndcg():update(scores, targets, { sample_weight = sm.tensor({ 1, 2, 3 }, { 3 }, placement) })
+        end)
+        check.fails("ndcg sample_weight must be finite and non-negative", function()
+            sm.metrics.ndcg():update(scores, targets, { sample_weight = sm.tensor({ 1, -1 }, { 2 }, placement) })
+        end)
+        check.fails("unknown metric update option: extra", function()
+            sm.metrics.ndcg():update(scores, targets, { extra = true })
+        end)
+    end
+    do
+        local placement = { device = device, dtype = "float64" }
+        local targets = sm.tensor({ 3, 2, 1, 0, 2, 1 }, { 2, 3 }, placement)
+        local scores = sm.tensor({ 0.1, 0.9, 0.4, 0.8, 0.1, 0.2 }, { 2, 3 }, placement)
+        local function near(actual, expected, label)
+            assert(math.abs(actual - expected) <= 1e-9, ("%s: %.12g vs %.12g"):format(label, actual, expected))
+        end
+        near(sm.metrics.dcg():update(scores, targets):compute(), 2.8809297535714578, "dcg all")
+        near(sm.metrics.dcg_score({ k = 2 }):update(scores, targets):compute(), 1.6309297535714573, "dcg k2")
+        near(sm.metrics.dcg():update(scores, targets, {
+            sample_weight = sm.tensor({ 3, 1 }, { 2 }, placement),
+        }):compute(), 3.5059297535714578, "dcg weights")
+        near(sm.metrics.dcg():update(
+            sm.tensor({ 0.5, 0.5, 0.1, 0, 0, 0 }, { 2, 3 }, placement),
+            sm.tensor({ 2, 1, 0, 0, 0, 0 }, { 2, 3 }, placement)):compute(),
+            1.2231973151785929, "dcg ties")
+        local mask = sm.tensor({ true, true, true, false, false, false }, { 2, 3 }, { device = device, dtype = "bool" })
+        near(sm.metrics.dcg():update(scores, targets, { mask = mask }):compute(),
+            2.065464876785729, "dcg mask")
+        local reset = sm.metrics.dcg():update(scores, targets)
+        assert(reset:reset() == reset and reset:compute() == 0)
+        check.fails("dcg k must be a positive integer", function() sm.metrics.dcg({ k = 0 }) end)
+        check.fails("dcg expects floating-point prediction scores", function()
+            sm.metrics.dcg():update(sm.indices({ 1, 2 }, { 1, 2 }, { device = device, dtype = "int64" }),
+                targets:select(1, 1):reshape({ 1, 3 }))
+        end)
+        check.fails("dcg targets must be finite and non-negative", function()
+            sm.metrics.dcg():update(scores, sm.tensor({ -1, 2, 3, 0, 1, 2 }, { 2, 3 }, placement))
+        end)
+    end
+    print("PASS " .. device .. " confusion matrix, ROC AUC, average precision, NDCG/DCG, OVO/micro, streaming, masks, and validation")
 end

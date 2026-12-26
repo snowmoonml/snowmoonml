@@ -100,6 +100,28 @@ function similarity.pairwise_distance(input1, input2, options)
     return narrow and distance:cast("bfloat16") or distance
 end
 
+function similarity.PairwiseDistance(options)
+    if options == nil then options = {} end
+    assert(type(options) == "table", "PairwiseDistance options must be a table")
+    for key in pairs(options) do
+        assert(key == "p" or key == "eps" or key == "keepdim",
+            "unknown PairwiseDistance option: " .. tostring(key))
+    end
+    local p = options.p == nil and 2 or options.p
+    assert(p == 1 or p == 2 or p == math.huge, "PairwiseDistance p must be 1, 2, or math.huge")
+    local eps = options.eps == nil and 1e-6 or options.eps
+    assert(type(eps) == "number" and eps == eps and eps >= 0 and math.abs(eps) < math.huge,
+        "PairwiseDistance eps must be a finite non-negative number")
+    local keepdim = options.keepdim
+    assert(keepdim == nil or type(keepdim) == "boolean", "PairwiseDistance keepdim must be a boolean")
+    local copy = { p = p, eps = eps, keepdim = keepdim == true }
+    local layer = Module(function(_, input1, input2)
+        return similarity.pairwise_distance(input1, input2, copy)
+    end)
+    layer.p, layer.eps, layer.keepdim = p, eps, keepdim == true
+    return layer
+end
+
 function similarity.CosineSimilarity(options)
     if options == nil then options = {} end
     assert(type(options) == "table", "CosineSimilarity options must be a table")

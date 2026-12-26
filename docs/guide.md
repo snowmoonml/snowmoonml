@@ -3194,9 +3194,16 @@ shapes and other static configuration are resolved during capture. Export
 through the default FP32 precision policy. An unsupported operation or a
 branch that reads tensor values fails before the file is published.
 
-Pass `{ overwrite = true }` to replace an existing file. The
-[SmolLM2 ONNX check](../benchmarks/smollm2/README.md#onnx-export) shows how to
-verify it in ONNX Runtime using its C++ SDK.
+Pass `{ overwrite = true }` to replace an existing file. `make
+test-onnx-external` exports every fixture graph and validates each file with
+`onnx.checker.check_model(..., full_check=True)` and
+`onnx.reference.ReferenceEvaluator` (requires Python `onnx` and `numpy`; the
+engine runtime remains Python-free). The fixture suite currently validates all
+84 graphs (including loss-target, var/std, covariance, functional embedding,
+document/position mask, Llama, and functional fold/unfold lowerings) with
+maximum floating error about `3.8e-6`. The [SmolLM2 ONNX
+check](../benchmarks/smollm2/README.md#onnx-export) shows how to verify a model
+in ONNX Runtime using its C++ SDK.
 
 ### Fine-tune with LoRA
 
@@ -3432,14 +3439,40 @@ HuggingFace Llama configs (`config_from_hf`), supports `torch_dtype`/`dtype`
 BF16 parameter storage and export/from_pretrained dtype overrides, preserves
 optional `bos_token_id`/`eos_token_id`/`pad_token_id`, `architectures`, and
 `initializer_range` metadata plus `save_pretrained { overwrite = true }`, optional
-`attention_bias`/`mlp_bias` parameters and linear RoPE scaling
-(`rope_scaling = { type = "linear", factor = ... }`, exported/restored in
-`save_pretrained`), maps HF state-dict keys via
-`load_hf_weights` (including tied embedding heads), exports matching HF keys
-via `hf_tensors`, supports `save_pretrained(model, directory, options)` and
-`from_pretrained(directory, options)` for final or sharded Safetensors files
-with cached forward parity. The Stage 4 Llama benchmark builds its model
-through this example module.
+`attention_bias`/`mlp_bias` parameters, `partial_rotary_factor`, no-RoPE layer
+schedules (`no_rope_layers` or `no_rope_layer_interval`), and RoPE scaling
+configuration (`linear` or Hugging Face-style `yarn` with
+`original_max_position_embeddings`, `attention_factor`, `beta_fast`,
+`beta_slow`, `truncate`, `mscale`, `mscale_all_dim`; ABF uses `rope_theta`
+directly), all exported/restored by `save_pretrained`/`from_pretrained` (also
+supports explicit `position_ids` and `attention_mask` forward options), maps HF
+state-dict keys via `load_hf_weights` (including tied embedding heads), exports
+matching HF keys via `hf_tensors`, supports `save_pretrained(model, directory,
+options)` and `from_pretrained(directory, options)` for final or sharded
+Safetensors files with cached forward parity. The Stage 4 Llama benchmark
+builds its model through this example module; `benchmarks/stage4/context_extension.lua`
+prototypes staged short-context → ABF → YaRN/partial/NoPE training with a fresh
+optimizer/learning-rate schedule and mid-stage checkpoint/resume per stage.
+
+For sequence-sharded context-parallel training, create `local cp =
+group:context_parallel({ mode = "ring" })` (or `mode = "all_gather"`), keep the
+full model replicated with `local replica = group:replicate(model)`, pass each
+rank's contiguous local token slice with `model(local_ids, { context_parallel =
+cp })`, compute a local cross-entropy loss, call `loss:backward()` and
+`replica:sync_gradients()`, then step the optimizer. The module applies the
+rank's global RoPE position offset automatically (or use explicit local
+`position_ids`) and supports GQA on CUDA float32/float64 ring tensors.
+`context_parallel` cannot be combined with KV caches or `attention_mask`. The
+current implementation is eager-only, first-order, contiguous equal-shard
+causal/noncausal attention with optional `window_size`/`sink_tokens` scope
+support; it still has no user masks/bias/dropout/packed document masks, and its
+per-block score tensor is `O(local_time^2)`. Scope-enabled ring masks are built
+in Lua/tensor operations per block. It is verified by
+`make test-cuda-context-parallel` on two and four ranks (set
+`SNOWMOON_CP_RANKS=4` and expose four devices), including scope cases, Llama
+training gradient/update parity, and an 8192-token tiny-model ring benchmark.
+Production 128k fused ring kernels and zigzag/head-tail balancing remain future
+work.
 
 ### Train the Shakespeare-char recipe
 

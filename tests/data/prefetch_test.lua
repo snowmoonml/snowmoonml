@@ -88,4 +88,20 @@ os.remove(checkpoint)
 first:close()
 distinct:close()
 
-print("PASS independent prefetch workers, FIFO output, consumed cursor, restore, large messages, retry, and shutdown")
+do
+    local resettable = sm.data.prefetch(sm.data.batches(source()), { map = map, workers = 1, timeout_ms = 10000 })
+    check.tensor(resettable(), { 2 }, { 1, 2 })
+    assert(resettable:state_dict().source.position == 1)
+    resettable:reset()
+    local initial = resettable:state_dict()
+    assert(initial.source.position == 0 and not initial.finished)
+    check.tensor(resettable(), { 2 }, { 1, 2 })
+    for i = 2, 6 do check.tensor(resettable(), { 2 }, { i, 2 * i }) end
+    assert(resettable() == nil)
+    resettable:reset()
+    check.tensor(resettable(), { 2 }, { 1, 2 })
+    resettable:close()
+    check.fails("closed", function() resettable:reset() end)
+end
+
+print("PASS independent prefetch workers, FIFO output, consumed cursor, restore, reset, large messages, retry, and shutdown")

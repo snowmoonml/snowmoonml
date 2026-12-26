@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local ffi = require("ffi")
+local bit = require("bit")
 local capture = require("snowmoon.core.capture")
 local device = require("snowmoon.core.device")
 local dtype = require("snowmoon.core.dtype")
@@ -149,9 +150,14 @@ function dlpack.export(value, options)
 end
 
 local function describe(pointer, legacy)
+    local read_only = true
     if not legacy then
         assert(pointer.version.major == 1, "unsupported DLPack major version")
-        assert(pointer.flags <= 3ULL, "unsupported DLPack tensor flags")
+        local flags = tonumber(pointer.flags)
+        assert(flags ~= nil and flags >= 0 and flags < 2^53, "unsupported DLPack tensor flags")
+        assert(flags <= 7, "unsupported DLPack tensor flags")
+        assert(bit.band(flags, 4) == 0, "DLPack sub-byte padded tensors are not supported")
+        read_only = bit.band(flags, 1) == 1
     end
     local dl = pointer.dl_tensor
     local format = tags[dl.dtype.code * 256 + dl.dtype.bits]
@@ -187,7 +193,8 @@ local function describe(pointer, legacy)
             "DLPack tensor has an unaligned address or invalid storage span")
         data = ffi.cast(item.pointer, ffi.cast("uint8_t *", dl.data) + offset)
     end
-    local buffer = { data = data, device = kind == cpu and "cpu" or "cuda", dtype = format, version = 0, readonly = true }
+    local buffer = { data = data, device = kind == cpu and "cpu" or "cuda", dtype = format, version = 0,
+        readonly = read_only }
     return tensor.alias({ buffer = buffer }, shape, strides, 0, count), buffer, id
 end
 
@@ -215,7 +222,9 @@ function dlpack.import(value, options)
     local view, buffer, id = describe(pointer, legacy)
     local target = options.device == nil and buffer.device or device.normalize(options.device)
     if options.copy == false then
-        assert(target == "cpu" and buffer.device == "cpu", "zero-copy DLPack import requires CPU storage")
+        assert(target == buffer.device,
+            "zero-copy DLPack import requires matching source and target devices")
+        if buffer.device == "cuda" then synchronize(id) end
         if handle then pointer = value:take() end
         buffer.owner = ffi.gc(pointer, release)
         return view

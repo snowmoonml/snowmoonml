@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local Module = require("snowmoon.nn.module")
+local joining = require("snowmoon.ops.primitives.concat")
 local movement = require("snowmoon.ops.composites.movement")
 local pad = require("snowmoon.ops.primitives.pad")
 local tensor = require("snowmoon.core.tensor")
@@ -152,16 +153,27 @@ local function make3d(name, fixed_value)
     end
 end
 
+local function join_axis(parts, axis)
+    if #parts == 1 then return parts[1] end
+    return joining.concat(parts, axis)
+end
+
 local function periodic_pad_axis(input, axis, extent, before, after, device, name)
     if before == 0 and after == 0 then return input end
     assert(extent > 0, name .. " requires a non-empty input extent for circular padding")
-    local indices = {}
-    for position = 1, extent + before + after do
-        local coordinate = position - before - 1
-        indices[#indices + 1] = (coordinate % extent) + 1
+    local parts = {}
+    if before > 0 then
+        local cycles, remainder = math.floor(before / extent), before % extent
+        if remainder > 0 then parts[#parts + 1] = input:slice(axis, extent - remainder + 1, extent) end
+        for _ = 1, cycles do parts[#parts + 1] = input end
     end
-    return movement.index_select(input, axis,
-        tensor.new_indices(indices, { #indices }, { device = device, dtype = "int64" }))
+    parts[#parts + 1] = input
+    if after > 0 then
+        local cycles, remainder = math.floor(after / extent), after % extent
+        for _ = 1, cycles do parts[#parts + 1] = input end
+        if remainder > 0 then parts[#parts + 1] = input:slice(axis, 1, remainder) end
+    end
+    return join_axis(parts, axis)
 end
 
 local function circular_padding(name, rank)
@@ -226,30 +238,36 @@ padding.ZeroPad2d = make("ZeroPad2d", true)
 padding.ConstantPad2d = make("ConstantPad2d", false)
 padding.ZeroPad1d = make1d("ZeroPad1d", true)
 padding.ConstantPad1d = make1d("ConstantPad1d", false)
+
 local function pad_axis(input, axis, extent, before, after, reflect, device, name, label)
     if before == 0 and after == 0 then return input end
+    assert(extent > 0, name .. " requires a non-empty input extent for padding")
     if reflect then
         local prefix = label and (label .. " ") or ""
         assert(before < extent and after < extent,
             name .. " " .. prefix .. "padding must be smaller than input extent")
     end
-    local indices = {}
-    for position = 1, extent + before + after do
-        local coordinate = position - before
-        local source
-        if reflect then
-            if coordinate < 1 then source = 2 - coordinate
-            elseif coordinate > extent then source = 2 * extent - coordinate
-            else source = coordinate end
-        else
-            if coordinate < 1 then source = 1
-            elseif coordinate > extent then source = extent
-            else source = coordinate end
+    local parts = {}
+    if reflect then
+        if before > 0 then
+            parts[#parts + 1] = movement.flip(input:slice(axis, 2, before + 1), axis)
         end
-        indices[#indices + 1] = source
+        parts[#parts + 1] = input
+        if after > 0 then
+            parts[#parts + 1] = movement.flip(input:slice(axis, extent - after, extent - 1), axis)
+        end
+    else
+        if before > 0 then
+            local edge = input:slice(axis, 1, 1)
+            for _ = 1, before do parts[#parts + 1] = edge end
+        end
+        parts[#parts + 1] = input
+        if after > 0 then
+            local edge = input:slice(axis, extent, extent)
+            for _ = 1, after do parts[#parts + 1] = edge end
+        end
     end
-    return movement.index_select(input, axis,
-        tensor.new_indices(indices, { #indices }, { device = device, dtype = "int64" }))
+    return join_axis(parts, axis)
 end
 
 local function geometric_padding(name, reflect)

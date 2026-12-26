@@ -8,7 +8,7 @@ local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
 local fields = { length = true, padding_value = true, separator = true, drop_last = true,
-    return_lengths = true, return_mask = true, return_document_ids = true }
+    return_lengths = true, return_mask = true, return_document_ids = true, return_position_ids = true }
 
 return function(sequences, options)
     capture.require_eager("packing sequences")
@@ -42,6 +42,9 @@ return function(sequences, options)
     assert(options.return_document_ids == nil or type(options.return_document_ids) == "boolean",
         "pack_sequences return_document_ids must be a boolean")
     local return_document_ids = options.return_document_ids == true
+    assert(options.return_position_ids == nil or type(options.return_position_ids) == "boolean",
+        "pack_sequences return_position_ids must be a boolean")
+    local return_position_ids = options.return_position_ids == true
     local first = assert(tensor.state(sequences[1]), "pack_sequences expects tensors")
     assert(#first.shape == 1, "pack_sequences expects 1D sequences")
     local format, target = first.buffer.dtype, first.buffer.device
@@ -54,7 +57,7 @@ return function(sequences, options)
     else padding_value = scalar(options.padding_value, "padding_value") end
     local separator
     if options.separator ~= nil then separator = scalar(options.separator, "separator") end
-    local parts, document_parts, total, document_count = {}, {}, 0, 0
+    local parts, document_parts, position_parts, total, document_count, document_length = {}, {}, {}, 0, 0, 0
     for index = 1, count do
         local sequence = sequences[index]
         local state = assert(tensor.state(sequence), "pack_sequences expects tensors")
@@ -68,6 +71,10 @@ return function(sequences, options)
                     document_parts[#document_parts + 1] = tensor.full({ 1 }, document_count,
                         { device = target, dtype = "int64" })
                 end
+                if return_position_ids then
+                    position_parts[#position_parts + 1] = tensor.full({ 1 }, document_length + 1,
+                        { device = target, dtype = "int64" })
+                end
                 total = total + 1
             end
             document_count = document_count + 1
@@ -76,15 +83,21 @@ return function(sequences, options)
                 document_parts[#document_parts + 1] = tensor.full({ state.count }, document_count,
                     { device = target, dtype = "int64" })
             end
+            if return_position_ids then
+                position_parts[#position_parts + 1] = tensor.arange(1, state.count + 1,
+                    { device = target, dtype = "int64" })
+            end
+            document_length = state.count
             total = total + state.count
         end
     end
     local rows = drop_last and math.floor(total / length) or math.ceil(total / length)
-    local function result(output, lengths_tensor, mask, document_ids)
+    local function result(output, lengths_tensor, mask, document_ids, position_ids)
         local values = { output }
         if return_lengths then values[#values + 1] = lengths_tensor end
         if return_mask then values[#values + 1] = mask end
         if return_document_ids then values[#values + 1] = document_ids end
+        if return_position_ids then values[#values + 1] = position_ids end
         return unpack(values)
     end
     if rows == 0 or total == 0 then
@@ -93,9 +106,11 @@ return function(sequences, options)
         local empty_mask = return_mask and tensor.full({ 0, length }, false, { device = target, dtype = "bool" }) or nil
         local empty_documents = return_document_ids
             and tensor.full({ 0, length }, 0, { device = target, dtype = "int64" }) or nil
-        return result(empty, empty_lengths, empty_mask, empty_documents)
+        local empty_positions = return_position_ids
+            and tensor.full({ 0, length }, 0, { device = target, dtype = "int64" }) or nil
+        return result(empty, empty_lengths, empty_mask, empty_documents, empty_positions)
     end
-    local stream, document_stream
+    local stream, document_stream, position_stream
     if #parts == 1 then
         stream = parts[1]
     else
@@ -108,10 +123,19 @@ return function(sequences, options)
             document_stream = joining.concat(document_parts, 1)
         end
     end
+    if return_position_ids then
+        if #position_parts == 1 then
+            position_stream = position_parts[1]
+        else
+            position_stream = joining.concat(position_parts, 1)
+        end
+    end
     local output = tensor.full({ rows, length }, padding_value, { device = target, dtype = format })
     local row_lengths = {}
     local mask = return_mask and tensor.full({ rows, length }, false, { device = target, dtype = "bool" }) or nil
     local document_ids = return_document_ids
+        and tensor.full({ rows, length }, 0, { device = target, dtype = "int64" }) or nil
+    local position_ids = return_position_ids
         and tensor.full({ rows, length }, 0, { device = target, dtype = "int64" }) or nil
     tape.no_grad(function()
         for row = 1, rows do
@@ -129,10 +153,14 @@ return function(sequences, options)
                     document_ids:select(1, row):slice(1, 1, count_in_row):copy_(
                         document_stream:slice(1, start, start + count_in_row - 1))
                 end
+                if position_ids then
+                    position_ids:select(1, row):slice(1, 1, count_in_row):copy_(
+                        position_stream:slice(1, start, start + count_in_row - 1))
+                end
             end
         end
     end)
     local lengths_tensor = return_lengths
         and tensor.new_indices(row_lengths, { rows }, { device = target }) or nil
-    return result(output, lengths_tensor, mask, document_ids)
+    return result(output, lengths_tensor, mask, document_ids, position_ids)
 end

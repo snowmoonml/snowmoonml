@@ -27,6 +27,7 @@ local function adapter_forward(self, input)
 end
 
 local function adapted_forward(self, input)
+    if self.lora and self.lora.merged then return linear.forward(self, input) end
     if tensor.state(input) and input:dtype() == "bfloat16" then
         local wide = input:cast("float32")
         return (linear.forward(self, wide) + self.lora(wide)):cast("bfloat16")
@@ -91,6 +92,7 @@ local function adapter(layer, settings, generator, a, b)
     local result = Module(adapter_forward):register_parameter("a", a):register_parameter("b", b)
     result.rank, result.alpha, result.probability = settings.rank, settings.alpha, settings.dropout
     result.scale = settings.alpha / settings.rank
+    result.merged = false
     if generator then result:register_module("dropout", Dropout(settings.dropout, { generator = generator })) end
     return result:train(layer:training_mode() ~= false)
 end
@@ -103,6 +105,56 @@ local function existing(modules, names)
         if modules[name].forward == adapted_forward then result[#result + 1] = name end
     end
     return result
+end
+
+local function checked_adapters(model, expect_merged)
+    local modules, names = module_list(model)
+    local selected = existing(modules, names)
+    assert(#selected > 0, "model has no LoRA adapters")
+    local entries, seen_weights = {}, {}
+    for _, name in ipairs(selected) do
+        local layer = modules[name]
+        local adapter = layer.lora
+        assert(not seen_weights[layer.weight],
+            "LoRA merge does not support shared target weights: " .. name)
+        seen_weights[layer.weight] = true
+        if expect_merged then
+            assert(adapter.merged == true, "LoRA adapter is not merged: " .. name)
+        else
+            assert(adapter.merged ~= true, "LoRA adapter is already merged: " .. name)
+        end
+        local weight_state = assert(tensor.state(layer.weight),
+            "LoRA target weight must be a tensor: " .. name)
+        assert(#weight_state.shape == 2, "LoRA target weight must be a matrix: " .. name)
+        local a_state = assert(tensor.state(adapter.a), "LoRA adapter factor a must be a tensor: " .. name)
+        local b_state = assert(tensor.state(adapter.b), "LoRA adapter factor b must be a tensor: " .. name)
+        local out_features, in_features = weight_state.shape[1], weight_state.shape[2]
+        assert(#a_state.shape == 2 and a_state.shape[1] == adapter.rank and a_state.shape[2] == in_features,
+            "LoRA adapter factor a shape mismatch: " .. name)
+        assert(#b_state.shape == 2 and b_state.shape[1] == out_features and b_state.shape[2] == adapter.rank,
+            "LoRA adapter factor b shape mismatch: " .. name)
+        local format = weight_state.buffer.dtype
+        assert(format == "float32" or format == "float64" or format == "bfloat16",
+            "LoRA target weight must be float32, float64, or bfloat16: " .. name)
+        assert(a_state.buffer.device == weight_state.buffer.device
+            and b_state.buffer.device == weight_state.buffer.device,
+            "LoRA adapter factors must share the target device: " .. name)
+        entries[#entries + 1] = { name = name, layer = layer, adapter = adapter, format = format }
+    end
+    return entries
+end
+
+local function adapter_delta(entry)
+    local adapter, format = entry.adapter, entry.format
+    local calculation = format == "float64" and "float64" or "float32"
+    local a = adapter.a:dtype() == calculation and adapter.a or adapter.a:cast(calculation)
+    local b = adapter.b:dtype() == calculation and adapter.b or adapter.b:cast(calculation)
+    local delta = tape.no_grad(function()
+        local product = b:matmul(a) * (adapter.alpha / adapter.rank)
+        if product:dtype() ~= format then product = product:cast(format) end
+        return product:detach()
+    end)
+    return delta
 end
 
 local function apply(model, modules, names, settings, saved)
@@ -174,6 +226,60 @@ function lora.parameters(model)
     return result
 end
 
+local function adjusted_weight(weight, delta, subtract)
+    if weight:dtype() == "bfloat16" then
+        local left, right = weight:cast("float32"), delta:cast("float32")
+        local result = subtract and (left - right) or (left + right)
+        return result:cast("bfloat16")
+    end
+    return subtract and (weight - delta) or (weight + delta)
+end
+
+function lora.merge(model)
+    capture.require_eager("merging LoRA adapters")
+    replay.reject("merging LoRA adapters")
+    local entries = checked_adapters(model, false)
+    local planned = {}
+    for index, entry in ipairs(entries) do
+        local delta = adapter_delta(entry)
+        planned[index] = { name = entry.name, layer = entry.layer, adapter = entry.adapter,
+            weight = entry.layer.weight, delta = delta }
+    end
+    tape.no_grad(function()
+        for _, item in ipairs(planned) do
+            item.weight:copy_(adjusted_weight(item.weight, item.delta, false))
+        end
+    end)
+    for _, item in ipairs(planned) do
+        item.adapter.merged = true
+        item.adapter.merged_delta = item.delta
+    end
+    return model
+end
+
+function lora.unmerge(model)
+    capture.require_eager("unmerging LoRA adapters")
+    replay.reject("unmerging LoRA adapters")
+    local entries = checked_adapters(model, true)
+    local planned = {}
+    for index, entry in ipairs(entries) do
+        local delta = entry.adapter.merged_delta
+        assert(tensor.state(delta) ~= nil, "missing merged LoRA delta: " .. entry.name)
+        planned[index] = { name = entry.name, layer = entry.layer, adapter = entry.adapter,
+            weight = entry.layer.weight, delta = delta }
+    end
+    tape.no_grad(function()
+        for _, item in ipairs(planned) do
+            item.weight:copy_(adjusted_weight(item.weight, item.delta, true))
+        end
+    end)
+    for _, item in ipairs(planned) do
+        item.adapter.merged = false
+        item.adapter.merged_delta = nil
+    end
+    return model
+end
+
 function lora.snapshot(model)
     local modules, names = module_list(model)
     local selected = existing(modules, names)
@@ -210,6 +316,10 @@ function lora.restore(model, saved, metadata)
         dropout = assert(tonumber(metadata.dropout), "missing LoRA dropout"), dtype = saved_dtype or "float32" })
     local modules, names = module_list(model)
     local current = existing(modules, names)
+    for _, name in ipairs(current) do
+        assert(modules[name].lora.merged ~= true,
+            "cannot restore LoRA adapters while merged; call unmerge first")
+    end
     local selected = {}
     for key in pairs(saved) do
         local target = key:match("^(.*)%.lora%.a$")

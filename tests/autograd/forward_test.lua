@@ -182,4 +182,50 @@ local _, recovered = sm.jvp(function(z)
 end, { x }, { v })
 assert(x:get() == 2 and recovered:get() == 12)
 
+-- Forward-mode coverage for newer spatial, bilinear, UPLO, and padding paths.
+do
+    local first = tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 })
+    local second = tensor({ 1, 0, 2, 3, 4, 5, 6, 7 }, { 2, 4 })
+    local weight = sm.ones({ 5, 3, 4 }, { device = device })
+    local bias = tensor({ 1, 2, 3, 4, 5 }, { 5 })
+    local _, bilinear_tangent = sm.jvp(function(a, b)
+        return sm.nn.bilinear(a, b, weight, bias)
+    end, { first, second }, { sm.ones({ 2, 3 }, { device = device }), sm.zeros({ 2, 4 }, { device = device }) })
+    check.tensor(bilinear_tangent, { 2, 5 }, {
+        18, 18, 18, 18, 18,
+        66, 66, 66, 66, 66,
+    }, 1e-5)
+    local signal = tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 1, 4, 2 })
+    local function fold1(value)
+        return sm.nn.fold1d(sm.nn.unfold1d(value, 2, { stride = 1 }), 4, 2, { stride = 1 })
+    end
+    local _, fold1_tangent = sm.jvp(fold1, { signal }, { sm.ones({ 1, 4, 2 }, { device = device }) })
+    check.tensor(fold1_tangent, { 1, 4, 2 }, { 1, 1, 2, 2, 2, 2, 1, 1 }, 0)
+    local volume = tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 1, 2, 2, 2, 1 })
+    local function fold3(value)
+        return sm.nn.fold3d(value, { 2, 2, 2 }, 2)
+    end
+    local patches = sm.nn.unfold3d(volume, 2)
+    local patch_direction = sm.ones(patches:shape(), { device = device })
+    local _, fold3_tangent = sm.jvp(fold3, { patches }, { patch_direction })
+    check.tensor(fold3_tangent, { 1, 2, 2, 2, 1 },
+        { 1, 1, 1, 1, 1, 1, 1, 1 }, 0)
+    local raw = tensor({ 2, 9, 0, 3 }, { 2, 2 })
+    local _, uplo_tangents = sm.jvp(function(value)
+        return sm.linalg.eigh(value, { uplo = "L" })
+    end, { raw }, { sm.ones({ 2, 2 }, { device = device }) })
+    check.tensor(uplo_tangents[1], { 2 }, { 1, 1 }, 1e-5)
+    assert(uplo_tangents[2]:shape()[1] == 2 and uplo_tangents[2]:shape()[2] == 2)
+    local image = tensor({ 1, 2, 3, 4 }, { 1, 2, 2, 1 })
+    local _, pad_tangent = sm.jvp(function(value)
+        return sm.nn.functional.pad(value, { 1, 1, 1, 1 }, { mode = "reflect" })
+    end, { image }, { sm.ones({ 1, 2, 2, 1 }, { device = device }) })
+    check.tensor(pad_tangent, { 1, 4, 4, 1 }, {
+        1, 1, 1, 1,
+        1, 1, 1, 1,
+        1, 1, 1, 1,
+        1, 1, 1, 1,
+    }, 0)
+end
+
 print("forward autodiff passed on " .. device)

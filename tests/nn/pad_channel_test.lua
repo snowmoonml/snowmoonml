@@ -46,4 +46,49 @@ local cg = sm.grad(function(value) return sm.nn.channel_shuffle(value, 2):sum() 
 assert(cg:shape()[4] == 8 and cg:isfinite():all():get())
 check.fails("groups must be a positive", function() sm.nn.channel_shuffle(channels, 0) end)
 check.fails("divisible by groups", function() sm.nn.channel_shuffle(channels, 3) end)
-print("PASS ZeroPad2d, ConstantPad2d, and ChannelShuffle")
+-- Functional flat padding arrays and modes (channels-last conventions).
+local flat = sm.nn.functional.pad(x, { 1, 1, 1, 1 }, { value = 2 })
+check.tensor(flat, { 1, 4, 4, 1 }, {
+    2, 2, 2, 2,
+    2, 1, 2, 2,
+    2, 3, 4, 2,
+    2, 2, 2, 2,
+}, 0)
+check.tensor(sm.nn.pad(x, { 1, 1 }, { value = 0 }), { 1, 2, 4, 1 },
+    { 0, 1, 2, 0, 0, 3, 4, 0 }, 0)
+local reflected = sm.nn.functional.pad(x, { 1, 1, 1, 1 }, { mode = "reflect" })
+check.tensor(reflected, { 1, 4, 4, 1 }, {
+    4, 3, 4, 3,
+    2, 1, 2, 1,
+    4, 3, 4, 3,
+    2, 1, 2, 1,
+}, 0)
+local replicated = sm.nn.functional.pad(x, { 1, 1, 1, 1 }, { mode = "replicate" })
+check.tensor(replicated, { 1, 4, 4, 1 }, {
+    1, 1, 2, 2,
+    1, 1, 2, 2,
+    3, 3, 4, 4,
+    3, 3, 4, 4,
+}, 0)
+local circular = sm.nn.functional.pad(x, { 1, 1, 1, 1 }, { mode = "circular" })
+check.tensor(circular, { 1, 4, 4, 1 }, {
+    4, 3, 4, 3,
+    2, 1, 2, 1,
+    4, 3, 4, 3,
+    2, 1, 2, 1,
+}, 0)
+local flat_grad = sm.grad(function(value)
+    return sm.nn.functional.pad(value, { 1, 1, 1, 1 }, { mode = "reflect" }):sum()
+end)(x)
+assert(flat_grad:shape()[1] == 1 and flat_grad:shape()[2] == 2 and flat_grad:shape()[3] == 2
+    and flat_grad:shape()[4] == 1)
+check.fails("dense numeric array", function() sm.nn.pad(x, { 1, "x" }) end)
+check.fails("even positive number", function() sm.nn.pad(x, { 1 }) end)
+check.fails("non-negative exact integers", function() sm.nn.pad(x, { -1, 1 }) end)
+check.fails("exceeds the tensor's spatial dimensions", function() sm.nn.pad(x, { 1, 1, 1, 1, 1, 1, 1, 1 }) end)
+check.fails("pad mode must be", function() sm.nn.pad(x, { 1, 1 }, { mode = "bogus" }) end)
+check.fails("pad value is only valid in constant mode", function()
+    sm.nn.pad(x, { 1, 1 }, { mode = "reflect", value = 0 })
+end)
+check.fails("unknown pad option", function() sm.nn.pad(x, { 1, 1 }, { extra = true }) end)
+print("PASS ZeroPad2d, ConstantPad2d, functional pad modes, and ChannelShuffle")

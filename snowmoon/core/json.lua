@@ -246,11 +246,18 @@ function json.encode(value, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "JSON encode options must be a table")
     for key in pairs(options) do
-        assert(key == "max_depth", "unknown JSON encode option: " .. tostring(key))
+        assert(key == "max_depth" or key == "indent", "unknown JSON encode option: " .. tostring(key))
     end
     local max_depth = options.max_depth or 64
     assert(type(max_depth) == "number" and max_depth >= 1 and max_depth < 2^53 and max_depth % 1 == 0,
         "JSON max_depth must be a positive exact integer")
+    local indent = options.indent
+    if indent ~= nil then
+        assert(type(indent) == "number" and indent >= 0 and indent < 2^53 and indent % 1 == 0,
+            "JSON indent must be a non-negative exact integer")
+    end
+    local pretty = indent ~= nil
+    local function line_prefix(depth) return "\n" .. string.rep(" ", indent * depth) end
     local active = {}
     local function encode(current, depth)
         if current == json.null then return "null" end
@@ -284,13 +291,15 @@ function json.encode(value, options)
             end
         end
         local parts = {}
+        local child_prefix = pretty and line_prefix(depth + 1) or ""
         if array then
             for index = 1, #current do
                 assert(current[index] ~= nil, "JSON arrays must not contain nil holes")
-                parts[index] = encode(current[index], depth + 1)
+                parts[index] = child_prefix .. encode(current[index], depth + 1)
             end
             active[current] = nil
-            return "[" .. table.concat(parts, ",") .. "]"
+            if #current == 0 then return "[]" end
+            return "[" .. table.concat(parts, ",") .. (pretty and line_prefix(depth) or "") .. "]"
         end
         local keys = {}
         for key in pairs(current) do
@@ -299,10 +308,12 @@ function json.encode(value, options)
         end
         table.sort(keys)
         for index, key in ipairs(keys) do
-            parts[index] = quote_string(key) .. ":" .. encode(current[key], depth + 1)
+            parts[index] = child_prefix .. quote_string(key) .. (pretty and ": " or ":")
+                .. encode(current[key], depth + 1)
         end
         active[current] = nil
-        return "{" .. table.concat(parts, ",") .. "}"
+        if #keys == 0 then return "{}" end
+        return "{" .. table.concat(parts, ",") .. (pretty and line_prefix(depth) or "") .. "}"
     end
     return encode(value, 0)
 end

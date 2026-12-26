@@ -60,7 +60,7 @@ local function run_beam_sample(forward, input_ids, prompt_values, config)
     local histories = {}
     for row = 1, rows do histories[row] = {} end
     local scores_out = config.output_scores and {} or nil
-    local min_keep = math.max(2, #config.eos_ids + 1)
+    local min_keep = math.max(2, #config.eos_ids + 1, config.min_tokens_to_keep)
     local vocab = nil
     local time = config.prompt_length
     local beam_cache = nil

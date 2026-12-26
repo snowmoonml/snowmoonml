@@ -47,6 +47,10 @@ function cuda.block_stats()
     return cache().block_stats()
 end
 
+function cuda.reset_peak()
+    return cache().reset_peak()
+end
+
 function cuda.snapshot()
     local active = cache()
     local free, total = runtime.load().memory_info()

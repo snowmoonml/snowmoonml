@@ -127,6 +127,57 @@ return function(device)
     check.fails("unknown RMSNorm option", function() RMSNorm(2, { bias = true }) end)
     check.fails("affine must be a boolean", function() RMSNorm(2, { affine = 1 }) end)
     check.fails("at least one axis", function() norm(input({ 1 }, {})) end)
+    do
+        local options64 = { device = device, dtype = "float64" }
+        local raw = sm.tensor({ 1, 2, 3, 4, -2, 0.5, 1.5, -1 }, { 2, 2, 2 }, options64)
+        local scale = sm.tensor({ 0.5, 1.5, -0.75, 2 }, { 2, 2 }, options64)
+        local seed = sm.tensor({ 0.3, -0.4, 0.5, -0.2, 0.7, 0.1, -0.6, 0.25 }, { 2, 2, 2 }, options64)
+        local function reference(value, weight)
+            local mean = (value * value):reshape({ 2, 4 }):mean(2, true):reshape({ 2, 1, 1 })
+            local normalized = value / (mean + 1e-5):sqrt()
+            return weight ~= nil and normalized * weight or normalized
+        end
+        local expected = reference(raw, scale)
+        local mixed_scale = sm.tensor({ 0.5, 1.5, -0.75, 2 }, { 2, 2 }, { device = device })
+        assert(norm(raw, { normalized_shape = { 2, 2 }, weight = mixed_scale }):dtype() == "float64")
+        local mixed_expected = norm(raw, { normalized_shape = { 2, 2 },
+            weight = mixed_scale:cast("float64") })
+        assert((norm(raw, { normalized_shape = { 2, 2 }, weight = mixed_scale }) - mixed_expected)
+            :abs():max():get() <= 1e-12)
+        local value = raw:clone():requires_grad_()
+        local weight = scale:clone():requires_grad_()
+        local output = norm(value, { normalized_shape = { 2, 2 }, weight = weight })
+        assert(output:dtype() == "float64")
+        assert((output - expected):abs():max():get() <= 1e-12)
+        local loss = (output * seed):sum()
+        loss:backward()
+        local ref_value, ref_weight = raw:clone():requires_grad_(), scale:clone():requires_grad_()
+        local reference_loss = (reference(ref_value, ref_weight) * seed):sum()
+        reference_loss:backward()
+        assert(value.grad:dtype() == "float64" and weight.grad:dtype() == "float64")
+        assert((value.grad - ref_value.grad):abs():max():get() <= 1e-12)
+        assert((weight.grad - ref_weight.grad):abs():max():get() <= 1e-12)
+        local unweighted = norm(raw, { normalized_shape = { 2, 2 } })
+        assert(unweighted:dtype() == "float64")
+        assert((unweighted - reference(raw)):abs():max():get() <= 1e-12)
+        local module64 = RMSNorm({ 2, 2 }, { device = device, dtype = "float64" })
+        assert(module64.weight:dtype() == "float64")
+        module64:load_state_dict({ weight = scale })
+        assert((module64(raw) - expected):abs():max():get() <= 1e-12)
+        local compiled = sm.jit(function(a, w)
+            return norm(a, { normalized_shape = { 2, 2 }, weight = w })
+        end)
+        assert((compiled(raw, scale) - expected):abs():max():get() <= 1e-12)
+        local function objective(a, w)
+            local result = norm(a, { normalized_shape = { 2, 2 }, weight = w })
+            return (result * result * result):sum()
+        end
+        local first = sm.grad(objective, { argnums = 1 })
+        local direction_a = raw:clone()
+        local direction_w = scale:clone()
+        local _, mixed = sm.jvp(first, { raw, scale }, { direction_a, direction_w })
+        assert(mixed:dtype() == "float64" and mixed:cast("float32"):isfinite():all():get())
+    end
     if device == "cuda" then
         local values, scale_values, seed_values = {}, {}, {}
         for index = 1, 24 do
@@ -152,5 +203,5 @@ return function(device)
                 "RMSNorm CPU/CUDA mismatch in output or gradient " .. index)
         end
     end
-    print("PASS " .. device .. " RMSNorm LibTorch forward and gradients, BF16 rounding, JIT, and module state")
+    print("PASS " .. device .. " RMSNorm LibTorch forward and gradients, float64, BF16 rounding, JIT, and module state")
 end

@@ -13,7 +13,7 @@ local order = require("snowmoon.ops.primitives.order")
 local concat = require("snowmoon.ops.primitives.concat").concat
 
 local fields = { temperature = true, top_k = true, top_p = true, typical_p = true, min_p = true,
-    source = true, axis = true, dtype = true }
+    min_tokens_to_keep = true, source = true, axis = true, dtype = true }
 
 local function settings(options, shape)
     assert(options == nil or type(options) == "table", "expected token sampling options")
@@ -33,6 +33,9 @@ local function settings(options, shape)
     local min_p = options.min_p == nil and 0 or options.min_p
     assert(type(min_p) == "number" and min_p == min_p and min_p >= 0 and min_p < 1,
         "min_p must be in [0, 1)")
+    local min_keep = options.min_tokens_to_keep == nil and 1 or options.min_tokens_to_keep
+    assert(type(min_keep) == "number" and min_keep >= 1 and min_keep < 2^53 and min_keep % 1 == 0,
+        "min_tokens_to_keep must be a positive exact integer")
     local source = options.source
     assert(source == nil or prng.is_key(source) or prng.is_generator(source),
         "token sampling source must be a random key or generator")
@@ -45,22 +48,24 @@ local function settings(options, shape)
     local format = options.dtype == nil and "int64" or options.dtype
     assert(format == "int32" or format == "int64", "token index dtype must be int32 or int64")
     assert(format ~= "int32" or width < 2^31, "token index may exceed int32; use int64")
-    local limit = top_k == 0 and width or math.min(width, top_k)
+    local limit = top_k == 0 and width or math.min(width, math.max(top_k, min_keep))
     local greedy = temperature == 0 or limit == 1
     assert(greedy or source, "stochastic token sampling requires a random key or generator in source")
-    return axis, width, limit, top_p, typical_p, min_p, dtype.scalar(temperature), greedy, source, format
+    return axis, width, limit, top_p, typical_p, min_p, dtype.scalar(temperature), greedy, source, format, min_keep
 end
 
-local function nucleus(weights, axis, count, top_p)
+local function nucleus(weights, axis, count, top_p, min_keep)
     local cumulative = cumsum(weights, axis)
     local limit = cumulative:slice(axis, count, count) * top_p
+    local keep_count = math.min(min_keep, count)
+    if keep_count > 1 then limit = op("maximum", limit, cumulative:slice(axis, keep_count, keep_count)) end
     -- Keep the token that first meets or crosses the threshold.
     local before = cumulative:slice(axis, 1, count - 1)
     local rest = op("where", op("lt", before, limit), weights:slice(axis, 2, count), 0)
     return concat({ weights:slice(axis, 1, 1), rest }, axis)
 end
 
-local function typical_filter(weights, axis, typical_p)
+local function typical_filter(weights, axis, typical_p, min_keep)
     local total = weights:sum(axis, true)
     local positive_total = total:gt(0)
     local normalized = weights / op("where", positive_total, total, 1)
@@ -73,7 +78,12 @@ local function typical_filter(weights, axis, typical_p)
     local sorted_probabilities = op("gather", normalized, order_indices, axis)
     local cumulative = cumsum(sorted_probabilities, axis)
     local before = cumulative - sorted_probabilities
-    local keep = op("lt", before, typical_p)
+    local threshold = typical_p
+    local keep_count = math.min(min_keep, weights:shape()[axis])
+    if keep_count > 1 then
+        threshold = op("maximum", cumulative:slice(axis, keep_count, keep_count), typical_p)
+    end
+    local keep = op("lt", before, threshold)
     return op("where", keep, sorted_probabilities, 0), order_indices
 end
 
@@ -82,7 +92,7 @@ return function(logits, options)
     local input = tensor.state(logits)
     assert(input and (input.buffer.dtype == "float32" or input.buffer.dtype == "bfloat16"),
         "token sampling expects float32 or bfloat16 logits")
-    local axis, width, limit, top_p, typical_p, min_p, temperature, greedy, source, format = settings(options, input.shape)
+    local axis, width, limit, top_p, typical_p, min_p, temperature, greedy, source, format, min_keep = settings(options, input.shape)
     logits = logits:detach()
     if input.buffer.dtype == "bfloat16" then logits = logits:cast("float32") end
     local maximum = logits:max(axis, true)
@@ -90,7 +100,7 @@ return function(logits, options)
     if greedy then return logits:argmax(axis, false, format) end
 
     local choices
-    if limit < width or top_p < 1 or typical_p < 1 then
+    if limit < width or top_p < 1 or typical_p < 1 or (min_p > 0 and min_keep > 1) then
         logits, choices = order.topk(logits, limit, axis, { dtype = format })
     end
     local shifted
@@ -103,13 +113,20 @@ return function(logits, options)
     end
     local weights = shifted:exp()
     if min_p > 0 then
+        local original = weights
         local keep = op("le", min_p, weights)
         weights = op("where", keep, weights, 0)
+        if min_keep > 1 then
+            local keep_count = math.min(min_keep, limit)
+            local top_values = order.topk(original, keep_count, axis, { dtype = format })
+            local threshold = top_values:slice(axis, keep_count, keep_count)
+            weights = op("where", op("le", threshold, original), original, weights)
+        end
     end
-    if top_p < 1 then weights = nucleus(weights, axis, limit, top_p) end
+    if top_p < 1 then weights = nucleus(weights, axis, limit, top_p, min_keep) end
     if typical_p < 1 then
         local typical_indices
-        weights, typical_indices = typical_filter(weights, axis, typical_p)
+        weights, typical_indices = typical_filter(weights, axis, typical_p, min_keep)
         if choices then
             choices = op("gather", choices, typical_indices, axis)
         else

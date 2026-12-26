@@ -2,6 +2,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local inference = require("snowmoon.ops.composites.attention_inference")
+local scope_mask = require("snowmoon.ops.composites.attention_scope")
+local position_mask = require("snowmoon.ops.composites.attention_position_mask")
 local causal_mask = require("snowmoon.ops.composites.causal_mask")
 local causal_softmax = require("snowmoon.ops.composites.causal_softmax")
 local apply_dropout = require("snowmoon.ops.composites.dropout")
@@ -101,10 +103,22 @@ local function validate_options(options)
     options = options or {}
     for field in pairs(options) do
         assert(field == "causal" or field == "query_offset" or field == "attention_mask" or field == "bias"
-            or field == "scale" or field == "dropout" or field == "seed" or field == "cache",
+            or field == "scale" or field == "dropout" or field == "seed" or field == "cache"
+            or field == "window_size" or field == "sink_tokens",
             "unknown scaled_dot_product_attention option: " .. tostring(field))
     end
     assert(options.causal == nil or type(options.causal) == "boolean", "attention causal must be a boolean")
+    local window, sinks = options.window_size, options.sink_tokens
+    assert(window == nil or (type(window) == "number" and window >= 1 and window < 2^53
+        and window == math.floor(window)), "attention window_size must be a positive exact integer")
+    assert(sinks == nil or (type(sinks) == "number" and sinks >= 0 and sinks < 2^53
+        and sinks == math.floor(sinks)), "attention sink_tokens must be a non-negative exact integer")
+    if window ~= nil then
+        local causal_enabled = options.causal == true
+            or (options.cache ~= nil and options.causal ~= false)
+        assert(causal_enabled, "attention sliding window requires causal=true")
+    end
+    assert(sinks == nil or window ~= nil, "attention sink_tokens requires window_size")
     local offset, scale, probability, seed = options.query_offset, options.scale, options.dropout, options.seed
     assert(offset == nil or (options.causal and type(offset) == "number" and math.abs(offset) < 2^53
         and offset % 1 == 0), "attention query_offset requires causal=true and an exact integer")
@@ -137,7 +151,7 @@ local function score_operand(value, shape, device, name)
     return dims == canonical and value or packed(value, canonical)
 end
 
-local function run(query, key, value, config, cache_offset)
+local function run(query, key, value, config, cache_offset, key_positions)
     local q, k, v = state(query, "query"), state(key, "key"), state(value, "value")
     local batch, heads, queries, depth = unpack(q.shape)
     local _, kv_heads, keys = unpack(k.shape)
@@ -160,8 +174,9 @@ local function run(query, key, value, config, cache_offset)
     local divisor = math.sqrt(depth)
     local dropout = config.dropout and config.dropout > 0 and config.dropout or nil
     local offset = cache_offset or config.query_offset or 0
+    local scoped = config.window_size ~= nil
     if causal and queries == keys and offset == 0 and heads == kv_heads
-        and format == "float32" and not mask and not bias then
+        and format == "float32" and not mask and not bias and not scoped and key_positions == nil then
         local causal_divisor, causal_scale = divisor, nil
         if config.scale ~= nil then
             if config.scale == 1 then
@@ -173,7 +188,8 @@ local function run(query, key, value, config, cache_offset)
         return attention.causal(query, key, value, nil, causal_divisor, dropout, config.seed, causal_scale)
     end
     if causal and queries == 1 and offset >= keys - 1 and heads == kv_heads
-        and format == "float32" and not mask and not bias and dropout == nil then
+        and format == "float32" and not mask and not bias and dropout == nil and not scoped
+        and key_positions == nil then
         -- A single query past the end of all keys attends to every key; avoid
         -- materializing an all-visible causal mask and row-mask `where` chain.
         local scores = query:matmul(key:transpose(3, 4))
@@ -185,7 +201,15 @@ local function run(query, key, value, config, cache_offset)
         return softmax(scores, 4):matmul(value)
     end
     local allowed = mask and mask:eq(0)
-    if causal and offset < keys - 1 then
+    if key_positions ~= nil then
+        local reflected = position_mask(key_positions, queries, offset, config.window_size,
+            config.sink_tokens or 0):reshape({ 1, 1, queries, keys })
+        allowed = intersect(allowed, reflected)
+    elseif scoped then
+        local reflected = scope_mask(query, queries, keys, offset, config.window_size,
+            config.sink_tokens or 0):reshape({ 1, 1, queries, keys })
+        allowed = intersect(allowed, reflected)
+    elseif causal and offset < keys - 1 then
         allowed = intersect(allowed, causal_mask(query, queries, keys, offset):reshape({ 1, 1, queries, keys }))
     end
     if format == "bfloat16" then value = value:cast("float32") end
@@ -205,8 +229,15 @@ end
 local function run_cached(query, key, value, config, project)
     assert(state(query, "query").shape[3] == state(key, "key").shape[3],
         "query and key chunk lengths must match with a KV cache")
-    return kv_cache.with_append(config.cache, key, value, function(all_keys, all_values, offset)
-        local output = run(query, all_keys, all_values, config, offset)
+    local cache_window = config.cache:window_size()
+    if cache_window ~= nil then
+        assert(config.window_size ~= nil, "compact KV cache requires attention window_size")
+        assert(config.window_size <= cache_window, "attention window_size exceeds compact KV cache retention")
+        assert((config.sink_tokens or 0) <= config.cache:sink_tokens(),
+            "attention sink_tokens exceeds compact KV cache retention")
+    end
+    return kv_cache.with_append(config.cache, key, value, function(all_keys, all_values, offset, key_positions)
+        local output = run(query, all_keys, all_values, config, offset, key_positions)
         return project and project(output) or output
     end)
 end

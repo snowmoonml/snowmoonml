@@ -45,6 +45,20 @@ local cursor2 = large_stride:initial_cursor()
 local w1, nc1 = large_stride:read(cursor2)
 local w2, nc2 = large_stride:read(nc1)
 assert(w2 == nil)
+local non_dropping = sm.data.window(sm.data.range(1, 6), { size = 3, stride = 1, drop_last = false })
+assert(non_dropping:fingerprint() == "window-v1:size=3:stride=1:drop_last=0:range-v1:first=1:stop=6:step=1:count=5")
+local tail_cursor, tail_windows = non_dropping:initial_cursor(), {}
+while true do
+    local window, next_cursor = non_dropping:read(tail_cursor)
+    if window == nil then break end
+    tail_windows[#tail_windows + 1] = window
+    tail_cursor = next_cursor
+end
+assert(#tail_windows == 4 and #tail_windows[4] == 2
+    and tail_windows[4][1] == 4 and tail_windows[4][2] == 5)
+local saved_cursor = non_dropping:read(non_dropping:initial_cursor())
+local resumed = non_dropping:read(select(2, non_dropping:read(non_dropping:initial_cursor())))
+assert(resumed[1] == 2 and resumed[3] == 4)
 local probe = sm.data.window(sm.data.range(1, 4), { size = 2 })
 local pc = probe:initial_cursor()
 check.fails("unknown window source cursor field", function()
@@ -56,5 +70,8 @@ check.fails("window source is closed", function() probe:read(pc) end)
 check.fails("size must be an exact integer", function() sm.data.window(sm.data.range(1, 4), { size = 0 }) end)
 check.fails("stride must be an exact integer", function() sm.data.window(sm.data.range(1, 4), { size = 2, stride = 0 }) end)
 check.fails("unknown window source option", function() sm.data.window(sm.data.range(1, 4), { size = 2, extra = 1 }) end)
+check.fails("drop_last must be a boolean", function()
+    sm.data.window(sm.data.range(1, 4), { size = 2, drop_last = 0 })
+end)
 check.fails("must implement fingerprint", function() sm.data.window({}, { size = 2 }) end)
 print("PASS window source windows, stride, validation, and close")

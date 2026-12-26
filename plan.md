@@ -2789,6 +2789,18 @@ behavior alone does not prove native mixed-precision acceleration.
   attention/cache/BF16/isolation tests, and small packed-LM workload.
   Evidence in `/path/to/workspace/projects/snowmoon-stage4-long-context-l1/`.
 
+- **Long-context L2 batch:** Added validated `scaling` support (`default`,
+  `linear`, `yarn` including attention_factor/mscale/beta/truncate semantics)
+  to `nn.rope`/`rope_tables` with CPU/CUDA YaRN table kernels and JIT/gradient
+  coverage; Llama config mapping now handles YaRN, `partial_rotary_factor`,
+  `no_rope_layers`/`no_rope_layer_interval`, ABF via `rope_theta`, explicit
+  `position_ids`, and save/load config round-trips; added independent NumPy/HF
+  v4.57 formula fixture (`tests/fixtures/rope_scaling.lua`), staged
+  short→ABF→YaRN/partial/NoPE context-extension prototype with fresh
+  optimizer/schedule and resume parity (`benchmarks/stage4/context_extension.lua`),
+  and CPU/CUDA evidence in `/path/to/workspace/projects/snowmoon-stage4-long-context-l2/`.
+  Full checkpoint 10 passed in `/path/to/workspace/projects/snowmoon-stage4-full-checkpoint10/`.
+
 #### Long-context workload track (proposed from Smol Training Playbook review)
 
 Reference: Hugging Face, *The Smol Training Playbook*
@@ -2829,7 +2841,7 @@ Relevant findings:
   stages, throughput/memory monitoring, sequence-level data shuffling, and
   preflight resume/evaluation checks.
 
-Audited Snowmoon starting point: `nn.rope`/`rope_tables` already support
+Pre-L1/L2 audited starting point: `nn.rope`/`rope_tables` already support
 `base`, partial rotary `dims`, linear `scaling_factor`, explicit `positions`,
 JIT/autograd, and a fused CUDA apply path; Llama config mapping supports GQA,
 `rope_theta`, and linear `rope_scaling` only. Core `Attention` supports causal,
@@ -2858,30 +2870,409 @@ layer first, preserving documented unsupported/divergent behavior):
   `benchmarks/stage4/packed_lm.lua`; CPU and Modal L4 probes passed. The built
   mask is dense (`O(batch * time^2)`); block-aware/fused mask application remains
   future optimization work.
-- [ ] **L2 Long-context RoPE configurations and RNoPE.** Add exact, validated
-  config plumbing for `rope_scaling` modes (linear already present; implement
-  YaRN and ABF-via-`rope_theta` semantics from primary Hugging Face/PyTorch
-  source), partial rotary factors, explicit position IDs with per-document
-  resets where defined, and optional layer-wise NoPE scheduling in the Llama
-  example/config mapping. Add independent reference fixtures across long
-  positions/boundaries and save/load config round-trips; prototype the staged
-  context-extension recipe (fresh schedule, checkpoint/resume, stage configs)
-  without claiming full SmolLM3 parity.
-- [ ] **L3 Long-context attention scope with honest cache semantics.** Implement
-  and verify opt-in sliding-window attention and attention-sink retention/KV
-  cache semantics (and evaluate chunked/DCA only if the workload needs them)
-  across eager and cached paths, including mask interactions and exact
-  gradients where applicable. Benchmark latency/memory/cache bytes across
-  increasing contexts on CPU and Modal L4 against full causal attention; keep
-  full attention the default unless measured evidence supports otherwise.
-- [ ] **L4 Long-context verification workload and regression baseline.**
-  Establish deterministic long-context checks (retrieval/copy/fill-in-middle
-  and cached-prefix parity, RULER-inspired without claiming RULER parity) plus
-  a small staged short→long extension workload with independent reference
-  logits/loss and context-scaling medians/noise. Record accepted baselines
-  externally with the existing regression contract; explicitly document model
-  size/hardware limits. Defer full external RULER/HELMET integration, MLA, and
-  DCA breadth until prioritized.
+- [x] **L2 Long-context RoPE configurations and RNoPE.** Completed: added
+  `scaling` option (`default`/`linear`/`yarn`, `type` or `rope_type`, strict
+  validation) to `nn.rope`/`nn.rope_tables`, with CPU/CUDA YaRN inverse-frequency
+  ramp and attention-factor table kernels and JIT/autograd support. Reference
+  semantics read from Hugging Face Transformers v4.57.0
+  `modeling_rope_utils.py` (`_compute_linear_scaling_rope_parameters`,
+  `_compute_yarn_parameters`) and SmolLM3 config/model (`no_rope_layers`,
+  `no_rope_layer_interval`); ABF is validated as a `rope_theta` change.
+  Llama config mapping now supports `partial_rotary_factor`, layer-wise NoPE
+  (explicit list or interval-generated), YaRN, explicit `position_ids`
+  (`[batch, time]`) including per-document resets with document masks, and
+  saves/restores all fields. Added independent NumPy 2.5.4 fixture evaluating
+  the HF v4.57 formulas across long positions/boundaries, config/NoPE/partial/
+  cache tests, and `benchmarks/stage4/context_extension.lua` staging
+  short→ABF→YaRN+partial+NoPE training with fresh optimizer/LR schedule and
+  mid-stage checkpoint/resume parity. CPU and Modal L4 probes passed; full
+  checkpoint 10 passed. Does not claim full SmolLM3 parity (no sliding-window
+  attention/MLA or `model_type = "smollm3"` config loading yet).
+- [x] **L3 Long-context attention scope with honest cache semantics.**
+  Completed: added opt-in `window_size` and `sink_tokens` to
+  `nn.scaled_dot_product_attention`, `nn.Attention`, and `nn.KVCache` with
+  internal CPU/CUDA `attention_scope_mask`/`attention_position_mask` ops.
+  Semantics are causal, self-inclusive sliding windows
+  (`key >= q - window_size + 1`) plus retention of the first `sink_tokens`
+  absolute positions; user masks/bias intersect scope, GQA/BF16 and gradients
+  are verified, and dense/compact cached/un-cached parity is verified across
+  chunks (including multi-token chunks). `KVCache` optional
+  `window_size`/`sink_tokens` enables physical compact retention with
+  `length()` logical positions, `capacity()` logical maximum,
+  `retained_length()`/`retained_capacity()` storage views,
+  `window_size()`/`sink_tokens()` accessors, reset/reorder, and strict
+  truncate-when-retained guards; dense prefix remains the default. Attention
+  compact cache requires matching-or-smaller scope options and currently
+  rejects user padding/attention masks. Fixture
+  `tests/fixtures/attention_scope.lua` (NumPy 2.5.4), tests
+  `tests/nn/attention_scope_test.lua` and extended `kv_cache_test.lua`,
+  benchmark `benchmarks/stage4/attention_scope.lua` (compact cache bytes 8,704
+  vs dense 16,384/32,768/65,536 at contexts 128/256/512, parity error 0),
+  CPU and Modal L4 probes passed. Full attention remains default because
+  CPU/L4 timing did not show a consistent latency speedup and L4 timings were
+  noisy. Block-sparse/local kernel optimization and chunked/DCA evaluation
+  remain future work only if a workload demonstrates need. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-long-context-l3/`.
+- [x] **L4 Long-context verification workload and regression baseline.**
+  Completed: added NumPy 2.5.4 independent tiny-Llama fixture
+  `tests/fixtures/long_context_lm.lua` (hidden 8, heads 2/kv 1, depth 4,
+  1 layer, context 64) with expected logits/loss for 16- and 64-token cases;
+  `tests/nn/long_context_test.lua` checks retrieval (64/128/256), copy
+  (64/128), masked-middle fill-in (128), sink/window exclusion, and cached
+  prefix parity at 64 tokens. `benchmarks/stage4/long_context.lua` verifies
+  reference logits/loss and cached parity and reports context-scaling
+  medians/noise at 16/32/64 tokens; CPU reference errors ~8.6e-7/5.0e-8 and
+  L4 errors ~1.3e-6/5.0e-8. Accepted CPU and L4 candidate logs recorded
+  externally through `benchmarks/stage4/regression.lua accept`; existing
+  `benchmarks/stage4/context_extension.lua` covers staged short→long training
+  and resume. Limits documented: tiny synthetic model and noisy L4 timings;
+  no external RULER/HELMET integration, MLA, or DCA breadth claimed. Evidence
+  in `/path/to/workspace/projects/snowmoon-stage4-long-context-l4/`.
+
+#### Full-playbook cross-cutting track (proposed from PDF analysis)
+
+Reference: local PDF `/path/to/workspace/Downloads/the-smol-training-playbook-the-secrets-to-building-world-class-llms.pdf`
+(Hugging Face, *The Smol Training Playbook*, published Oct. 30, 2025;
+209 pages, ~432k extracted characters; content matches the web playbook
+reviewed for the long-context track). Second-pass verification cross-checked
+key claims against `huggingface/smollm@438be18dae658a638f3a6976fdf5190bb6d68619`
+(`stage1_8T.yaml`, `long_context_4k_to_32k.yaml`,
+`long_context_32k_to_64.yaml`), `HuggingFaceTB/SmolLM3-3B@fcdab600285a1a9288ed2b08a38e2499bb9cca79`
+(`config.json`, `README.md`), HuggingFaceTB/smol-training-playbook@279e0014
+source chart CSV/JSON assets, and HF Transformers v4.57.0. The Space revision
+(`279e0014`, 2026-12-16 10:31 UTC) matches the PDF generation timestamp
+(2026-12-16 10:35 UTC), so prose/chart discrepancies are within one artifact
+snapshot, not later drift. Cross-checked primary papers for key cited claims:
+Rope/NoPE/QK-norm (arXiv 2501.18795), ProLong (2410.02660), Muon/Moonlight
+(2502.16982), Fantastic Pretraining Optimizers (2509.02046), YaRN (2309.00071),
+and DCA (2402.17463). Text/tables/equations were inspected; image-only chart
+values were not independently reproduced, but interactive-chart CSV datasets
+were inspected directly.
+The playbook reinforces Snowmoon's workload-driven approach and is a source of
+hypotheses, not a mandate to copy SmolLM3 hyperparameters or feature breadth.
+
+Cross-cutting findings that should shape future increments:
+
+- **Evaluation and ablations are decision infrastructure.** SmolLM3's eval
+  criteria were monotonicity, low noise, above-random signal, and ranking
+  consistency; pretraining used CF/MCF tasks early and free-form generation
+  later. Ablations and debugging consumed more GPU-hours than the main 276k
+  GPU-hour pretraining run. Evals must be validated against reference results,
+  decontaminated, and differentiated from final test suites.
+- **Data and curricula dominate capability outcomes.** Their prose describes
+  roughly 50/50 FineWeb-Edu/DCLM, 12% multilingual, 10% code, 3% math in stage
+  1, with higher-quality code/math injected later; `stage1_8T.yaml` weights sum
+  to ~72.8% English web, 12.0% multilingual, 12.5% code, 2.7% math (the first
+  two are .333/.370, about 47/53), showing prose/config drift. Code above 10%
+  hurt their English benchmarks in their ablations. Annealing experiments on a
+  late checkpoint were cheaper than from-scratch mixture runs. Ratios are
+  model/config/version-dependent and must not become defaults. Published stage
+  configs confirm exact boundaries (starts 1 / 3,450,001 / 4,198,001; end
+  4,720,000; ~8.14T / 1.76T / 1.23T tokens = 11.14T) and config mixture
+  ratios ~85/12/3, ~75/15/10, ~63/24/13 matching the source chart, with the
+  WSD linear cooldown starting exactly at stage 3. Token-distribution chart data
+  confirms 82.6–97.5% of documents are under 2k tokens across the four corpora.
+- **Optimizer/schedule defaults favor stability and flexibility.** AdamW
+  (`beta1=0.9`, `beta2=0.95`, grad clip 1.0, weight decay 0.1, LR 2e-4) stayed
+  the stable choice; Muon/AdEMAMix won some 1B ablations but diverged more at
+  3B, although the playbook notes the later TP seed bug may have confounded
+  that 3B comparison. The main config uses WSD with a linear 11% cooldown;
+  long-context stages use fresh warmup+cosine schedules at LR 2e-5 over ~50B
+  tokens. WSD flexibility is useful but not a blanket rule. Critical batch
+  size grows during training; LR scaling and batch warmup are empirical
+  diagnostics, not automatic rules.
+- **Scale bugs are caught by monitoring, not loss alone.** SmolLM3 restarted
+  after 1T tokens because tensor-parallel rank seed reuse caused correlated
+  initialization; intermediate evals exposed the problem even though loss
+  looked normal. Other failures came from storage eviction, a dataloader index
+  growing with step count, and sequence-level shuffling. Preflight checks,
+  checkpoint automation, throughput monitoring, and periodic downstream evals
+  are part of the training contract.
+- **Post-training is a gated pipeline.** SFT remains the stable baseline;
+  assistant-token loss masking, chat-template correctness (a system-prompt bug
+  was invisible in evals but caught by vibe testing), packing tradeoffs
+  (3–5x throughput but possible small-dataset quality loss; source chart CSV
+  shows ~23.6x tokens/step, not the prose's 33x, and IFEval drops ~12 points
+  at batch 128), reasoning mid-training, preference optimization
+  (DPO/APO/KTO/ORPO; ~10x smaller LR and beta ~0.01–0.5), and RLVR/GRPO with
+  explicit overlong penalties all matter. Raw chart data shows masking/packing/
+  APO gains are metric- and mode-selective (e.g. IFEval up while GPQA/LCB trade
+  down), not uniformly positive averages. Raw mode baselines show partial
+  cross-mode coupling rather than a perfect split brain: adding thinking data
+  raised hybrid `/think` IFEval 40.68->47.88 and LCB 8.91->12.87, while hybrid
+  `/no_think` kept IFEval ~67 but dropped MMLU Lite 45.1->39.2; IFThink-style
+  multi-turn evals separated Turn-3 6.25% baseline from 91.18% with IFThink.
+  RL length-penalty chart data shows AIME improving from 19.9 at 2.5–3k to
+  23.54 at 3.5–4k; the prose's 2.5–3k choice is an explicit performance/length
+  tradeoff, not an AIME maximum. SmolLM3 itself skipped RL for time constraints;
+  RLVR findings were post-release. On-policy distillation was cheaper than RL
+  in cited comparisons, but tokenizer compatibility and reward hacking remain.
+- **MoE/hybrid guidance is literature scan, not SmolLM3 ablation.** MoE
+  design depends on activation ratio/sparsity, expert granularity, shared
+  experts (commonly one), and load balancing; local micro-batch balancing
+  statistics can hurt specialization versus global/cross-device aggregation
+  (Qwen, arXiv 2501.11873), and loss-free bias balancing (DeepSeek-V3) is an
+  alternative. All experts still occupy memory, and expert placement/all-to-all
+  add distributed complexity. Hybrid linear-attention models replace quadratic
+  attention with a recurrent state update O(T d^2) plus decay/gating (Lightning
+  Attention, Mamba-2, gated variants); NIAH gains may not transfer to complex
+  multi-hop/reasoning, numerical precision, RL, and production infrastructure
+  (MiniMax-M2 reverted; Kimi K2/Qwen3-Next directions are cited but not ablated
+  here). Keep MoE/MLA/SSM/hybrid deferred unless a dedicated architecture,
+  precision, long-context-eval, and distributed-ops track is prioritized.
+- **Long-context recipes have hidden infrastructure dependencies.** The
+  published 4k->32k and 32k->64k configs use theta 2M->5M, fresh cosine
+  schedules (1k warmup, LR 2e-5), and **context_parallel_size 4 with ring
+  attention**. The released 128k README uses YaRN `factor=2`,
+  `original_max_position_embeddings=65536`, and requires updating
+  `max_position_embeddings` to 131072. Context-parallel ring/all-gather
+  attention and Llama local-shard training are now implemented and tested on
+  two/four ranks; do not claim production-scale 32k/64k/128k playbook parity
+  until fused ring kernels, zigzag/head-tail balance, packed document masks
+  under CP, and staged-scale validation are completed.
+- **Infrastructure work is measurement-driven.** H100 BF16 GEMMs reached
+  72–77% of theoretical peak while end-to-end training reached ~30% MFU; FP8
+  matrix shapes were often memory-bound. Their bandwidth ladder (HBM -> NVLink
+  -> PCIe -> internode -> storage), launch/CUDA-graph overhead, NUMA affinity,
+  thermal throttling, checkpoint backup/resume, and automated evaluation
+  explain many apparent "training bugs". Hardware-specific numbers are not
+  portable and must not become Snowmoon thresholds; measured CPU/L4
+  roofline/bandwidth evidence is the transferable artifact.
+- **Stability/architecture findings are deliberately mixed.** Raw eval CSVs
+  show only small changes: doc masking averaged .4691 vs .4639 baseline;
+  NoPE .4557 and NoPE+doc-mask .4589; no-decay .4615 and combined .4608; so
+  "identical/nearly identical" means small tolerated regressions, not exact
+  parity. No-decay embeddings and document masking were kept; Z-loss gave no
+  gain in their 1B run but had implementation overhead; QK-norm's long-context
+  warning is cited from B. Yang et al. (2025) (paper confirms RoPE/NoPE/QK-norm
+  attention-pattern tradeoffs), not their own ablation; SWA underperformed
+  RULER. The Muon paper requires weight decay and per-parameter update scaling,
+  and the 3B comparison remains confounded by the TP seed bug. MoE/hybrid/MLA
+  guidance is mostly literature/timeline reasoning, not SmolLM3 ablations.
+- **Chart-source data shows metric/mode tradeoffs hidden by prose.** Raw
+  chart CSVs show: packing at batch128 raises throughput ~3.8–5.3x but IFEval
+  drops ~11.7/12.5 points and /no_think average drops ~4.3 points; user-turn
+  masking raises IFEval ~4.2–4.5 points but lowers /think GPQA/LCB and only
+  changes averages +0.2/+0.6; SFT epoch scan gives LCB /think 11.88->16.83
+  (1.42x, not "nearly double"); LR 3e-5 beats 1e-5 on /no_think average while
+  /think AIME drops above 1e-5; APO-zero raises IFEval ~18–24 points but
+  trades away /think GPQA/LCB/AIME; TP-bug-fixed evals improve ~1.5–3.6 points
+  on several benchmarks. Preserve per-metric/per-mode tables, not only averages.
+
+Proposed increments (approval required; smallest complete layer first; new
+tracks should not displace the active long-context/workload priorities unless
+the user prioritizes them):
+
+- [x] **PB1 Evaluation and experiment-observability harness.** Added
+  `snowmoon/eval/{init,dataset,scoring,analysis,report}.lua`, exposed as
+  `sm.eval.*` (9 public functions, documented on the engine API docs
+  `api/eval/index.md` page). `sm.eval.task` strictly validates CF/MCF/
+  probability/FG task specifications, enforces globally unique item IDs and
+  normalized prompts across splits, rejects same-split duplicates and held-out
+  split overlap, distinguishes `model_phase = base` + `long_context =
+  ruler_style` from `model_phase = post_training` + `long_context = after_sft`,
+  and runs Open-R1-style normalized word n-gram decontamination (default 8,
+  case/whitespace normalized) against train plus optional external corpus,
+  rejecting contaminated prompts by default. `sm.eval.evaluate` runs
+  eager-only/no-grad sequence-likelihood scoring for CF/MCF/probability
+  (explicit `tokenize_choice`, `{1,time,vocab}` forward contract, char/byte/
+  token/none normalization, choice probabilities) and free-form generation
+  (`sm.generation.generate`, encode/decode callbacks, existing exact-match
+  metric, normalized exact match, optional extract, explicit sampling seeds
+  with reproducibility and seed summary). Reports are JSON-serializable
+  `snowmoon.eval.v1` with full per-metric/per-mode matrix rows (`all` plus
+  every mode, never a single collapsed scalar), per-run items/metrics, seeded
+  noise summary (mean/population std/min/max/spread), provenance, and explicit
+  final-test gating (`allow_final_test`). `sm.eval.diagnose` validates
+  monotonicity, low noise, above-random signal, and ranking consistency with
+  explicit thresholds and per-criterion violations; `sm.eval.compare`
+  preserves per-metric/mode deltas and requires matching task metadata, split,
+  settings, metric/mode matrix/counts, and equivalent `decay_stage`/
+  `decay_progress` provenance. Solver metrics integrate existing
+  `sm.metrics.accuracy`, `sm.metrics.log_loss`, and `sm.metrics.exact_match`.
+  Independent NumPy 2.5.4 fixture
+  `tests/fixtures/eval_harness.lua` (CF log-likelihood/choice probabilities/
+  log-loss references, greedy FG references, positive/negative diagnostic
+  cases, decontamination controls), tests
+  `tests/eval/eval_harness_test.lua` (CPU/CUDA), and Stage 4 benchmark
+  `benchmarks/stage4/eval_harness.lua` emitting full metric/mode rows plus a
+  `STAGE4 eval_harness_result` regression record; CPU and Modal L4 accepted
+  logs verified with `benchmarks/stage4/regression.lua check ... 0`. CPU/L4
+  reference error `7.1054273576e-15` (`tolerance=1e-9`), all criteria/controls
+  passed. Scope limits documented: no remote dataset loaders/few-shot engine/
+  judge/bootstrap/pass@k, and the tiny fixture is not an external RULER/HELMET
+  benchmark. Evidence in `/path/to/workspace/projects/snowmoon-stage4-pb1-eval/`.
+  References: HF LightEval `src/lighteval/metrics/metrics_sample.py`
+  (`LoglikelihoodAcc`/normalization), OLMES
+  `oe_eval/metrics/metric.py` (`MCAccuracy`/`ExactMatch` per-token/per-char
+  and exact-match conventions), Open-R1 `scripts/decontaminate.py` normalized
+  word n-gram matching (default 8), Smol Training Playbook evaluation sections,
+  and ProLong arXiv:2410.02660 on post-SFT long-context evaluation.
+- [x] **PB2 Training diagnostics, MFU, and provenance.** Added
+  `snowmoon/diagnostics/{init,provenance,performance}.lua`, exposed as
+  `sm.diagnostics.*` (8 public functions, documented on the engine API docs
+  `api/diagnostics/index.md` page). Provides canonical JSON config hashing
+  (`snowmoon-config-v1` non-cryptographic fingerprint), deterministic rank-aware
+  seed derivation (`rank_seed(seed, rank, world_size, stream)` using exact
+  64-bit FFI arithmetic in `[0, 2147483646]`), CPU/CUDA hardware reporting
+  (CUDA runtime `describe` GPU/capability/driver/runtime/NVRTC; Linux CPU model
+  or explicit/unrecorded), CUDA allocator-aware/CPU Lua-heap memory snapshots
+  with explicit peak scope, pinned JSON provenance (`engine.version/revision`,
+  canonical `config_hash` + normalized config, dataset identity table, base +
+  effective rank seeds, backend, hardware; env
+  `SNOWMOON_ENGINE_REVISION` fallback), and preflight validation (device/
+  precision policy, exact token budget, checkpoint destination path, readable
+  nonempty resume file, provenance). `training_flops` returns the explicit 6ND
+  estimate `6*N*D` with caller-pinned `parameter_definition`;
+  `training_efficiency` returns tokens/sec, achieved TFLOP/s, and separate
+  theoretical-dense-peak vs measured-kernel-ceiling MFU entries that are
+  `available=false` unless explicitly provided (no inferred hardware peak
+  constants, no playbook thresholds). Added Stage 4 workload
+  `benchmarks/stage4/training_diagnostics.lua` with deterministic tiny-Llama
+  training, preflight/resume preflight, raw per-step forward/backward/
+  optimizer/tokens-per-sec and eval rows, end-to-end tokens/sec, 6ND FLOPs/MFU
+  for both total trainable and non-embedding/head parameter definitions,
+  sampled CPU heap / process-cumulative CUDA allocator peak memory,
+  checkpoint save/load timing and byte size, eval timing, mid-run checkpoint
+  resume parameter/loss parity (`resume_parameter_error=0`,
+  `resume_loss_error=0`), JSON provenance/raw memory records, and measured
+  CPU/L4 probes: device copy bandwidth, tiny-op dispatch/launch overhead,
+  dense FP32 matmul ceiling, and CUDA pageable H2D/D2H copy bandwidth (with
+  backend/config/env flags pinned). New additive `STAGE4
+  diagnostics_roofline_result` and `diagnostics_result` records are verified
+  through `benchmarks/stage4/regression.lua` with accepted CPU/CUDA logs at
+  allowance 0; existing Stage 4 baseline records were not modified. CPU/L4
+  evidence: CPU copy ~43–59 GB/s across runs, dense FP32 matmul ~0.0032
+  TFLOP/s; L4 (driver 620.70.10, `NVIDIA_TF32_OVERRIDE=0`, 1 OpenBLAS/OMP
+  thread) copy ~258 GB/s, pageable H2D ~4.9–9.5 GB/s / D2H ~4.3–4.6 GB/s,
+  tiny add ~14 us, dense FP32 matmul ~14.1 TFLOP/s; tiny training throughput
+  ~1.1k tokens/s CPU / ~1.97k tokens/s L4, MFU vs measured matmul ceiling
+  ~1.0% CPU / ~0.00042% L4 (honest launch-bound synthetic workload, not a
+  representative MFU target). Tests
+  `tests/diagnostics_test.lua` (CPU/CUDA) cover hashes, seed splitting,
+  provenance JSON validation, FLOP/MFU formulas and missing-denominator
+  behavior, preflight positive/negative cases, hardware/memory reporting.
+  Evidence in `/path/to/workspace/projects/snowmoon-stage4-pb2-diagnostics/`.
+  Also updated `scripts/modal_probe.cjs` to propagate the host engine revision
+  (`SNOWMOON_ENGINE_REVISION`) into Modal probes for pinned provenance.
+- [x] **PB3 Narrow data/recipe contract coverage.** Completed three narrow
+  contracts without adding a Python runtime dependency:
+  (1) Added `snowmoon/data/chat.lua` (`sm.data.chat.{validate,render,encode}`)
+  with strict ChatML-style conversation validation (optional unique leading
+  system, alternating user/assistant after it, nonempty/non-whitespace content,
+  optional `require_system`/`require_assistant`, explicit rejection of the
+  empty/missing system-prompt failure mode), deterministic rendering, explicit
+  segment-wise encoding with string or positive-ID template markers,
+  `add_generation_prompt`, and HuggingFace/TRL-style assistant masks/labels
+  (`assistant_masks` 0/1 aligned to `input_ids`; `labels = id` on assistant
+  blocks and `ignore_index` elsewhere; assistant block includes header, content,
+  `<|im_end|>`, and trailing newline matching the Playbook/SmolLM3
+  `{% generation %}` wrapper; `ignore_index` default -100; next-token loss uses
+  logits positions 1..T-1 against labels 2..T). Independent Python/NumPy 2.5.4
+  fixture `tests/fixtures/sft_contracts.lua` (four conversations, rendered
+  strings, tokens/masks/labels, fixed-logit cross-entropy reference, SFT
+  train/eval corpus) and tests `tests/data/chat_test.lua` (CPU/CUDA) cover
+  reference parity, ignored-logit negative control, active-logit positive
+  control, formatting/role/content errors, template/device/tokenizer errors.
+  (2) Added `sm.optim.schedules.warmup_stable_decay_stateful(settings)` with
+  callable/`value()`/`current()` WSD evaluation, monotonic recorded
+  `completed_updates`, pre-decay `extend({ stable_steps, decay_steps })`
+  (no shrink, cannot extend after decay started, preserves visited values),
+  and `state_dict`/`prepare_load_state_dict`/`load_state_dict` compatible with
+  `sm.checkpoint.save/load` (atomic prepare/commit, extension-compatible restore,
+  rejects mismatched/shrunk settings). Tests
+  `tests/optim/schedule_stateful_test.lua` (CPU/CUDA) cover stateless parity,
+  extension semantics, restore validation, and model+optimizer+schedule
+  checkpoint resume parity (`loss/parameter error <= 1e-6`).
+  (3) Added Stage 4 workload `benchmarks/stage4/sft_contracts.lua` verifying the
+  chat mask fixture and schedule extension/checkpoint resume, and running
+  unpacked SFT (batch 2 conversations, padded, attention/causal mask,
+  assistant-only loss) versus packed SFT (pack_sequences length 128 with
+  separator, document_mask, packed labels, assistant-only loss) on the
+  deterministic tiny-Llama fixture for 4 epochs with raw per-update rows.
+  Diagnostics report update counts, input/supervised tokens/sec, padding
+  tokens, active target counts, and held-out assistant loss/accuracy, not just
+  wall time: on both CPU/L4 unpacked made 16 updates vs packed 4, with packed
+  padding 188 vs unpacked 120 tokens and active targets 1048 vs 1056 (row
+  boundaries); held-out final assistant loss/accuracy were unpacked
+  1.690/0.430 vs packed 2.168/0.348 at equal epochs. L4 packed throughput was
+  ~32.99k vs unpacked ~8.97k input tokens/s (~3.7x) while CPU packed was
+  ~1.47k vs unpacked ~1.74k input tokens/s; this synthetic fixture does not
+  establish universal packing superiority and exposes the
+  throughput/update-count/quality tradeoff. Additive `STAGE4
+  sft_contracts_result` records accepted/checked via
+  `benchmarks/stage4/regression.lua` at allowance 0 on CPU/L4. Public docs added
+  for `sm.data.chat` and the stateful schedule behavior; no automated mixture
+  search/annealing orchestration was added (still deferred). Fixture generator
+  retained externally; evidence in
+  `/path/to/workspace/projects/snowmoon-stage4-pb3-contracts/`. References: HF
+  Transformers v4.57.0 `tokenization_utils_base.py` `apply_chat_template` /
+  `return_assistant_tokens_mask` and TRL SFT trainer collator `assistant_only_loss`;
+  Smol Training Playbook system-prompt bug, `{% generation %}` masking, and
+  packing throughput/update/quality discussion.
+- [ ] **PB4 Post-training algorithm track (deferred unless explicitly
+  prioritized).** Only if Snowmoon expands from pretraining/inference into
+  post-training: implement/verify SFT assistant-loss masking, preference losses
+  (DPO baseline with APO/KTO/ORPO options), GRPO/RLVR with overlong response
+  penalty, and on-policy distillation experiments against primary HF TRL
+  sources. Explicitly note SmolLM3 skipped RL for time constraints and RLVR
+  findings were post-release; account for reward length hacking, mode-switching
+  instability, teacher/student tokenizer compatibility, and available L4/CPU
+  feasibility; report both task score and response-length/length-penalty axes,
+  per-mode/per-metric matrices, and multi-turn mode-switching/cross-mode
+  conflict checks rather than a single "best" score. Requires explicit product
+  scope and PB1.
+- [ ] **PB5 Evidence-tiered stability/architecture options (deferred unless
+  prioritized).** Add opt-in, strictly validated flags/recipes for no-decay
+  embeddings, z-loss, QK-norm, or other architecture changes only as measured
+  candidates; require independent references and long-context/short-context
+  tradeoff tests. Track evidence type: no-decay/z-loss are single-setting
+  first-hand ablations; QK-norm long-context warning is cited from external
+  work; the 3B Muon/AdEMAMix comparison may be confounded by the TP seed bug,
+  and primary Muon/Moonlight sources require weight decay/per-parameter scaling
+  recipes. Do not adopt MoE, hybrid/SSM, MLA, Muon/AdEMAMix, or QK-norm by
+  default.
+- [x] **PB6 Infrastructure evidence hardening.** Added public
+  `sm.diagnostics.health(device)` (`snowmoon.diagnostics.health.v1`, JSON
+  GPU/CPU health without tensor allocation; CUDA reports GPU/capability/
+  driver/runtime/NVRTC/free/total or available=false reason) and extended
+  `sm.diagnostics.preflight` to include device health and optional checkpoint
+  publication evidence: `checkpoint.exists`, `checkpoint_overwrite` existence
+  guard, and opt-in `publication_probe=true` performing a durable atomic
+  sibling-file publish/readback/cleanup probe with result evidence. Added
+  `tests/infrastructure_test.lua` (CPU/CUDA) covering health, publication
+  probe cleanup/non-clobber, failed-overwrite preservation with no leaked
+  `.partial.*` files, valid atomic overwrite, and failed multi-component resume
+  rollback leaving earlier components untouched. Added Stage 4 workload
+  `benchmarks/stage4/infrastructure.lua` emitting health/provenance/memory JSON
+  plus an additive `STAGE4 infrastructure_result` covering preflight publication
+  probe, checkpoint publication/resume atomicity, temporary-file Safetensors
+  write/read throughput (8 MiB), deterministic JSONL scan/parse throughput
+  (16,384 records/2.70 MB; explicit fingerprint skips open-time hash), stream
+  batch/restore latency (1,000 batches), small-tensor allocation latency,
+  CUDA post-GC live-byte accounting, and on CUDA stream create/synchronize plus
+  CUDA graph-vs-eager launch overhead/parity. Evidence (accepted CPU/CUDA logs,
+  allowance 0; Modal L4 `[private Modal run]`, driver 620.70.10):
+  CPU storage write/read ~1.14k/~3.34k MB/s, JSONL ~18.85 MB/s, stream ~2.77 us
+  batch, zero-alloc ~1.05 us; L4 storage ~997/~1,285 MB/s, JSONL ~10.14 MB/s,
+  stream ~8.96 us, zero-alloc ~15.16 us, stream create/sync ~8.57/~2.92 us,
+  graph launch ~25.9 us vs eager ~67.4 us (~2.60x) with node_count=1 and
+  parity error 0 (all host-storage/CPU/GPU numbers are environment evidence,
+  not thresholds). Documented explicit limits on the API diagnostics page and
+  performance docs: CUDA evidence limited to NVIDIA L4/driver 620.70.10 unless
+  separately qualified; other CUDA GPUs/drivers, Metal, and ROCm unverified;
+  context parallelism/ring attention (`S2`) not implemented so multi-device
+  32k/64k+ playbook long-context training is not claimable; temporary-file and
+  pageable-host-buffer probes are not persistent-storage or pinned-DMA peaks.
+  Evidence in `/path/to/workspace/projects/snowmoon-stage4-pb6-infrastructure/`.
+
+Guardrails: these are proposed, not auto-prioritized. The playbook's exact
+SmolLM3 hyperparameters, data ratios, optimizer choices, SWA conclusion, and
+post-training/RL breadth are specific to their model, data, and 384-H100
+cluster; prose ratios, published configs, and interactive chart CSVs can drift
+or disagree (pin revisions and preserve raw tables). Any adoption requires a
+workload-driven proposal, independent reference source, config/evidence
+provenance, focused tests, and user approval.
 
 #### Stage 5 — Distributed training and broader ecosystem parity (deferred unless needed)
 - `S2` distributed/FSDP/ZeRO/multi-node, remaining `C5` breadth, `O2`/`O3`
@@ -3891,11 +4282,33 @@ above and wait for user selection before implementing an item.
   -> 0.0308 ms` (~43x), with `expect("chol2")`, rank-4 Cholesky, JIT/gradient,
   non-contiguous, `no_grad`, and positive-definite validation tests passing;
   evidence in `/path/to/workspace/projects/snowmoon-stage2-cpu-cholesky/`.
-  Remaining C3: pivoted/iterative scalability for large matrices.
+  Added preconditioned CG (`preconditioner = "jacobi"` or callable `M^{-1}`
+  with shape/device/dtype/SPD validation), `linalg.lu_solve` `{ transpose =
+  true }` for `A^T x = b`, and made `linalg.cov`/`corrcoef` traceable through
+  JIT/vmap/JVP/HVP/ONNX (eager weight validation retained, captured graphs use
+  tensor arithmetic). Added a direct eager CPU partial-pivoting LU backend in
+  `backend/cpu/solve.lua` for contiguous untracked CPU `linalg.lu` calls
+  (rectangular/batched/float32/64, composition fallback for tracked/transform/
+  CUDA/non-contiguous/nonfinite inputs) and `lu` timing in
+  `benchmarks/stage2/linalg.lua`. Added direct CPU LU (`backend/cpu/solve.lua`),
+  iterative-refinement `options.refine` for `linalg.solve` with residual parity/
+  gradients/JIT, and preconditioned CG/lu_solve transpose coverage; batch 22
+  added traceable factor-derived identity for `linalg.cholesky_inverse`
+  (batched/JIT/vmap/ONNX), fixed-length traceable `bincount`, and ONNX/traceable
+  index operations; batch 23 fixed Jacobi rotation coefficients at orthogonal
+  columns so `eigh`/`svd`/`pinv`/`lstsq` gradients match finite differences and
+  added `linalg.lstsq` iterative `refine`; batch 24 added direct eager CPU
+  Householder QR least-squares (`backend/cpu/lstsq.lua`) and SVD-backed direct
+  CPU pseudoinverse (`backend/cpu/pinv.lua`) fast paths with allocation,
+  rank/option fallback, batched, float32/float64, gradient, and JIT parity
+  tests; remaining C3: pivoted/iterative scalability for large matrices.
 - [~] **C4 Autograd/JIT robustness.** Higher-order gradients through more
   primitives/composites, `vmap` coverage, remat interaction, control-flow and
   masked ops under replay, custom op inference, saved-tensor version handling,
-  and clear eager-only contracts. Progress: added vmap batching rules for
+  and clear eager-only contracts. Progress: fixed non-differentiable Jacobi
+  rotation zero-branch gradients in `linalg.eigh`/`svd`; added vmap batching
+  rules for document/position attention masks and `rope_tables`, plus traceable
+  `gather_nd`/`scatter_nd`; added vmap batching rules for
   spatial primitives (`unfold1d`/`2d`/`3d`, `fold2d`/`3d`, `pool2d`, `pool3d`,
   `adaptive_pool3d`, and mapped-input `depthwise2d`) by flattening the mapped
   example axis with the native batch axis, plus explicit rejection when
@@ -3967,10 +4380,18 @@ above and wait for user selection before implementing an item.
   outer reverse pass tracks a primal or tangent, remat now falls back to the
   ordinary differentiable graph, with reverse-of-forward primal/tangent parity
   tests added. Added remat interaction regression coverage for JIT/custom
-  operator/custom gradient/grad-state rejections, JIT/vmap rejection of remat,
-  multi-output and non-floating result errors, zero-tangent forward mode, and
-  forward-mode JVP inside remat value/gradient parity. Remaining C4:
-  higher-order coverage for remaining custom/internal ops and broader
+  operator/custom gradient/grad-state rejections, JIT rejection of remat, and
+  per-example `sm.vmap` fallback support for `sm.remat`/`sm.remat_scope`
+  callbacks (including outer `sm.grad` parity), multi-output and non-floating
+  result errors, zero-tangent forward mode, and
+  forward-mode JVP inside remat value/gradient parity. Made
+  `sm.nn.functional.embedding` lower directly to `embedding_lookup` instead of
+  constructing a layer inside callbacks, enabling static-weight JIT/vmap/ONNX
+  tracing; added `sm.vmap` batching rules for `embedding_bag` and
+  `weighted_embedding_bag` (mapped weights/ids/offsets/samples and mapped
+  gradients) and made functional `unfold1d/fold1d/unfold2d/fold2d/unfold3d/
+  fold3d` lower directly to primitives for JIT/vmap/ONNX composition. Remaining
+  C4: higher-order coverage for remaining custom/internal ops and broader
   control-flow interactions. Added `sm.vmap` autograd-transform fallback for
   mapped callbacks invoking `sm.grad`/`sm.value_and_grad` (including inline
   gradients and outer `sm.grad` composition): symbolic tracing still handles
@@ -4037,6 +4458,16 @@ above and wait for user selection before implementing an item.
   arguments from `check.tensor`/`check.fails`, pinning the imported view and
   delaying the producer release; the test now flushes JIT traces before the
   final collection (400 consecutive isolated runs passed with JIT on).
+- **C4 vmap remat composition (uncommitted):** Extended the `sm.vmap`
+  per-example autograd fallback to callbacks invoking `sm.remat` or
+  `sm.remat_scope`, so mapped rematerialized regions and scoped policies match
+  per-example loops and compose with outer `sm.grad`; updated
+  `tests/autograd/remat_test.lua` and remat/remat_scope docs. Focused
+  `remat_test.lua cpu` passed; evidence in
+  `/path/to/workspace/projects/snowmoon-stage2-vmap-remat/`.
+- **C4 GPT-2 compiled module coverage (uncommitted):** Verified
+  `sm.jit(gpt2_model)` captures module parameters/buffers and matches eager
+  logits on CPU/CUDA, extending GPT-2 JIT/docs coverage.
 - [~] **C5 Interop completeness.** Safetensors sharding/loading edge cases,
   DLPack revisions/devices, ONNX export coverage and validation, checkpoint
   resharding, dtype preservation. Progress: added sharded Safetensors writing
@@ -4059,8 +4490,750 @@ above and wait for user selection before implementing an item.
   `onnx.checker.check_model` and exact output parity via
   `onnx.reference.ReferenceEvaluator` (tril/triu/pad/roll/flip/repeat/index_select/
   searchsorted/one_hot/float64). Added `tests/jit/onnx_export_test.lua cuda` to
-  the Modal runner. Remaining C5: broader DLPack device/revision edges, ONNX
-  additional ops, and checkpoint compatibility tests.
+  the Modal runner. Added ONNX opset-18 lowering for `expm1` (`Exp`+`Sub`) and
+  `log1p` (`Add`+`Log`) with deterministic float32/float64 export coverage in
+  `tests/jit/onnx_export_test.lua` and documentation update; focused CPU export
+  test passed. Added `tests/jit/onnx_validate.py` (ONNX 1.24
+  `checker.check_model(full_check=True)` + `ReferenceEvaluator`), external graph
+  dump support in the export test, `scripts/check_onnx_external.sh`, Makefile
+  `test-onnx-external`, and conditional release-suite validation; fixed actual
+  lowering bugs uncovered by the reference runtime (single-output emit,
+  comparison casts, undeclared intermediates, opset-18 `atan2` decomposition,
+  one-based `argmax`/`argmin`, average-pool ceil denominator clipping, fold3d
+  output shape). All 74 exported fixture graphs now pass checker and reference
+  evaluation (max float error 3.81469727e-06; expanded to 80/80 fixture graphs
+  with batch 19 lowerings for `select_class`, `cross_entropy_targets`,
+  `var`/`std`, covariance/correlation, and functional embedding; expanded to
+  84/84 with batch 20 document/position mask lowerings, functional fold/unfold
+  export, and a tiny Llama forward fixture; expanded to 88/88 in batch 21 with
+  `rope_tables`/explicit-position Llama, `gather_nd`/`scatter_nd`, and
+  TinyStories GPT-Neo export). Added DLPack CUDA zero-copy read-only import
+  (`copy=false` with matching target device, active-device check/synchronization,
+  read-only view) and CPU/CUDA view coverage. Added Safetensors import
+  widening/decoding for U8/I8/I16/U16/U32/F8_E4M3/F8_E5M2. Expanded to 91/91 in
+  batch 22 with traceable `index_fill`, `cholesky_inverse`, and fixed-length
+  `bincount` ONNX fixtures, plus DLPack versioned flag semantics (read-only,
+  copied, sub-byte rejection); expanded to 92/92 in batch 23 with a tiny
+  GPT-2 forward export fixture. Remaining C5: broader DLPack revision edges,
+  additional ONNX ops, and checkpoint compatibility tests.
+
+- **Next-ten C5/E1/C3 batch (uncommitted):** Added direct ONNX `isnan`/
+  `isinf`/`isfinite` and `logaddexp` lowerings with deterministic export tests;
+  added checkpointable `sm.data.select(source,{indices=...})` preserving
+  one-based selection order/duplicates with resumable cursor and fingerprint;
+  added `sm.linalg.vecdot`/`sm.linalg.matrix_transpose` plus top-level and
+  Tensor-method aliases, moved `outer`/`dot` into `linalg_vectors.lua` to keep
+  `linalg.lua` under the 1,000-line guardrail, and added
+  `sm.linalg.cholesky(...,{upper=true})`. Focused tests:
+  `tests/jit/onnx_export_test.lua cpu`, `tests/data/select_test.lua`,
+  `tests/ops/linalg_batch_ops_test.lua`, layers (399 files), rockspec coverage
+  (398 modules), and docs API check passed. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-pb-batch/`.
+
+- **Next-ten C5/C3/E4 batch 2 (uncommitted):** Added ONNX lowerings for
+  `argmax`/`argmin` (`ArgMax`/`ArgMin`, flattening without axis and optional
+  `int32` casts), `all`/`any` (`Cast`+`ReduceMin`/`ReduceMax`), and
+  zero-padding `embedding_lookup` (`Equal`+`Where` + clamped gather); added
+  `upper` options to `linalg.cholesky_solve`/`linalg.cholesky_inverse` (moved
+  Cholesky solve/inverse to `linalg_vectors.lua` to keep `linalg.lua` under the
+  1,000-line ceiling); added `keepdim` to `linalg.vecdot` and
+  `linalg.matrix_norm`; added Keras aliases
+  `sm.metrics.top_k_categorical_accuracy` and
+  `sm.metrics.sparse_top_k_categorical_accuracy`. Focused tests passed:
+  `tests/jit/onnx_export_test.lua cpu`, `tests/ops/linalg_batch_ops_test.lua`,
+  `tests/ops/triangular_solve_test.lua`, `tests/metrics/aliases_test.lua`,
+  layers (399 files), rockspec coverage (398 modules), and docs API check
+  (1,665 symbols); evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch2/`.
+
+- **Next-ten C5/C3/E4 batch 3 (uncommitted):** Added ONNX `Unsqueeze`/
+  `Squeeze` lowerings (negative axes, explicit singleton/no-op squeezes, all-
+  singleton squeeze), `cbrt` lowering via `Sign`+`Abs`+`Pow`+`Mul`, and
+  channels-last 2D pooling lowering via NCHW `Transpose` + `MaxPool`/
+  `AveragePool` (+`count_include_pad`); extended `linalg.diagonal` with
+  `dim1`/`dim2`, `linalg.vector_norm` with `ord=0` and dense axis arrays, and
+  `linalg.matrix_norm` with `dim`; added Keras aliases
+  `sm.metrics.categorical_accuracy`, `sm.metrics.sparse_categorical_accuracy`,
+  and `sm.metrics.hamming`. Focused tests passed:
+  `tests/jit/onnx_export_test.lua cpu`, `tests/ops/diagonal_norm_test.lua`,
+  `tests/metrics/aliases_test.lua`, layers (399 files), rockspec coverage
+  (398 modules), and docs API check (1,668 symbols); evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch3/`.
+
+- **Next-ten C5/C3/E1/E4 batch 4 (uncommitted):** Added `sm.geomspace`;
+  atomic strict data writers `sm.data.{json_write,jsonl_write,csv_write,tsv_write}`
+  with overwrite rejection, JSON validation, CSV quoting/roundtrip, and new
+  `snowmoon.data.writers` module; ONNX `binary_cross_entropy_elements`, `sinc`,
+  and `pool3d` lowerings (NCDHW transposes, MaxPool/AveragePool attrs, explicit
+  divisor/average-dilation rejections); SVD-backed `linalg.matrix_norm` orders
+  `2`/`-2`/`"nuc"`; and `linalg.solve_triangular(...,{left=false})` for matrix
+  right-hand sides (`XA=B`). Focused tests passed:
+  `tests/core/geomspace_test.lua`, `tests/data/writers_test.lua`,
+  `tests/jit/onnx_export_test.lua cpu`, `tests/ops/diagonal_norm_test.lua`,
+  `tests/ops/triangular_solve_test.lua`, layers (400 files), rockspec coverage
+  (399 modules), and docs API check; evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch4/`.
+
+- **Next-ten C5/C3/C4/E1/E2 batch 5 (uncommitted):** Added ONNX
+  `adaptive_pool3d` (exact-divisible/global grids) and `unfold2d` (`Pad` +
+  `Slice`/`Unsqueeze`/`Concat`) lowerings plus pool1d coverage; `linalg.diag_embed`
+  `dim1`/`dim2`; negative one-based axes for `linalg.diagonal`, `vecdot`,
+  `vector_norm`, and `matrix_norm`; finite positive `linalg.vector_norm` orders;
+  `linalg.cov`/`corrcoef` with correction/fweights/aweights and top-level/Tensor
+  aliases; `sm.nn.PairwiseDistance`; `sm.data.lines_write`; and `sm.vmap`
+  eager fallback for `sm.jvp`. Focused tests passed:
+  `tests/ops/diagonal_norm_test.lua`, `tests/ops/cov_test.lua`,
+  `tests/nn/pairwise_distance_module_test.lua`, `tests/autograd/vmap_jvp_test.lua`,
+  `tests/data/writers_test.lua`, `tests/jit/onnx_export_test.lua cpu`, layers,
+  rockspec coverage, and docs API check; evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch5/`.
+
+- **Next-ten C5/C3/C4/E1/E2/E4 batch 6 (uncommitted):** Added ONNX
+  `scatter`/`scatter_add` via `ScatterElements` (one-based conversion, proto
+  string attributes), general non-divisible `adaptive_pool3d` cell lowering;
+  `linalg.trace(...,{offset=...})` and negative `linalg.cross` axis;
+  `sm.metrics.chrf`/`chrf_score` with SacreBLEU chrF/chrF++ fixtures;
+  `sm.grad(fn,{argnums=...})`; `sm.nn.AlphaDropout`/`FeatureAlphaDropout` and
+  functional aliases; and `sm.data.window(...,{drop_last=false})`. Focused
+  tests passed: `tests/jit/onnx_export_test.lua cpu`,
+  `tests/ops/diagonal_norm_test.lua`, `tests/data/window_test.lua`,
+  `tests/autograd/grad_argnums_test.lua`, `tests/metrics/chrf_test.lua`,
+  `tests/nn/alpha_dropout_test.lua`, layers (402 files), rockspec coverage
+  (401 modules), and docs API check; evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch6/`.
+
+- **Next-ten C5/C3/E2/E4 batch 7 (uncommitted):** Added ONNX
+  `order_indices`/`TopK` lowering (multi-output ONNX nodes) enabling
+  `topk`/`sort`/`argsort`/`kthvalue`; eval-mode module export (`training_mode`
+  reads allowed under ONNX) for BatchNorm eval, Dropout eval, and
+  TransformerEncoderLayer; `attention_scope_mask` constant lowering for
+  windowed attention; `fold2d` lowering via `ScatterElements` reduction-add
+  (enabling `ConvTranspose2d`); `linalg.qr` eager `mode = "r"`;
+  `cohen_kappa` `weights`; classification report `zero_division`; and
+  `LPPool1d`/`LPPool2d`/`LPPool3d` modules/functional forms. Focused tests
+  passed: `tests/jit/onnx_export_test.lua cpu`,
+  `tests/metrics/agreement_weighted_test.lua`,
+  `tests/metrics/report_zero_division_test.lua`, `tests/nn/lp_pool_test.lua`,
+  `tests/ops/decompositions_test.lua cpu`, layers (403 files), rockspec
+  coverage (402 modules), and docs API check; evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch7/`.
+
+- **Next-ten C5/C3/E2/E4 batch 8 (uncommitted):** Extended `pool2d`
+  primitive/modules with `ceil_mode` (PyTorch-compatible clipped-pad
+  denominators, higher-order rejection), ONNX `pool2d` ceil_mode attribute;
+  added ONNX `unfold1d`, `unfold3d`, and `fold3d` lowerings (enabling Conv1d,
+  Conv3d, and ConvTranspose3d export); enabled `ceil_mode` in
+  `LPPool1d/2d/3d`; added multilabel `zero_division`, `multilabel_fbeta`, and
+  `multilabel_subset_accuracy`; and added
+  `TripletMarginWithDistanceLoss`/`triplet_margin_with_distance_loss`. Focused
+  tests passed: `tests/jit/onnx_export_test.lua cpu`,
+  `tests/nn/pool2d_ceil_test.lua`, `tests/nn/pool2d_test.lua cpu`,
+  `tests/nn/lp_pool_test.lua`, `tests/metrics/multilabel_test.lua cpu`,
+  `tests/metrics/multilabel_fbeta_subset_test.lua`,
+  `tests/nn/triplet_distance_test.lua`,
+  `tests/nn/pool2d_ceil_device_test.lua` CPU/Modal CUDA (NVIDIA L4, driver
+  620.70.10, sandbox `[private Modal run]`), layers (403 files),
+  rockspec coverage (402 modules), and docs API check (1,705 symbols);
+  evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch8/`.
+
+- **Next-ten C5/C3/C4/E1/E2 batch 9 (uncommitted):** Added ONNX
+  `embedding_bag`/`weighted_embedding_bag` lowering (bag-membership matrix,
+  gather rows, `MatMul`, cast/mean reduction with zero-padding divisor) and
+  fixed-capacity `nonzero_fixed` lowering (`NonZero` + `Shape`/`Slice`/`Pad`/
+  `Concat`/`Reshape`, scalar rank-0 path); accepted finite negative
+  `linalg.vector_norm` orders with NumPy fixtures; added
+  `sm.grad(fn,{has_aux=true})` returning gradients followed by the auxiliary
+  value; added atomic `append = true` support to `lines_write`/`jsonl_write`
+  and `csv_write`/`tsv_write` (overwrite/append exclusivity, newline
+  separators, append-header rejection, validation before publication); added
+  `sm.nn.lora.merge`/`unmerge` with merged-forward skipping, shared-target
+  rejection, stored-delta restore, and merged-restore guard; added
+  `sm.data.wav.encode`/`save` plus mono 8-bit unsigned and 24-bit PCM WAV
+  decoding. Focused tests passed: `tests/jit/onnx_export_test.lua cpu`,
+  `tests/ops/diagonal_norm_test.lua`, `tests/autograd/grad_argnums_test.lua`,
+  `tests/data/writers_test.lua`, `tests/data/audio.lua`,
+  `tests/nn/lora_test.lua cpu`, layers (403 Lua files; `snowmoon.lua` 1,000
+  lines, `onnx.lua` 999 lines), and docs API check (1,709 symbols). No CUDA
+  code changed; ONNX lowerings are deterministic-serialization tested only.
+  Evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch9/`.
+
+- **Next-ten C5/C3/C4/E1/E2/E3 batch 10 (uncommitted):** Added ONNX
+  `resize_axis_lookup` constant-table lowering (enabling nearest/bilinear
+  `resize2d` and `nn.Upsample` export) and fixed rectangular
+  `nn.functional.bilinear` contiguity so eager/JIT/ONNX export works; added
+  `rtol`/`atol` threshold options to `linalg.matrix_rank` and
+  `linalg.pinv`/`lstsq` (mutual exclusion with `rcond`, zero-threshold
+  edge cases); added WAV 8/16/24-bit PCM encoding and `wav.save` bit-depth
+  options with odd-chunk RIFF padding; added `Unfold1d`/`Fold1d`/`Unfold3d`/
+  `Fold3d` modules plus functional wrappers (1D folding via channels-last
+  rank-6 fold composition); added generation `suppress_tokens` and
+  `begin_suppress_tokens` options with speculative-mode rejection and vocab
+  validation; added optional `linalg.eigh`/`eigvalsh` `uplo = "L"/"U"`
+  triangle mirroring. Focused tests passed:
+  `tests/jit/onnx_export_test.lua cpu`, `tests/nn/bilinear_transform_test.lua`,
+  `tests/ops/linalg_rank_cond_test.lua`, `tests/ops/pinv_test.lua`,
+  `tests/ops/lstsq_test.lua`, `tests/data/audio.lua`,
+  `tests/nn/fold_test.lua`, `tests/generation_test.lua cpu`,
+  `tests/ops/decompositions_test.lua cpu`, layers (403 Lua files;
+  `snowmoon.lua` 1,000 lines, `linalg.lua` 1,000 lines, `onnx.lua` 955
+  lines), and docs API check (1,721 symbols). No CUDA code changed; new ONNX
+  lowerings are deterministic-serialization tested only. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch10/`.
+
+- **Next-ten C5/C3/C4/E1/E2/E4 batch 11 (uncommitted):** Added ONNX
+  `depthwise2d` lowering (NCHW/grouped `Conv`) and constant-buffer
+  `quantized_linear` lowering (export-time CPU dequantization of packed 4/8-bit
+  weights/scales to a `MatMul` initializer, explicit nonconstant rejection);
+  extended WAV to 32-bit IEEE float encode/decode with `wav.info(bytes)` metadata;
+  added `strip`/`collapse_whitespace` normalization options to text
+  exact-match/WER/CER metrics; added `isin` `invert`/`assume_unique` options;
+  added `log_mel` options (`fmin`, `fmax`, `power`, `amin`); added
+  `checkpoint.read_tensors` `device` option; extended
+  `nn.functional.pad`/`nn.pad` with flat padding arrays and
+  `constant`/`reflect`/`replicate`/`circular` modes. Focused tests passed:
+  `tests/jit/onnx_export_test.lua cpu`, `tests/data/audio.lua`,
+  `tests/metrics/text_extra_test.lua`, `tests/ops/more_tensor_ops_test.lua`,
+  `tests/ops/alias_methods_test.lua`,
+  `tests/checkpoint/safetensors_test.lua cpu`,
+  `tests/nn/pad_channel_test.lua`, layers (403 Lua files; `snowmoon.lua` 1,000
+  lines, `linalg.lua` 1,000 lines, `onnx.lua` 983 lines), and docs API check
+  (1,722 symbols). No CUDA code changed; new ONNX lowerings are
+  deterministic-serialization tested only. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch11/`.
+
+- **Next-ten C5/C3/C4/E1/E2/E3/E4 batch 12 (uncommitted):** Added ONNX
+  `atan2` (`Atan2`) lowering; `linalg.matrix_rank` and `linalg.pinv`/`lstsq`
+  `hermitian = true` eigenvalue paths with square validation; confusion-matrix
+  `labels` subset/reordering with selected-label normalization; sampling
+  `min_tokens_to_keep` across `sm.sample_token` and generation config/search/
+  beam sampling with speculative rejection; JSON `indent` pretty-print support
+  in `sm.json.encode` and `sm.data.json_write`; BPE/WordPiece `normalize`
+  methods; and forward-mode plus higher-order HVP coverage for Bilinear,
+  Fold1d/Fold3d, `eigh` UPLO, and functional padding modes. Focused tests passed:
+  `tests/jit/onnx_export_test.lua cpu`, `tests/ops/linalg_rank_cond_test.lua`,
+  `tests/ops/pinv_test.lua`, `tests/metrics/extra_test.lua cpu`,
+  `tests/ops/token_sampling_test.lua cpu`, `tests/generation_test.lua cpu`,
+  `tests/core/json_encode_test.lua`, `tests/data/writers_test.lua`,
+  `tests/data/tokenizer_test.lua cpu`, `tests/autograd/forward_test.lua cpu`,
+  `tests/autograd/higher_order_test.lua cpu`, layers (403 Lua files;
+  `snowmoon.lua` 1,000 lines, `linalg.lua` 880 lines,
+  `onnx.lua` 983 lines), and docs API check (1,722 symbols). No CUDA code
+  changed; new ONNX graphs are deterministic-serialization tested only.
+  Evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch12/`.
+
+- **Next-ten C5/C3/C4/E1/E2/E3/E4 batch 13 (uncommitted):** Made geometric
+  padding traceable/eager-only graph ops (replace backward scalar loops and
+  index writes for reflection/replication/circular 1D/2D/3D padding with
+  slices/flips/concats; JIT, vmap, and ONNX parity); added
+  `pack_sequences(..., { return_position_ids = true })` returning per-document
+  positions with separators belonging to the preceding document;
+  added `checkpoint.read_tensors` floating `dtype` casting (composing with
+  `float16` widening and `device`); added `sm.arange(..., { requires_grad = true })`
+  for floating dtypes; extended `Module:to` with floating dtype conversion
+  plus `float`/`double`/`bfloat16`/`half` convenience methods preserving tied
+  tensors and gradient tracking; added `linalg.svd(..., { full_matrices = true })`
+  batched complete orthonormal factors; added `sm.quantile`/`Tensor:quantile`
+  with scalar/table/1D-tensor `q`, NumPy/PyTorch-compatible linear/lower/higher/
+  midpoint methods, axis/dim, keepdim, and BF16 fallback; added 32-bit integer
+  PCM WAV encode/decode (`format = "pcm"`) alongside default 32-bit float;
+  added deterministic ONNX export coverage for `Unfold1d`/`Fold1d`/`Unfold3d`/
+  `Fold3d` modules; added vmap coverage for padding modes, fold modules, and
+  `nn.bilinear`, fixing direct `vmap(Fold3d)` batch-shape lowering. Focused
+  tests passed: `tests/core/like_test.lua cpu`,
+  `tests/data/pack_sequences_test.lua cpu`,
+  `tests/checkpoint/safetensors_test.lua cpu`,
+  `tests/nn/module_methods_extra_test.lua cpu`,
+  `tests/ops/decompositions_test.lua cpu`, `tests/ops/stats_integration_test.lua`,
+  `tests/data/audio.lua`, `tests/jit/onnx_export_test.lua cpu`,
+  `tests/nn/padding_geometric_nd_test.lua`, `tests/nn/padding_reflect_replication_test.lua`,
+  `tests/nn/pad_channel_test.lua`, `tests/nn/fold_test.lua`,
+  `tests/nn/bilinear_transform_test.lua`, layers (403 Lua files;
+  `snowmoon.lua` 1,000 lines, `linalg.lua` 898 lines, `onnx.lua` 983 lines),
+  rockspec coverage (402 modules), and docs API check (1,728 symbols). No CUDA
+  code changed; new ONNX graphs are deterministic-serialization tested only.
+  Evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch13/`.
+
+- **Next-ten C5/C3/C4/E1/E2 batch 14 (uncommitted):** Added ONNX lowering for
+  recurrent default zero states and deterministic export coverage for
+  `RNN`/`GRU`/`LSTM` (including stacked, bidirectional, explicit states) plus
+  `LSTMCell`/`GRUCell`/`RNNCell`; added `vmap` batching rules for
+  `recurrent_zero_state`/`recurrent_zero_states` with recurrent-module coverage;
+  added `unsqueeze`/`squeeze` batching rules preserving mapped axes, enabling
+  `vmap` over `inv`, `det`, `qr`, `svd`, `eigh`, `pinv`, `matrix_power`,
+  `solve`, and `solve_triangular`; fixed `solve_triangular` fallback masking so
+  non-selected triangle entries are ignored consistently across CPU fast path,
+  autograd/JIT, and vmap; extended `linalg.cond` with NumPy-compatible `p`
+  orders (`2`, `-2`, `1`, `-1`, inf, `-inf`, `fro`, `nuc`) and square-order
+  validation; replaced eager selector construction in `linalg.diag` vector and
+  `diag_embed` with traceable pad/index/where operations (JIT/ONNX/autograd);
+  added checkpointable `sm.data.bytes` chunk source and atomic
+  `sm.data.bytes_write` writer; added `batch_decode` aliases for BPE,
+  WordPiece, and SentencePiece; added ONNX deterministic coverage for
+  `PixelShuffle`/`PixelUnshuffle`/`ChannelShuffle`, normalization modules, and
+  `linalg.diag`/`diag_embed`; added quantile JVP/higher-order/vmap coverage.
+  Focused tests passed: `tests/jit/onnx_export_test.lua cpu`,
+  `tests/jit/vmap_test.lua cpu`, `tests/ops/linalg_rank_cond_test.lua`,
+  `tests/ops/diagonal_norm_test.lua`, `tests/ops/triangular_solve_test.lua`,
+  `tests/ops/stats_integration_test.lua`, `tests/data/writers_test.lua`,
+  `tests/data/tokenizer_test.lua cpu`, `tests/data/sentencepiece_test.lua cpu`,
+  layers (404 Lua files; `snowmoon.lua` 1,000 lines, `linalg.lua` 908 lines,
+  `onnx.lua` 986 lines), rockspec coverage (403 modules), and docs API check
+  (1,730 symbols). No CUDA code changed; new ONNX graphs are
+  deterministic-serialization tested only. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch14/`.
+
+- **Next-ten C5/C3/C4/E1/E2 batch 15 (uncommitted):** Added
+  `linalg.trace` `dim1`/`dim2` axis selection; made `linalg.qr` `mode = "r"`
+  traceable under autograd/JIT/ONNX (empty `{0}` Q via traceable slice);
+  added partial-pivoting `linalg.lu` / `sm.lu` / `Tensor:lu` returning `P, L, U`
+  for batched rectangular float32/float64 matrices with singular validation and
+  autograd/JIT/vmap/ONNX support; added generation `logit_bias` processor with
+  map validation, vocabulary bounds, early application ordering, and
+  speculative rejection; added `sm.data.bytes` `drop_last` option; forwarded
+  `strip_cr` through `sm.data.jsonl`; added `tokenize_batch` for BPE,
+  WordPiece, and SentencePiece; added `reset()` to `BatchIterator` and stream
+  iterators; expanded deterministic ONNX tests for linalg composites/LU/qr-r
+  and additional pooling/padding modules; expanded transform coverage for
+  trace axes, QR mode r, and LU. Focused tests passed:
+  `tests/ops/diagonal_norm_test.lua`, `tests/ops/decompositions_test.lua cpu`,
+  `tests/jit/vmap_test.lua cpu`, `tests/jit/onnx_export_test.lua cpu`,
+  `tests/generation_test.lua cpu`, `tests/data/writers_test.lua`,
+  `tests/data/max_line_bytes_test.lua`, `tests/data/tokenizer_test.lua cpu`,
+  `tests/data/sentencepiece_test.lua cpu`, `tests/data/batches_test.lua`,
+  `tests/data/stream_test.lua`, layers (405 Lua files; `snowmoon.lua` 1,000
+  lines, `linalg.lua` 910 lines, `linalg_lu.lua` 85 lines, `onnx.lua` 986
+  lines), rockspec coverage (404 modules), and docs API check (1,734 symbols).
+  No CUDA code changed; new ONNX graphs are deterministic-serialization tested
+  only. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch15/`.
+
+- **Next-ten C5/C3/C4/E1/E2 batch 16 (uncommitted):** Added
+  `linalg.lu_solve(P, L, U, right_hand_side)` / `sm.lu_solve` for square
+  linear systems using LU factors with batched/vector/matrix RHS, gradients,
+  and JIT; added `pad_sequence` `max_length` and `truncation_side` truncation
+  support with lengths/masks and multiple-of padding; added
+  `sm.data.tokenized` `add_special_tokens` option and fingerprint suffix;
+  added 1D/2D integer tensor support to tokenizer `decode`, `decode_batch`,
+  and `convert_ids_to_tokens` for BPE, WordPiece, and SentencePiece; added
+  JVP/HVP/vmap coverage for LU, QR mode r, trace axes, and cond p; expanded
+  deterministic ONNX coverage for reduced/complete QR, Cholesky, solve, lstsq,
+  SVD, eigh, and cholesky_solve; added sharded Safetensors dtype/device
+  read coverage and `read_tensor` dtype/device coverage. Focused tests passed:
+  `tests/ops/triangular_solve_test.lua cpu`,
+  `tests/data/extra_options_test.lua`, `tests/data/tokenizer_test.lua cpu`,
+  `tests/data/sentencepiece_test.lua cpu`,
+  `tests/ops/decompositions_test.lua cpu`,
+  `tests/ops/linalg_rank_cond_test.lua`, `tests/ops/diagonal_norm_test.lua`,
+  `tests/jit/vmap_test.lua cpu`, `tests/jit/onnx_export_test.lua cpu`,
+  `tests/checkpoint/safetensors_test.lua cpu`, layers (405 Lua files;
+  `snowmoon.lua` 1,000 lines, `linalg.lua` 930 lines, `linalg_lu.lua` 85
+  lines, `onnx.lua` 986 lines), rockspec coverage (404 modules), and docs API
+  check (1,736 symbols). No CUDA code changed; new ONNX graphs are
+  deterministic-serialization tested only. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch16/`.
+
+- **Next-ten C5/C3/C4/E1/M batch 17 (uncommitted):** Added broadcastable
+  right-hand-side batches to `linalg.solve`, `solve_triangular`,
+  `cholesky_solve`, and `lu_solve` (right-aligned batch dimensions of size 1 or
+  omitted expand before direct solves); added traceable `matrix_exp` options
+  `scaling` and `degree` (preserving automatic eager scaling by default) with
+  JIT/vmap/ONNX support; added `linalg.cg` warm-start `x0` option; added
+  `encode_batch` tensor `dtype = "int64"|"int32"` option; added `vmap`
+  `nonzero_fixed` batching via per-example packing; made `cummax`/`cummin`
+  traceable under JIT/vmap/ONNX (removed eager index tensor construction);
+  added `sm.metrics.ndcg`/`ndcg_score` with scikit-learn 1.9.1 relevance/linear
+  gain semantics, tie averaging, `k`, masks, query sample weights, streaming,
+  reset; expanded JVP/HVP/vmap/ONNX coverage for new linalg/matrix/module paths
+  and refreshed stale linalg_test eager/error assertions. Focused tests passed:
+  `tests/ops/linalg_test.lua cpu`, `tests/ops/linalg_more_test.lua cpu`,
+  `tests/ops/cg_test.lua cpu`, `tests/ops/triangular_solve_test.lua cpu`,
+  `tests/ops/decompositions_test.lua cpu`,
+  `tests/ops/linalg_rank_cond_test.lua`, `tests/ops/diagonal_norm_test.lua`,
+  `tests/data/tokenizer_test.lua cpu`, `tests/jit/vmap_test.lua cpu`,
+  `tests/ops/cummax_test.lua cpu`, `tests/metrics/extra_test.lua cpu`,
+  `tests/jit/onnx_export_test.lua cpu`, layers (405 Lua files;
+  `snowmoon.lua` 1,000 lines, `linalg.lua` 918 lines, `linalg_vectors.lua` 915
+  lines, `ranking.lua` 850 lines, `batch_rules.lua` 311 lines, `onnx.lua` 986
+  lines), rockspec coverage (404 modules), and docs API check (1,738 symbols).
+  No CUDA code changed; new ONNX graphs are deterministic-serialization tested
+  only. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch17/`.
+
+- **Next-ten C5/C3/M/E1 batch 18 (uncommitted):** Refactored
+  `sm.block_diag` to use traceable zero expansion/sum/concat operations
+  (JIT/vmap/JVP/ONNX support); added `sm.metrics.dcg`/`dcg_score` using the
+  NDCG linear-gain/tie-averaging engine with scikit-learn 1.9.1 fixtures;
+  added optional `norm_type` (L1/L2/Lp/Linf) to `grad_norm`,
+  `clip_grad_norm_`, and `clip_by_global_norm`; added structured
+  `encode_batch` options `return_lengths` and `return_special_tokens_mask` with
+  Lua/tensor outputs across tokenizer families. Expanded transform/ONNX/metric/
+  clipping/tokenizer coverage. Focused tests passed:
+  `tests/ops/rounding_more_test.lua cpu`, `tests/metrics/extra_test.lua cpu`,
+  `tests/optim/grad_clip_test.lua cpu`, `tests/data/tokenizer_test.lua cpu`,
+  `tests/data/sentencepiece_test.lua cpu`,
+  `tests/jit/onnx_export_test.lua cpu`, layers (405 Lua files;
+  `snowmoon.lua` 1,000 lines, `linalg.lua` 918 lines, `linalg_vectors.lua` 915
+  lines, `linear_extra.lua` 314 lines, `ranking.lua` 858 lines,
+  `grad_clip.lua` 253 lines, `batch_encoding.lua` 319 lines, `onnx.lua` 986
+  lines), rockspec coverage (404 modules), and docs API check (1,740 symbols).
+  No CUDA code changed; new ONNX paths are deterministic-serialization tested
+  only. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch18/`.
+
+- **Remaining-risk closure (uncommitted): context parallelism/ring attention,
+  local ONNX checker/runtime validation, and broader GPU evidence.**
+  - Implemented `snowmoon/distributed/context_parallel.lua` and
+    `ProcessGroup:context_parallel({ mode = "ring" | "all_gather" })`;
+    `ContextParallel:rank()/size()/attention(query, key, value, { causal=true,
+    scale=? })` supports contiguous equal CUDA time shards, GQA, float32
+    ring/all-gather and float64 ring, eager first-order custom gradients. Ring
+    mode uses NCCL P2P `ncclSend`/`ncclRecv` groups (`nccl.lua` additions) with
+    online-softmax block merging and a custom backward that recomputes block
+    probabilities and rotates K/V plus gradient accumulators around the ring so
+    each owner returns full summed K/V gradients; all-gather mode uses
+    differentiable time-axis all-gather with reduce-scatter-sum backward added
+    to NCCL. Llama forward accepts `{ context_parallel = cp }` with global RoPE
+    offset/explicit local `position_ids` and rejects caches/attention masks;
+    `group:replicate(model)` + `replica:sync_gradients()` provides averaged
+    parameter gradients. Verified by `tests/distributed/context_parallel_test.lua`
+    + `context_parallel.sh`/Makefile target on A10G 2 and 4 ranks: ring and
+    all-gather vs independent serial SDPA outputs/Q/K/V gradients, causal,
+    noncausal, explicit scale, GQA, float64 manual reference, 256-local-token
+    attention (512/1024 global), integrated Llama logits/gradients/AdamW update
+    parity, validation errors, and rank-varying shards. `benchmarks/stage4/context_parallel.lua`
+    on four A10G ranks ran tiny two-layer Llama training steps at global
+    contexts 512/1024/2048/4096/8192 (median ~60/50/117/149/267 ms; local score
+    tensor at 8192 is 2048² per head, 4x smaller than dense all-gather score
+    memory); current limits are eager-only first-order, contiguous shards, no
+    user masks/bias/dropout/scope/packed-document masks, no zigzag/head-tail, no
+    fused ring kernel, and O(local_time²) block scores, so production 32k/64k/128k
+    playbook training parity is not claimed. Reference comparisons: TorchTitan
+    v1 AllGatherKV/Ulysses/tests, Megatron-LM CP layouts, zhuzilin ring-flash-
+    attention online LSE, lucidrains ring-attention-pytorch; docs updated in
+    `runtime/distributed.md`, `performance.md`, `support.md`, and guide.
+  - Exported every graph in `tests/jit/onnx_export_test.lua` with input/output
+    binaries+manifest and added `tests/jit/onnx_validate.py`; ran ONNX 1.24
+    `checker.check_model(model, full_check=True)` and
+    `onnx.reference.ReferenceEvaluator`. Fixed real lowering defects found by
+    external validation: `emit` single-output tensor handling, comparison mask
+    casts, undeclared intermediate names across many lowerings, opset-18 `atan2`
+    decomposition (`Atan` + quadrants since `Atan2` is unavailable), one-based
+    `argmax`/`argmin` shift, pool2d ceil average clipped denominator via explicit
+    pad + `count_include_pad=0`, fold3d reshape spatial index bug; also moved
+    spatial lowerings into `snowmoon/jit/onnx_lower_spatial.lua` (onnx.lua now
+    784 lines). All 74/74 graphs pass checker + ReferenceEvaluator
+    (max_float_abs_error=3.81469727e-06 at that checkpoint; expanded to
+    80/80 in batch 19, 84/84 in batch 20, and 88/88 in batch 21); added `scripts/check_onnx_external.sh`,
+    `make test-onnx-external`, conditional `tests/release/check.sh` validation;
+    ONNX test modules now pass device explicitly so CUDA export test passes.
+  - Expanded GPU evidence across Modal hardware: representative CUDA suite
+    (FP16, linalg, decompositions, KV cache, ONNX export, forward/higher-order
+    autograd, vmap, long-context, attention; tiled-attention opt-in verified on
+    Ampere+ L4/A10/A10G/A100/H100/B200, while T4 verified the expected
+    unsupported error) passed on T4 (7.5), L4 (8.9), A10/A10G (8.6), A100
+    (8.0), H100 (9.0), and B200 (10.0); all runs on driver 620.70.10 (other
+    driver branches still unverified).
+    Broader matrix exposed and fixed an NVRTC compile bug in CUDA kernel
+    preamble ordering (`softmax_row_input` depended on `sm_softmax_rows` but
+    was included in tiled-attention preamble; moved to main kernel source
+    `softmax_input_helper`). Added `--gpu` option to `scripts/modal_probe.cjs`
+    and fixed CUDA-device omissions in `tests/jit/onnx_export_test.lua`,
+    `tests/autograd/forward_test.lua`, and `tests/autograd/higher_order_test.lua`.
+    Two/4-rank CP evidence and GPU matrix saved under
+    `/path/to/workspace/projects/snowmoon-stage-next-ten-risk-closure/`.
+
+- **Next-ten C5/C3/C4/E1/E2/E4/S3 batch 19 (uncommitted):**
+  1. **C3 preconditioned CG:** `linalg.cg` accepts `preconditioner = "jacobi"`
+     (positive finite diagonal inverse) or a callable `M^{-1}(r)` with strict
+     shape/device/dtype/SPD validation; preserves warm-start/termination and
+     gradients; tests compare iterations/solutions against unpreconditioned CG
+     and direct solve.
+  2. **C3 `linalg.lu_solve` transpose:** optional `{ transpose = true }` solves
+     `A^T x = b` from `P,L,U` via `U^T`, `L^T`, then `P`; supports vector,
+     matrix, batched, float32/64, gradients, JIT, and strict options.
+  3. **C3/C4 traceable covariance:** removed cov/corrcoef eager-only guards;
+     weights/denominator use traceable tensor arithmetic (no `tensor.full`
+     under capture), eager nonnegative/positive-total validation retained under
+     capture skip; added JIT/vmap/JVP/HVP tests plus deterministic ONNX export
+     (including weighted cov) validated by checker/ReferenceEvaluator.
+  4. **C5 ONNX `select_class` lowering:** reshape + zero-based `GatherElements`
+     + reshape enables `CrossEntropyLoss`, `NLLLoss`, and `MultiMarginLoss`
+     export; new export fixture validated externally.
+  5. **C5 ONNX `cross_entropy_targets` lowering:** `Equal`/`Not`/mask
+     `And`/`Where`/`Cast` supports ignore-index and masked loss-target graphs;
+     added CE/NLL ignore fixtures validated externally.
+  6. **C5 ONNX `var`/`std` lowering:** exact axis table/scalar/nil handling,
+     keepdim, correction, scalar/empty-axis zero behavior via
+     `ReduceMean`/`Sub`/`Mul`/`ReduceSum`/`Div`/`Sqrt`; added fixture.
+  7. **E2/C4 functional embedding traceability:** `sm.nn.functional.embedding`
+     now directly emits `embedding_lookup` with BF16 promotion and zero-padding,
+     avoiding layer construction under vmap/JIT/ONNX; added JIT/vmap and ONNX
+     coverage while preserving existing validation messages.
+  8. **S3 GradScaler value clipping:** `GradScaler:step` supports
+     `max_grad_value` after optional `max_grad_norm` via
+     `clip_by_global_value`, with finite/non-negative validation and CPU test
+     parity against manually clipped SGD.
+  9. **E1 prefetch reset:** `Prefetch:reset()` stops worker processes, restores
+     the source's initial checkpoint state, clears pending work, and allows
+     restart after EOF/error without reading ahead; added lifecycle tests.
+  10. **E4 multilabel confusion matrix:** added streaming
+      `sm.metrics.multilabel_confusion_matrix` with one-based `labels`
+      selection/order, `samplewise`, threshold/from_logits/ignore_index,
+      mask/sample_weight, reset, and scikit-learn 1.9.1 fixture parity; docs and
+      metrics index updated.
+  Focused verification passed: `tests/ops/cg_test.lua`,
+  `tests/ops/triangular_solve_test.lua`, `tests/ops/cov_test.lua`,
+  `tests/nn/functional_more_test.lua`, `tests/data/prefetch_test.lua`,
+  `tests/optim/grad_scaler_test.lua cpu`,
+  `tests/metrics/multilabel_confusion_test.lua`,
+  `tests/nn/embedding_test.lua` (function), `tests/jit/onnx_export_test.lua cpu`,
+  layers (407 Lua files; `snowmoon.lua` 1,000 lines,
+  `linalg_vectors.lua` 946 lines, `linalg.lua` 934 lines, `onnx.lua` 868 lines,
+  `multilabel.lua` 693 lines), rockspec coverage (406 modules), docs API check
+  (1,741 symbols), and ONNX external validation 80/80 graphs
+  (max_float_abs_error=3.81469727e-06). No CUDA kernel/source changed; no new
+  module files were added. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch19/`.
+
+- **Next-ten C5/C3/C4/S2/S3/E1/E2 batch 20 (uncommitted):**
+  1. **C3 direct CPU LU backend:** added partial-pivoting direct CPU
+     `backend/cpu/solve.lua` `lu` used by `linalg.lu` for contiguous untracked
+     CPU inputs with rectangular/batched float32/64 support, fallback for
+     tracked/transform/CUDA/non-contiguous/nonfinite inputs, non-contiguous
+     reconstruction coverage, and `lu` timing in `benchmarks/stage2/linalg.lua`.
+  2. **S2 CP sliding-window/sink scope:** `ContextParallel:attention` accepts
+     `window_size` (positive exact integer, requires causal) and `sink_tokens`
+     (non-negative exact integer, requires window). All-gather forwards scope
+     to SDPA; ring builds global-position block masks with NaN-safe
+     fully/partially blocked rows in forward/backward and online LSE merging.
+     Added 2/4-rank Modal A10G scope parity/gradient tests and documented
+     eager Lua/tensor mask cost and remaining limits.
+  3. **C4 vmap embedding-bag rules:** added `sm.vmap` batching rules for
+     `embedding_bag`/`weighted_embedding_bag` supporting mapped weights, IDs,
+     offsets and per-sample weights, stacked outputs, and gradient parity.
+  4. **C5 ONNX document mask:** added `attention_document_mask` graph lowering
+     (dynamic IDs, nonzero checks, same-document equality, optional causal
+     mask, blocked mask float output) with external checker/reference fixture.
+  5. **C5 ONNX position mask:** added `attention_position_mask` graph lowering
+     (dynamic key positions, query position constant, causal/window/sink
+     comparisons, allowed float output) with external validation fixture.
+  6. **C5/E2 Llama ONNX fixture:** added deterministic tiny Llama forward export
+     with embedded weights, validated externally with checker/ReferenceEvaluator.
+  7. **S3 GradScaler `norm_type`:** `GradScaler:step` accepts positive finite
+     or `math.huge` `norm_type` (requires `max_grad_norm`) and forwards it to
+     `clip_by_global_norm`; added L1 clipping/error tests and docs.
+  8. **E1 batched chat encoding:** added `sm.data.chat.encode_batch` with dense
+     conversation validation, max-length left/right truncation, right padding
+     via `pad_token_id`, attention mask, lengths, counts, and validation tests
+     plus docs.
+  9. **C5 DLPack CUDA zero-copy view:** `from_dlpack(..., { copy = false })`
+     now supports matching CPU or CUDA source/target devices, checks/synchronizes
+     the active CUDA device, returns a readonly zero-copy view with owner
+     lifetime; added CUDA view checks on Modal L4 and docs.
+  10. **E2/C4 functional fold/unfold traceability:** functional
+      `unfold1d/fold1d/unfold2d/fold2d/unfold3d/fold3d` now validate and call
+      primitives directly, enabling JIT/vmap/ONNX composition; added JIT/vmap
+      tests and deterministic ONNX fixture.
+  Focused verification passed: layers (407 Lua files; `snowmoon.lua` 1,000
+  lines, `linalg_vectors.lua` 946, `linalg.lua` 934, `onnx.lua` 946,
+  `context_parallel.lua` 364, `functional.lua` 675, `backend/cpu/solve.lua`
+  296, `chat.lua` 362), rockspec coverage (406 modules), decompositions,
+  triangular solves, linalg benchmark, embedding_bag, vmap, fold, grad scaler,
+  chat, DLPack CPU, ONNX export/checker/ReferenceEvaluator (84/84 graphs,
+  max_float_abs_error=3.81469727e-06), docs API check (1,742 symbols), and CP
+  CPU args. Modal A10G 2-rank (`[private Modal run]`), A10G 4-rank
+  (`[private Modal run]`), and L4 DLPack (`[private Modal run]`)
+  passed; no CUDA kernel source changed. Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch20/`.
+
+- **Next-ten C2/C3/C4/C5/E2/S3/S4 batch 21 (uncommitted):**
+  1. **C5 extended Safetensors import:** `safetensors.lua`/`tensor_bytes.lua`
+     decode U8/I8/I16/U16 to int32, U32 to int64, and F8_E4M3 (E4M3FN finite
+     range plus NaN) / F8_E5M2 (signed zero, infinities, NaN) to float32;
+     `source_dtype` accepts canonical dtype or raw encoding tag; fixture tests
+     cover boundary bits and metadata.
+  2. **C5 ONNX `rope_tables` lowering:** new `jit/onnx_lower_rope.lua` lowers
+     explicit/length positions, linear scaling, and YaRN frequencies through
+     Cast/Reshape/MatMul/Cos/Sin/Concat; added RoPE table and explicit
+     `position_ids` tiny Llama export fixtures (externally validated).
+  3. **S4 CUDA memory peak reset:** added allocator `reset_peak` + device method
+     + `sm.memory.reset_peak()` resetting allocated/requested/reserved peaks and
+     per-bin `peak_live_blocks`; mock allocator and real CUDA integration tests.
+  4. **C3 `linalg.solve` iterative refinement:** optional
+     `{ refine = n }` recomputes residual/correction with traceable solves,
+     preserves gradients/JIT, strict option validation; tests in
+     `tests/ops/triangular_solve_test.lua`.
+  5. **C4 vmap mask rules:** `attention_document_mask` and
+     `attention_position_mask` batching rules with samplewise stacking and
+     document-mask wrapper vmap capture exception; CPU vmap parity tests.
+  6. **C4 vmap `rope_tables` rule:** samplewise table batching with explicit
+     row positions; CPU vmap parity tests.
+  7. **C5/E2 TinyStories GPT-Neo ONNX fixture:** deterministic tiny
+     `examples/tinystories/gpt_neo` forward export with embedded weights,
+     validated by local checker/ReferenceEvaluator.
+  8. **S3 GradScaler in-place unscale:** added `GradScaler:unscale_(optimizer)`
+     updating parameter gradients in place under no-grad, returning finiteness,
+     recording state consumed by `step` (no double scaling, overflow skip/backoff,
+     clipping), rejecting duplicate calls, and clearing on `update`; CPU tests.
+  9. **C2/C5 `sm.gather_nd`:** coordinate gather over leading axes with
+     int32/int64 one-based indices, exact output shapes including scalar/empty
+     prefixes, eager bounds validation, autograd/JIT/vmap/ONNX composition, and
+     Tensor/top-level aliases; tests.
+  10. **C2/C5 `sm.scatter_nd`:** coordinate scatter with `reduction="none"`
+      (duplicate rejection) or `"add"` (floating inputs), updates shape/dtype/
+      device validation, eager bounds checks, autograd/JIT/ONNX composition, and
+      Tensor/top-level aliases; tests and ONNX fixture.
+  Focused verification passed: `tests/checkpoint/safetensors_test.lua cpu`,
+  `tests/ops/triangular_solve_test.lua cpu`, `tests/optim/grad_scaler_test.lua cpu`,
+  `tests/ops/indexing_extra_test.lua cpu`, `tests/jit/vmap_test.lua cpu`,
+  `tests/jit/onnx_export_test.lua cpu`, `tests/backend/cuda/allocator_test.lua`,
+  ONNX external checker/ReferenceEvaluator (88/88 graphs,
+  max_float_abs_error=3.81469727e-06), layers (408 Lua files), rockspec coverage
+  (407 modules), and docs API check (1,748 symbols). Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch21/`.
+
+- **Next-ten C5/C4/S3/E1 batch 22 (uncommitted):**
+  1. **C5/C4 traceable `index_fill`:** removed eager `tensor.full` update
+     construction; builds scalar fill via slice/expand/equality/where casts
+     (float32/64, bf16/fp16, int32/64, bool) and keeps empty index lists
+     unchanged; added JIT/vmap/ONNX fixture coverage for index_add/index_copy/
+     index_fill and validation.
+  2. **C5/C3 traceable `cholesky_inverse`:** derives batched identity from the
+     factor's one-based indices instead of calling eager `linalg.eye`; supports
+     batched, JIT, vmap, autograd, and ONNX export with external validation.
+  3. **C5/C4 fixed-length `bincount`:** added `options.length` (validated against
+     minlength and eager bin bounds); traceable one-hot/sum path supports
+     JIT/vmap/ONNX and weighted gradients; added ONNX fixture and validation.
+  4. **C5 DLPack flag semantics:** versioned `READ_ONLY` (bit 0) yields read-only
+     views, `IS_COPIED` (bit 1) accepted, `IS_SUBBYTE_TYPE_PADDED` (bit 2) and
+     higher flags rejected explicitly; versioned zero-copy pointers without
+     READ_ONLY expose writable aliases while legacy pointers stay read-only;
+     tests/docs updated.
+  5. **E1 POSIX memory-mapped source:** new `snowmoon/data/memmap.lua`
+     (`sm.data.mmap(path, options)`) maps fixed-size records via macOS/Linux
+     `mmap`; supports record_size/offset/count/drop_last/fingerprint, record
+     cursors, checkpoint/stream integration, deterministic content fingerprints,
+     and idempotent close; rockspec/layers/docs/tests updated.
+  6. **E1 zero-copy mapped tensor views:** `source:tensor(index, options)` returns
+     read-only CPU tensor aliases with dtype/shape validation, mapping owner
+     lifetime across `source:close()`, and GC cleanup; tests cover scalar/pair
+     views, invalid options, and read-only enforcement.
+  7. **S3 combined `sm.autocast` options:** table form accepts `activations` and
+     `matmul` scopes together (and matmul-only tables), validates fields/dtypes
+     and restores nested scopes on error; CPU/CUDA tests/docs updated.
+  8. **S3 BF16/FP16 activation storage for convolutions:** Conv1d/2d/3d and
+     ConvTranspose1d/2d/3d cast eligible FP32 CUDA outputs to the selected
+     activation storage while backward stays FP32; CUDA parity/backward tests.
+  9. **S3 BF16/FP16 activation storage for normalization:** LayerNorm, RMSNorm,
+     GroupNorm, and InstanceNorm cast eligible FP32 CUDA outputs to activation
+     storage; CUDA parity/backward tests and docs.
+ 10. **S3 BF16/FP16 activation storage for elementwise activations:** ReLU,
+      LeakyReLU, ELU, SELU, Sigmoid, and Tanh output storage on CUDA (including
+      primitive sigmoid/tanh activation_output), with FP32 backward gradients;
+      existing BF16-input activation reference tests updated for explicit
+      reference scope and CUDA precision tests expanded.
+  Focused verification passed: `tests/ops/indexing_extra_test.lua cpu`,
+  `tests/ops/movement_test.lua cpu`, `tests/ops/linalg_batch_ops_test.lua cpu`,
+  `tests/data/memmap_test.lua`, `tests/precision.lua cpu`,
+  `tests/interop/dlpack_test.lua cpu`, `tests/jit/onnx_export_test.lua cpu`,
+  ONNX external checker/ReferenceEvaluator (91/91 graphs,
+  max_float_abs_error=3.81469727e-06), layers (409 Lua files), rockspec coverage
+  (408 modules), docs API check (1,749 symbols), and Modal L4 CUDA checks
+  (precision, transposed convolutions, index ops, GroupNorm/InstanceNorm, and
+  memmap). Evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch22/`.
+
+- **Next-ten C3/C4/C5/E2/E4/S2/S3 batch 23 (uncommitted):**
+  1. **S2 context-parallel document masks:** `ContextParallel:attention` accepts
+     `document_ids` local int32/int64 CUDA IDs; NCCL int32/int64 all-gather
+     gathers IDs in time order, per-block document masks compose with
+     causal/window/sink masks in ring/all-gather modes, ID 0 rows are NaN-safe
+     blocked, and invalid IDs/shapes fail atomically; 2/4-rank Modal tests.
+  2. **S2 Llama CP document IDs:** Llama forward accepts `document_ids` with
+     `context_parallel`, validates layout/dtype and rejects without CP; serial
+     packed-document parity for logits and synced gradients via
+     `replica:sync_gradients()`.
+  3. **E2 GPT-2 model:** new `examples/gpt2/gpt2_model.lua` with HF config
+     parsing (`n_positions`/`n_embd`/`n_head`/`n_layer`/`n_inner`, attention
+     scaling flags, activations, token IDs), learned positions, pre-LayerNorm
+     blocks, padding masks, chunked KV-cache inference, and independent NumPy
+     GPT-2 reference fixture parity.
+  4. **E2 GPT-2 HF weight/persistence mapping:** Conv1D transpose + `c_attn`
+     split/merge mapping, tied/un-tied lm_head, strict missing/unexpected/shape
+     validation, `hf_tensors`, `save_pretrained`/`from_pretrained` with
+     Safetensors and sharded indexes, plus Makefile/transformer test wiring.
+  5. **E4 ROUGE Porter stemmer:** new `metrics/text/porter.lua` matching NLTK
+     3.10.4 `PorterStemmer(NLTK_EXTENSIONS)`; `rouge(use_stemmer=true)` stems
+     tokens longer than 3 chars with rouge-score 0.1.2 fixture parity.
+  6. **E4 arbitrary ROUGE-N:** `rouge_types` accepts `rouge1`..`rouge9` with
+     clipped n-gram scoring and fixtures; invalid `rouge0`/`rouge10`/non-types
+     rejected; `split_summaries=true` remains explicitly unsupported.
+  7. **C3/C4 Jacobi gradient fix:** replaced non-differentiable zero mask in
+     cyclic Jacobi rotation coefficients with smooth orthogonal-step formula;
+     fixes `eigh`/`svd`/`pinv`/`lstsq` gradients at orthogonal columns (verified
+     against finite differences and existing decomposition/JVP/HVP suites).
+  8. **C3 `linalg.lstsq` refinement:** optional `refine` non-negative exact
+     integer applies traceable residual corrections while preserving batched
+     vector/matrix/autograd/JIT behavior and strict option validation.
+  9. **C5/E2 GPT-2 ONNX fixture:** deterministic tiny GPT-2 forward export with
+     embedded weights validated by ONNX checker/ReferenceEvaluator (92/92).
+ 10. **S3 softmax/log_softmax activation storage:** CUDA FP32 softmax and
+      log_softmax outputs cast to BF16/FP16 activation storage under
+      `sm.autocast({ activations = ... })`, with FP32 backward gradients and
+      updated reference tests.
+  Focused verification passed: `tests/ops/decompositions_test.lua cpu`,
+  `tests/ops/lstsq_test.lua cpu`, `tests/ops/composites/softmax_test.lua`,
+  `tests/precision.lua cpu`, `tests/metrics/text_test.lua`,
+  `tests/nn/gpt2_test.lua`, `tests/jit/onnx_export_test.lua cpu`, ONNX external
+  checker/ReferenceEvaluator (92/92 graphs, max_float_abs_error=3.81469727e-06),
+  layers (410 Lua files), rockspec coverage (409 modules), docs API check
+  (1,749 symbols), Modal L4 precision+GPT-2 (`[private Modal run]`),
+  Modal A10 2-rank CP (`[private Modal run]`), and Modal A10 4-rank CP
+  (`[private Modal run]`). Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch23/`.
+
+- **Next-ten C3/C4/E1/E2/S3/S4 batch 24 (uncommitted):**
+  1. **S3 pooling activation storage:** Max/Avg/adaptive 1D/2D/3D pooling and
+     LP pooling modules cast eligible CUDA FP32 outputs to BF16/FP16 activation
+     storage with FP32 backward gradients; CUDA parity/backward tests and docs.
+  2. **S3 GELU activation storage:** `sm.nn.gelu` and `GELU` cast eligible CUDA
+     FP32 outputs for both tanh and exact forms under activation autocast while
+     preserving FP32 backward; CUDA tests and docs.
+  3. **S3 resize2d activation storage:** bilinear/nearest `resize2d` casts
+     eligible CUDA FP32 outputs to activation storage; CUDA tests and docs.
+  4. **C3 direct CPU QR least-squares:** new `backend/cpu/lstsq.lua` Householder
+     QR fast path (full-rank tall/square batched float32/64, single output
+     allocation) with rank/wide/option/non-finite/tracked/JIT fallbacks;
+     allocation/parity tests.
+  5. **C3 direct CPU SVD pseudoinverse:** new `backend/cpu/pinv.lua` SVD-backed
+     direct fast path (four allocations, batched/tall/wide/rank-deficient and
+     relative/absolute thresholds, hermitian/custom-control fallbacks); parity
+     tests.
+  6. **E1 multichannel WAV:** `sm.data.wav.decode` returns flat interleaved
+     samples plus `channels`; `encode`/`save`/`load`/`info` support validated
+     channel counts, block alignment, byte-rate, and frame counts across
+     8/16/24/32-bit PCM and 32-bit float; tests and docs.
+  7. **E2 GPT-2 cached generation CLI:** new `examples/gpt2/generate.lua` with
+     KV-cache greedy/sampling, penalties, stop controls, context override, and
+     CUDA precision modes; CPU/CUDA generation test wired into Makefile.
+  8. **S4 public profiling facade:** top-level `sm.profile`/`sm.profile_cuda`
+     aliases of `sm.testing.profile`/`profile_cuda` with API docs and CPU/CUDA
+     tests.
+  9. **S3 RMSNorm float64:** `sm.nn.rms_norm`/`RMSNorm` accept float64 inputs
+     and weights (composition path preserving dtype) with output/gradient/JVP/
+     JIT/module tests on CPU/CUDA and docs.
+ 10. **C4 GPT-2 compiled module coverage:** `sm.jit(gpt2_model)` CPU/CUDA parity
+      test and models documentation update.
+  Focused verification passed: `tests/ops/lstsq_test.lua`,
+  `tests/ops/pinv_test.lua`, `tests/ops/linalg_aliases_test.lua`,
+  `tests/ops/decompositions_test.lua cpu`, `tests/ops/linalg_batch_ops_test.lua cpu`,
+  `tests/data/audio.lua`, `tests/nn/gpt2_generate_test.lua cpu`,
+  `tests/nn/gpt2_test.lua`, `tests/nn/resize2d_test.lua`, GELU/pool2d ceil/
+  RMSNorm/functional pooling/LP pooling CPU tests, `tests/autograd/testing_test.lua cpu`,
+  `tests/precision.lua cpu`, layers (413 Lua files), rockspec coverage
+  (412 modules), docs API check (1,751 symbols), and Modal L4 CUDA checks
+  (`[private Modal run]`: precision activation storage, RMSNorm float64,
+  GPT-2 JIT/generation). Evidence in
+  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch24/`.
 
 ### Phase 3 — Scale, performance, and distributed training
 
@@ -4068,33 +5241,64 @@ above and wait for user selection before implementing an item.
   from `benchmarks/`: fused attention variants (including causal/GQA/KV-cache
   paths), fused optimizers/normalization, allocation and CUDA graph work.
   Record baseline and regression thresholds; preserve reference correctness.
-- [ ] **S2 Multi-node distributed training.** DDP/FSDP/ZeRO-style sharding,
-  collectives, gradient all-reduce, optimizer-state sharding, deterministic
-  checkpoint save/load/reshard, and failure handling. Read PyTorch distributed,
-  JAX sharding, Meta Shampoo distributors; test with mock process groups and
-  Modal multi-GPU if available.
-- [ ] **S3 Mixed precision expansion.** Broader autocast policies, master
+- [~] **S2 Distributed training.** Data-parallel replicate/gradient all-reduce,
+  sharded AdamW, eager context-parallel ring/all-gather attention (including
+  sliding-window/sink scope masks, NaN-safe partially/fully blocked rows, and
+  document-ID mask composition with ID-0 blocked rows), and Llama local-shard
+  training with CP document IDs are implemented and two-/four-GPU tested.
+  Remaining: multi-node/FSDP/ZeRO, zigzag/head-tail CP balance, fused ring
+  kernel, general CP user masks, deterministic checkpoint save/load/reshard
+  across CP/FSDP topologies, and failure handling. Read PyTorch distributed, JAX
+  sharding, Meta Shampoo distributors; test with mock process groups and Modal
+  multi-GPU if available.
+- [~] **S3 Mixed precision expansion.** Broader autocast policies, master
   weights/state, gradient scaling across optimizers, dtype fallbacks, and CPU
-  reference behavior; validate against PyTorch/JAX.
-- [ ] **S4 Memory and compilation.** Offload/rematerialization options,
+  reference behavior; validate against PyTorch/JAX. Progress: added combined
+  `sm.autocast({ activations = ..., matmul = ... })` scope composition and
+  extended BF16/FP16 activation storage to elementwise activations, softmax/
+  log_softmax, convolution/transposed-convolution, LayerNorm/RMSNorm/
+  GroupNorm/InstanceNorm, pooling/adaptive/LP pooling, `resize2d`, and both
+  GELU approximations on CUDA with FP32 gradients; added RMSNorm float64
+  forward/gradient/JIT support on CPU/CUDA; remaining broader dtype policies,
+  optimizer integration, and CPU reference coverage.
+- [~] **S4 Memory and compilation.** Offload/rematerialization options,
   allocator tuning, compiled module coverage, profiling hooks, and memory
-  accounting; keep eager fallbacks transparent.
+  accounting; keep eager fallbacks transparent. Progress: added
+  `sm.memory.reset_peak` to reset CUDA pool/bin high-water marks with mock and
+  real CUDA tests; exposed top-level `sm.profile`/`sm.profile_cuda` profiling
+  aliases with docs/tests; remaining offload/rematerialization/profiling
+  breadth.
 
 ### Phase 4 — Ecosystem, models, and data
 
-- [ ] **E1 Dataset hub/streaming loaders.** Text/JSONL/CSV/Parquet-ish and
+- [~] **E1 Dataset hub/streaming loaders.** Text/JSONL/CSV/Parquet-ish and
   tokenized sequence datasets, memory mapping, deterministic shuffle,
   resumable prefetch, packing/padding/collation; read HuggingFace datasets/
   torchdata/WebDataset/TFDS docs/source. Keep engine runtime Python-free.
-- [ ] **E2 Pretrained model state mapping.** Documented HuggingFace/PyTorch
+  Progress: added POSIX memory-mapped fixed-record `sm.data.mmap` source with
+  fingerprint/checkpoint/stream integration and read-only zero-copy typed tensor
+  views with source-close lifetime; extended WAV decode/encode/info/load to
+  mono or multichannel interleaved audio with channels/block/byte-rate
+  validation; remaining hub/Parquet-ish breadth.
+- [~] **E2 Pretrained model state mapping.** Documented HuggingFace/PyTorch
   config-to-Snowmoon model constructors and weight mapping/loading (Safetensors),
   including tied weights and sharded indexes; validate on small real configs.
+  Progress: added GPT-2 config/forward/KV-cache/padding model with HF Conv1D
+  transpose/split mapping, tied embeddings, save/load/from_pretrained sharded
+  Safetensors, independent NumPy logits fixture, ONNX export, cached
+  greedy/sampling generation CLI (`examples/gpt2/generate.lua` with context
+  override and CUDA precision modes), and `sm.jit(model)` compiled-forward
+  coverage; existing Llama/GPT-Neo mappings remain verified. Remaining broader
+  model/config coverage and real pretrained checkpoint runs.
 - [ ] **E3 Training recipes.** Mature reference examples beyond toy sizes where
   hardware allows: small GPT, Llama-style, seq2seq, speech, vision; track
   convergence/parity and performance.
-- [ ] **E4 Docs, Notebook, landing integration.** Keep public docs examples
+- [~] **E4 Docs, Notebook, landing integration.** Keep public docs examples
   executable, API coverage complete, Notebook/browser regressions tested,
-  landing/docs palettes consistent.
+  landing/docs palettes consistent. Progress: ROUGE Porter stemmer (`use_stemmer`)
+  and arbitrary `rouge1`..`rouge9` types with official rouge-score 0.1.2
+  fixtures, docs, and API coverage checks; remaining sentence-split ROUGE and
+  continued docs/browser breadth.
 
 ### Phase 5 — Release hardening
 

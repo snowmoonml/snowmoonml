@@ -75,6 +75,12 @@ function precision.restore_modes(modes, fn, ...)
     return restore(thread, previous, pcall(fn, ...))
 end
 
+function precision.activation_storage(device_name, format, active)
+    if active or device_name ~= "cuda" or format ~= "float32" then return nil end
+    local storage = precision.get("activations")
+    if storage == "bfloat16" or storage == "float16" then return storage end
+end
+
 function precision.modes()
     return { matmul = precision.get("matmul"), autocast = precision.get("autocast"),
         activations = precision.get("activations"),

@@ -73,3 +73,27 @@ sm.memory.scope(function() end)
 sm.memory.empty_cache()
 assert(sm.memory.stats().reserved_bytes == baseline.reserved_bytes)
 print("PASS CUDA pool cap, device and pool snapshots, pressure trimming, and cap removal")
+
+do
+    local data = {}
+    for index = 1, 200 do data[index] = index end
+    local held = sm.tensor(data, { 200 }, { device = "cuda" })
+    sm.memory.reset_peak()
+    local reset = sm.memory.stats()
+    assert(reset.peak_allocated_bytes == reset.allocated_bytes
+        and reset.peak_requested_bytes == reset.requested_bytes
+        and reset.peak_reserved_bytes == reset.reserved_bytes)
+    local snapshot = sm.memory.snapshot()
+    for _, bin in pairs(snapshot.bins) do
+        assert(bin.peak_live_blocks == bin.live_blocks, "reset_peak did not lower bin high-water marks")
+    end
+    held = nil
+    sm.memory.scope(function() end)
+    sm.memory.empty_cache()
+    sm.memory.reset_peak()
+    local cleared = sm.memory.stats()
+    assert(cleared.peak_allocated_bytes == cleared.allocated_bytes
+        and cleared.peak_requested_bytes == cleared.requested_bytes
+        and cleared.peak_reserved_bytes == cleared.reserved_bytes)
+end
+print("PASS CUDA memory.reset_peak lowers pool and per-bin high-water marks")

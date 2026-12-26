@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local batch_encoding = require("snowmoon.data.batch_encoding")
+local common = require("snowmoon.data.tokenizer.common")
 local dtype = require("snowmoon.core.dtype")
 local format = require("snowmoon.data.sentencepiece.format")
 local models = require("snowmoon.data.sentencepiece.models")
@@ -517,7 +518,7 @@ function methods:encode_batch(texts, options)
 end
 
 function methods:decode(ids, options)
-    assert(type(ids) == "table", "SentencePiece decode expects an ID array")
+    ids = common.normalize_id_input(ids, "SentencePiece decode")
     assert(options == nil or type(options) == "table", "SentencePiece decode options must be a table")
     options = options or {}
     for key in pairs(options) do
@@ -577,11 +578,13 @@ function methods:decode(ids, options)
 end
 
 function methods:decode_batch(id_lists, options)
-    assert(type(id_lists) == "table", "SentencePiece decode_batch expects an ID array array")
+    id_lists = common.normalize_id_batch(id_lists, "SentencePiece decode_batch")
     local result = {}
     for index = 1, #id_lists do result[index] = self:decode(id_lists[index], options) end
     return result
 end
+
+methods.batch_decode = methods.decode_batch
 
 function methods:serialized_model_proto()
     return writer.serialize(self:state_dict())
@@ -617,6 +620,16 @@ function methods:get_vocab()
     return result
 end
 
+function methods:tokenize_batch(texts, options)
+    assert(type(texts) == "table", "SentencePiece tokenize_batch expects a text array")
+    local result = {}
+    for index = 1, #texts do
+        assert(type(texts[index]) == "string", "SentencePiece tokenize_batch texts must be strings")
+        result[index] = self:tokenize(texts[index], options)
+    end
+    return result
+end
+
 function methods:convert_tokens_to_ids(tokens)
     assert(type(tokens) == "table", "convert_tokens_to_ids expects a token array")
     local ids = {}
@@ -635,7 +648,7 @@ function methods:convert_tokens_to_ids(tokens)
 end
 
 function methods:convert_ids_to_tokens(ids)
-    assert(type(ids) == "table", "convert_ids_to_tokens expects an ID array")
+    ids = common.normalize_id_input(ids, "convert_ids_to_tokens")
     local tokens = {}
     for index = 1, #ids do tokens[index] = self:id_to_token(ids[index]) end
     return tokens

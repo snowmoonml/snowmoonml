@@ -16,6 +16,7 @@ local groups = setmetatable({}, { __mode = "k" })
 local replicas = setmetatable({}, { __mode = "k" })
 local bucket_bytes = 25 * 1024 * 1024
 local protocol = require("snowmoon.distributed.protocol")
+local context_parallel = require("snowmoon.distributed.context_parallel")
 local sharded = require("snowmoon.distributed.sharded")
 local control = protocol.control
 
@@ -145,6 +146,11 @@ function group_methods:shard(model)
     local group = group_state(self)
     local entries, schema, slots, install = initialize(group, model, "sharded")
     return sharded.new(group, model, entries, schema, slots, install)
+end
+
+function group_methods:context_parallel(options)
+    local group = group_state(self)
+    return context_parallel.new(group, options)
 end
 
 function group_methods:replicate(model)

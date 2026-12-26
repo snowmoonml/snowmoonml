@@ -82,6 +82,22 @@ do
     })
     assert(empty_output:shape()[1] == 0 and empty_output:shape()[2] == 3)
     assert(empty_ids:dtype() == "int64" and empty_ids:shape()[1] == 0 and empty_ids:shape()[2] == 3)
+    local packed_all, lengths_pos, mask_pos, docs_pos, positions = sm.data.pack_sequences({
+        tensor({ 1, 2 }, { 2 }), tensor({ 3 }, { 1 }), tensor({ 4, 5 }, { 2 }),
+    }, { length = 4, separator = 9, padding_value = 0, return_lengths = true, return_mask = true,
+        return_document_ids = true, return_position_ids = true })
+    check.tensor(packed_all:to("cpu"), { 2, 4 }, { 1, 2, 9, 3, 9, 4, 5, 0 })
+    check.tensor(lengths_pos:to("cpu"), { 2 }, { 4, 3 })
+    check.tensor(mask_pos:to("cpu"), { 2, 4 }, { true, true, true, true, true, true, true, false })
+    check.tensor(docs_pos:to("cpu"), { 2, 4 }, { 1, 1, 1, 2, 2, 3, 3, 0 })
+    check.tensor(positions:to("cpu"), { 2, 4 }, { 1, 2, 3, 1, 2, 1, 2, 0 })
+    assert(positions:dtype() == "int64" and positions:device() == device)
+    local _, empty_positions = sm.data.pack_sequences({ tensor({}, { 0 }) }, {
+        length = 3, return_position_ids = true,
+    })
+    assert(empty_positions:dtype() == "int64" and empty_positions:shape()[1] == 0 and empty_positions:shape()[2] == 3)
+    local without_positions = sm.data.pack_sequences({ tensor({ 1 }, { 1 }) }, { length = 2 })
+    assert(without_positions ~= nil)
 end
 
 check.fails("dense sequence array", function() sm.data.pack_sequences({ [2] = tensor({ 1 }, { 1 }) }) end)
@@ -100,7 +116,10 @@ end)
 check.fails("return_document_ids must be a boolean", function()
     sm.data.pack_sequences(sequences, { length = 2, return_document_ids = 1 })
 end)
+check.fails("return_position_ids must be a boolean", function()
+    sm.data.pack_sequences(sequences, { length = 2, return_position_ids = 1 })
+end)
 check.fails("unknown pack_sequences option", function()
     sm.data.pack_sequences(sequences, { length = 2, pad = 0 })
 end)
-print("PASS " .. device .. " pack_sequences packing, separators, drop_last, document IDs, dtypes, empties, and validation")
+print("PASS " .. device .. " pack_sequences packing, separators, drop_last, document/position IDs, dtypes, empties, and validation")

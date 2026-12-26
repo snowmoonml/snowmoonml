@@ -8,6 +8,8 @@ local build_literal_entries = common.build_literal_entries
 local build_vocab = common.build_vocab
 local build_wordpiece_view = common.build_wordpiece_view
 local check_options = common.check_options
+local normalize_id_input = common.normalize_id_input
+local normalize_id_batch = common.normalize_id_batch
 local copy_added_tokens = common.copy_added_tokens
 local copy_strings = common.copy_strings
 local default = common.default
@@ -217,6 +219,11 @@ local function basic_wordpiece_tokens(self, text)
     return result
 end
 
+function methods_wordpiece:normalize(text)
+    assert(type(text) == "string", "WordPiece normalize expects a string")
+    return self._normalizer.literal(text)
+end
+
 function methods_wordpiece:tokenize(text)
     assert(type(text) == "string", "WordPiece tokenize expects a string")
     local tokens = {}
@@ -249,6 +256,16 @@ function methods_wordpiece:get_vocab()
     return result
 end
 
+function methods_wordpiece:tokenize_batch(texts)
+    assert(type(texts) == "table", "WordPiece tokenize_batch expects a text array")
+    local result = {}
+    for index = 1, #texts do
+        assert(type(texts[index]) == "string", "WordPiece tokenize_batch texts must be strings")
+        result[index] = self:tokenize(texts[index])
+    end
+    return result
+end
+
 function methods_wordpiece:convert_tokens_to_ids(tokens)
     assert(type(tokens) == "table", "convert_tokens_to_ids expects a token array")
     local ids = {}
@@ -267,7 +284,7 @@ function methods_wordpiece:convert_tokens_to_ids(tokens)
 end
 
 function methods_wordpiece:convert_ids_to_tokens(ids)
-    assert(type(ids) == "table", "convert_ids_to_tokens expects an ID array")
+    ids = normalize_id_input(ids, "convert_ids_to_tokens")
     local tokens = {}
     for index = 1, #ids do tokens[index] = self:id_to_token(ids[index]) end
     return tokens
@@ -309,7 +326,7 @@ function methods_wordpiece:encode_batch(texts, options)
 end
 
 function methods_wordpiece:decode(ids, options)
-    assert(type(ids) == "table", "WordPiece decode expects an ID array")
+    ids = normalize_id_input(ids, "WordPiece decode")
     options = check_options(options, { skip_special_tokens = true }, "WordPiece decode")
     assert(options.skip_special_tokens == nil or type(options.skip_special_tokens) == "boolean",
         "WordPiece decode skip_special_tokens must be a boolean")
@@ -323,11 +340,13 @@ function methods_wordpiece:decode(ids, options)
 end
 
 function methods_wordpiece:decode_batch(id_lists, options)
-    assert(type(id_lists) == "table", "WordPiece decode_batch expects an ID array array")
+    id_lists = normalize_id_batch(id_lists, "WordPiece decode_batch")
     local result = {}
     for index = 1, #id_lists do result[index] = self:decode(id_lists[index], options) end
     return result
 end
+
+methods_wordpiece.batch_decode = methods_wordpiece.decode_batch
 
 function methods_wordpiece:state_dict()
     local special_tokens = {}

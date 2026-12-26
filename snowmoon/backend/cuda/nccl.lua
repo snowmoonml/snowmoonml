@@ -19,6 +19,10 @@ int ncclAllReduce(const void *send, void *recv, size_t count, int dtype, int op,
 int ncclBroadcast(const void *send, void *recv, size_t count, int dtype, int root, void *comm, void *stream);
 int ncclAllGather(const void *send, void *recv, size_t count, int dtype, void *comm, void *stream);
 int ncclReduceScatter(const void *send, void *recv, size_t count, int dtype, int op, void *comm, void *stream);
+int ncclSend(const void *send, size_t count, int dtype, int peer, void *comm, void *stream);
+int ncclRecv(void *recv, size_t count, int dtype, int peer, void *comm, void *stream);
+int ncclGroupStart(void);
+int ncclGroupEnd(void);
 int usleep(unsigned int usec);
 ]]
 
@@ -26,7 +30,7 @@ local nccl, methods = {}, {}
 local library
 local uint8, int32 = 1, 2
 local sum, max, avg, in_progress = 0, 2, 4, 7
-local floats = { float32 = 7, float64 = 8 }
+local datatypes = { bfloat16 = 9, float32 = 7, float64 = 8, int32 = 2, int64 = 4 }
 local timeout = 60
 
 local function check(lib, status, operation)
@@ -132,21 +136,43 @@ function methods:average(pointer, count, dtype)
     local comm = active(self)
     if count == 0 then return end
     submitted(self, "ncclAllReduce", self.lib.ncclAllReduce(pointer, pointer, count,
-        assert(floats[dtype]), avg, comm, stream.handle()))
+        assert(datatypes[dtype]), avg, comm, stream.handle()))
 end
 
 function methods:all_gather(source, destination, count, dtype)
     local comm = active(self)
     if count == 0 then return end
     submitted(self, "ncclAllGather", self.lib.ncclAllGather(source, destination, count,
-        assert(floats[dtype]), comm, stream.handle()))
+        assert(datatypes[dtype]), comm, stream.handle()))
 end
 
 function methods:reduce_scatter_average(source, destination, count, dtype)
     local comm = active(self)
     if count == 0 then return end
     submitted(self, "ncclReduceScatter", self.lib.ncclReduceScatter(source, destination, count,
-        assert(floats[dtype]), avg, comm, stream.handle()))
+        assert(datatypes[dtype]), avg, comm, stream.handle()))
+end
+
+function methods:reduce_scatter_sum(source, destination, count, dtype)
+    local comm = active(self)
+    if count == 0 then return end
+    submitted(self, "ncclReduceScatter", self.lib.ncclReduceScatter(source, destination, count,
+        assert(datatypes[dtype]), sum, comm, stream.handle()))
+end
+
+function methods:ring_exchange(source, destination, count, dtype, send_peer, receive_peer)
+    local comm = active(self)
+    if count == 0 then return end
+    local lib = self.lib
+    local status = lib.ncclGroupStart()
+    if status ~= 0 then check(lib, status, "ncclGroupStart") end
+    status = lib.ncclSend(source, count, assert(datatypes[dtype]), send_peer, comm, stream.handle())
+    if status == 0 then
+        status = lib.ncclRecv(destination, count, assert(datatypes[dtype]), receive_peer, comm, stream.handle())
+    end
+    local end_status = lib.ncclGroupEnd()
+    if status == 0 then status = end_status end
+    finish(self, "ncclRingExchange", status, stream.current())
 end
 
 function methods:wait()

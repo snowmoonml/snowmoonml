@@ -95,7 +95,15 @@ local function narrow(value)
 end
 
 local function finish(value, narrowed)
-    return narrowed and value:cast("bfloat16") or value
+    if narrowed then return value:cast("bfloat16") end
+    local state = tensor.state(value)
+    if state and state.buffer.dtype == "float32" then
+        local storage = precision.activation_storage(state.buffer.device, "float32",
+            capture.current() ~= nil or replay.current() ~= nil
+            or registry.higher_order() or registry.forward_active())
+        if storage then return value:cast(storage) end
+    end
+    return value
 end
 
 function activations.relu(input)

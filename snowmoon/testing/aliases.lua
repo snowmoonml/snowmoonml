@@ -17,6 +17,8 @@ local transforms = require("snowmoon.ops.composites.transforms")
 return function(api)
     api.amax = api.max
     api.amin = api.min
+    api.profile = api.testing.profile
+    api.profile_cuda = api.testing.profile_cuda
 
     for _, name in ipairs({ "eq", "lt", "le", "gt", "ge", "ne" }) do
         api[name] = comparisons[name]
@@ -89,6 +91,8 @@ return function(api)
         return require("snowmoon.testing").allclose(input, other, options)
     end)
     tensor.bind("aminmax", api.aminmax)
+    if api.vecdot then tensor.bind("vecdot", api.vecdot) end
+    if api.matrix_transpose then tensor.bind("matrix_transpose", api.matrix_transpose) end
     tensor.bind("var_mean", api.var_mean)
     tensor.bind("std_mean", api.std_mean)
 

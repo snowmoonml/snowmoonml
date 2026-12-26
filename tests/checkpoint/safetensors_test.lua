@@ -167,8 +167,25 @@ local function fp16_import()
     local native = sm.checkpoint.read_tensors(path).weight
     assert(native:dtype() == "float16" and native:get(1, 3) == 2^-24)
     check.fails("invalid Safetensors read option", function() sm.checkpoint.read_tensors(path, { float16 = "bfloat16" }) end)
+    local device_values = sm.checkpoint.read_tensors(path, { device = "cpu" }).weight
+    assert(device_values:device() == "cpu")
+    check.fails("invalid Safetensors read option", function()
+        sm.checkpoint.read_tensors(path, { device = "nonsense" })
+    end)
     local values = sm.checkpoint.read_tensors(path, { float16 = "float32" }).weight
     assert(values:dtype() == "float32")
+    local cast = sm.checkpoint.read_tensors(path, { float16 = "float32", dtype = "float64" }).weight
+    assert(cast:dtype() == "float64" and cast:get(1, 6) == 1 and cast:get(1, 7) == -65504)
+    local narrowed = sm.checkpoint.read_tensors(path, { dtype = "bfloat16" }).weight
+    assert(narrowed:dtype() == "bfloat16")
+    local narrow16 = sm.checkpoint.read_tensors(path, { dtype = "float16" }).weight
+    assert(narrow16:dtype() == "float16")
+    check.fails("invalid Safetensors read option", function()
+        sm.checkpoint.read_tensors(path, { dtype = "int64" })
+    end)
+    check.fails("invalid Safetensors read option", function()
+        sm.checkpoint.with_tensors(path, function() return true end, { dtype = "float32" })
+    end)
     assert(1 / values:get(1, 1) == math.huge and 1 / values:get(1, 2) == -math.huge)
     assert(values:get(1, 3) == 2^-24 and values:get(1, 4) == 1023 * 2^-24 and values:get(1, 5) == 2^-14)
     assert(values:get(1, 6) == 1 and values:get(1, 7) == -65504)
@@ -182,6 +199,58 @@ local function fp16_import()
         return read("weight", { source_dtype = "float16", dtype = "float32", device = device })
     end, { float16 = "float32" })
     assert(named:get(1, 3) == 2^-24 and named:get(1, 7) == -65504 and named:get(1, 11) ~= named:get(1, 11))
+end
+
+local function extended_import()
+    local sections = {
+        { "u8", "U8", { 5 }, string.char(0, 1, 127, 128, 255) },
+        { "i8", "I8", { 5 }, string.char(0, 1, 127, 128, 255) },
+        { "i16", "I16", { 5 }, ffi.string(ffi.new("uint16_t[5]", { 0, 1, 32767, 32768, 65535 }), 10) },
+        { "u16", "U16", { 4 }, ffi.string(ffi.new("uint16_t[4]", { 0, 1, 32768, 65535 }), 8) },
+        { "u32", "U32", { 4 }, ffi.string(ffi.new("uint32_t[4]", { 0, 1, 2147483648, 4294967295 }), 16) },
+        { "e4m3", "F8_E4M3", { 10 }, string.char(0, 1, 56, 126, 127, 128, 254, 184, 64, 120) },
+        { "e5m2", "F8_E5M2", { 10 }, string.char(0, 1, 56, 124, 126, 128, 252, 184, 64, 120) },
+    }
+    local offset, header_parts, data_parts = 0, {}, {}
+    for _, section in ipairs(sections) do
+        local name, tag, shape, data = section[1], section[2], section[3], section[4]
+        local shape_parts = {}
+        for index, extent in ipairs(shape) do shape_parts[index] = tostring(extent) end
+        header_parts[#header_parts + 1] = string.format('"%s":{"dtype":"%s","shape":[%s],"data_offsets":[%d,%d]}',
+            name, tag, table.concat(shape_parts, ","), offset, offset + #data)
+        data_parts[#data_parts + 1] = data
+        offset = offset + #data
+    end
+    write_fixture("{" .. table.concat(header_parts, ",") .. "}", table.concat(data_parts))
+    local actual = sm.checkpoint.read_tensors(path)
+    assert(actual.u8:dtype() == "int32" and actual.i8:dtype() == "int32"
+        and actual.i16:dtype() == "int32" and actual.u16:dtype() == "int32")
+    check.tensor(actual.u8, { 5 }, { 0, 1, 127, 128, 255 }, 0)
+    check.tensor(actual.i8, { 5 }, { 0, 1, 127, -128, -1 }, 0)
+    check.tensor(actual.i16, { 5 }, { 0, 1, 32767, -32768, -1 }, 0)
+    check.tensor(actual.u16, { 4 }, { 0, 1, 32768, 65535 }, 0)
+    assert(actual.u32:dtype() == "int64" and actual.u32:get(1) == 0LL and actual.u32:get(2) == 1LL
+        and actual.u32:get(3) == 2147483648LL and actual.u32:get(4) == 4294967295LL)
+    assert(actual.e4m3:dtype() == "float32" and actual.e5m2:dtype() == "float32")
+    assert(actual.e4m3:get(1) == 0 and actual.e4m3:get(2) == 0.001953125
+        and actual.e4m3:get(3) == 1 and actual.e4m3:get(4) == 448
+        and actual.e4m3:get(5) ~= actual.e4m3:get(5))
+    assert(1 / actual.e4m3:get(6) == -math.huge and actual.e4m3:get(7) == -448
+        and actual.e4m3:get(8) == -1 and actual.e4m3:get(9) == 2 and actual.e4m3:get(10) == 256)
+    assert(actual.e5m2:get(1) == 0 and actual.e5m2:get(2) == 2^-16 and actual.e5m2:get(3) == 0.5)
+    assert(actual.e5m2:get(4) == math.huge and actual.e5m2:get(5) ~= actual.e5m2:get(5))
+    assert(1 / actual.e5m2:get(6) == -math.huge and actual.e5m2:get(7) == -math.huge)
+    assert(actual.e5m2:get(8) == -0.5 and actual.e5m2:get(9) == 2 and actual.e5m2:get(10) == 32768)
+    local named = sm.checkpoint.with_tensors(path, function(read)
+        local first = read("u8", { source_dtype = "U8", dtype = "int32" })
+        local second = read("u8", { source_dtype = "int32", dtype = "int32" })
+        return first, second
+    end)
+    check.tensor(named, { 5 }, { 0, 1, 127, 128, 255 }, 0)
+    local canonical = sm.checkpoint.with_tensors(path, function(read)
+        return read("u8", { source_dtype = "int32", dtype = "int32" })
+    end)
+    check.tensor(canonical, { 5 }, { 0, 1, 127, 128, 255 }, 0)
 end
 
 local function sharded_weights()
@@ -204,6 +273,17 @@ local function sharded_weights()
     assert(metadata.total_size == 24)
     check.tensor(tensors.weight, { 2, 2 }, { 1, 2, 3, 4 }, 0)
     check.tensor(tensors.bias, { 2 }, { 5, 6 }, 0)
+    local cast_tensors = sm.checkpoint.read_tensors(index_path, { dtype = "float64", device = device })
+    assert(cast_tensors.weight:dtype() == "float64" and cast_tensors.bias:dtype() == "float64"
+        and cast_tensors.weight:device() == device and cast_tensors.bias:device() == device)
+    check.tensor(cast_tensors.weight:to("cpu"), { 2, 2 }, { 1, 2, 3, 4 }, 0)
+    check.tensor(cast_tensors.bias:to("cpu"), { 2 }, { 5, 6 }, 0)
+    local single_tensor = sm.checkpoint.read_tensor(index_path, "weight", { dtype = "float64", device = device })
+    assert(single_tensor:dtype() == "float64" and single_tensor:device() == device)
+    check.tensor(single_tensor:to("cpu"), { 2, 2 }, { 1, 2, 3, 4 }, 0)
+    check.fails("invalid Safetensors read option", function()
+        sm.checkpoint.read_tensors(index_path, { dtype = "int64" })
+    end)
 
     local escaped
     local value, allocations = check.allocations(function()
@@ -378,6 +458,7 @@ local ok, problem = pcall(function()
     named_reader()
     invalid_files()
     fp16_import()
+    extended_import()
     sharded_weights()
     sharded_writer()
 end)

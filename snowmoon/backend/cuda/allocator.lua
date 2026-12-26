@@ -233,6 +233,13 @@ return function(api, observer)
         end)
     end
 
+    function allocator.reset_peak()
+        peak = allocated
+        peak_reserved = reserved
+        peak_requested = requested
+        for _, bin in pairs(bins) do bin.peak_live_blocks = bin.live_blocks end
+    end
+
     function allocator.stats()
         return { allocated_bytes = allocated, reserved_bytes = reserved, cached_bytes = reserved - allocated,
             pending_bytes = pending_bytes,

@@ -3,6 +3,7 @@
 
 local capture = require("snowmoon.core.capture")
 local device = require("snowmoon.core.device")
+local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local replay = require("snowmoon.core.replay")
 local registry = require("snowmoon.ops.registry")
@@ -109,16 +110,71 @@ function methods:cuda()
     return self:to("cuda")
 end
 
-function methods:to(target)
+function methods:float() return self:to("float32") end
+function methods:double() return self:to("float64") end
+function methods:bfloat16() return self:to("bfloat16") end
+function methods:half() return self:to("float16") end
+
+local function normalize_dtype(value)
+    assert(type(value) == "string", "Module:to dtype must be a floating-point dtype")
+    local ok, resolved = pcall(dtype.resolve, value)
+    assert(ok and dtype.is_floating(resolved.name), "Module:to dtype must be a floating-point dtype")
+    return resolved.name
+end
+
+function methods:to(target, format)
     capture.require_eager("moving module tensors")
     replay.reject("moving module tensors")
-    target = device.normalize(target)
+    local target_device, target_dtype
+    if type(target) == "table" then
+        assert(format == nil, "Module:to accepts either a target table or a device and dtype")
+        for key in pairs(target) do
+            assert(key == "device" or key == "dtype", "unknown Module:to option: " .. tostring(key))
+        end
+        assert(target.device ~= nil or target.dtype ~= nil, "Module:to requires a device or dtype")
+        if target.device ~= nil then target_device = device.normalize(target.device) end
+        if target.dtype ~= nil then target_dtype = normalize_dtype(target.dtype) end
+    elseif target == nil or type(target) == "string" then
+        if type(target) == "string" then
+            local ok, resolved = pcall(dtype.resolve, target)
+            if ok and dtype.is_floating(resolved.name) then
+                assert(format == nil, "Module:to dtype does not accept a second dtype argument")
+                target_dtype = resolved.name
+            else
+                target_device = target == nil and nil or device.normalize(target)
+            end
+        else
+            target_device = nil
+        end
+        if format ~= nil then
+            assert(target_dtype == nil, "Module:to dtype does not accept a second dtype argument")
+            target_dtype = normalize_dtype(format)
+        end
+        assert(target_device ~= nil or target_dtype ~= nil, "Module:to requires a device or dtype")
+    else
+        error("expected device 'cpu', 'cuda', 'metal', or 'rocm'", 0)
+    end
     local moved, seen = {}, {}
     local function move(value)
         local state = assert(tensor.state(value))
-        if state.buffer.device == target then return value end
+        local need_device = target_device ~= nil and state.buffer.device ~= target_device
+        local need_cast = target_dtype ~= nil and dtype.is_floating(state.buffer.dtype)
+            and state.buffer.dtype ~= target_dtype
+        if not need_device and not need_cast then return value end
         if moved[value] then return moved[value] end
-        local result = tape.no_grad(function() return value:to(target) end)
+        local tracked = tape.requires_grad(value)
+        local result = tape.no_grad(function()
+            local current = value
+            if need_device then current = current:to(target_device) end
+            if need_cast then
+                local next_state = tensor.state(current)
+                if dtype.is_floating(next_state.buffer.dtype) and next_state.buffer.dtype ~= target_dtype then
+                    current = current:cast(target_dtype)
+                end
+            end
+            return current
+        end)
+        if tracked and not tape.requires_grad(result) then tape.require_grad(result, true) end
         moved[value] = result
         return result
     end
@@ -424,7 +480,10 @@ function methods:training_mode()
     if scope then
         assert(scope.modules[self], "register child modules before reading their mode inside sm.jit")
     else
-        capture.require_eager("reading module training mode")
+        local record, transform = capture.current()
+        if not (record and transform == "ONNX export") then
+            capture.require_eager("reading module training mode")
+        end
     end
     replay.reject("reading module training mode")
     local mode = forward_modes[coroutine.running() or main_thread]

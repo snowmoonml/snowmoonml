@@ -4,6 +4,7 @@
 local Linear = require("snowmoon.nn.linear").new
 local Module = require("snowmoon.nn.module")
 local attention = require("snowmoon.nn.scaled_dot_product_attention")
+local scope_mask = require("snowmoon.ops.composites.attention_scope")
 local causal_mask = require("snowmoon.ops.composites.causal_mask")
 local tiled_attention = require("snowmoon.ops.composites.tiled_attention")
 local layout = require("snowmoon.core.layout")
@@ -36,9 +37,14 @@ local function mask_state(mask, device, name)
     return state
 end
 
-local function visibility(input, causal, padding_mask, attention_mask, batch, time)
+local function visibility(input, causal, padding_mask, attention_mask, batch, time, window_size, sink_tokens)
     local device = input:device()
-    local allowed = causal:shape()[1] == time and causal or causal:slice(1, 1, time):slice(2, 1, time)
+    local allowed
+    if window_size ~= nil then
+        allowed = scope_mask(input, time, time, 0, window_size, sink_tokens or 0):reshape({ 1, time, time })
+    else
+        allowed = causal:shape()[1] == time and causal or causal:slice(1, 1, time):slice(2, 1, time)
+    end
     local valid
     if padding_mask ~= nil then
         local shape = mask_state(padding_mask, device, "padding_mask").shape
@@ -85,12 +91,25 @@ local function forward(self, input, dropout, seed)
         offset = cache:length()
         assert(offset + time <= context, "KV cache sequence exceeds Attention context")
     end
+    local compact_cache = cache ~= nil and cache:window_size() ~= nil
+    if compact_cache then
+        assert(self._window_size ~= nil, "compact KV cache requires Attention window_size")
+        assert(padding_mask == nil and attention_mask == nil,
+            "Attention compact KV cache does not support padding_mask or attention_mask")
+    end
     local allowed, active, valid
     local cached_mask, cached_active, valid_current
-    if padding_mask ~= nil or attention_mask ~= nil then
+    if padding_mask ~= nil or attention_mask ~= nil
+        or (self._window_size ~= nil and not compact_cache) then
         if cache ~= nil then
             local total = offset + time
-            local region = self._causal:slice(1, offset + 1, offset + time):slice(2, 1, total)
+            local region
+            if self._window_size ~= nil then
+                region = scope_mask(self._causal, time, total, offset, self._window_size,
+                    self._sink_tokens or 0):reshape({ 1, time, total })
+            else
+                region = self._causal:slice(1, offset + 1, offset + time):slice(2, 1, total)
+            end
             cached_mask = region
             if padding_mask ~= nil then
                 local mask_shape = mask_state(padding_mask, device, "padding_mask").shape
@@ -118,7 +137,8 @@ local function forward(self, input, dropout, seed)
             -- scaled_dot_product_attention masks use zero for masked positions.
             cached_mask = 1 - cached_mask
         else
-            allowed, active, valid = visibility(input, self._causal, padding_mask, attention_mask, batch, time)
+            allowed, active, valid = visibility(input, self._causal, padding_mask, attention_mask, batch, time,
+                self._window_size, self._sink_tokens)
             -- Remove padded values before projection, including NaN or infinity in unused input slots.
             if valid then input = op("where", valid:reshape({ batch, time, 1 }), input, 0) end
         end
@@ -136,6 +156,13 @@ local function forward(self, input, dropout, seed)
             })
             local output = project(self, attended, batch, time, width, shape)
             return op("where", cached_active, output, 0)
+        end
+        if compact_cache then
+            local attended = attention.run(query, key, value, {
+                causal = true, cache = cache, window_size = self._window_size,
+                sink_tokens = self._sink_tokens,
+            })
+            return project(self, attended, batch, time, width, shape)
         end
         return attention.cached(query, key, value, cache, function(attended)
             return project(self, attended, batch, time, width, shape)
@@ -167,7 +194,8 @@ return function(width, options)
     assert(type(options) == "table", "Attention expects heads and context options")
     for key in pairs(options) do
         assert(key == "heads" or key == "context" or key == "seed" or key == "device"
-            or key == "bias" or key == "tiled_attention" or key == "causal" or key == "dtype",
+            or key == "bias" or key == "tiled_attention" or key == "causal" or key == "dtype"
+            or key == "window_size" or key == "sink_tokens",
             "unknown Attention option: " .. tostring(key))
     end
     local format = options.dtype or "float32"
@@ -178,6 +206,19 @@ return function(width, options)
     assert(options.causal == nil or type(options.causal) == "boolean", "Attention causal must be a boolean")
     local causal = options.causal ~= false
     assert(not options.tiled_attention or causal, "Attention tiled_attention requires causal=true")
+    local window_size, sink_tokens = options.window_size, options.sink_tokens
+    assert(window_size == nil or (type(window_size) == "number" and window_size >= 1
+        and window_size < 2^53 and window_size == math.floor(window_size)),
+        "Attention window_size must be a positive exact integer")
+    assert(sink_tokens == nil or (type(sink_tokens) == "number" and sink_tokens >= 0
+        and sink_tokens < 2^53 and sink_tokens == math.floor(sink_tokens)),
+        "Attention sink_tokens must be a non-negative exact integer")
+    assert(sink_tokens == nil or window_size ~= nil, "Attention sink_tokens requires window_size")
+    if window_size ~= nil then
+        assert(causal, "Attention sliding window requires causal=true")
+        assert(not options.tiled_attention,
+            "Attention tiled_attention does not support window_size or sink_tokens")
+    end
     local heads, context = options.heads, options.context
     assert(type(width) == "number" and width >= 1 and width % 1 == 0, "Attention width must be a positive integer")
     assert(type(heads) == "number" and heads >= 1 and heads % 1 == 0 and width % heads == 0,
@@ -202,6 +243,9 @@ return function(width, options)
     layer._qkv, layer._project = qkv, project
     layer._causal_flag = causal
     layer.causal = causal
+    layer.window_size = window_size
+    layer.sink_tokens = sink_tokens
+    layer._window_size, layer._sink_tokens = window_size, sink_tokens or 0
     layer._scaled_attention = options.tiled_attention and attention.tiled or attention.causal
     return layer
 end

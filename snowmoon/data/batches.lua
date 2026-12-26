@@ -48,6 +48,12 @@ local function fingerprint(source)
     return identity
 end
 
+function methods:reset()
+    require_idle(self, "resetting batch iterator")
+    self._position = 0
+    return self
+end
+
 function methods:state_dict()
     require_idle(self, "reading batch iterator state")
     return { version = 1, algorithm = self._algorithm, fingerprint = fingerprint(self._source),

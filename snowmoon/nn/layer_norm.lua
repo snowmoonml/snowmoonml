@@ -8,13 +8,14 @@ local capture = require("snowmoon.core.capture")
 local normalize = require("snowmoon.ops.composites.layer_norm")
 local layout = require("snowmoon.core.layout")
 local policy = require("snowmoon.autograd.remat_policy")
+local precision = require("snowmoon.core.precision")
 local registry = require("snowmoon.ops.registry")
 local replay = require("snowmoon.core.replay")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 local fields = { epsilon = true, device = true, dtype = true, weight = true, bias = true, affine = true }
 
-local function forward(self, input)
+local function forward_impl(self, input)
     local shape = input:shape()
     local axis, width = #shape, self._width
     assert(shape[axis] == width, "LayerNorm expects its width on the last axis")
@@ -101,6 +102,14 @@ local function forward(self, input)
     if bias then output = output + bias end
     if flatten then output = output:reshape(shape) end
     return narrow and output:cast("bfloat16") or output
+end
+
+local function forward(self, input)
+    local output = forward_impl(self, input)
+    local storage = precision.activation_storage(input:device(), input:dtype(),
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+    return storage and output:cast(storage) or output
 end
 
 return function(width, epsilon, device, use_bias)

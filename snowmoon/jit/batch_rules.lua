@@ -175,6 +175,45 @@ for _, name in ipairs({ "unfold1d", "unfold2d", "fold2d", "unfold3d", "fold3d",
     rules[name] = flatten_native_batch
 end
 
+function rules.unsqueeze(node, args, mapped, size)
+    if not mapped[1] then return op(node.name, unpack(args, 1, node.count)), false end
+    local logical_rank = #args[1]:shape() - 1
+    local axis = args[2]
+    if axis < 0 then axis = logical_rank + 2 + axis end
+    return op("unsqueeze", args[1], axis + 1)
+end
+
+function rules.squeeze(node, args, mapped, size)
+    if not mapped[1] then return op(node.name, unpack(args, 1, node.count)), false end
+    local physical = args[1]:shape()
+    local logical_rank = #physical - 1
+    local axis = args[2]
+    if axis == nil then
+        local result = args[1]
+        for dimension = #physical, 2, -1 do
+            if physical[dimension] == 1 then result = op("squeeze", result, dimension) end
+        end
+        return result
+    end
+    if axis < 0 then axis = logical_rank + axis + 1 end
+    return op("squeeze", args[1], axis + 1)
+end
+
+function rules.fold3d(node, args, _, size)
+    local value = args[1]
+    local physical = value:shape()
+    assert(#physical >= 2, "sm.vmap spatial rule expects a batch axis")
+    local flat = { physical[1] * physical[2] }
+    for dimension = 3, #physical do flat[#flat + 1] = physical[dimension] end
+    local shape = {}
+    for dimension = 1, #args[2] do shape[dimension] = args[2][dimension] end
+    shape[1] = flat[1]
+    local call_args = { reshape(value, flat), shape }
+    for slot = 3, node.count do call_args[slot] = args[slot] end
+    local result = op(node.name, unpack(call_args, 1, node.count))
+    return reshape(result, prepend(size, node.shape))
+end
+
 function rules.depthwise2d(node, args, mapped, size)
     assert(not mapped[2], "sm.vmap cannot batch depthwise2d weights")
     local value = args[1]
@@ -223,8 +262,79 @@ function rules.cross_entropy_targets(node, args, mapped, size)
         prepend(size, node.shape))
 end
 
+local function embedding_bag_rule(node, args, mapped, size)
+    local outputs = {}
+    for example = 1, size do
+        local call = {}
+        for slot = 1, node.count do
+            local value = args[slot]
+            if mapped[slot] then value = op("select", value, 1, example) end
+            call[slot] = value
+        end
+        local output = op(node.name, unpack(call, 1, node.count))
+        outputs[example] = op("stack_axis", output, 1)
+    end
+    if #outputs == 1 then return outputs[1] end
+    outputs[#outputs + 1], outputs[#outputs + 2], outputs[#outputs + 3] = 1, "float32", false
+    return op("concat", unpack(outputs, 1, #outputs))
+end
+
+rules.embedding_bag, rules.weighted_embedding_bag = embedding_bag_rule, embedding_bag_rule
+
+local function per_example(node, args, mapped, size, dtype, integer)
+    local rows = {}
+    for example = 1, size do
+        local call = {}
+        for slot = 1, node.count do
+            local value = args[slot]
+            if mapped[slot] then value = op("select", value, 1, example) end
+            call[slot] = value
+        end
+        rows[example] = op("stack_axis", op(node.name, unpack(call, 1, node.count)), 1)
+    end
+    if #rows == 1 then return rows[1] end
+    rows[#rows + 1], rows[#rows + 2], rows[#rows + 3] = 1, dtype, integer
+    return op("concat", unpack(rows, 1, #rows))
+end
+
+function rules.attention_document_mask(node, args, mapped, size)
+    return per_example(node, args, mapped, size, "float32", false)
+end
+rules.attention_position_mask = rules.attention_document_mask
+rules.rope_tables = rules.attention_document_mask
+
 function rules.attention_causal_mask(node, args)
     return op(node.name, unpack(args, 1, node.count)), false
+end
+
+function rules.nonzero_fixed(node, args, mapped, size)
+    if not mapped[1] then return op(node.name, unpack(args, 1, node.count)), false end
+    local rows = {}
+    for example = 1, size do
+        local sample = op("select", args[1], 1, example)
+        local packed = op("nonzero_fixed", sample, args[2])
+        rows[example] = op("stack_axis", packed, 1)
+    end
+    if #rows == 1 then return rows[1] end
+    rows[#rows + 1], rows[#rows + 2], rows[#rows + 3] = 1, "int64", true
+    return op("concat", unpack(rows, 1, #rows))
+end
+
+local function recurrent_zero(node, args, mapped, size, states)
+    if not mapped[1] then return op(node.name, unpack(args, 1, node.count)), false end
+    local sample = op("select", args[1], 1, 1)
+    local zero
+    if states then zero = op(node.name, sample, args[2], args[3])
+    else zero = op(node.name, sample, args[2]) end
+    return lift(zero, size)
+end
+
+function rules.recurrent_zero_state(node, args, mapped, size)
+    return recurrent_zero(node, args, mapped, size, false)
+end
+
+function rules.recurrent_zero_states(node, args, mapped, size)
+    return recurrent_zero(node, args, mapped, size, true)
 end
 
 local random = { dropout = true, philox_dropout = true }

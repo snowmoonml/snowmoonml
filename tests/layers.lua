@@ -3,7 +3,7 @@
 
 local ranks = { version = 0, core = 1, backend = 2, ops = 3, autograd = 4, nn = 5, optim = 5, data = 5, metrics = 5,
     jit = 6, checkpoint = 6, distributed = 6, interop = 6, testing = 6, generation = 6,
-    public = 7, cli = 8 }
+    diagnostics = 6, eval = 7, public = 8, cli = 9 }
 local files = assert(io.popen("find snowmoon.lua snowmoon -type f -name '*.lua'"))
 local count = 0
 for path in files:lines() do

@@ -226,4 +226,71 @@ function cpu.det(matrix, output, batches, n)
     return eliminate(matrix, nil, output, batches, n, 1, nil, false, true)
 end
 
+function cpu.lu(matrix, permutation, lower, upper, batches, rows, columns)
+    local source = matrix.buffer.data
+    local source_offset = matrix.offset
+    local p_data, l_data, u_data = permutation.buffer.data, lower.buffer.data, upper.buffer.data
+    local p_offset, l_offset, u_offset = permutation.offset, lower.offset, upper.offset
+    local width = rows * columns
+    local k = math.min(rows, columns)
+    for batch = 0, batches - 1 do
+        local base = source_offset + batch * width
+        if not finite(source, base, width) then return false end
+        local a = {}
+        for index = 1, width do a[index] = source[base + index - 1] end
+        local perm = {}
+        for row = 1, rows do perm[row] = row end
+        for column = 0, k - 1 do
+            local pivot_row = column
+            local best = math.abs(a[column * columns + column + 1])
+            for row = column + 1, rows - 1 do
+                local value = math.abs(a[row * columns + column + 1])
+                if value > best then best, pivot_row = value, row end
+            end
+            if best == 0 then error("linalg.lu matrix is singular", 0) end
+            if pivot_row ~= column then
+                for c = 0, columns - 1 do
+                    local left, right = column * columns + c + 1, pivot_row * columns + c + 1
+                    a[left], a[right] = a[right], a[left]
+                end
+                perm[column + 1], perm[pivot_row + 1] = perm[pivot_row + 1], perm[column + 1]
+            end
+            local pivot = a[column * columns + column + 1]
+            for row = column + 1, rows - 1 do
+                local factor = a[row * columns + column + 1] / pivot
+                a[row * columns + column + 1] = factor
+                if factor ~= 0 then
+                    for c = column + 1, columns - 1 do
+                        a[row * columns + c + 1] = a[row * columns + c + 1]
+                            - factor * a[column * columns + c + 1]
+                    end
+                end
+            end
+        end
+        local p_base = p_offset + batch * rows * rows
+        for index = 0, rows * rows - 1 do p_data[p_base + index] = 0 end
+        for row = 1, rows do
+            p_data[p_base + (perm[row] - 1) * rows + row - 1] = 1
+        end
+        local l_base = l_offset + batch * rows * k
+        for row = 1, rows do
+            for column = 1, k do
+                local value
+                if row == column then value = 1
+                elseif row > column then value = a[(row - 1) * columns + column]
+                else value = 0 end
+                l_data[l_base + (row - 1) * k + column - 1] = value
+            end
+        end
+        local u_base = u_offset + batch * k * columns
+        for row = 1, k do
+            for column = 1, columns do
+                local value = column >= row and a[(row - 1) * columns + column] or 0
+                u_data[u_base + (row - 1) * columns + column - 1] = value
+            end
+        end
+    end
+    return true
+end
+
 return cpu

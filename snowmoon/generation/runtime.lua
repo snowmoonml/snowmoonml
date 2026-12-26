@@ -180,6 +180,12 @@ local function validate_vocab(config, vocab, prompt_values)
     for _, id in ipairs(config.bad_words_tokens or {}) do
         assert(id <= vocab, "generation bad_words_ids token exceeds vocabulary size")
     end
+    for _, id in ipairs(config.suppress_tokens or {}) do
+        assert(id <= vocab, "generation suppress_tokens token exceeds vocabulary size")
+    end
+    for _, id in ipairs(config.begin_suppress_tokens or {}) do
+        assert(id <= vocab, "generation begin_suppress_tokens token exceeds vocabulary size")
+    end
     if config.forced_bos_id ~= nil then
         assert(config.forced_bos_id <= vocab, "generation forced_bos_token_id exceeds vocabulary size")
     end

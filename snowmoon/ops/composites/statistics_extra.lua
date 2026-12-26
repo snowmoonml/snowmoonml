@@ -170,4 +170,113 @@ function stats.cumulative_trapezoid(input, options)
     return integration(input, options, "cumulative_trapezoid", true)
 end
 
+local QUANTILE_METHODS = { linear = true, lower = true, higher = true, midpoint = true }
+
+local function quantile_q_values(q)
+    if type(q) == "number" then
+        assert(q == q and q >= 0 and q <= 1, "quantile q must be a finite number between 0 and 1")
+        return { q }, true
+    end
+    if type(q) == "table" then
+        local state = tensor.state(q)
+        if state then
+            assert(#state.shape == 1, "quantile q tensor must be one-dimensional")
+            assert(state.shape[1] > 0, "quantile q must be non-empty")
+            local values = {}
+            for index = 1, state.shape[1] do
+                local value = tonumber(q:get(index))
+                assert(value == value and value >= 0 and value <= 1,
+                    "quantile q values must be finite numbers between 0 and 1")
+                values[index] = value
+            end
+            return values, false
+        end
+        assert(#q > 0, "quantile q must be non-empty")
+        local values = {}
+        for index = 1, #q do
+            local value = q[index]
+            assert(type(value) == "number" and value == value and value >= 0 and value <= 1,
+                "quantile q values must be finite numbers between 0 and 1")
+            values[index] = value
+        end
+        return values, false
+    end
+    error("quantile q must be a number, dense array, or one-dimensional tensor", 0)
+end
+
+local function quantile_options(options, rank)
+    if options == nil then options = {} end
+    assert(type(options) == "table", "quantile options must be a table")
+    for key in pairs(options) do
+        assert(key == "axis" or key == "dim" or key == "keepdim" or key == "method",
+            "unknown quantile option: " .. tostring(key))
+    end
+    assert(not (options.axis ~= nil and options.dim ~= nil), "quantile axis and dim cannot be combined")
+    local axis = options.axis ~= nil and options.axis or options.dim
+    if axis ~= nil then axis = normalize_axis(axis, rank, "quantile") end
+    assert(options.keepdim == nil or type(options.keepdim) == "boolean", "quantile keepdim must be a boolean")
+    local method = options.method == nil and "linear" or options.method
+    assert(QUANTILE_METHODS[method] == true,
+        "quantile method must be linear, lower, higher, or midpoint")
+    return axis, options.keepdim == true, method
+end
+
+local function quantile_from_sorted(sorted, axis, extent, q, method)
+    local position = (extent - 1) * q + 1
+    local lower = math.floor(position)
+    local higher = math.ceil(position)
+    local low = sorted:select(axis, lower)
+    local high = sorted:select(axis, higher)
+    if method == "lower" or lower == higher then return low end
+    if method == "higher" then return high end
+    if method == "midpoint" then return (low + high) * 0.5 end
+    local fraction = position - lower
+    return low * (1 - fraction) + high * fraction
+end
+
+function stats.quantile(input, q, options)
+    local state = tensor_state(input, "quantile")
+    local rank = #state.shape
+    local axis, keepdim, method = quantile_options(options, rank)
+    assert(dtype.is_floating(state.buffer.dtype), "quantile expects a floating-point tensor")
+    local q_values, scalar_q = quantile_q_values(q)
+    local narrow = state.buffer.dtype == "bfloat16"
+    local source = narrow and input:cast("float32") or input
+    local results = {}
+    if axis == nil then
+        assert(state.count > 0, "quantile requires a non-empty tensor")
+        local sorted, _ = order.sort(source:contiguous():reshape({ state.count }), 1, { dtype = "int64" })
+        for index, value in ipairs(q_values) do
+            local result = quantile_from_sorted(sorted, 1, state.count, value, method)
+            if keepdim then
+                if rank == 0 then
+                    result = result:reshape({})
+                else
+                    local shape = {}
+                    for dimension = 1, rank do shape[dimension] = 1 end
+                    result = result:reshape(shape)
+                end
+            end
+            if narrow then result = result:cast("bfloat16") end
+            results[index] = result
+        end
+    else
+        local extent = state.shape[axis]
+        assert(extent > 0, "quantile requires a non-empty tensor")
+        local sorted, _ = order.sort(source, axis, { dtype = "int64" })
+        for index, value in ipairs(q_values) do
+            local result = quantile_from_sorted(sorted, axis, extent, value, method)
+            if keepdim then result = result:unsqueeze(axis) end
+            if narrow then result = result:cast("bfloat16") end
+            results[index] = result
+        end
+    end
+    if scalar_q then return results[1] end
+    if #results == 1 then
+        return results[1]:unsqueeze(1)
+    end
+    return joining.stack(results, 1)
+end
+
+
 return stats

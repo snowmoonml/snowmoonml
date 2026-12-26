@@ -99,8 +99,115 @@ local function layer()
     assert(cache:length() == 4)
 end
 
+local function compact()
+    sm.no_grad(function()
+        local q = random({ 2, 2, 12, 3 }, 51)
+        local k = random({ 2, 2, 12, 3 }, 52)
+        local v = random({ 2, 2, 12, 2 }, 53)
+        local options = { causal = true, window_size = 3, sink_tokens = 1 }
+        local full = sm.nn.scaled_dot_product_attention(q, k, v, options)
+        local cache = sm.nn.KVCache({ batch = 2, heads = 2, key_depth = 3, value_depth = 2,
+            capacity = 12, window_size = 3, sink_tokens = 1, device = device })
+        assert(cache:window_size() == 3 and cache:sink_tokens() == 1)
+        assert(cache:capacity() == 12 and cache:retained_capacity() == 4)
+        assert(cache:length() == 0 and cache:retained_length() == 0)
+        local chunks = {}
+        for _, cut in ipairs({ { 1, 5 }, { 6, 6 }, { 7, 9 }, { 10, 12 } }) do
+            local first, last = cut[1], cut[2]
+            chunks[#chunks + 1] = sm.nn.scaled_dot_product_attention(q:slice(3, first, last),
+                k:slice(3, first, last), v:slice(3, first, last), {
+                    causal = true, cache = cache, window_size = 3, sink_tokens = 1,
+                })
+            assert(cache:length() == last)
+            assert(cache:retained_length() <= cache:retained_capacity())
+        end
+        assert(cache:length() == 12 and cache:retained_length() == 4)
+        close(sm.concat(chunks, 3), full, 1e-5)
+
+        local layer = sm.nn.Attention(6, { heads = 2, context = 12, seed = 73,
+            device = device, window_size = 3, sink_tokens = 1 })
+        local input = random({ 2, 12, 6 }, 54)
+        local expected = layer(input)
+        local attention_cache = sm.nn.KVCache({ batch = 2, heads = 2, key_depth = 3,
+            value_depth = 3, capacity = 12, window_size = 3, sink_tokens = 1, device = device })
+        local pieces = {}
+        pieces[1] = layer(input:slice(2, 1, 4), { cache = attention_cache })
+        pieces[2] = layer(input:slice(2, 5, 12), { cache = attention_cache })
+        close(sm.concat(pieces, 2), expected, 1e-5)
+        assert(attention_cache:length() == 12 and attention_cache:retained_length() <= 4)
+
+        local truncate_cache = sm.nn.KVCache({ batch = 2, heads = 2, key_depth = 3,
+            value_depth = 2, capacity = 12, window_size = 3, sink_tokens = 1, device = device })
+        sm.nn.scaled_dot_product_attention(q:slice(3, 1, 12), k:slice(3, 1, 12),
+            v:slice(3, 1, 12), { causal = true, cache = truncate_cache,
+                window_size = 3, sink_tokens = 1 })
+        check.fails("cannot truncate across evicted positions", function()
+            truncate_cache:truncate(11)
+        end)
+        assert(truncate_cache:length() == 12 and truncate_cache:retained_length() == 4)
+        assert(truncate_cache:truncate(1) == truncate_cache)
+        assert(truncate_cache:length() == 1 and truncate_cache:retained_length() == 1)
+        truncate_cache:reset()
+        assert(truncate_cache:length() == 0 and truncate_cache:retained_length() == 0)
+        truncate_cache:truncate(0)
+
+        local reorder_cache = sm.nn.KVCache({ batch = 2, heads = 2, key_depth = 3,
+            value_depth = 2, capacity = 12, window_size = 3, sink_tokens = 1, device = device })
+        sm.nn.scaled_dot_product_attention(q:slice(3, 1, 6), k:slice(3, 1, 6), v:slice(3, 1,6),
+            { causal = true, cache = reorder_cache, window_size = 3, sink_tokens = 1 })
+        reorder_cache:reorder({ 2, 1 })
+        assert(reorder_cache:length() == 6 and reorder_cache:retained_length() <= 4)
+        local output = sm.nn.scaled_dot_product_attention(q:slice(3, 7, 7), k:slice(3, 7, 7),
+            v:slice(3, 7, 7), { causal = true, cache = reorder_cache,
+                window_size = 3, sink_tokens = 1 })
+        assert(output:isfinite():all():get())
+
+        check.fails("window_size must be a positive exact integer", function()
+            sm.nn.KVCache({ batch = 1, heads = 1, key_depth = 1, capacity = 4, window_size = 0 })
+        end)
+        check.fails("sink_tokens must be a non-negative exact integer", function()
+            sm.nn.KVCache({ batch = 1, heads = 1, key_depth = 1, capacity = 4,
+                window_size = 2, sink_tokens = -1 })
+        end)
+        check.fails("sink_tokens requires window_size", function()
+            sm.nn.KVCache({ batch = 1, heads = 1, key_depth = 1, capacity = 4, sink_tokens = 1 })
+        end)
+        check.fails("compact KV cache requires attention window_size", function()
+            local c = sm.nn.KVCache({ batch = 1, heads = 1, key_depth = 3, capacity = 4,
+                window_size = 2, device = device })
+            sm.nn.scaled_dot_product_attention(q:slice(1, 1, 1):slice(3, 1, 1),
+                k:slice(1, 1, 1):slice(3, 1, 1), v:slice(1, 1, 1):slice(3, 1, 1), { cache = c })
+        end)
+        check.fails("attention window_size exceeds compact KV cache retention", function()
+            local c = sm.nn.KVCache({ batch = 1, heads = 1, key_depth = 3, capacity = 4,
+                window_size = 2, device = device })
+            sm.nn.scaled_dot_product_attention(q:slice(1, 1, 1):slice(3, 1, 1),
+                k:slice(1, 1, 1):slice(3, 1, 1), v:slice(1, 1, 1):slice(3, 1, 1),
+                { cache = c, window_size = 3 })
+        end)
+        check.fails("attention sink_tokens exceeds compact KV cache retention", function()
+            local c = sm.nn.KVCache({ batch = 1, heads = 1, key_depth = 3, capacity = 4,
+                window_size = 2, sink_tokens = 1, device = device })
+            sm.nn.scaled_dot_product_attention(q:slice(1, 1, 1):slice(3, 1, 1),
+                k:slice(1, 1, 1):slice(3, 1, 1), v:slice(1, 1, 1):slice(3, 1, 1),
+                { cache = c, window_size = 2, sink_tokens = 2 })
+        end)
+        local compact_attention = sm.nn.Attention(4, { heads = 2, context = 6, seed = 77,
+            device = device, window_size = 2, sink_tokens = 0 })
+        local compact_attention_cache = sm.nn.KVCache({ batch = 1, heads = 2, key_depth = 2,
+            capacity = 6, window_size = 2, device = device })
+        local x = random({ 1, 3, 4 }, 78)
+        check.fails("does not support padding_mask", function()
+            compact_attention(x, { cache = compact_attention_cache,
+                padding_mask = sm.zeros({ 1, 3 }, { device = device }) })
+        end)
+        assert(compact_attention_cache:length() == 0)
+    end)
+end
+
 failures()
 sm.no_grad(parity, "float32")
 sm.no_grad(parity, "bfloat16")
 sm.no_grad(layer)
-print("PASS " .. device .. " KV cache prefill, incremental GQA and RoPE, masks, rollback, reset, and Attention integration")
+compact()
+print("PASS " .. device .. " KV cache prefill, incremental GQA and RoPE, masks, rollback, reset, compact retention, and Attention integration")

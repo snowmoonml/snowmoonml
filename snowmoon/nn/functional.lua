@@ -2,9 +2,14 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local dtype = require("snowmoon.core.dtype")
+local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
+local precision = require("snowmoon.core.precision")
+local registry = require("snowmoon.ops.registry")
+local replay = require("snowmoon.core.replay")
 local normalize = require("snowmoon.ops.composites.layer_norm")
 local tensor = require("snowmoon.core.tensor")
+local spatial = require("snowmoon.nn.spatial")
 local op = require("snowmoon.ops.registry").call
 local Conv1d = require("snowmoon.nn.conv1d")
 local Conv2d = require("snowmoon.nn.conv2d")
@@ -137,7 +142,11 @@ function functional.layer_norm(input, options)
     local output = normalize(rows, 2, width, epsilon):reshape(state.shape)
     if weight then output = output * weight end
     if bias then output = output + bias end
-    return narrow and output:cast("bfloat16") or output
+    if narrow then return output:cast("bfloat16") end
+    local storage = precision.activation_storage(state.buffer.device, format,
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+    return storage and output:cast(storage) or output
 end
 
 local function convolution(functional_name, Module, rank)
@@ -219,12 +228,92 @@ functional.conv_transpose1d = transposed_convolution("conv_transpose1d", conv_tr
 functional.conv_transpose2d = transposed_convolution("conv_transpose2d", conv_transpose.ConvTranspose2d, 2)
 functional.conv_transpose3d = transposed_convolution("conv_transpose3d", conv_transpose.ConvTranspose3d, 3)
 
-local fold_module = require("snowmoon.nn.fold")
-function functional.unfold2d(input, kernel_size, options)
-    return fold_module.Unfold2d(kernel_size, options)(input)
+local function fold_options(options, name, rank)
+    assert(options == nil or type(options) == "table", "expected " .. name .. " options table")
+    options = options or {}
+    for key in pairs(options) do
+        assert(key == "stride" or key == "padding" or key == "dilation",
+            "unknown " .. name .. " option: " .. tostring(key))
+    end
+    local stride = options.stride == nil and 1 or options.stride
+    local padding = options.padding == nil and 0 or options.padding
+    local dilation = options.dilation == nil and 1 or options.dilation
+    if rank == 1 then
+        assert(spatial.integer(stride, 1), name .. " stride must be a positive exact integer")
+        assert(spatial.integer(padding, 0), name .. " padding must be a non-negative exact integer")
+        assert(spatial.integer(dilation, 1), name .. " dilation must be a positive exact integer")
+        return stride, padding, dilation
+    elseif rank == 2 then
+        local sh, sw = spatial.pair(stride, 1, name .. " stride")
+        local ph, pw = spatial.pair(padding, 0, name .. " padding")
+        local dh, dw = spatial.pair(dilation, 1, name .. " dilation")
+        return { sh, sw }, { ph, pw }, { dh, dw }
+    end
+    local st = spatial.triple(stride, 1, name .. " stride")
+    local pa = spatial.triple(padding, 0, name .. " padding")
+    local di = spatial.triple(dilation, 1, name .. " dilation")
+    return st, pa, di
 end
+
+function functional.unfold1d(input, kernel_size, options)
+    assert(spatial.integer(kernel_size, 1), "Unfold1d kernel size must be a positive exact integer")
+    local stride, padding, dilation = fold_options(options, "Unfold1d", 1)
+    local state = assert(tensor.state(input), "Unfold1d expects a tensor")
+    assert(#state.shape == 3, "Unfold1d expects a rank-3 input {batch, time, channels}")
+    return op("unfold1d", input, kernel_size, stride, padding, dilation)
+end
+
+function functional.fold1d(input, output_size, kernel_size, options)
+    assert(spatial.integer(output_size, 1), "Fold1d output size must be a positive exact integer")
+    assert(spatial.integer(kernel_size, 1), "Fold1d kernel size must be a positive exact integer")
+    local stride, padding, dilation = fold_options(options, "Fold1d", 1)
+    local state = assert(tensor.state(input), "Fold1d expects a tensor")
+    assert(#state.shape == 4, "Fold1d expects rank-4 unfolded patches")
+    assert(state.shape[3] == kernel_size, "Fold1d patch kernel shape does not match the configured kernel size")
+    local patches = input:contiguous():reshape({ state.shape[1], 1, state.shape[2], 1, state.shape[3], state.shape[4] })
+    local folded = op("fold2d", patches, 1, output_size, 1, stride, 0, padding, 1, dilation)
+    return folded:select(2, 1)
+end
+
+function functional.unfold2d(input, kernel_size, options)
+    local kernel_h, kernel_w = spatial.pair(kernel_size, 1, "Unfold2d kernel size")
+    local stride, padding, dilation = fold_options(options, "Unfold2d", 2)
+    local state = assert(tensor.state(input), "Unfold2d expects a tensor")
+    assert(#state.shape == 4, "Unfold2d expects a rank-4 input {batch, height, width, channels}")
+    return op("unfold2d", input, kernel_h, kernel_w, stride[1], stride[2], padding[1], padding[2],
+        dilation[1], dilation[2])
+end
+
 function functional.fold2d(input, output_size, kernel_size, options)
-    return fold_module.Fold2d(output_size, kernel_size, options)(input)
+    local output_h, output_w = spatial.pair(output_size, 1, "Fold2d output size")
+    local kernel_h, kernel_w = spatial.pair(kernel_size, 1, "Fold2d kernel size")
+    local stride, padding, dilation = fold_options(options, "Fold2d", 2)
+    local state = assert(tensor.state(input), "Fold2d expects a tensor")
+    assert(#state.shape == 6, "Fold2d expects rank-6 unfolded patches")
+    assert(state.shape[4] == kernel_h and state.shape[5] == kernel_w,
+        "Fold2d patch kernel shape does not match the configured kernel size")
+    return op("fold2d", input, output_h, output_w, stride[1], stride[2], padding[1], padding[2],
+        dilation[1], dilation[2])
+end
+
+function functional.unfold3d(input, kernel_size, options)
+    local kernel = spatial.triple(kernel_size, 1, "Unfold3d kernel size")
+    local stride, padding, dilation = fold_options(options, "Unfold3d", 3)
+    local state = assert(tensor.state(input), "Unfold3d expects a tensor")
+    assert(#state.shape == 5, "Unfold3d expects a rank-5 input {batch, depth, height, width, channels}")
+    return op("unfold3d", input, kernel, stride, padding, dilation)
+end
+
+function functional.fold3d(input, output_size, kernel_size, options)
+    local output = spatial.triple(output_size, 1, "Fold3d output size")
+    local kernel = spatial.triple(kernel_size, 1, "Fold3d kernel size")
+    local stride, padding, dilation = fold_options(options, "Fold3d", 3)
+    local state = assert(tensor.state(input), "Fold3d expects a tensor")
+    assert(#state.shape == 8, "Fold3d expects rank-8 unfolded patches")
+    assert(state.shape[5] == kernel[1] and state.shape[6] == kernel[2] and state.shape[7] == kernel[3],
+        "Fold3d patch kernel shape does not match the configured kernel size")
+    local shape = { state.shape[1], output[1], output[2], output[3], state.shape[8] }
+    return op("fold3d", input, shape, stride, padding, dilation)
 end
 functional.unfold = functional.unfold2d
 functional.fold = functional.fold2d
@@ -232,7 +321,52 @@ functional.fold = functional.fold2d
 local padding_module = require("snowmoon.nn.padding")
 local padding_primitive = require("snowmoon.ops.primitives.pad")
 function functional.pad(input, padding, options)
-    return padding_primitive(input, padding, options)
+    if type(padding) ~= "table" or type(padding[1]) ~= "number" then
+        if options ~= nil then
+            assert(type(options) == "table", "expected pad options table")
+            for key in pairs(options) do assert(key == "value", "unknown pad option: " .. tostring(key)) end
+        end
+        return padding_primitive(input, padding, options)
+    end
+    local state = assert(tensor.state(input), "pad expects an input tensor")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "expected pad options table")
+    for key in pairs(options) do assert(key == "mode" or key == "value", "unknown pad option: " .. tostring(key)) end
+    local mode = options.mode == nil and "constant" or options.mode
+    assert(mode == "constant" or mode == "reflect" or mode == "replicate" or mode == "circular",
+        "pad mode must be 'constant', 'reflect', 'replicate', or 'circular'")
+    local count = 0
+    for key, value in pairs(padding) do
+        assert(type(key) == "number" and key >= 1 and key <= #padding and key % 1 == 0
+            and type(value) == "number", "pad flat padding must be a dense numeric array")
+        count = count + 1
+    end
+    assert(count == #padding and count > 0 and count % 2 == 0,
+        "pad flat padding must be a dense array with an even positive number of entries")
+    for index = 1, count do
+        local value = padding[index]
+        assert(value >= 0 and value < 2^53 and value % 1 == 0,
+            "pad flat padding entries must be non-negative exact integers")
+    end
+    local pairs_count = count / 2
+    local rank = #state.shape
+    local max_pairs = rank >= 2 and rank - 1 or 1
+    assert(pairs_count <= max_pairs, "pad flat padding exceeds the tensor's spatial dimensions")
+    if mode ~= "constant" then
+        assert(pairs_count <= 3, "pad mode only supports flat padding of 2, 4, or 6 entries")
+        assert(options.value == nil, "pad value is only valid in constant mode")
+        local prefix = mode == "reflect" and "ReflectionPad" or (mode == "replicate" and "ReplicationPad" or "CircularPad")
+        return padding_module[prefix .. pairs_count .. "d"](padding)(input)
+    end
+    local widths = {}
+    for axis = 1, rank do widths[axis] = { 0, 0 } end
+    for index = 1, pairs_count do
+        local axis = rank >= 2 and (rank - index) or 1
+        widths[axis] = { padding[2 * index - 1], padding[2 * index] }
+    end
+    local forwarded = {}
+    if options.value ~= nil then forwarded.value = options.value end
+    return padding_primitive(input, widths, forwarded)
 end
 function functional.circular_pad1d(input, padding)
     return padding_module.CircularPad1d(padding)(input)
@@ -256,10 +390,22 @@ function functional.embedding(input, weight, options)
     end
     assert(options.padding_index == nil or options.padding_index == 0,
         "embedding padding_index must be 0")
-    local layer = Embedding(classes, width, {
-        weight = weight, padding_index = options.padding_index,
-    })
-    return layer(input)
+    local input_state = assert(tensor.state(input), "embedding expects an input tensor")
+    assert(input_state.buffer.dtype == "int32" or input_state.buffer.dtype == "int64",
+        "embedding indices must be int32 or int64")
+    assert(input_state.buffer.device == weight_state.buffer.device,
+        "embedding input and weight must share a device")
+    local format = weight_state.buffer.dtype
+    assert(format == "float32" or format == "bfloat16", "embedding weight must be float32 or bfloat16")
+    local zero_padding = options.padding_index == 0
+    if format == "bfloat16" then
+        local result = zero_padding
+            and op("embedding_lookup", weight:cast("float32"), input, true)
+            or op("embedding_lookup", weight:cast("float32"), input)
+        return result:cast("bfloat16")
+    end
+    if zero_padding then return op("embedding_lookup", weight, input, true) end
+    return op("embedding_lookup", weight, input)
 end
 
 function functional.bilinear(input1, input2, weight, bias)
@@ -317,8 +463,8 @@ function functional.bilinear(input1, input2, weight, bias)
         if state and state.buffer.dtype == "bfloat16" then return value:cast("float32") end
         return value
     end
-    local left = wide(input1, first_state):reshape({ rows, in1 })
-    local right = wide(input2, second_state):reshape({ rows, in2 })
+    local left = wide(input1, first_state):contiguous():reshape({ rows, in1 })
+    local right = wide(input2, second_state):contiguous():reshape({ rows, in2 })
     local kernel = wide(weight, weight_state)
     local wide_bias = wide(bias, bias_state)
     local result = require("snowmoon.ops.composites.einsum")("ri,oij,rj->ro", left, kernel, right)
@@ -326,7 +472,7 @@ function functional.bilinear(input1, input2, weight, bias)
     local output_shape = {}
     for axis = 1, #leading do output_shape[axis] = leading[axis] end
     output_shape[#output_shape + 1] = out_features
-    result = result:reshape(output_shape)
+    result = result:contiguous():reshape(output_shape)
     if narrow_output then result = result:cast("bfloat16") end
     return result
 end
@@ -418,6 +564,10 @@ end
 function functional.adaptive_avg_pool3d(input, output_size)
     return pool3d.AdaptiveAvgPool3d(output_size)(input)
 end
+local lp_pool_module = require("snowmoon.nn.lp_pool")
+functional.lp_pool1d = lp_pool_module.lp_pool1d
+functional.lp_pool2d = lp_pool_module.lp_pool2d
+functional.lp_pool3d = lp_pool_module.lp_pool3d
 
 function functional.interpolate(input, size, options)
     return resize2d(input, size, options)
@@ -475,7 +625,11 @@ end
 functional.cosine_similarity = similarity_module.cosine_similarity
 functional.cosine_embedding_loss = similarity_module.cosine_embedding_loss
 functional.pairwise_distance = similarity_module.pairwise_distance
+local alpha_dropout_module = require("snowmoon.nn.alpha_dropout")
+functional.alpha_dropout = alpha_dropout_module.alpha_dropout
+functional.feature_alpha_dropout = alpha_dropout_module.feature_alpha_dropout
 functional.triplet_margin_loss = triplet_module.triplet_margin_loss
+functional.triplet_margin_with_distance_loss = triplet_module.triplet_margin_with_distance_loss
 functional.multi_margin_loss = multi_margin_module.multi_margin_loss
 function functional.scaled_dot_product_attention(query, key, value, options)
     return attention_module.run(query, key, value, options)

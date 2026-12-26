@@ -186,4 +186,47 @@ do
     check.tensor(mixed_input, { 3 }, { 0, 2, 0 })
 end
 
+-- Higher-order coverage for newer bilinear, fold, and padding paths.
+do
+    local function double(values, shape)
+        return sm.tensor(values, shape, { device = device, dtype = "float32" })
+    end
+    local function check_hvp(label, fn, point, direction)
+        local first = sm.grad(fn)
+        local nested = sm.grad(function(value)
+            return (first(value) * direction):sum()
+        end)(point)
+        local _, mixed = sm.jvp(first, { point }, { direction })
+        assert((nested - mixed):abs():max():get() <= 5e-4, label .. " HVP mismatch")
+    end
+    local x1 = double({ 1, 2, 3, 4, 5, 6 }, { 2, 3 })
+    local x2 = double({ 1, 0, 2, 3, 4, 5, 6, 7 }, { 2, 4 })
+    local weight = sm.ones({ 3, 3, 4 }, { dtype = "float32", device = device })
+    local bias = double({ 1, 2, 3 }, { 3 })
+    check_hvp("bilinear", function(a)
+        return (sm.nn.bilinear(a, x2, weight, bias) * sm.nn.bilinear(a, x2, weight, bias)):sum()
+    end, x1, double({ 0.1, -0.2, 0.3, 0.4, -0.5, 0.6 }, { 2, 3 }))
+    local signal = double({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 1, 4, 2 })
+    check_hvp("fold1d", function(a)
+        local y = sm.nn.fold1d(sm.nn.unfold1d(a, 2, { stride = 1 }), 4, 2, { stride = 1 })
+        return (y * y):sum()
+    end, signal, sm.ones({ 1, 4, 2 }, { dtype = "float32", device = device }))
+    local volume = double({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 1, 2, 2, 2, 1 })
+    local patches = sm.nn.unfold3d(volume, 2)
+    check_hvp("fold3d", function(a)
+        local y = sm.nn.fold3d(a, { 2, 2, 2 }, 2)
+        return (y * y):sum()
+    end, patches, sm.ones(patches:shape(), { dtype = "float32", device = device }))
+    local image = double({ 1, 2, 3, 4 }, { 1, 2, 2, 1 })
+    check_hvp("pad_reflect", function(a)
+        local y = sm.nn.functional.pad(a, { 1, 1, 1, 1 }, { mode = "reflect" })
+        return (y * y):sum()
+    end, image, sm.ones({ 1, 2, 2, 1 }, { dtype = "float32", device = device }))
+    local raw = double({ 2, 9, 0, 3 }, { 2, 2 })
+    check_hvp("eigh_uplo", function(a)
+        local values = sm.linalg.eigh(a, { uplo = "L" })
+        return (values * values):sum()
+    end, raw, sm.ones({ 2, 2 }, { dtype = "float32", device = device }))
+end
+
 print("PASS " .. device .. " nested reverse mode, mixed partials, Hessian-vector products, and unsupported rule errors")

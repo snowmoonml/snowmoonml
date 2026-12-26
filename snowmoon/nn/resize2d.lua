@@ -1,9 +1,12 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local capture = require("snowmoon.core.capture")
 local indexed = require("snowmoon.ops.primitives.indexed")
 local lookup = require("snowmoon.ops.composites.resize_lookup")
+local precision = require("snowmoon.core.precision")
 local registry = require("snowmoon.ops.registry")
+local replay = require("snowmoon.core.replay")
 local spatial = require("snowmoon.nn.spatial")
 local tensor = require("snowmoon.core.tensor")
 
@@ -50,5 +53,9 @@ return function(input, size, options)
     if narrow then input = input:cast("float32") end
     local output = resize_axis(input, rank - 1, width, mode, options.align_corners)
     output = resize_axis(output, rank - 2, height, mode, options.align_corners)
-    return narrow and output:cast("bfloat16") or output
+    if narrow then return output:cast("bfloat16") end
+    local storage = precision.activation_storage(state.buffer.device, format,
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+    return storage and output:cast(storage) or output
 end

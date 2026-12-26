@@ -25,13 +25,13 @@ local batch_encode_options = {
     padding = true, padding_side = true, truncation_side = true,
     pad_token_id = true, pad_to_multiple_of = true,
     return_attention_mask = true, return_token_type_ids = true,
-    return_tensors = true, device = true,
+    return_tensors = true, device = true, dtype = true, return_lengths = true, return_special_tokens_mask = true,
 }
 local batch_trigger_options = {
     padding = true, padding_side = true, truncation_side = true,
     pad_token_id = true, pad_to_multiple_of = true,
     return_attention_mask = true, return_token_type_ids = true,
-    return_tensors = true, device = true,
+    return_tensors = true, device = true, dtype = true, return_lengths = true, return_special_tokens_mask = true,
 }
 
 local function batch_positive_integer(value, message)
@@ -140,10 +140,16 @@ local function encode_batch_structured(self, texts, options, kind)
 
     local return_attention_mask = default(options.return_attention_mask, true)
     local return_token_type_ids = default(options.return_token_type_ids, true)
+    local return_lengths = default(options.return_lengths, false)
+    local return_special_mask = default(options.return_special_tokens_mask, false)
     assert(type(return_attention_mask) == "boolean",
         kind .. " encode_batch return_attention_mask must be a boolean")
     assert(type(return_token_type_ids) == "boolean",
         kind .. " encode_batch return_token_type_ids must be a boolean")
+    assert(type(return_lengths) == "boolean",
+        kind .. " encode_batch return_lengths must be a boolean")
+    assert(type(return_special_mask) == "boolean",
+        kind .. " encode_batch return_special_tokens_mask must be a boolean")
     local return_tensors = options.return_tensors
     if return_tensors == nil or return_tensors == false then
         return_tensors = "lua"
@@ -160,6 +166,15 @@ local function encode_batch_structured(self, texts, options, kind)
         tensor_device = devices.normalize(requested_device)
     elseif return_tensors == "tensor" then
         tensor_device = "cpu"
+    end
+    local tensor_dtype = options.dtype
+    if tensor_dtype ~= nil then
+        assert(tensor_dtype == "int64" or tensor_dtype == "int32",
+            kind .. " encode_batch dtype must be 'int64' or 'int32'")
+        assert(return_tensors == "tensor",
+            kind .. " encode_batch dtype requires return_tensors='tensor'")
+    else
+        tensor_dtype = "int64"
     end
 
     local prefix, suffix = batch_special_parts(self, add_special)
@@ -212,32 +227,48 @@ local function encode_batch_structured(self, texts, options, kind)
         target = target + (multiple - target % multiple)
     end
 
-    local ids_rows, mask_rows, type_rows = {}, {}, {}
+    local ids_rows, mask_rows, type_rows, special_rows, row_lengths = {}, {}, {}, {}, {}
     for index = 1, count do
         local row = rows[index]
         local pad_count = target ~= nil and target - #row or 0
         assert(pad_count >= 0, kind .. " encode_batch sequence length exceeds padding target")
-        local ids, mask, types = {}, {}, {}
+        local ids, mask, types, special = {}, {}, {}, {}
+        row_lengths[index] = #row
         local function append_padding()
             for _ = 1, pad_count do
                 ids[#ids + 1] = pad_token_id
                 mask[#mask + 1] = 0
                 types[#types + 1] = 0
+                special[#special + 1] = 0
+            end
+        end
+        local function append_values(values, special_bit, count_values)
+            for cursor = 1, count_values do
+                ids[#ids + 1] = values[cursor]
+                mask[#mask + 1] = 1
+                types[#types + 1] = 0
+                special[#special + 1] = special_bit
             end
         end
         if padding_mode ~= "none" and padding_side == "left" then append_padding() end
-        for cursor = 1, #row do
-            ids[#ids + 1] = row[cursor]
-            mask[#mask + 1] = 1
-            types[#types + 1] = 0
+        append_values(row, 0, #row)
+        -- Mark configured wrapper special tokens at the ends of the content row.
+        for cursor = 1, prefix_count do special[cursor + (padding_side == "left" and padding_mode ~= "none" and pad_count or 0)] = 1 end
+        local row_offset = padding_side == "left" and padding_mode ~= "none" and pad_count or 0
+        local suffix_start = row_offset + #row - suffix_count + 1
+        for cursor = suffix_start, row_offset + #row do
+            if cursor >= row_offset + 1 then special[cursor] = 1 end
         end
         if padding_mode ~= "none" and padding_side == "right" then append_padding() end
-        ids_rows[index], mask_rows[index], type_rows[index] = ids, mask, types
+        ids_rows[index], mask_rows[index], type_rows[index], special_rows[index] =
+            ids, mask, types, special
     end
 
     local result = { input_ids = ids_rows }
     if return_attention_mask then result.attention_mask = mask_rows end
     if return_token_type_ids then result.token_type_ids = type_rows end
+    if return_lengths then result.lengths = row_lengths end
+    if return_special_mask then result.special_tokens_mask = special_rows end
     if return_tensors == "tensor" then
         local width = #ids_rows[1]
         for index = 2, count do
@@ -253,11 +284,15 @@ local function encode_batch_structured(self, texts, options, kind)
                     flat[cursor] = row[column]
                 end
             end
-            return tensor.new(flat, { #field_rows, width }, { dtype = "int64", device = tensor_device })
+            return tensor.new(flat, { #field_rows, width }, { dtype = tensor_dtype, device = tensor_device })
         end
         result.input_ids = make_tensor(ids_rows)
         if return_attention_mask then result.attention_mask = make_tensor(mask_rows) end
         if return_token_type_ids then result.token_type_ids = make_tensor(type_rows) end
+        if return_lengths then
+            result.lengths = tensor.new(row_lengths, { count }, { dtype = tensor_dtype, device = tensor_device })
+        end
+        if return_special_mask then result.special_tokens_mask = make_tensor(special_rows) end
     end
     return result
 end

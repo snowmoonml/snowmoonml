@@ -30,7 +30,7 @@ function methods:scale(loss)
     return loss * self._scale
 end
 
-local function unscale(gradients, reciprocal)
+local function unscale_values(gradients, reciprocal)
     local results, invalid = {}, nil
     local found_gradient, all_finite = false, true
     for index, value in ipairs(gradients) do
@@ -50,7 +50,7 @@ local function unscale(gradients, reciprocal)
         results[index] = result
     end
     assert(found_gradient, "GradScaler requires at least one gradient")
-    if all_finite and (not invalid or cuda.finite(invalid)) then return results end
+    return results, all_finite and (not invalid or cuda.finite(invalid))
 end
 
 function methods:unscale(gradients)
@@ -59,13 +59,50 @@ function methods:unscale(gradients)
     layout.dense_length(gradients, "GradScaler gradients", function(value)
         return value == false or tensor.state(value)
     end)
-    return tape.no_grad(unscale, gradients, 1 / self._scale)
+    local results, finite = tape.no_grad(unscale_values, gradients, 1 / self._scale)
+    if finite then return results end
+end
+
+local function collect_optimizer_gradients(optimizer, name)
+    assert(type(optimizer) == "table" and type(optimizer.parameters) == "function",
+        name .. " requires a Snowmoon optimizer")
+    local gradients = {}
+    for index, parameter in ipairs(optimizer:parameters()) do
+        local grad = rawget(parameter, "grad")
+        if grad ~= nil then
+            local state = assert(tensor.state(grad), "GradScaler expects tensor gradients")
+            local target = tensor.state(parameter)
+            assert(state.buffer.device == target.buffer.device and state.buffer.dtype == target.buffer.dtype
+                and layout.same_shape(state.shape, target.shape), "gradient must match its optimizer parameter")
+        end
+        gradients[index] = grad or false
+    end
+    return gradients
+end
+
+function methods:unscale_(optimizer)
+    capture.require_eager("unscaling gradients")
+    replay.reject("unscaling gradients")
+    self._unscaled = self._unscaled or {}
+    assert(self._unscaled[optimizer] == nil,
+        "GradScaler unscale_ has already been called for this optimizer")
+    local gradients = collect_optimizer_gradients(optimizer, "GradScaler unscale_")
+    local results, finite = tape.no_grad(function()
+        local values, ok = unscale_values(gradients, 1 / self._scale)
+        for index, gradient in ipairs(gradients) do
+            if gradient ~= false then gradient:copy_(values[index]) end
+        end
+        return values, ok
+    end)
+    self._unscaled[optimizer] = finite
+    return finite
 end
 
 function methods:update(applied)
     capture.require_eager("updating the loss scale")
     replay.reject("updating the loss scale")
     assert(type(applied) == "boolean", "GradScaler update expects whether the optimizer step ran")
+    self._unscaled = {}
     if not applied then
         self._scale = math.max(min_scale, self._scale * self._backoff_factor)
         self._growth_tracker = 0
@@ -85,27 +122,43 @@ function methods:step(optimizer, options)
     assert(options == nil or type(options) == "table", "expected GradScaler step options")
     options = options or {}
     for key, value in pairs(options) do
-        assert(key == "lr" or key == "max_grad_norm", "unknown GradScaler step option: " .. tostring(key))
-        assert(type(value) == "number" and value >= 0 and value < math.huge, key .. " must be finite and non-negative")
-    end
-    local gradients = {}
-    for index, parameter in ipairs(optimizer:parameters()) do
-        local grad = rawget(parameter, "grad")
-        if grad ~= nil then
-            local state = assert(tensor.state(grad), "GradScaler expects tensor gradients")
-            local target = tensor.state(parameter)
-            assert(state.buffer.device == target.buffer.device and state.buffer.dtype == target.buffer.dtype
-                and layout.same_shape(state.shape, target.shape), "gradient must match its optimizer parameter")
+        assert(key == "lr" or key == "max_grad_norm" or key == "max_grad_value" or key == "norm_type",
+            "unknown GradScaler step option: " .. tostring(key))
+        if key ~= "norm_type" then
+            assert(type(value) == "number" and value >= 0 and value < math.huge,
+                key .. " must be finite and non-negative")
         end
-        gradients[index] = grad or false
     end
-    local unscaled = self:unscale(gradients)
-    if not unscaled then
-        self:update(false)
-        return false
+    local norm_type = options.norm_type
+    if norm_type ~= nil then
+        assert(type(norm_type) == "number" and norm_type == norm_type
+            and (norm_type == math.huge or (norm_type > 0 and norm_type < math.huge)),
+            "norm_type must be positive finite or math.huge")
+        assert(options.max_grad_norm ~= nil, "GradScaler norm_type requires max_grad_norm")
+    end
+    local gradients = collect_optimizer_gradients(optimizer, "GradScaler")
+    local already = self._unscaled and self._unscaled[optimizer]
+    local unscaled
+    if already ~= nil then
+        self._unscaled[optimizer] = nil
+        if not already then
+            self:update(false)
+            return false
+        end
+        unscaled = {}
+        for index, gradient in ipairs(gradients) do unscaled[index] = gradient end
+    else
+        unscaled = self:unscale(gradients)
+        if not unscaled then
+            self:update(false)
+            return false
+        end
     end
     if options.max_grad_norm ~= nil then
-        unscaled = clip.clip_by_global_norm(unscaled, options.max_grad_norm)
+        unscaled = clip.clip_by_global_norm(unscaled, options.max_grad_norm, norm_type)
+    end
+    if options.max_grad_value ~= nil then
+        unscaled = clip.clip_by_global_value(unscaled, options.max_grad_value)
     end
     optimizer:step_with_grads(unscaled, options.lr)
     self:update(true)

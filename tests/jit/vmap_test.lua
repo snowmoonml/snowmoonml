@@ -134,7 +134,18 @@ fails("at least one mapped input", sm.vmap(function(a) return a end, { in_axes =
 fails("reading tensor values is unavailable inside sm.vmap", sm.vmap(function(a) return a * a:get(1) end), x)
 fails("in-place operators is unavailable inside sm.vmap", sm.vmap(function(a) return a:add_(1) end), x)
 fails("random operations are unavailable", sm.vmap(function(a) return sm.nn.dropout(a, 0.5, 42) end), x)
-fails("no batching rule for nonzero_fixed", sm.vmap(function(a) return (a:nonzero({ capacity = 3 })) end), x)
+do
+    local nonzero_input = tensor({ 1, 0, 2, 0, 3, 0 }, { 2, 3 })
+    local coordinates, counts = sm.vmap(function(row)
+        return row:nonzero({ capacity = 3 })
+    end)(nonzero_input)
+    check.tensor(coordinates, { 2, 3, 1 }, { 1, 3, 0, 2, 0, 0 }, 0)
+    check.tensor(counts:cast("float32"), { 2 }, { 2, 1 }, 0)
+    local compiled_nonzero = sm.jit(sm.vmap(function(row) return row:nonzero({ capacity = 3 }) end))
+    local compiled_coordinates, compiled_counts = compiled_nonzero(nonzero_input)
+    check.tensor(compiled_coordinates, { 2, 3, 1 }, { 1, 3, 0, 2, 0, 0 }, 0)
+    check.tensor(compiled_counts:cast("float32"), { 2 }, { 2, 1 }, 0)
+end
 do
     local row_grad = sm.vmap(sm.grad(function(a) return (a * a):sum() end))
     check.tensor(row_grad(x), { 2, 3 }, { 2, 4, 6, 8, 10, 12 })
@@ -289,4 +300,161 @@ do
     end), labels)
 end
 
-print("automatic batching (including spatial conv/pool/fold and C2 movement ops) passed on " .. device)
+-- Unsqueeze/squeeze batching rules preserve mapped axes and unlock linalg composites.
+do
+    local squeezed = sm.vmap(function(sample) return sample:squeeze() end)(tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 1, 3, 1 }))
+    equal(squeezed, tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }), 0)
+    local expanded = sm.vmap(function(sample) return sample:unsqueeze(-1) end)(tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }))
+    assert(table.concat(expanded:shape(), "x") == "2x3x1")
+    local matrices = sm.stack({
+        sm.tensor({ 4, 1, 2, 3 }, { 2, 2 }, { device = device, dtype = "float64" }),
+        sm.tensor({ 1, 2, 3, 5 }, { 2, 2 }, { device = device, dtype = "float64" }),
+    }, 1)
+    local rhs = sm.tensor({ 1, 2 }, { 2 }, { device = device, dtype = "float64" })
+    local function check_pair(fn, label, tolerance)
+        local e1, e2 = fn(matrices:select(1, 1))
+        local f1, f2 = fn(matrices:select(1, 2))
+        local multiple = e2 ~= nil
+        local m1, m2 = sm.vmap(function(sample)
+            if multiple then
+                local a, b = fn(sample)
+                return a, b
+            end
+            return fn(sample)
+        end)(matrices)
+        equal(m1:select(1, 1), e1, tolerance or 0)
+        equal(m1:select(1, 2), f1, tolerance or 0)
+        if e2 ~= nil then
+            equal(m2:select(1, 1), e2, tolerance or 0)
+            equal(m2:select(1, 2), f2, tolerance or 0)
+        end
+    end
+    check_pair(function(v) return sm.linalg.inv(v) end, "inv", 1e-9)
+    check_pair(function(v) return sm.linalg.det(v) end, "det", 1e-9)
+    check_pair(function(v) return sm.linalg.qr(v) end, "qr", 1e-9)
+    check_pair(function(v) return sm.linalg.svd(v) end, "svd", 1e-9)
+    check_pair(function(v) return sm.linalg.pinv(v) end, "pinv", 1e-9)
+    check_pair(function(v) return sm.linalg.matrix_power(v, 2) end, "matrix_power", 1e-9)
+    check_pair(function(v) return sm.linalg.solve(v, rhs) end, "solve", 1e-9)
+    check_pair(function(v) return sm.linalg.solve_triangular(v, rhs, { upper = true }) end, "triangular", 1e-9)
+    local eigh_input = sm.stack({
+        sm.tensor({ 2, 1, 1, 2 }, { 2, 2 }, { device = device, dtype = "float64" }),
+        sm.tensor({ 3, 1, 1, 4 }, { 2, 2 }, { device = device, dtype = "float64" }),
+    }, 1)
+    local eigvals, eigvecs = sm.vmap(function(v) local a, b = sm.linalg.eigh(v); return a, b end)(eigh_input)
+    local e0a, e0b = sm.linalg.eigh(eigh_input:select(1, 1)); local e1a, e1b = sm.linalg.eigh(eigh_input:select(1, 2))
+    equal(eigvals:select(1, 1), e0a, 1e-9); equal(eigvals:select(1, 2), e1a, 1e-9)
+    equal(eigvecs:select(1, 1), e0b, 1e-9); equal(eigvecs:select(1, 2), e1b, 1e-9)
+end
+
+do
+    local matrices = sm.stack({
+        sm.tensor({ 4, 1, 2, 3 }, { 2, 2 }, { device = device, dtype = "float64" }),
+        sm.tensor({ 1, 2, 3, 5 }, { 2, 2 }, { device = device, dtype = "float64" }),
+    }, 1)
+    local vectors = sm.stack({
+        sm.tensor({ 1, 2 }, { 2 }, { device = device, dtype = "float64" }),
+        sm.tensor({ 2, 4 }, { 2 }, { device = device, dtype = "float64" }),
+    }, 1)
+    local mapped_p, mapped_l, mapped_u = sm.vmap(function(matrix)
+        return sm.linalg.lu(matrix)
+    end)(matrices)
+    local quick_p, quick_l, quick_u = sm.linalg.lu(matrices:select(1, 1))
+    equal(mapped_p:select(1, 1), quick_p, 1e-9)
+    equal(mapped_l:select(1, 1), quick_l, 1e-9)
+    equal(mapped_u:select(1, 1), quick_u, 1e-9)
+    assert(mapped_p:shape()[1] == 2 and mapped_l:shape()[1] == 2 and mapped_u:shape()[1] == 2)
+    local mapped_empty, mapped_qr = sm.vmap(function(matrix)
+        return sm.linalg.qr(matrix, { mode = "r" })
+    end)(matrices)
+    local qr_empty, qr_r = sm.linalg.qr(matrices:select(1, 1), { mode = "r" })
+    equal(mapped_qr:select(1, 1), qr_r, 1e-9)
+    assert(table.concat(mapped_empty:shape(), "x") == "2x0" and mapped_qr:shape()[1] == 2)
+    local mapped_solve = sm.vmap(function(matrix, vector)
+        local pmat, lower, upper = sm.linalg.lu(matrix)
+        return sm.linalg.lu_solve(pmat, lower, upper, vector)
+    end, { in_axes = { 1, 1 } })(matrices, vectors)
+    local solve_first = sm.linalg.lu_solve(quick_p, quick_l, quick_u, vectors:select(1, 1))
+    equal(mapped_solve:select(1, 1), solve_first, 1e-9)
+    assert(mapped_solve:shape()[1] == 2 and mapped_solve:shape()[2] == 2)
+end
+
+-- Recurrent modules create zero states through batched default-state rules.
+do
+    local values = {}
+    for index = 1, 24 do values[index] = index / 7 end
+    local sequence = tensor(values, { 2, 1, 4, 3 })
+    local modules = {
+        { "LSTM", sm.nn.LSTM(3, 5, { seed = 7, device = device }) },
+        { "GRU", sm.nn.GRU(3, 5, { seed = 8, device = device }) },
+        { "RNN", sm.nn.RNN(3, 5, { seed = 9, device = device }) },
+        { "stacked LSTM", sm.nn.LSTM(3, 5, { seed = 10, device = device, num_layers = 2, bidirectional = true }) },
+    }
+    for _, entry in ipairs(modules) do
+        local name, module = entry[1], entry[2]
+        local mapped, mapped_hidden = sm.vmap(function(sample)
+            local output, hidden = module(sample)
+            return output, hidden
+        end)(sequence)
+        local first, first_hidden = module(sequence:select(1, 1))
+        local second, second_hidden = module(sequence:select(1, 2))
+        equal(mapped:select(1, 1), first, 2e-5)
+        equal(mapped:select(1, 2), second, 2e-5)
+        equal(mapped_hidden:select(1, 1), first_hidden, 2e-5)
+        equal(mapped_hidden:select(1, 2), second_hidden, 2e-5)
+    end
+    local cell_values = {}
+    for index = 1, 6 do cell_values[index] = index / 5 end
+    local cell_input = tensor(cell_values, { 2, 1, 3 })
+    for _, module in ipairs({ sm.nn.LSTMCell(3, 4, { seed = 11, device = device }),
+        sm.nn.GRUCell(3, 4, { seed = 12, device = device }),
+        sm.nn.RNNCell(3, 4, { seed = 13, device = device }) }) do
+        local mapped_hidden = sm.vmap(function(sample) return module(sample) end)(cell_input)
+        equal(mapped_hidden:select(1, 1), module(cell_input:select(1, 1)), 2e-5)
+        equal(mapped_hidden:select(1, 2), module(cell_input:select(1, 2)), 2e-5)
+    end
+    local lstm = sm.nn.LSTM(3, 5, { seed = 14, device = device })
+    local state_values = {}
+    for index = 1, 24 do state_values[index] = index / 11 end
+    local sequence_input = tensor(state_values, { 2, 1, 4, 3 })
+    local hidden = sm.zeros({ 2, 1, 5 }, { device = device })
+    local cell = sm.zeros({ 2, 1, 5 }, { device = device })
+    local mapped_out, mapped_h, mapped_c = sm.vmap(function(sample, h, c)
+        local output, next_h, next_c = lstm(sample, h, c)
+        return output, next_h, next_c
+    end)(sequence, hidden, cell)
+    local first, first_h, first_c = lstm(sequence:select(1, 1), hidden:select(1, 1), cell:select(1, 1))
+    local second, second_h, second_c = lstm(sequence:select(1, 2), hidden:select(1, 2), cell:select(1, 2))
+    equal(mapped_out:select(1, 1), first, 2e-5); equal(mapped_out:select(1, 2), second, 2e-5)
+    equal(mapped_h:select(1, 1), first_h, 2e-5); equal(mapped_h:select(1, 2), second_h, 2e-5)
+    equal(mapped_c:select(1, 1), first_c, 2e-5); equal(mapped_c:select(1, 2), second_c, 2e-5)
+end
+
+do
+    local document_ids = sm.indices({ 1, 1, 0, 2, 2, 2, 0, 1 }, { 2, 4 }, { device = device })
+    local mapped_masks = sm.vmap(function(row) return sm.data.document_mask(row, { causal = true }) end)(document_ids)
+    local expected_masks = sm.stack({
+        sm.data.document_mask(document_ids:select(1, 1), { causal = true }),
+        sm.data.document_mask(document_ids:select(1, 2), { causal = true }),
+    }, 1)
+    equal(mapped_masks, expected_masks, 0)
+    local position_mask = require("snowmoon.ops.composites.attention_position_mask")
+    local key_positions = sm.indices({ 0, 1, 2, 3, 1, 2, 3, 4 }, { 2, 4 }, { device = device })
+    local mapped_positions = sm.vmap(function(row) return position_mask(row, 4, 2, 3, 1) end)(key_positions)
+    local expected_positions = sm.stack({
+        position_mask(key_positions:select(1, 1), 4, 2, 3, 1),
+        position_mask(key_positions:select(1, 2), 4, 2, 3, 1),
+    }, 1)
+    equal(mapped_positions, expected_positions, 0)
+    local rope_positions = sm.indices({ 0, 1, 2, 3, 4, 5, 6, 7 }, { 2, 4 }, { device = device })
+    local mapped_tables = sm.vmap(function(row)
+        return sm.nn.rope_tables(row, { dims = 4, base = 10000, device = device })
+    end)(rope_positions)
+    local expected_tables = sm.stack({
+        sm.nn.rope_tables(rope_positions:select(1, 1), { dims = 4, base = 10000, device = device }),
+        sm.nn.rope_tables(rope_positions:select(1, 2), { dims = 4, base = 10000, device = device }),
+    }, 1)
+    equal(mapped_tables, expected_tables, 0)
+end
+
+print("automatic batching (including spatial conv/pool/fold, linalg, recurrent, masks, RoPE, and C2 movement ops) passed on " .. device)

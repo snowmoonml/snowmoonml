@@ -951,6 +951,44 @@ end)
 check.fails("expected device 'cpu'", function()
     batch_wp:encode_batch({ "hello" }, { padding = false, return_tensors = "tensor", device = "tpu" })
 end)
+local batch_int32 = batch_wp:encode_batch({ "hello", "café" }, {
+    padding = true, return_tensors = "tensor", dtype = "int32",
+})
+assert(batch_int32.input_ids:dtype() == "int32" and batch_int32.attention_mask:dtype() == "int32"
+    and batch_int32.token_type_ids:dtype() == "int32")
+assert(batch_wp:encode_batch({ "hello", "café" }, {
+    padding = true, return_tensors = "tensor", dtype = "int64",
+}).input_ids:dtype() == "int64")
+local batch_extra = batch_wp:encode_batch({ "hello", "world" }, {
+    padding = "longest", return_lengths = true, return_special_tokens_mask = true,
+})
+assert(batch_extra.lengths[1] == 3 and batch_extra.lengths[2] == 3)
+for row = 1, 2 do
+    assert(table.concat(batch_extra.special_tokens_mask[row], ",") == "1,0,1", "WordPiece special mask row")
+end
+local batch_padded = batch_wp:encode_batch({ "hello", "Hello, world!" }, {
+    padding = true, padding_side = "left", return_lengths = true, return_special_tokens_mask = true,
+    return_tensors = "tensor", dtype = "int32",
+})
+assert(batch_padded.lengths:dtype() == "int32" and batch_padded.special_tokens_mask:dtype() == "int32")
+local padded_width = batch_padded.input_ids:shape()[2]
+assert(batch_padded.lengths:get(1) < padded_width and batch_padded.lengths:get(2) > batch_padded.lengths:get(1))
+local special_row1 = batch_padded.special_tokens_mask:select(1, 1):to_table()
+local ones = 0
+for index = 1, padded_width do if tonumber(special_row1[index]) == 1 then ones = ones + 1 end end
+assert(special_row1[1] == 0 and special_row1[padded_width] == 1 and ones == 2)
+check.fails("encode_batch return_lengths must be a boolean", function()
+    batch_wp:encode_batch({ "hello" }, { padding = false, return_lengths = 1 })
+end)
+check.fails("encode_batch return_special_tokens_mask must be a boolean", function()
+    batch_wp:encode_batch({ "hello" }, { padding = false, return_special_tokens_mask = 1 })
+end)
+check.fails("encode_batch dtype must be 'int64' or 'int32'", function()
+    batch_wp:encode_batch({ "hello" }, { padding = true, return_tensors = "tensor", dtype = "float32" })
+end)
+check.fails("encode_batch dtype requires return_tensors='tensor'", function()
+    batch_wp:encode_batch({ "hello" }, { padding = true, dtype = "int32" })
+end)
 check.fails("WordPiece encode_batch max_length is smaller than the added special tokens", function()
     batch_wp:encode_batch({ "hello" }, { padding = "longest", truncation = true, max_length = 1 })
 end)
@@ -963,4 +1001,44 @@ check.fails("cannot return tensors for variable-length sequences", function()
     batch_wp:encode_batch({ "hello", "Hello, unaffable world!" }, { return_tensors = "tensor" })
 end)
 
-print(("PASS %s BPE/WordPiece tokenizers, file loading, training, special/added tokens, batch encoding, state, checkpoints, and validation"):format(batch_device))
+-- Public normalized-text views for BPE and WordPiece.
+local norm_bpe = T.train_bpe({ "Hello" }, { vocab_size = 260, lowercase = true })
+assert(norm_bpe:normalize("  Café  ") == "  café  ")
+local norm_bpe_cased = T.train_bpe({ "Hello" }, { vocab_size = 260, lowercase = false })
+assert(norm_bpe_cased:normalize("  Café  ") == "  Café  ")
+local norm_wp = T.WordPiece({ vocab = { "[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "hello", "world" } })
+assert(norm_wp:normalize("  Hello\tWORLD  ") == "  hello world  ")
+assert(norm_wp:normalize("你好") == " 你  好 ")
+check.fails("BPE normalize expects a string", function() norm_bpe:normalize(1) end)
+check.fails("WordPiece normalize expects a string", function() norm_wp:normalize({}) end)
+do
+    local text = "Hello world"
+    local bpe_ids = norm_bpe:encode(text)
+    local wp_ids = norm_wp:encode(text)
+    local bpe_tensor = sm.indices(bpe_ids, { #bpe_ids }, { dtype = "int64" })
+    local wp_tensor = sm.indices(wp_ids, { #wp_ids }, { dtype = "int64" })
+    assert(norm_bpe:decode(bpe_tensor) == norm_bpe:decode(bpe_ids))
+    assert(norm_wp:decode(wp_tensor) == norm_wp:decode(wp_ids))
+    assert(table.concat(norm_bpe:convert_ids_to_tokens(bpe_tensor), "|")
+        == table.concat(norm_bpe:convert_ids_to_tokens(bpe_ids), "|"))
+    assert(table.concat(norm_wp:convert_ids_to_tokens(wp_tensor), "|")
+        == table.concat(norm_wp:convert_ids_to_tokens(wp_ids), "|"))
+    local bpe_batch = sm.indices({ 1, 2, 1, 1, 2, 1 }, { 2, 3 }, { dtype = "int64" })
+    local wp_batch = sm.indices({ 1, 2, 1, 2 }, { 2, 2 }, { dtype = "int64" })
+    list_equal(norm_bpe:decode_batch(bpe_batch), { norm_bpe:decode({ 1, 2, 1 }), norm_bpe:decode({ 1, 2, 1 }) }, "BPE tensor decode_batch")
+    list_equal(norm_wp:decode_batch(wp_batch), { norm_wp:decode({ 1, 2 }), norm_wp:decode({ 1, 2 }) }, "WordPiece tensor decode_batch")
+    check.fails("expects a 1D ID tensor", function() norm_bpe:decode(sm.indices({ 1, 2 }, { 1, 2 })) end)
+    check.fails("expects a 1D ID tensor", function() norm_bpe:convert_ids_to_tokens(sm.indices({ 1, 2 }, { 1, 2 })) end)
+    check.fails("expects a 2D ID tensor", function() norm_bpe:decode_batch(sm.indices({ 1, 2 }, { 2 })) end)
+    check.fails("must use int32 or int64", function() norm_bpe:decode(sm.tensor({ 1.5 }, { 1 })) end)
+end
+assert(type(norm_bpe.batch_decode) == "function" and type(norm_wp.batch_decode) == "function")
+list_equal(norm_bpe:batch_decode(norm_bpe:encode_batch({ "Hello" })), { norm_bpe:decode(norm_bpe:encode("Hello")) }, "BPE batch_decode")
+list_equal(norm_wp:batch_decode(norm_wp:encode_batch({ "Hello world" })), { norm_wp:decode(norm_wp:encode("Hello world")) }, "WordPiece batch_decode")
+assert(type(norm_bpe.tokenize_batch) == "function" and type(norm_wp.tokenize_batch) == "function")
+assert(table.concat(norm_bpe:tokenize_batch({ "Hello" })[1], "|") == table.concat(norm_bpe:tokenize("Hello"), "|"))
+assert(table.concat(norm_wp:tokenize_batch({ "Hello world" })[1], "|") == table.concat(norm_wp:tokenize("Hello world"), "|"))
+check.fails("BPE tokenize_batch expects a text array", function() norm_bpe:tokenize_batch("Hello") end)
+check.fails("WordPiece tokenize_batch texts must be strings", function() norm_wp:tokenize_batch({ 1 }) end)
+
+print(("PASS %s BPE/WordPiece tokenizers, file loading, training, special/added tokens, batch encoding, tensor IDs, batch lengths/special-token masks, normalize, state, checkpoints, and validation"):format(batch_device))

@@ -49,13 +49,18 @@ function checkpoint_file.destination(path)
     return directory:gsub("/$", "") .. "/" .. name
 end
 
-function checkpoint_file.require_new(path)
+function checkpoint_file.exists(path)
     local byte = ffi.new("char[1]")
-    if ffi.C.readlink(path, byte, 1) >= 0 or ffi.C.access(path, 0) == 0 then
-        error(path .. " already exists; pass --overwrite to replace it", 0)
-    end
+    if ffi.C.readlink(path, byte, 1) >= 0 or ffi.C.access(path, 0) == 0 then return true end
     local reason = ffi.errno()
     assert(reason == file_missing, path .. ": " .. ffi.string(ffi.C.strerror(reason)))
+    return false
+end
+
+function checkpoint_file.require_new(path)
+    if checkpoint_file.exists(path) then
+        error(path .. " already exists; pass --overwrite to replace it", 0)
+    end
 end
 
 local function sync(fd, path)

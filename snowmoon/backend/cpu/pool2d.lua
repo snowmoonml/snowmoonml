@@ -27,7 +27,14 @@ function cpu.forward(output, plan, inputs)
             local top, bottom = bounds(y, plan.sh, plan.ph, plan.kh, height)
             for x = 0, out_w - 1 do
                 local left, right = bounds(x, plan.sw, plan.pw, plan.kw, width)
-                local divisor = plan.include_padding and plan.kh * plan.kw or (bottom - top) * (right - left)
+                local divisor
+                if plan.include_padding then
+                    local start_x, start_y = x * plan.sw - plan.pw, y * plan.sh - plan.ph
+                    divisor = (math.min(start_y + plan.kh, height + plan.ph) - start_y)
+                        * (math.min(start_x + plan.kw, width + plan.pw) - start_x)
+                else
+                    divisor = (bottom - top) * (right - left)
+                end
                 for c = 0, channels - 1 do
                     local base = input.offset + n * stride_n + c * stride_c
                     local value, winner = 0, -1
@@ -76,7 +83,14 @@ function cpu.backward(output, plan, gradient)
                                 if winners[at] == iy * width + ix then sum = sum + value end
                             else
                                 local left, right = bounds(x, plan.sw, plan.pw, plan.kw, width)
-                                local divisor = plan.include_padding and plan.kh * plan.kw or (bottom - top) * (right - left)
+                                local divisor
+                                if plan.include_padding then
+                                    local start_x, start_y = x * plan.sw - plan.pw, y * plan.sh - plan.ph
+                                    divisor = (math.min(start_y + plan.kh, height + plan.ph) - start_y)
+                                        * (math.min(start_x + plan.kw, width + plan.pw) - start_x)
+                                else
+                                    divisor = (bottom - top) * (right - left)
+                                end
                                 sum = sum + value / divisor
                             end
                         end

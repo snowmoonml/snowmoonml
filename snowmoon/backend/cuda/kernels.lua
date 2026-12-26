@@ -11,6 +11,7 @@ local kernels = table.concat({
     require("snowmoon.backend.cuda.kernels.quantized"),
     require("snowmoon.backend.cuda.kernels.indexed"),
     helpers.bfloat16_helpers,
+    helpers.softmax_input_helper,
     require("snowmoon.backend.cuda.kernels.tensor"),
     require("snowmoon.backend.cuda.kernels.random"),
     helpers.dropout_helper,

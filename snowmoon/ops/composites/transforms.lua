@@ -423,15 +423,24 @@ function transforms.nanargmin(input, axis, keepdim)
     return filled:argmin(axis, keepdim)
 end
 
-function transforms.isin(elements, test_elements)
+function transforms.isin(elements, test_elements, options)
     tensor_input(elements, "isin")
     local element_state = tensor.state(elements)
     local test_state = assert(tensor.state(test_elements), "isin expects tensors")
     assert(element_state.buffer.device == test_state.buffer.device, "isin tensors must share a device")
+    assert(options == nil or type(options) == "table", "isin options must be a table")
+    options = options or {}
+    for key in pairs(options) do
+        assert(key == "invert" or key == "assume_unique", "unknown isin option: " .. tostring(key))
+    end
+    assert(options.invert == nil or type(options.invert) == "boolean", "isin invert must be a boolean")
+    assert(options.assume_unique == nil or type(options.assume_unique) == "boolean",
+        "isin assume_unique must be a boolean")
+    local invert = options.invert == true
     local shape = element_state.shape
     local n, m = element_state.count, test_state.count
     if n == 0 or m == 0 then
-        return tensor.full(shape, false, { device = element_state.buffer.device, dtype = "bool" })
+        return tensor.full(shape, invert, { device = element_state.buffer.device, dtype = "bool" })
     end
     local left, right = elements, test_elements
     local narrow = element_state.buffer.dtype == "bfloat16" or test_state.buffer.dtype == "bfloat16"
@@ -441,8 +450,8 @@ function transforms.isin(elements, test_elements)
     end
     left = left:contiguous():reshape({ n, 1 })
     right = right:contiguous():reshape({ 1, m })
-    local matches = comparisons.eq(left, right):any(2, false)
-    return matches:reshape(shape)
+    local matches = comparisons.eq(left, right):any(2, false):reshape(shape)
+    return invert and transforms.logical_not(matches) or matches
 end
 
 function transforms.count_nonzero(input, options)

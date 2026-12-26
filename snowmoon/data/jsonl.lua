@@ -8,7 +8,7 @@ local replay = require("snowmoon.core.replay")
 
 local methods = {}
 local fields = { fingerprint = true, max_depth = true, skip_blank = true, max_line_bytes = true,
-    comment = true }
+    comment = true, strip_cr = true }
 local metatable = { __index = methods }
 
 local function assert_open(self)
@@ -62,6 +62,9 @@ return function(path, options)
         "JSONL source max_depth must be a positive exact integer")
     assert(options.skip_blank == nil or type(options.skip_blank) == "boolean",
         "JSONL source skip_blank must be a boolean")
+    assert(options.strip_cr == nil or type(options.strip_cr) == "boolean",
+        "JSONL source strip_cr must be a boolean")
+    local strip_cr = options.strip_cr == true
     local skip_blank = options.skip_blank == true
     local max_line_bytes = options.max_line_bytes
     if max_line_bytes ~= nil then
@@ -74,11 +77,12 @@ return function(path, options)
             and comment ~= "\0", "JSONL source comment must be a single non-newline character")
     end
     local source = lines(path, { fingerprint = options.fingerprint, skip_blank = skip_blank,
-        max_line_bytes = max_line_bytes, comment = comment })
+        max_line_bytes = max_line_bytes, comment = comment, strip_cr = strip_cr })
     local identity = "jsonl-v1:max_depth=" .. ("%.0f"):format(max_depth)
         .. (skip_blank and ":skip_blank=1" or "")
         .. (max_line_bytes and (":max_line_bytes=" .. ("%.0f"):format(max_line_bytes)) or "")
         .. (comment and (":comment=" .. string.byte(comment)) or "")
+        .. (strip_cr and ":strip_cr=1" or "")
         .. ":" .. source:fingerprint()
     return setmetatable({ _lines = source, _max_depth = max_depth, _identity = identity }, metatable)
 end

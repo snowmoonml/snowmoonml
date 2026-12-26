@@ -11,7 +11,7 @@ local tensor = require("snowmoon.core.tensor")
 local confusion = {}
 local methods = {}
 
-local option_fields = { num_classes = true, axis = true, ignore_index = true, normalize = true }
+local option_fields = { num_classes = true, axis = true, ignore_index = true, normalize = true, labels = true }
 
 local function new(options)
     assert(options == nil or type(options) == "table", "expected metric options table")
@@ -28,10 +28,32 @@ local function new(options)
     if normalize == nil then normalize = "none" end
     assert(normalize == "none" or normalize == "true" or normalize == "pred" or normalize == "all",
         "confusion matrix normalize must be none, true, pred, or all")
+    local mapping, size = {}, classes
+    if options.labels ~= nil then
+        assert(type(options.labels) == "table", "confusion matrix labels must be a dense array of class IDs")
+        local count = 0
+        for key in pairs(options.labels) do
+            assert(type(key) == "number" and key >= 1 and key <= #options.labels and key % 1 == 0,
+                "confusion matrix labels must be a dense array of class IDs")
+            count = count + 1
+        end
+        assert(count == #options.labels and count > 0, "confusion matrix labels must be a non-empty dense array")
+        size = count
+        mapping = {}
+        for index = 1, count do
+            local id = common.positive_integer(options.labels[index], "labels[" .. index .. "]")
+            assert(id <= classes, "confusion matrix label ID is outside the class range")
+            assert(mapping[id] == nil, "confusion matrix labels must be unique")
+            mapping[id] = index
+        end
+    else
+        for index = 1, classes do mapping[index] = index end
+    end
     local counts = {}
-    for index = 1, classes * classes do counts[index] = 0 end
+    for index = 1, size * size do counts[index] = 0 end
     return setmetatable({
-        _classes = classes, _axis = axis, _ignore = ignore, _normalize = normalize, _counts = counts,
+        _classes = classes, _size = size, _mapping = mapping, _axis = axis, _ignore = ignore,
+        _normalize = normalize, _counts = counts,
     }, { __index = methods })
 end
 
@@ -84,8 +106,11 @@ function methods:update(predictions, targets, options)
             local predicted_id = tonumber(predicted[index])
             assert(label >= 1 and label <= classes and predicted_id >= 1 and predicted_id <= classes
                 and predicted_id % 1 == 0, "metric target or predicted ID is outside the class range")
-            local key = (label - 1) * classes + predicted_id
-            increments[key] = (increments[key] or 0) + weight
+            local label_slot, predicted_slot = self._mapping[label], self._mapping[predicted_id]
+            if label_slot and predicted_slot then
+                local key = (label_slot - 1) * self._size + predicted_slot
+                increments[key] = (increments[key] or 0) + weight
+            end
         end
     end
     for key, increment in pairs(increments) do
@@ -98,7 +123,7 @@ function methods:update(predictions, targets, options)
 end
 
 function methods:compute()
-    local classes = self._classes
+    local classes = self._size
     local matrix, row_sums, column_sums, total = {}, {}, {}, 0
     for row = 1, classes do
         local values = {}
@@ -134,7 +159,7 @@ end
 function methods:reset()
     capture.require_eager("resetting a metric")
     replay.reject("resetting a metric")
-    local total = self._classes * self._classes
+    local total = self._size * self._size
     local counts = {}
     for index = 1, total do counts[index] = 0 end
     self._counts = counts

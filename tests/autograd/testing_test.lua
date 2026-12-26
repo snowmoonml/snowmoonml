@@ -14,6 +14,7 @@ local function selected(input, gather_ids)
     return picked * picked
 end
 
+assert(sm.profile == sm.testing.profile and sm.profile_cuda == sm.testing.profile_cuda)
 assert(sm.testing.gradcheck(function(value) return value * value end, { v }))
 assert(sm.testing.gradcheck(selected, { x, indices }))
 assert(sm.testing.gradcheck(function(left, right) return left * right end, { x, x:clone() }, { argnums = { 2 } }))
@@ -73,6 +74,8 @@ do
     end)
     local after_error = sm.testing.profile(function() return profile_input * 2 end)
     assert(after_error.total_calls > 0)
+    local top_report, top_value = sm.profile(function() return profile_input * 3 end)
+    assert(top_report.total_calls > 0 and top_value:numel() == 4)
 end
 if device == "cuda" then
     local left = sm.tensor({ 0.2, -0.4, 0.7, 0.1 }, { 2, 2 }, options)
@@ -104,6 +107,8 @@ if device == "cuda" then
         end
     end
     assert(saw_reshape, "CUDA profile should report zero-time view operations")
+    local top_cuda_report, top_cuda_value = sm.profile_cuda(function() return left * 3 end)
+    assert(top_cuda_report.total_calls > 0 and top_cuda_value:numel() == 4)
     check.fails("nested profiling", function()
         sm.testing.profile_cuda(function()
             sm.testing.profile(function() return left * 2 end)

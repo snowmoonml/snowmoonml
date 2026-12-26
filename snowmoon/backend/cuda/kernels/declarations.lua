@@ -343,7 +343,8 @@ typedef struct {
     sm_index count, width, time, input_offset, batch_stride, time_stride;
     long long position_offset;
     float base, scaling;
-    int index64;
+    double attention_factor, yarn_factor, yarn_low, yarn_high;
+    int index64, yarn;
 } sm_rope_tables;
 typedef struct {
     void *output;

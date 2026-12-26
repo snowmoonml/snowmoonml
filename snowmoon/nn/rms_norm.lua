@@ -9,6 +9,7 @@ local cuda_backend = require("snowmoon.backend.cuda.rms_norm")
 local binding = require("snowmoon.nn.parameter_binding")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
+local precision = require("snowmoon.core.precision")
 local replay = require("snowmoon.core.replay")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
@@ -143,17 +144,17 @@ local function epsilon_value(value)
 end
 
 local function is_float(format)
-    return format == "float32" or format == "bfloat16"
+    return format == "float32" or format == "float64" or format == "bfloat16"
 end
 
-local function in_float32(value)
-    return value:dtype() == "float32" and value or value:cast("float32")
+local function wide_value(value)
+    return value:dtype() == "bfloat16" and value:cast("float32") or value
 end
 
 local function normalize(input, normalized, width, epsilon, weight)
     local state = tensor.state(input)
     assert(state and #state.shape > 0 and is_float(state.buffer.dtype),
-        "RMSNorm input must be a float32 or bfloat16 tensor with at least one axis")
+        "RMSNorm input must be a float32, float64, or bfloat16 tensor with at least one axis")
     local shape = state.shape
     if normalized == nil then
         width = shape[#shape]
@@ -168,7 +169,7 @@ local function normalize(input, normalized, width, epsilon, weight)
     if weight ~= nil then
         local scale = tensor.state(weight)
         assert(scale and is_float(scale.buffer.dtype) and scale.buffer.device == state.buffer.device,
-            "RMSNorm weight must be a float32 or bfloat16 tensor on the input device")
+            "RMSNorm weight must be a float32, float64, or bfloat16 tensor on the input device")
         assert(layout.same_shape(scale.shape, normalized), "RMSNorm weight shape must match normalized_shape")
     end
 
@@ -189,7 +190,7 @@ local function normalize(input, normalized, width, epsilon, weight)
         and not registry.higher_order() and not registry.forward_active() then
         return registry.call("rms_norm_cuda_rows", input, weight, epsilon, width)
     end
-    local wide = in_float32(input)
+    local wide = wide_value(input)
     local output
     local cpu_fast = state.buffer.device == "cpu"
         and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
@@ -199,7 +200,7 @@ local function normalize(input, normalized, width, epsilon, weight)
     if cpu_fast and weight_state ~= nil
         and (weight_state.buffer.dtype == "float32" or weight_state.buffer.dtype == "bfloat16")
         and layout.is_contiguous(weight_state) then
-        local wide_weight = in_float32(weight)
+        local wide_weight = wide_value(weight)
         output = registry.call("rms_norm_weighted_cpu_rows", wide, wide_weight, epsilon, width)
         if state.buffer.dtype == "bfloat16" then output = output:cast("bfloat16") end
         return output
@@ -219,20 +220,31 @@ local function normalize(input, normalized, width, epsilon, weight)
         end
         output = wide * (1 / (mean + epsilon):sqrt())
     end
-    if weight ~= nil then output = output * in_float32(weight) end
+    if weight ~= nil then
+        local wide_weight = wide_value(weight)
+        if wide_weight:dtype() ~= wide:dtype() then wide_weight = wide_weight:cast(wide:dtype()) end
+        output = output * wide_weight
+    end
     if state.buffer.dtype == "bfloat16" then output = output:cast("bfloat16") end
     return output
+end
+
+local function storage_cast(output, input)
+    local storage = precision.activation_storage(input:device(), input:dtype(),
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+    return storage and output:cast(storage) or output
 end
 
 function rms_norm.apply(input, options)
     local config = options_for(options, functional_options)
     local shape, width
     if config.normalized_shape ~= nil then shape, width = normalized_shape(config.normalized_shape) end
-    return normalize(input, shape, width, epsilon_value(config.epsilon), config.weight)
+    return storage_cast(normalize(input, shape, width, epsilon_value(config.epsilon), config.weight), input)
 end
 
 local function forward(self, input)
-    return normalize(input, self._shape, self._width, self._epsilon, self.weight)
+    return storage_cast(normalize(input, self._shape, self._width, self._epsilon, self.weight), input)
 end
 
 function rms_norm.module(shape, options)
@@ -243,7 +255,7 @@ function rms_norm.module(shape, options)
     local supplied = tensor.state(config.weight)
     local format = config.dtype
     if format == nil then format = supplied and supplied.buffer.dtype or "float32" end
-    assert(is_float(format), "RMSNorm dtype must be float32 or bfloat16")
+    assert(is_float(format), "RMSNorm dtype must be float32, float64, or bfloat16")
     local target = binding.device(config.device, config.weight)
     local layer = Module(forward)
     layer._shape, layer._width, layer._epsilon = normalized, width, epsilon_value(config.epsilon)

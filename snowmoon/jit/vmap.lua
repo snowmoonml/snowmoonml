@@ -186,6 +186,9 @@ return function(fn, options)
                 or message:find("custom_gradient is unavailable inside sm.vmap", 1, true)
                 or message:find("calling sm.jit is unavailable inside sm.vmap", 1, true)
                 or message:find("is unavailable inside sm.vmap: custom operator", 1, true)
+                or message:find("remat is unavailable inside sm.vmap", 1, true)
+                or message:find("setting the remat policy is unavailable inside sm.vmap", 1, true)
+                or message:find("jvp is unavailable inside sm.vmap", 1, true)
             if fallback then
                 return run_autograd_fallback(args, physical, mapped, slots, size)
             end

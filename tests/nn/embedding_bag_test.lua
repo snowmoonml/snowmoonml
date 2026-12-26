@@ -185,4 +185,58 @@ do
     assert(mixed_tangent:get() == mixed_tangent:get())
 end
 
-print("PASS " .. device .. " EmbeddingBag sum/mean, weighted gradients, empty and padded bags, offset validation, forward-mode, higher-order, and JIT")
+
+do
+    local shared_weight = weight:detach():contiguous()
+    local mapped_ids = sm.stack({ indices({ 1, 2, 1 }, { 3 }), indices({ 2, 0, 2 }, { 3 }) }, 1)
+    local mapped_offsets = sm.stack({ indices({ 0, 2, 3 }, { 3 }), indices({ 0, 1, 3 }, { 3 }) }, 1)
+    local mapped_bag = sm.vmap(function(ids_arg, offsets_arg)
+        return sm.nn.embedding_bag(shared_weight, ids_arg, offsets_arg, { padding_index = 0, mode = "mean" })
+    end, { in_axes = { 1, 1 }, out_axes = 1 })
+    local mapped_output = mapped_bag(mapped_ids, mapped_offsets)
+    for example = 1, 2 do
+        local expected = sm.nn.embedding_bag(shared_weight, mapped_ids:select(1, example),
+            mapped_offsets:select(1, example), { padding_index = 0, mode = "mean" })
+        check.tensor(mapped_output:select(1, example), { 2, 2 }, expected:to_table({ flat = true }))
+    end
+    local mapped_samples = floats({ 1, 2, 3, 4, 5, 6 }, { 2, 3 })
+    local weighted_bag = sm.vmap(function(ids_arg, offsets_arg, samples_arg)
+        return sm.nn.embedding_bag(shared_weight, ids_arg, offsets_arg, {
+            padding_index = 0, mode = "sum", per_sample_weights = samples_arg,
+        })
+    end, { in_axes = { 1, 1, 1 }, out_axes = 1 })
+    local weighted_output = weighted_bag(mapped_ids, mapped_offsets, mapped_samples)
+    for example = 1, 2 do
+        local expected = sm.nn.embedding_bag(shared_weight, mapped_ids:select(1, example),
+            mapped_offsets:select(1, example), {
+                padding_index = 0, mode = "sum", per_sample_weights = mapped_samples:select(1, example),
+            })
+        check.tensor(weighted_output:select(1, example), { 2, 2 }, expected:to_table({ flat = true }), 1e-6)
+    end
+    local mapped_weights = sm.stack({ shared_weight, shared_weight * 2 }, 1)
+    local weight_bag = sm.vmap(function(weight_arg)
+        return sm.nn.embedding_bag(weight_arg, mapped_ids:select(1, 1), mapped_offsets:select(1, 1),
+            { padding_index = 0, mode = "sum" })
+    end, { in_axes = 1, out_axes = 1 })
+    local weight_output = weight_bag(mapped_weights)
+    for example = 1, 2 do
+        local expected = sm.nn.embedding_bag(mapped_weights:select(1, example), mapped_ids:select(1, 1),
+            mapped_offsets:select(1, 1), { padding_index = 0, mode = "sum" })
+        check.tensor(weight_output:select(1, example), { 2, 2 }, expected:to_table({ flat = true }), 1e-6)
+    end
+    local mapped_grad = sm.grad(function(w)
+        return sm.vmap(function(ids_arg, offsets_arg)
+            return sm.nn.embedding_bag(w, ids_arg, offsets_arg, { padding_index = 0, mode = "sum" })
+        end, { in_axes = { 1, 1 }, out_axes = 1 })(mapped_ids, mapped_offsets):sum()
+    end)(shared_weight)
+    local expected_grad = sm.zeros({ 4, 2 }, { device = device, dtype = "float32" })
+    for example = 1, 2 do
+        expected_grad = expected_grad + sm.grad(function(w)
+            return sm.nn.embedding_bag(w, mapped_ids:select(1, example), mapped_offsets:select(1, example),
+                { padding_index = 0, mode = "sum" }):sum()
+        end)(shared_weight)
+    end
+    check.tensor(mapped_grad, { 4, 2 }, expected_grad:to_table({ flat = true }), 1e-6)
+end
+
+print("PASS " .. device .. " EmbeddingBag sum/mean, weighted gradients, empty and padded bags, offset validation, forward-mode, higher-order, JIT, and vmap")

@@ -172,7 +172,13 @@ TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.pool2d_test")(os.getenv("T
 "$runner" tests/nn/lora_test.lua "$device"
 "$runner" tests/nn/kv_cache_test.lua "$device"
 "$runner" tests/ops/token_sampling_test.lua "$device"
-"$runner" tests/jit/onnx_export_test.lua
+mkdir -p "$scratch/onnx-external"
+"$runner" tests/jit/onnx_export_test.lua cpu "$scratch/onnx-external"
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import numpy, onnx' >/dev/null 2>&1; then
+    python3 tests/jit/onnx_validate.py "$scratch/onnx-external"
+else
+    printf '%s\n' 'SKIP ONNX external validation: python3 onnx/numpy unavailable'
+fi
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.scaled_dot_product_attention_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rope_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rms_norm_test")(os.getenv("TEST_DEVICE"))'

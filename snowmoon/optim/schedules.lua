@@ -1,6 +1,9 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local capture = require("snowmoon.core.capture")
+local replay = require("snowmoon.core.replay")
+
 local schedules = {}
 
 local function number(value, name)
@@ -337,7 +340,7 @@ function schedules.warmup_linear(settings)
     end
 end
 
-function schedules.warmup_stable_decay(settings)
+local function normalize_wsd(settings)
     options(settings, { initial_lr = true, peak_lr = true, min_lr = true,
         warmup_steps = true, stable_steps = true, decay_steps = true, decay = true })
     local initial = number(settings.initial_lr == nil and 0 or settings.initial_lr, "initial_lr")
@@ -350,22 +353,149 @@ function schedules.warmup_stable_decay(settings)
     assert(decay == "linear" or decay == "cosine" or decay == "sqrt",
         "decay must be 'linear', 'cosine', or 'sqrt'")
     assert(initial <= peak and minimum <= peak, "initial_lr and min_lr must be <= peak_lr")
-    local stable_end = warmup + stable
-    return function(completed_updates)
-        local step = count(completed_updates, "completed_updates", 0)
-        if step < warmup then return initial + (peak - initial) * (step / warmup) end
-        if step < stable_end then return peak end
-        local offset = step - stable_end
-        if offset >= decay_steps then return minimum end
-        local progress = offset / decay_steps
-        if decay == "cosine" then
-            return minimum + (peak - minimum) * 0.5 * (1 + math.cos(math.pi * progress))
-        end
-        if decay == "sqrt" then
-            return minimum + (peak - minimum) * (1 - math.sqrt(progress))
-        end
-        return peak + (minimum - peak) * progress
+    return {
+        initial_lr = initial, peak_lr = peak, min_lr = minimum,
+        warmup_steps = warmup, stable_steps = stable, decay_steps = decay_steps, decay = decay,
+    }
+end
+
+local function wsd_value(config, completed_updates)
+    local step = count(completed_updates, "completed_updates", 0)
+    local stable_end = config.warmup_steps + config.stable_steps
+    if step < config.warmup_steps then
+        return config.initial_lr + (config.peak_lr - config.initial_lr) * (step / config.warmup_steps)
     end
+    if step < stable_end then return config.peak_lr end
+    local offset = step - stable_end
+    if offset >= config.decay_steps then return config.min_lr end
+    local progress = offset / config.decay_steps
+    if config.decay == "cosine" then
+        return config.min_lr + (config.peak_lr - config.min_lr) * 0.5 * (1 + math.cos(math.pi * progress))
+    end
+    if config.decay == "sqrt" then
+        return config.min_lr + (config.peak_lr - config.min_lr) * (1 - math.sqrt(progress))
+    end
+    return config.peak_lr + (config.min_lr - config.peak_lr) * progress
+end
+
+function schedules.warmup_stable_decay(settings)
+    local config = normalize_wsd(settings)
+    return function(completed_updates)
+        return wsd_value(config, completed_updates)
+    end
+end
+
+local stateful_methods = {}
+local stateful_metatable = { __index = stateful_methods }
+
+function stateful_methods:value(completed_updates)
+    return wsd_value(self._config, completed_updates)
+end
+
+function stateful_methods:current()
+    return wsd_value(self._config, self._completed)
+end
+
+function stateful_methods:extend(settings)
+    capture.require_eager("extending a learning-rate schedule")
+    replay.reject("extending a learning-rate schedule")
+    assert(type(settings) == "table", "stateful schedule extend options must be a table")
+    for key in pairs(settings) do
+        assert(key == "stable_steps" or key == "decay_steps",
+            "unknown stateful schedule extend option: " .. tostring(key))
+    end
+    local config = self._config
+    local stable = config.stable_steps
+    local decay_steps = config.decay_steps
+    local changed = false
+    if settings.stable_steps ~= nil then
+        local next_stable = count(settings.stable_steps, "stable_steps", 0)
+        assert(next_stable >= stable, "stateful schedule stable_steps cannot shrink")
+        if next_stable > stable then changed = true end
+        stable = next_stable
+    end
+    if settings.decay_steps ~= nil then
+        local next_decay = count(settings.decay_steps, "decay_steps", 1)
+        assert(next_decay >= decay_steps, "stateful schedule decay_steps cannot shrink")
+        if next_decay > decay_steps then changed = true end
+        decay_steps = next_decay
+    end
+    assert(changed, "stateful schedule extend requires a larger stable_steps or decay_steps")
+    assert(self._completed <= config.warmup_steps + config.stable_steps,
+        "cannot extend WSD after decay has started")
+    config.stable_steps = stable
+    config.decay_steps = decay_steps
+    return self
+end
+
+function stateful_methods:state_dict()
+    capture.require_eager("reading a stateful learning-rate schedule")
+    replay.reject("reading a stateful learning-rate schedule")
+    local config = self._config
+    return {
+        format = 1,
+        initial_lr = config.initial_lr,
+        peak_lr = config.peak_lr,
+        min_lr = config.min_lr,
+        warmup_steps = config.warmup_steps,
+        stable_steps = config.stable_steps,
+        decay_steps = config.decay_steps,
+        decay = config.decay,
+        completed_updates = self._completed,
+    }
+end
+
+function stateful_methods:prepare_load_state_dict(saved)
+    capture.require_eager("restoring a stateful learning-rate schedule")
+    replay.reject("restoring a stateful learning-rate schedule")
+    assert(type(saved) == "table" and not getmetatable(saved),
+        "invalid stateful schedule state")
+    local allowed = { format = true, initial_lr = true, peak_lr = true, min_lr = true,
+        warmup_steps = true, stable_steps = true, decay_steps = true, decay = true,
+        completed_updates = true }
+    for key in pairs(saved) do
+        assert(allowed[key], "unknown stateful schedule state field: " .. tostring(key))
+    end
+    assert(saved.format == 1, "unsupported stateful schedule state format")
+    local config = normalize_wsd({
+        initial_lr = saved.initial_lr, peak_lr = saved.peak_lr, min_lr = saved.min_lr,
+        warmup_steps = saved.warmup_steps, stable_steps = saved.stable_steps,
+        decay_steps = saved.decay_steps, decay = saved.decay,
+    })
+    local completed = count(saved.completed_updates, "stateful schedule completed_updates", 0)
+    local current = self._config
+    assert(config.initial_lr == current.initial_lr and config.peak_lr == current.peak_lr
+        and config.min_lr == current.min_lr and config.warmup_steps == current.warmup_steps
+        and config.decay == current.decay,
+        "stateful schedule settings mismatch")
+    assert(config.stable_steps >= current.stable_steps
+        and config.decay_steps >= current.decay_steps,
+        "stateful schedule settings mismatch")
+    return function()
+        self._config = config
+        self._completed = completed
+    end
+end
+
+function stateful_methods:load_state_dict(saved)
+    self:prepare_load_state_dict(saved)()
+    return self
+end
+
+stateful_metatable.__call = function(self, completed_updates)
+    capture.require_eager("evaluating a stateful learning-rate schedule")
+    replay.reject("evaluating a stateful learning-rate schedule")
+    local step = count(completed_updates, "completed_updates", 0)
+    assert(step >= self._completed,
+        "stateful schedule completed_updates cannot move backwards")
+    self._completed = step
+    return wsd_value(self._config, step)
+end
+
+function schedules.warmup_stable_decay_stateful(settings)
+    capture.require_eager("creating a stateful learning-rate schedule")
+    replay.reject("creating a stateful learning-rate schedule")
+    return setmetatable({ _config = normalize_wsd(settings), _completed = 0 }, stateful_metatable)
 end
 
 return schedules

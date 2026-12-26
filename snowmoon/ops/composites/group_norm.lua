@@ -3,6 +3,7 @@
 
 local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
+local precision = require("snowmoon.core.precision")
 local normalize_rows = require("snowmoon.ops.composites.layer_norm")
 local registry = require("snowmoon.ops.registry")
 local replay = require("snowmoon.core.replay")
@@ -13,6 +14,13 @@ local cuda_group_norm = require("snowmoon.backend.cuda.group_norm")
 
 local function float32(value)
     return value:dtype() == "float32" and value or value:cast("float32")
+end
+
+local function storage_cast(output, input_state)
+    local storage = precision.activation_storage(input_state.buffer.device, input_state.buffer.dtype,
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+    return storage and output:cast(storage) or output
 end
 
 local function channel_parameter(value, affine_shape, channels, device, name)
@@ -223,7 +231,8 @@ return function(input, channels, groups, axis, epsilon, weight, bias, name)
         output = registry.call(device == "cuda" and "group_norm_affine_cuda_rows"
             or "group_norm_affine_cpu_rows", wide, weight, bias, epsilon,
             groups, width, before, after)
-        return format == "float32" and output or output:cast("bfloat16")
+        if format == "float32" then return storage_cast(output, state) end
+        return output:cast("bfloat16")
     end
     if (device == "cpu" or device == "cuda")
         and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
@@ -233,7 +242,8 @@ return function(input, channels, groups, axis, epsilon, weight, bias, name)
         and not registry.higher_order() and not registry.forward_active() then
         output = registry.call(device == "cuda" and "group_norm_plain_cuda_rows"
             or "group_norm_plain_cpu_rows", wide, epsilon, groups, width, before, after)
-        return format == "float32" and output or output:cast("bfloat16")
+        if format == "float32" then return storage_cast(output, state) end
+        return output:cast("bfloat16")
     end
     if before == 1 or groups == 1 then
         output = normalize_rows(wide:reshape({ batch * groups, row_width }), 2, row_width, epsilon)
@@ -248,5 +258,6 @@ return function(input, channels, groups, axis, epsilon, weight, bias, name)
     output = output:reshape(shape)
     if weight then output = output * weight end
     if bias then output = output + bias end
-    return format == "float32" and output or output:cast("bfloat16")
+    if format == "float32" then return storage_cast(output, state) end
+    return output:cast("bfloat16")
 end

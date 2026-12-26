@@ -1,0 +1,122 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local ffi = require("ffi")
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local prefix = os.tmpname()
+local path, binary_path, empty_path = prefix .. ".rec", prefix .. ".bin", prefix .. ".empty"
+local function write(path, content)
+    local file = assert(io.open(path, "wb"))
+    assert(file:write(content))
+    assert(file:close())
+end
+
+local ok, failure = pcall(function()
+    write(path, "abcdefghijkl")
+    local source = sm.data.mmap(path, { record_size = 2 })
+    local identity = source:fingerprint()
+    assert(identity:find("^memmap%-v1:record_size=2:offset=0:count=6:") ~= nil)
+    assert(source:initial_cursor() == 0)
+    local records, cursor = {}, source:initial_cursor()
+    while true do
+        local record, next_cursor = source:read(cursor)
+        if record == nil then break end
+        records[#records + 1], cursor = record, next_cursor
+    end
+    assert(table.concat(records, ",") == "ab,cd,ef,gh,ij,kl")
+    check.fails("invalid memmap source cursor", function() source:read(-1) end)
+    check.fails("invalid memmap source cursor", function() source:read(7) end)
+    check.fails("invalid memmap source cursor", function() source:read(1.5) end)
+
+    local stream = sm.data.stream(sm.data.mmap(path, { record_size = 2 }), {
+        batch_size = 2, collate_id = "memmap-join-v1",
+        collate = function(batch) return table.concat(batch, ",") end,
+    })
+    assert(stream() == "ab,cd")
+    local saved = stream:state_dict()
+    local resumed = sm.data.stream(sm.data.mmap(path, { record_size = 2 }), {
+        batch_size = 2, collate_id = "memmap-join-v1",
+        collate = function(batch) return table.concat(batch, ",") end,
+    }):load_state_dict(saved)
+    assert(resumed() == "ef,gh" and resumed() == "ij,kl" and resumed() == nil)
+
+    local sliced = sm.data.mmap(path, { record_size = 2, offset = 2, count = 3 })
+    assert(table.concat({ sliced:read(0), sliced:read(1), (sliced:read(2)) }, ",") == "cd,ef,gh")
+    assert(sliced:read(3) == nil)
+    check.fails("count exceeds file size", function()
+        sm.data.mmap(path, { record_size = 2, offset = 2, count = 6 })
+    end)
+    check.fails("offset exceeds file size", function()
+        sm.data.mmap(path, { record_size = 2, offset = 13 })
+    end)
+    check.fails("not aligned to record_size", function()
+        sm.data.mmap(path, { record_size = 5 })
+    end)
+    local dropped = sm.data.mmap(path, { record_size = 5, drop_last = true })
+    assert(dropped:read(0) == "abcde" and dropped:read(1) == "fghij" and dropped:read(2) == nil)
+    local external = sm.data.mmap(path, { record_size = 4, count = 2, fingerprint = "external-v1" })
+    assert(external:fingerprint():find("external:8:external%-v1$") ~= nil)
+    assert(external:fingerprint() == sm.data.mmap(path,
+        { record_size = 4, count = 2, fingerprint = "external-v1" }):fingerprint())
+
+    local int_values = ffi.new("int32_t[4]", { 1, 2, 3, 4 })
+    write(binary_path, ffi.string(int_values, ffi.sizeof(int_values)))
+    local binary = sm.data.mmap(binary_path, { record_size = 4 })
+    local single = binary:tensor(1, { dtype = "int32", shape = { 1 } })
+    assert(single:dtype() == "int32" and table.concat(single:shape(), "x") == "1" and single:get(1) == 2)
+    check.fails("read-only tensor storage", function() single:set_(9, 1) end)
+    local pair_source = sm.data.mmap(binary_path, { record_size = 8 })
+    local pair = pair_source:tensor(0, { dtype = "int32" })
+    assert(table.concat(pair:shape(), "x") == "2" and pair:get(1) == 1 and pair:get(2) == 2)
+    local scalar = binary:tensor(0, { dtype = "int32", shape = {} })
+    assert(#scalar:shape() == 0 and scalar:get() == 1)
+    check.fails("options must be a table", function() binary:tensor(0, 7) end)
+    check.fails("unknown memmap tensor option: typo", function()
+        binary:tensor(0, { dtype = "int32", typo = true })
+    end)
+    check.fails("multiple of dtype size", function()
+        sm.data.mmap(path, { record_size = 2 }):tensor(0, { dtype = "int32" })
+    end)
+    check.fails("do not match record_size", function()
+        binary:tensor(0, { dtype = "int32", shape = { 2 } })
+    end)
+    check.fails("out of range", function() binary:tensor(4, { dtype = "int32" }) end)
+    binary:close()
+    assert(single:get(1) == 2, "tensor view must survive source close")
+    pair_source:close()
+    assert(pair:get(1) == 1 and pair:get(2) == 2)
+    check.fails("memmap source is closed", function() binary:read(0) end)
+    check.fails("memmap source is closed", function() binary:tensor(0, { dtype = "int32" }) end)
+    check.fails("memmap source is closed", function() binary:fingerprint() end)
+
+    source:close()
+    source:close()
+    sliced:close()
+    dropped:close()
+    external:close()
+    check.fails("memmap source is closed", function() source:initial_cursor() end)
+    check.fails("memmap source is closed", function() source:read(0) end)
+
+    write(empty_path, "")
+    local empty = sm.data.mmap(empty_path, { record_size = 4 })
+    assert(empty:read(0) == nil)
+    empty:close()
+    check.fails("memmap source record_size must be an exact integer >= 1", function()
+        sm.data.mmap(path, { record_size = 0 })
+    end)
+    check.fails("memmap source options must be a table", function() sm.data.mmap(path, 1) end)
+    check.fails("unknown memmap source option: typo", function()
+        sm.data.mmap(path, { record_size = 2, typo = true })
+    end)
+    check.fails("memmap source drop_last must be a boolean", function()
+        sm.data.mmap(path, { record_size = 2, drop_last = 1 })
+    end)
+    check.fails("cannot read memmap file", function() sm.data.mmap(prefix .. ".missing", { record_size = 2 }) end)
+end)
+os.remove(path)
+os.remove(binary_path)
+os.remove(empty_path)
+assert(ok, failure)
+print("PASS memmap source records, cursor/checkpoint resume, alignment, close lifetime, and tensor views")

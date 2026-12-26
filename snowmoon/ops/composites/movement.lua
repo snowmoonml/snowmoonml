@@ -12,7 +12,9 @@ local nonzero = require("snowmoon.ops.primitives.nonzero")
 local cumsum = require("snowmoon.ops.primitives.reductions")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
+local capture = require("snowmoon.core.capture")
 local registry = require("snowmoon.ops.registry")
+local replay = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
 
 local movement = {}
@@ -214,8 +216,8 @@ local function cumulative_extreme(name, input, axis, maximum)
     local extent = state.shape[axis]
     local device = state.buffer.device
     if extent <= 1 then
-        return input:clone(), tensor.full(state.shape, extent == 1 and 1 or 0,
-            { device = device, dtype = "int64" })
+        local indices = extent == 1 and (input * 0 + 1):cast("int64") or input:cast("int64")
+        return input:clone(), indices
     end
     local narrow = kind == "bfloat16"
     local value = narrow and input:cast("float32") or input
@@ -223,7 +225,7 @@ local function cumulative_extreme(name, input, axis, maximum)
     local running_values, running_indices
     for index = 1, extent do
         local part = value:slice(axis, index, index)
-        local index_part = tensor.full(part:shape(), index, { device = device, dtype = "float32" })
+        local index_part = part * 0 + index
         if running_values == nil then
             running_values, running_indices = part, index_part
         else
@@ -769,12 +771,14 @@ function movement.bincount(input, options)
     assert(state.buffer.dtype == "int32" or state.buffer.dtype == "int64",
         "bincount input must be int32 or int64")
     assert(options == nil or type(options) == "table", "bincount options must be a table")
-    local weights, minlength = nil, 0
+    local weights, minlength, fixed_length = nil, 0, nil
     for name, value in pairs(options or {}) do
         if name == "weights" then
             weights = value
         elseif name == "minlength" then
             minlength = value
+        elseif name == "length" then
+            fixed_length = value
         else
             error("unknown bincount option: " .. tostring(name))
         end
@@ -782,8 +786,14 @@ function movement.bincount(input, options)
     assert(type(minlength) == "number" and minlength == minlength
         and minlength >= 0 and minlength < 2^53 and minlength % 1 == 0,
         "bincount minlength must be a non-negative exact integer")
-    if weights ~= nil then
-        local weight_state = check_tensor(weights, "bincount weights")
+    if fixed_length ~= nil then
+        assert(type(fixed_length) == "number" and fixed_length == fixed_length
+            and fixed_length >= 0 and fixed_length < 2^53 and fixed_length % 1 == 0,
+            "bincount length must be a non-negative exact integer")
+        assert(minlength <= fixed_length, "bincount minlength must not exceed length")
+    end
+    local weight_state = weights ~= nil and check_tensor(weights, "bincount weights") or nil
+    if weight_state ~= nil then
         assert(#weight_state.shape == 1 and weight_state.shape[1] == state.shape[1],
             "bincount weights must be a 1D tensor matching input")
         assert(weight_state.buffer.device == state.buffer.device,
@@ -791,13 +801,54 @@ function movement.bincount(input, options)
         assert(dtype.is_floating(weight_state.buffer.dtype),
             "bincount weights must be floating-point")
     end
+    local function validate_host_values(limited)
+        if capture.current() or replay.current() then return end
+        local host_values = input:to("cpu"):to_table()
+        for _, raw in ipairs(host_values) do
+            local value = tonumber(raw)
+            assert(value ~= nil and value == value and value % 1 == 0 and value >= 1,
+                "bincount input values must be positive integers")
+            assert(value < 2^53, "bincount input values exceed the supported index range")
+            if limited ~= nil then
+                assert(value <= limited, "bincount input values must be <= length")
+            end
+        end
+    end
+    if fixed_length ~= nil then
+        validate_host_values(fixed_length)
+        if fixed_length == 0 then
+            if weights ~= nil then
+                assert(state.shape[1] == 0, "bincount input values must be <= length")
+                return weights:slice(1, 1, 0)
+            end
+            assert(state.shape[1] == 0, "bincount input values must be <= length")
+            return input:cast("int64"):slice(1, 1, 0)
+        end
+        local function traceable_counts()
+            if weights == nil then
+                local mask = movement.one_hot(input, fixed_length, { dtype = "float64" })
+                return registry.call("cast", registry.call("sum", mask, 1), "int64")
+            end
+            local weight_dtype = weight_state.buffer.dtype
+            local format = weight_dtype == "float64" and "float64" or "float32"
+            local mask = movement.one_hot(input, fixed_length, { dtype = format })
+            local wide_weight = weights
+            if wide_weight:dtype() ~= format then wide_weight = wide_weight:cast(format) end
+            if not layout.is_contiguous(tensor.state(wide_weight)) then
+                wide_weight = wide_weight:contiguous()
+            end
+            local weighted = mask * wide_weight:reshape({ state.shape[1], 1 })
+            local result = registry.call("sum", weighted, 1)
+            if result:dtype() ~= weight_dtype then result = result:cast(weight_dtype) end
+            return result
+        end
+        return traceable_counts()
+    end
+    validate_host_values(nil)
     local host_values = input:to("cpu"):to_table()
     local maximum = 0
     for _, raw in ipairs(host_values) do
         local value = tonumber(raw)
-        assert(value ~= nil and value == value and value % 1 == 0 and value >= 1,
-            "bincount input values must be positive integers")
-        assert(value < 2^53, "bincount input values exceed the supported index range")
         if value > maximum then maximum = value end
     end
     local length = math.max(maximum, minlength)
@@ -813,7 +864,7 @@ function movement.bincount(input, options)
     if length == 0 then
         return weights * 0
     end
-    local weight_dtype = tensor.state(weights).buffer.dtype
+    local weight_dtype = weight_state.buffer.dtype
     if weight_dtype == "float16" then
         local base = tensor.full({ length }, 0, { device = state.buffer.device, dtype = "float32" })
         return indexed.scatter_add(base, 1, input, weights:cast("float32")):cast("float16")

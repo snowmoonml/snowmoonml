@@ -1,0 +1,65 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local x = sm.tensor({ 1, 2 }, { 2 })
+local y = sm.tensor({ 3, 4 }, { 2 })
+local z = sm.tensor({ 5, 6 }, { 2 })
+local fn = function(a, b, c) return (a * b + c * c):sum() end
+local gx, gz = sm.grad(fn, { argnums = { 1, 3 } })(x, y, z)
+check.tensor(gx, { 2 }, { 3, 4 }, 0)
+check.tensor(gz, { 2 }, { 10, 12 }, 0)
+local gy = sm.grad(fn, { argnums = 2 })(x, y, z)
+check.tensor(gy, { 2 }, { 1, 2 }, 0)
+local value, grads = sm.value_and_grad(fn, { argnums = { 2, 3 } })(x, y, z)
+assert(math.abs(value:get() - 72) < 1e-6)
+check.tensor(grads[1], { 2 }, { 1, 2 }, 0)
+check.tensor(grads[2], { 2 }, { 10, 12 }, 0)
+local single = sm.grad(function(a) return (a * a):sum() end, { argnums = 1 })(x)
+check.tensor(single, { 2 }, { 2, 4 }, 0)
+check.fails("grad argnums must be nonempty", function()
+    sm.grad(fn, { argnums = {} })(x, y, z)
+end)
+check.fails("grad argnums contains a duplicate position", function()
+    sm.grad(fn, { argnums = { 1, 1 } })(x, y, z)
+end)
+check.fails("grad argnums position exceeds the number of arguments", function()
+    sm.grad(fn, { argnums = 4 })(x, y, z)
+end)
+check.fails("expects tensor arguments at differentiated positions", function()
+    sm.grad(fn, { argnums = { 1, 2 } })(x, 2, z)
+end)
+check.fails("invalid grad option: extra", function() sm.grad(fn, { extra = true }) end)
+check.fails("expected grad options", function() sm.grad(fn, 1) end)
+
+-- Auxiliary outputs returned after gradients from sm.grad(..., { has_aux = true }).
+local aux = { calls = 0, tag = "ok" }
+local function fn_aux(a, b, c)
+    aux.calls = aux.calls + 1
+    return (a * b + c * c):sum(), aux
+end
+local ga, gb, gc, aux_out = sm.grad(fn_aux, { has_aux = true })(x, y, z)
+check.tensor(ga, { 2 }, { 3, 4 }, 0)
+check.tensor(gb, { 2 }, { 1, 2 }, 0)
+check.tensor(gc, { 2 }, { 10, 12 }, 0)
+assert(aux_out == aux and aux.calls == 1)
+local ga_selected, gz_selected, selected_aux = sm.grad(fn_aux, { argnums = { 1, 3 }, has_aux = true })(x, y, z)
+check.tensor(ga_selected, { 2 }, { 3, 4 }, 0)
+check.tensor(gz_selected, { 2 }, { 10, 12 }, 0)
+assert(selected_aux == aux and aux.calls == 2)
+local gsingle, single_aux = sm.grad(function(a)
+    return (a * a):sum(), { label = "single" }
+end, { has_aux = true })(x)
+check.tensor(gsingle, { 2 }, { 2, 4 }, 0)
+assert(single_aux.label == "single")
+check.fails("grad has_aux must be a boolean", function()
+    sm.grad(fn, { has_aux = 1 })(x, y, z)
+end)
+check.fails("invalid grad option: extra", function()
+    sm.grad(fn, { argnums = 1, extra = true })
+end)
+assert(select("#", sm.grad(fn_aux, { has_aux = true })(x, y, z)) == 4)
+assert(select("#", sm.grad(fn_aux, { argnums = { 1, 3 }, has_aux = true })(x, y, z)) == 3)
+print("PASS grad argnums selection, has_aux, value_and_grad argnums, single return, and validation")

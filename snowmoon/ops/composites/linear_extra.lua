@@ -202,18 +202,24 @@ function linear.block_diag(tensors)
         columns = columns + current.shape[2]
         assert(rows < 2^51 and columns < 2^51, "block_diag output exceeds tensor allocation range")
     end
-    local format, device = states[1].buffer.dtype, states[1].buffer.device
+    local format = states[1].buffer.dtype
+    local function zero_block(value, current, width)
+        if width == 0 then return nil end
+        local height = current.shape[1]
+        local base = format == "bool" and value:cast("int64") * 0 or value * 0
+        local column = registry.call("sum", base, 2, true)
+        return column:expand({ height, width })
+    end
     local row_parts, start = {}, 0
     for index = 1, count do
         local current = states[index]
         local height, width = current.shape[1], current.shape[2]
         local parts = {}
-        if start > 0 then parts[#parts + 1] = tensor.full({ height, start }, 0, { device = device, dtype = format }) end
+        local leading = zero_block(tensors[index], current, start)
+        if leading ~= nil then parts[#parts + 1] = leading end
         parts[#parts + 1] = tensors[index]
-        local remaining = columns - start - width
-        if remaining > 0 then
-            parts[#parts + 1] = tensor.full({ height, remaining }, 0, { device = device, dtype = format })
-        end
+        local trailing = zero_block(tensors[index], current, columns - start - width)
+        if trailing ~= nil then parts[#parts + 1] = trailing end
         row_parts[#row_parts + 1] = #parts == 1 and parts[1] or joining.concat(parts, 2)
         start = start + width
     end

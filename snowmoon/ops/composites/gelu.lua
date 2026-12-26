@@ -81,7 +81,7 @@ registry.define{
     end,
 }
 
-local function gelu(input, approximation)
+local function gelu_values(input, approximation)
     local state = tensor.state(input)
     if state and state.buffer.dtype == "bfloat16" then
         local native = state.buffer.device == "cuda"
@@ -95,7 +95,7 @@ local function gelu(input, approximation)
             and not capture.current() and not replay.current() and not registry.higher_order()
             and not registry.forward_active()
         if not native and not native_cpu then
-            return gelu(input:cast("float32"), approximation):cast("bfloat16")
+            return gelu_values(input:cast("float32"), approximation):cast("bfloat16")
         end
     end
     if approximation == nil or approximation == "tanh" then
@@ -124,6 +124,18 @@ local function gelu(input, approximation)
         return registry.call("gelu_exact", input)
     end
     return exact(input)
+end
+
+local function gelu(input, approximation)
+    local output = gelu_values(input, approximation)
+    local state = tensor.state(input)
+    if state and state.buffer.dtype == "float32" then
+        local storage = precision.activation_storage(state.buffer.device, "float32",
+            capture.current() ~= nil or replay.current() ~= nil
+            or registry.higher_order() or registry.forward_active())
+        if storage then return output:cast(storage) end
+    end
+    return output
 end
 
 return gelu

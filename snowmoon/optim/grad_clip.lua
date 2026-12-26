@@ -26,7 +26,41 @@ local function gradient_state(value)
     return state
 end
 
-local function total_norm(gradients)
+local function validate_norm_type(norm_type)
+    if norm_type == nil then return 2 end
+    assert(type(norm_type) == "number" and norm_type == norm_type
+        and (norm_type == math.huge or (norm_type > 0 and norm_type < math.huge)),
+        "norm_type must be positive finite or math.huge")
+    return norm_type
+end
+
+local function total_norm(gradients, norm_type)
+    norm_type = validate_norm_type(norm_type)
+    if norm_type ~= 2 then
+        local sum, maximum = 0, 0
+        for _, value in ipairs(gradients) do
+            if value ~= false then
+                local input = tensor.state(value)
+                if input.count > 0 then
+                    local absolute = value:detach():abs()
+                    if norm_type == math.huge then
+                        local current = absolute:max():get()
+                        if current > maximum then maximum = current end
+                    elseif norm_type == 1 then
+                        sum = sum + absolute:sum():get()
+                    else
+                        sum = sum + (absolute ^ norm_type):sum():get()
+                    end
+                end
+            end
+        end
+        local norm
+        if norm_type == math.huge then norm = maximum
+        elseif norm_type == 1 then norm = sum
+        else norm = sum ^ (1 / norm_type) end
+        assert(norm == norm and norm >= 0 and norm < math.huge, "non-finite gradient norm")
+        return norm
+    end
     local total, gpu = 0, {}
     for _, value in ipairs(gradients) do
         if value ~= false then
@@ -56,7 +90,8 @@ local function scale(gradient, factor, inplace)
     return output
 end
 
-function clip.grad_norm(parameters)
+function clip.grad_norm(parameters, norm_type)
+    norm_type = validate_norm_type(norm_type)
     capture.require_eager("computing gradient norm")
     replay.reject("computing gradient norm")
     layout.dense_length(parameters, "grad_norm parameters", tensor.state)
@@ -82,10 +117,11 @@ function clip.grad_norm(parameters)
             end
         end
     end
-    return total_norm(gradients)
+    return total_norm(gradients, norm_type)
 end
 
-function clip.clip_grad_norm_(parameters, max_norm)
+function clip.clip_grad_norm_(parameters, max_norm, norm_type)
+    norm_type = validate_norm_type(norm_type)
     validate_limit(max_norm)
     layout.dense_length(parameters, "clip_grad_norm_ parameters", tensor.state)
     local targets, seen, gradients = {}, {}, {}
@@ -111,7 +147,7 @@ function clip.clip_grad_norm_(parameters, max_norm)
             gradients[#gradients + 1], seen[parameter] = gradient, true
         end
     end
-    local norm = total_norm(gradients)
+    local norm = total_norm(gradients, norm_type)
     if norm > max_norm then
         local factor = max_norm / norm
         for _, gradient in ipairs(gradients) do scale(gradient, factor, true) end
@@ -182,7 +218,8 @@ function clip.clip_by_global_value(gradients, max_value)
     return result
 end
 
-function clip.clip_by_global_norm(gradients, max_norm)
+function clip.clip_by_global_norm(gradients, max_norm, norm_type)
+    norm_type = validate_norm_type(norm_type)
     validate_limit(max_norm)
     layout.dense_length(gradients, "clip_by_global_norm gradients", function(value)
         return value == false or tensor.state(value)
@@ -190,7 +227,7 @@ function clip.clip_by_global_norm(gradients, max_norm)
     for _, value in ipairs(gradients) do
         if value ~= false then gradient_state(value) end
     end
-    local norm = total_norm(gradients)
+    local norm = total_norm(gradients, norm_type)
     if norm <= max_norm then return layout.copy(gradients), norm end
 
     local result, factor = {}, max_norm / norm

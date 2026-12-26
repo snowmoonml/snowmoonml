@@ -122,7 +122,18 @@ registry.define{
     end,
 }
 
-local function softmax(input, axis)
+local function storage_cast(output, input)
+    local state = tensor.state(output)
+    if state and state.buffer.device == "cuda" and state.buffer.dtype == "float32"
+        and not capture.current() and not replay.current()
+        and not registry.higher_order() and not registry.forward_active() then
+        local storage = precision.get("activations")
+        if storage == "bfloat16" or storage == "float16" then return output:cast(storage) end
+    end
+    return output
+end
+
+local function softmax_values(input, axis)
     local state = tensor.state(input)
     if state and state.buffer.dtype == "bfloat16" then
         if state.buffer.device == "cpu"
@@ -146,7 +157,7 @@ local function softmax(input, axis)
                 return registry.call("softmax_rows", input)
             end
         end
-        return softmax(input:cast("float32"), axis):cast("bfloat16")
+        return softmax_values(input:cast("float32"), axis):cast("bfloat16")
     end
     if state and (state.buffer.dtype == "float64" or state.buffer.device == "metal" or state.buffer.device == "rocm") then
         return reference(input, axis)
@@ -166,6 +177,10 @@ local function softmax(input, axis)
         if width < 8 then return reference(input, axis) end
     end
     return registry.call("softmax", input, axis)
+end
+
+local function softmax(input, axis)
+    return storage_cast(softmax_values(input, axis), input)
 end
 
 registry.define{
@@ -197,10 +212,10 @@ registry.define{
     end,
 }
 
-local function log_softmax(input, axis)
+local function log_softmax_values(input, axis)
     local state = tensor.state(input)
     if state and state.buffer.dtype == "bfloat16" then
-        return log_softmax(input:cast("float32"), axis):cast("bfloat16")
+        return log_softmax_values(input:cast("float32"), axis):cast("bfloat16")
     end
     if state and state.buffer.device == "cuda" and state.buffer.dtype == "float32"
         and state.count > 0 and layout.is_contiguous(state)
@@ -228,6 +243,10 @@ local function log_softmax(input, axis)
     axis = default_axis(#input:shape(), axis)
     local shifted = input - input:max(axis, true)
     return shifted - shifted:exp():sum(axis, true):log()
+end
+
+local function log_softmax(input, axis)
+    return storage_cast(log_softmax_values(input, axis), input)
 end
 
 return { softmax = softmax, log_softmax = log_softmax }

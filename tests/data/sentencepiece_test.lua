@@ -117,6 +117,18 @@ local function check_models(models)
         end
         list_equal(tokenizer:decode_batch({ tokenizer:encode("hello world") }),
             { tokenizer:decode(tokenizer:encode("hello world")) }, "SentencePiece decode_batch " .. model.name)
+        list_equal(tokenizer:batch_decode({ tokenizer:encode("hello world") }),
+            { tokenizer:decode(tokenizer:encode("hello world")) }, "SentencePiece batch_decode " .. model.name)
+        list_equal(tokenizer:tokenize_batch({ "hello world" })[1], tokenizer:tokenize("hello world"),
+            "SentencePiece tokenize_batch " .. model.name)
+        local sp_ids = tokenizer:encode("hello world")
+        local sp_tensor = sm.indices(sp_ids, { #sp_ids }, { dtype = "int64", device = device })
+        assert(tokenizer:decode(sp_tensor) == tokenizer:decode(sp_ids),
+            "SentencePiece decode tensor IDs " .. model.name)
+        list_equal(tokenizer:decode_batch(sm.indices(sp_ids, { 1, #sp_ids }, { dtype = "int64", device = device })),
+            { tokenizer:decode(sp_ids) }, "SentencePiece decode_batch tensor IDs " .. model.name)
+        list_equal(tokenizer:convert_ids_to_tokens(sp_tensor), tokenizer:convert_ids_to_tokens(sp_ids),
+            "SentencePiece convert_ids_to_tokens tensor " .. model.name)
         assert(tokenizer:decode({ tokenizer:unk_id() }) == model.unk_surface, "SentencePiece unk surface " .. model.name)
         assert(tokenizer:decode({ tokenizer:bos_id(), tokenizer:eos_id() }) == model.control_decode,
             "SentencePiece control decode " .. model.name)

@@ -43,10 +43,67 @@ check.fails("non-empty matrix", function() sm.linalg.cond(sm.zeros({ 2, 0 })) en
 check.fails("rcond must be positive", function()
     sm.linalg.matrix_rank(identity, { rcond = 0 })
 end)
+local threshold_matrix = tensor({ 4, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0.01, 0, 0, 0, 0, 0 }, { 4, 4 })
+check.tensor(sm.linalg.matrix_rank(threshold_matrix, { rtol = 0.1 }), {}, { 2 })
+check.tensor(sm.linalg.matrix_rank(threshold_matrix, { atol = 0.1 }), {}, { 2 })
+check.tensor(sm.linalg.matrix_rank(threshold_matrix, { rtol = 0 }), {}, { 3 })
+check.tensor(sm.linalg.matrix_rank(threshold_matrix, { rtol = 1e-4, atol = 0.02 }), {}, { 2 })
+check.fails("rcond and rtol cannot be combined", function()
+    sm.linalg.matrix_rank(threshold_matrix, { rcond = 0.1, rtol = 0.1 })
+end)
+check.fails("rtol must be non-negative and finite", function()
+    sm.linalg.matrix_rank(threshold_matrix, { rtol = -1 })
+end)
+check.fails("atol must be non-negative and finite", function()
+    sm.linalg.matrix_rank(threshold_matrix, { atol = 0 / 0 })
+end)
+local symmetric_indef = tensor({ -2, 0, 0, 0, 4, 0, 0, 0, 0 }, { 3, 3 })
+check.tensor(sm.linalg.matrix_rank(symmetric_indef, { hermitian = true }), {}, { 2 })
+check.tensor(sm.linalg.matrix_rank(symmetric_indef, { hermitian = true, atol = 3 }), {}, { 1 })
+check.fails("hermitian input must be square", function()
+    sm.linalg.matrix_rank(tall, { hermitian = true })
+end)
+check.fails("hermitian must be a boolean", function()
+    sm.linalg.matrix_rank(identity, { hermitian = 1 })
+end)
 check.fails("unknown linalg.matrix_rank option", function()
     sm.linalg.matrix_rank(identity, { extra = 1 })
 end)
 check.fails("unknown linalg.cond option", function()
     sm.linalg.cond(identity, { rcond = 1 })
 end)
-print("PASS linalg.matrix_rank and linalg.cond 2D/batched/rank-deficient/rcond/validation")
+local cond_matrix = tensor({ 4, 1, 2, 3 }, { 2, 2 })
+local cond_expected = { [2] = 2.6180339887498945, [-2] = 0.3819660112501052, [1] = 3,
+    [-1] = 2, [math.huge] = 3.0000000000000004, [-math.huge] = 2, ["fro"] = 3.0000000000000004, ["nuc"] = 5 }
+for _, p in ipairs({ 2, -2, 1, -1, math.huge, -math.huge, "fro", "nuc" }) do
+    check.tensor(sm.linalg.cond(cond_matrix, { p = p }), {}, { cond_expected[p] }, 1e-9)
+end
+local cond_batch = tensor({ 4, 0, 0, 2, 1, 2, 2, 1 }, { 2, 2, 2 })
+local cond_batch_expected = {
+    [2] = { 2, 3 }, [-2] = { 0.5, 1 / 3 }, [1] = { 2, 3 }, [-1] = { 0.5, 3 },
+    [math.huge] = { 2, 3 }, [-math.huge] = { 0.5, 3 }, ["fro"] = { 2.5, 10 / 3 }, ["nuc"] = { 4.5, 16 / 3 },
+}
+for _, p in ipairs({ 2, -2, 1, -1, math.huge, -math.huge, "fro", "nuc" }) do
+    check.tensor(sm.linalg.cond(cond_batch, { p = p }), { 2 }, cond_batch_expected[p], 1e-9)
+end
+local cond_compiled = sm.jit(function(value) return sm.linalg.cond(value, { p = "nuc" }) end)
+check.tensor(cond_compiled(cond_matrix), {}, { 5 }, 1e-9)
+check.tensor(sm.linalg.cond(zero, { p = -2 }), {}, { 0 }, 0)
+check.tensor(sm.linalg.cond(rank_def, { p = -2 }), {}, { 0 }, 0)
+check.fails("non-2 p requires a square matrix", function() sm.linalg.cond(tall, { p = 1 }) end)
+check.fails("non-2 p requires a square matrix", function() sm.linalg.cond(tall, { p = "fro" }) end)
+check.fails("p must be 2", function() sm.linalg.cond(identity, { p = 3 }) end)
+check.fails("sweeps and tol require p = 2 or -2", function()
+    sm.linalg.cond(identity, { p = 1, sweeps = 4 })
+end)
+check.fails("singular", function() sm.linalg.cond(rank_def, { p = 1 }) end)
+do
+    local tangent = tensor({ 0.1, -0.2, 0.3, 0.4 }, { 2, 2 })
+    local primal, derivative = sm.jvp(function(value)
+        return sm.linalg.cond(value, { p = "nuc" })
+    end, { cond_matrix }, { tangent })
+    assert(primal:numel() == 1 and derivative:numel() == 1 and derivative:cast("float32"):isfinite():all():get())
+    local mapped = sm.vmap(function(value) return sm.linalg.cond(value, { p = "nuc" }) end)(cond_batch)
+    check.tensor(mapped, { 2 }, cond_batch_expected["nuc"], 1e-9)
+end
+print("PASS linalg.matrix_rank and linalg.cond 2D/batched/rank-deficient/p-norm/JVP/vmap/rcond/validation")

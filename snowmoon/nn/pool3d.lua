@@ -2,9 +2,19 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local Module = require("snowmoon.nn.module")
+local capture = require("snowmoon.core.capture")
 local layout = require("snowmoon.core.layout")
+local precision = require("snowmoon.core.precision")
+local replay = require("snowmoon.core.replay")
 local registry = require("snowmoon.ops.registry")
 local spatial = require("snowmoon.nn.spatial")
+
+local function storage_cast(output, input)
+    local storage = precision.activation_storage(input:device(), input:dtype(),
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+    return storage and output:cast(storage) or output
+end
 
 local function forward(self, input)
     if input:dtype() == "bfloat16" then
@@ -12,8 +22,8 @@ local function forward(self, input)
             self.dilation, self.maximum, self.ceil_mode, self.include_padding,
             self.divisor):cast("bfloat16")
     end
-    return registry.call("pool3d", input, self.kernel, self.stride, self.padding, self.dilation,
-        self.maximum, self.ceil_mode, self.include_padding, self.divisor)
+    return storage_cast(registry.call("pool3d", input, self.kernel, self.stride, self.padding, self.dilation,
+        self.maximum, self.ceil_mode, self.include_padding, self.divisor), input)
 end
 
 local function constructor(maximum, name)
@@ -57,9 +67,10 @@ local function adaptive_forward(self, input)
     for axis = 1, rank do size[axis] = self.size[axis] or shape[axis + 1] end
     if rank == 2 then
         local volume = registry.call("stack_axis", input, 2)
-        return registry.call("adaptive_pool3d", volume, { 1, size[1], size[2] }, self.maximum):select(2, 1)
+        return storage_cast(registry.call("adaptive_pool3d", volume, { 1, size[1], size[2] },
+            self.maximum):select(2, 1), input)
     end
-    return registry.call("adaptive_pool3d", input, size, self.maximum)
+    return storage_cast(registry.call("adaptive_pool3d", input, size, self.maximum), input)
 end
 
 local function adaptive(rank, maximum)

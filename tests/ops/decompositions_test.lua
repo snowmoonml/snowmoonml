@@ -117,6 +117,19 @@ end)
 check.fails("unknown linalg.eigh option", function()
     linalg.eigh(eigh32, { pivot = true })
 end)
+do
+    local raw = sm.tensor({ 2, 9, 0, 3 }, { 2, 2 }, { dtype = "float64" })
+    check.tensor(linalg.eigh(raw, { uplo = "L" }), { 2 }, { 2, 3 }, 1e-10)
+    local upper_values = linalg.eigh(raw, { uplo = "U" })
+    check.tensor(upper_values, { 2 }, { -6.513878188659973, 11.513878188659973 }, 1e-9)
+    check.tensor(linalg.eigvalsh(raw, { uplo = "L" }), { 2 }, { 2, 3 }, 1e-10)
+    local raw3 = sm.tensor({ 4, 99, 98, 1, 5, 97, 2, 3, 6 }, { 3, 3 }, { dtype = "float64" })
+    check.tensor(linalg.eigvalsh(raw3, { uplo = "L" }), { 3 },
+        { 2.194397166623187, 3.386770160637202, 9.41883267273961 }, 1e-7)
+    check.tensor(linalg.eigvalsh(raw3, { uplo = "U" }), { 3 },
+        { -94.73205080756888, -91.26794919243112, 201 }, 1e-7)
+    check.fails("uplo must be 'L' or 'U'", function() linalg.eigh(raw, { uplo = "X" }) end)
+end
 if device == "cpu" then
     local n = 16
     local data = {}
@@ -195,6 +208,31 @@ for _, name in ipairs({ "svd32", "svd23", "svd33", "svd_batch" }) do
     assert_close(left:transpose(rank - 1, rank):matmul(left), identity(batch_shape), name .. " left orthogonality")
     assert_close(right:matmul(right:transpose(rank - 1, rank)), identity(batch_shape), name .. " right orthogonality")
 end
+for _, name in ipairs({ "svd32", "svd23", "svd33", "svd_batch" }) do
+    local matrix = from_fixture(name)
+    local left, singular, right = linalg.svd(matrix, { full_matrices = true })
+    expect(name .. "_values", singular)
+    local rank = #matrix:shape()
+    local rows, columns = matrix:shape()[rank - 1], matrix:shape()[rank]
+    local k = math.min(rows, columns)
+    assert(left:shape()[rank - 1] == rows and left:shape()[rank] == rows, name .. " full left shape")
+    assert(right:shape()[rank - 1] == columns and right:shape()[rank] == columns, name .. " full right shape")
+    local left_reduced = left:slice(rank, 1, k)
+    local right_reduced = right:slice(rank - 1, 1, k)
+    local reconstruction = left_reduced:matmul(diagonal_batch(singular)):matmul(right_reduced)
+    assert_close(reconstruction, matrix, name .. " full reconstruction")
+    local prefix = {}
+    for index = 1, rank - 2 do prefix[index] = matrix:shape()[index] end
+    local left_shape, right_shape = {}, {}
+    for index = 1, #prefix do left_shape[index], right_shape[index] = prefix[index], prefix[index] end
+    left_shape[#left_shape + 1], left_shape[#left_shape + 2] = rows, rows
+    right_shape[#right_shape + 1], right_shape[#right_shape + 2] = columns, columns
+    assert_close(left:transpose(rank - 1, rank):matmul(left), identity(left_shape), name .. " full left orthogonality")
+    assert_close(right:matmul(right:transpose(rank - 1, rank)), identity(right_shape), name .. " full right orthogonality")
+end
+check.fails("full_matrices must be a boolean", function()
+    linalg.svd(from_fixture("svd23"), { full_matrices = 1 })
+end)
 local zero_matrix = sm.zeros({ 3, 2 }, { device = device, dtype = "float64" })
 local zero_left, zero_singular, zero_right = linalg.svd(zero_matrix)
 check.tensor(zero_singular, { 2 }, { 0, 0 })
@@ -293,7 +331,22 @@ local jit_q, jit_r = qr_compiled(qr_input)
 assert_close(jit_r:abs(), qr_r:abs(), "qr JIT upper", 1e-5)
 assert_close(jit_q:matmul(jit_r), qr_input, "qr JIT reconstruction", 1e-5)
 check.fails("matrix with at least two dimensions", function() linalg.qr(sm.tensor({ 1, 2 })) end)
-check.fails("mode must be 'reduced' or 'complete'", function() linalg.qr(qr_input, { mode = "r" }) end)
+local empty_qr, r_only = linalg.qr(qr_input, { mode = "r" })
+assert(#empty_qr:shape() == 1 and empty_qr:shape()[1] == 0)
+assert(empty_qr:dtype() == qr_input:dtype() and empty_qr:device() == qr_input:device())
+assert_close(r_only, qr_r, "qr mode r upper")
+local qr_compiled_r = sm.jit(function(value) return linalg.qr(value, { mode = "r" }) end)
+local jit_empty_qr, jit_r_only = qr_compiled_r(qr_input)
+assert(#jit_empty_qr:shape() == 1 and jit_empty_qr:shape()[1] == 0 and jit_empty_qr:dtype() == qr_input:dtype())
+assert_close(jit_r_only, r_only, "qr mode r JIT upper", 1e-5)
+local qr_grad = sm.grad(function(value)
+    local _, upper = linalg.qr(value, { mode = "r" })
+    return upper:sum()
+end)(from_fixture("qr32", "float32"))
+assert(qr_grad:shape()[1] == 3 and qr_grad:shape()[2] == 2 and qr_grad:cast("float32"):isfinite():all():get())
+check.fails("mode must be 'reduced', 'complete', or 'r'", function()
+    linalg.qr(qr_input, { mode = "bogus" })
+end)
 check.fails("unknown linalg.qr option", function() linalg.qr(qr_input, { sweeps = 2 }) end)
 check.fails("batch dimensions must be positive", function()
     linalg.qr(sm.zeros({ 0, 2, 3 }, { device = device }))
@@ -395,4 +448,92 @@ do
     check.tensor(compiled_values, { 2, 2, 3 }, higher_rank_fixture.spd_rank4_eigh_values.values, 1e-8)
 end
 
-print("PASS " .. device .. " eigendecomposition, SVD, and QR reconstructions, orthogonality, gradients, and JIT")
+do
+    local function lu_check(values, shape, tolerance)
+        local matrix = sm.tensor(values, shape, { device = device, dtype = "float64" })
+        local pmat, lower, upper = sm.linalg.lu(matrix)
+        local rank = #shape
+        local rows, columns = shape[rank - 1], shape[rank]
+        local k = math.min(rows, columns)
+        assert(pmat:shape()[rank - 1] == rows and pmat:shape()[rank] == rows)
+        assert(lower:shape()[rank - 1] == rows and lower:shape()[rank] == k)
+        assert(upper:shape()[rank - 1] == k and upper:shape()[rank] == columns)
+        assert_close(pmat:matmul(lower):matmul(upper), matrix,
+            "LU reconstruction " .. table.concat(shape, "x"), tolerance or 1e-10)
+        for row = 1, rows do
+            for column = 1, k do
+                if row == column then
+                    assert(math.abs(lower:get(row, column) - 1) <= 1e-10)
+                elseif row < column then
+                    assert(math.abs(lower:get(row, column)) <= 1e-12)
+                end
+            end
+        end
+        for row = 1, k do
+            for column = 1, columns do
+                if row > column then assert(math.abs(upper:get(row, column)) <= 1e-12) end
+            end
+        end
+        return pmat, lower, upper
+    end
+    local lu2_p, lu2_l, lu2_u = lu_check({ 4, 1, 2, 3 }, { 2, 2 })
+    lu_check({ 1, 2, 3, 4, 5, 6 }, { 3, 2 })
+    lu_check({ 1, 2, 3, 4, 5, 6 }, { 2, 3 })
+    lu_check({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }, { 4, 4 })
+    local lu_batch = sm.tensor({ 4, 1, 2, 3, 1, 2, 3, 5 }, { 2, 2, 2 }, { device = device, dtype = "float64" })
+    local batch_p, batch_l, batch_u = linalg.lu(lu_batch)
+    assert(batch_p:shape()[1] == 2 and batch_l:shape()[1] == 2 and batch_u:shape()[1] == 2)
+    assert_close(batch_p:matmul(batch_l):matmul(batch_u), lu_batch, "batched LU reconstruction")
+    assert_close(sm.lu(lu_batch), batch_p, "top-level lu alias")
+    local method_p, method_l, method_u = lu_batch:lu()
+    assert_close(method_p:matmul(method_l):matmul(method_u), lu_batch, "Tensor:lu method")
+    local compiled_lu = sm.jit(linalg.lu)
+    local jit_p, jit_l, jit_u = compiled_lu(lu_batch)
+    assert_close(jit_p:matmul(jit_l):matmul(jit_u), lu_batch, "LU JIT reconstruction")
+    local mapped_mats = sm.stack({
+        sm.tensor({ 4, 1, 2, 3 }, { 2, 2 }, { device = device, dtype = "float64" }),
+        sm.tensor({ 1, 2, 3, 5 }, { 2, 2 }, { device = device, dtype = "float64" }),
+    }, 1)
+    local mapped_p, mapped_l, mapped_u = sm.vmap(linalg.lu)(mapped_mats)
+    assert_close(mapped_p:matmul(mapped_l):matmul(mapped_u), mapped_mats, "LU vmap reconstruction")
+    local lu_grad = sm.grad(function(value)
+        local _, _, upper = linalg.lu(value)
+        return upper:sum()
+    end)(sm.tensor({ 4, 1, 2, 3 }, { 2, 2 }, { device = device, dtype = "float64" }))
+    assert(lu_grad:shape()[1] == 2 and lu_grad:shape()[2] == 2 and lu_grad:cast("float32"):isfinite():all():get())
+    local lu_noncontiguous = sm.tensor({ 4, 1, 2, 3 }, { 2, 2 }, { device = device, dtype = "float64" }):transpose(1, 2)
+    local nc_p, nc_l, nc_u = linalg.lu(lu_noncontiguous)
+    assert_close(nc_p:matmul(nc_l):matmul(nc_u), lu_noncontiguous, "non-contiguous LU reconstruction")
+    local lu_f32 = sm.tensor({ 4, 1, 2, 3 }, { 2, 2 }, { device = device, dtype = "float32" })
+    local f32_p, f32_l, f32_u = linalg.lu(lu_f32)
+    assert_close(f32_p:matmul(f32_l):matmul(f32_u), lu_f32, "LU float32 reconstruction", 2e-5)
+    check.fails("linalg.lu matrix is singular", function()
+        linalg.lu(sm.zeros({ 2, 2 }, { device = device, dtype = "float64" }))
+    end)
+    check.fails("at least two dimensions", function() linalg.lu(sm.ones({ 2 })) end)
+    check.fails("non-empty matrix", function() linalg.lu(sm.zeros({ 0, 2 })) end)
+end
+do
+    local lu_input = sm.tensor({ 4, 1, 2, 3 }, { 2, 2 }, { device = device, dtype = "float64" })
+    local lu_tangent = sm.tensor({ 0.2, -0.1, 0.3, 0.4 }, { 2, 2 }, { device = device, dtype = "float64" })
+    local primal, tangent = sm.jvp(function(value)
+        local _, _, upper = linalg.lu(value)
+        return upper:sum()
+    end, { lu_input }, { lu_tangent })
+    assert(primal:numel() == 1 and tangent:numel() == 1 and tangent:cast("float32"):isfinite():all():get())
+    local qr_r_primal, qr_r_tangent = sm.jvp(function(value)
+        local _, upper = linalg.qr(value, { mode = "r" })
+        return upper:sum()
+    end, { lu_input }, { lu_tangent })
+    assert(qr_r_primal:numel() == 1 and qr_r_tangent:numel() == 1 and qr_r_tangent:cast("float32"):isfinite():all():get())
+    local hessian_vector = sm.grad(function(value)
+        local gradient = sm.grad(function(inner)
+            local _, _, upper = linalg.lu(inner)
+            return upper:sum()
+        end)(value)
+        return gradient:sum()
+    end)(lu_input)
+    assert(hessian_vector:shape()[1] == 2 and hessian_vector:shape()[2] == 2
+        and hessian_vector:cast("float32"):isfinite():all():get())
+end
+print("PASS " .. device .. " eigendecomposition, SVD, QR, and LU reconstructions, orthogonality, gradients, JVP/HVP, vmap, and JIT")

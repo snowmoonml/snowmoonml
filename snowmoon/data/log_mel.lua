@@ -12,9 +12,28 @@ local function mel(hertz)
 end
 
 -- A periodic Hann window and HTK mel triangles integrated on a mel scale.
-return function(sample_rate, frame_size, hop_size, bands)
+return function(sample_rate, frame_size, hop_size, bands, options)
     assert(positive_integer(sample_rate) and positive_integer(frame_size) and frame_size >= 2
         and positive_integer(hop_size) and positive_integer(bands), "invalid log-mel dimensions")
+    assert(options == nil or type(options) == "table", "log_mel options must be a table")
+    options = options or {}
+    for key in pairs(options) do
+        assert(key == "fmin" or key == "fmax" or key == "power" or key == "amin",
+            "unknown log_mel option: " .. tostring(key))
+    end
+    local function finite(value, label)
+        assert(type(value) == "number" and value == value and math.abs(value) < math.huge,
+            "log_mel " .. label .. " must be a finite number")
+        return value
+    end
+    local fmin = finite(options.fmin == nil and 0 or options.fmin, "fmin")
+    local fmax = finite(options.fmax == nil and sample_rate / 2 or options.fmax, "fmax")
+    assert(fmin >= 0 and fmin < fmax and fmax <= sample_rate / 2,
+        "log_mel requires 0 <= fmin < fmax <= Nyquist")
+    local power = finite(options.power == nil and 2 or options.power, "power")
+    assert(power > 0, "log_mel power must be positive")
+    local amin = finite(options.amin == nil and 1e-10 or options.amin, "amin")
+    assert(amin > 0, "log_mel amin must be positive")
     local fft_size = 2
     while fft_size < frame_size do fft_size = fft_size * 2 end
     local spectrum = fft(fft_size)
@@ -22,15 +41,19 @@ return function(sample_rate, frame_size, hop_size, bands)
     for i = 1, frame_size do
         window[i] = 0.5 - 0.5 * math.cos(2 * math.pi * (i - 1) / frame_size)
     end
-    local mel_step = mel(sample_rate / 2) / (bands + 1)
+    local mel_min, mel_max = mel(fmin), mel(fmax)
+    local mel_step = (mel_max - mel_min) / (bands + 1)
     for band = 1, bands do
         local first, weights
         for bin = 0, fft_size / 2 do
-            local distance = math.abs(mel(bin * sample_rate / fft_size) / mel_step - band)
-            if distance < 1 then
-                weights = weights or {}
-                first = first or (bin + 1)
-                weights[#weights + 1] = 1 - distance
+            local hertz = bin * sample_rate / fft_size
+            if hertz >= fmin and hertz <= fmax then
+                local distance = math.abs((mel(hertz) - mel_min) / mel_step - band)
+                if distance < 1 then
+                    weights = weights or {}
+                    first = first or (bin + 1)
+                    weights[#weights + 1] = 1 - distance
+                end
             end
         end
         assert(weights, "log-mel filter has no FFT bins")
@@ -47,9 +70,10 @@ return function(sample_rate, frame_size, hop_size, bands)
             for _, filter in ipairs(filters) do
                 local energy = 0
                 for i, weight in ipairs(filter.weights) do
-                    energy = energy + weight * real[filter.first + i - 1]
+                    local bin = real[filter.first + i - 1]
+                    energy = energy + weight * (power == 2 and bin or bin ^ (power / 2))
                 end
-                values[#values + 1] = math.log(math.max(energy, 1e-10))
+                values[#values + 1] = math.log(math.max(energy, amin))
             end
         end
         return values, frames

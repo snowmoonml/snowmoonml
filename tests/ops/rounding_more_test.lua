@@ -80,4 +80,21 @@ check.fails("rank-2 tensors", function() sm.block_diag({ sm.tensor({ 1, 2 }, { 2
 check.fails("share dtype and device", function()
     sm.block_diag({ a, sm.cast(b, "bfloat16") })
 end)
-print("PASS fmod/frac, rot90, tril/triu_indices, cartesian_prod, block_diag, BF16, gradients, validation")
+do
+    local ja = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 })
+    local jb = sm.tensor({ 5, 6 }, { 1, 2 })
+    local compiled = sm.jit(function(x, y) return sm.block_diag({ x, y }) end)(ja, jb)
+    check.tensor(compiled, { 3, 4 }, { 1, 2, 0, 0, 3, 4, 0, 0, 0, 0, 5, 6 }, 0)
+    local mapped = sm.vmap(function(x) return sm.block_diag({ x, x }) end)(sm.stack({ ja, ja }, 1))
+    assert(table.concat(mapped:shape(), "x") == "2x4x4")
+    check.tensor(mapped:select(1, 1), { 4, 4 }, {
+        1, 2, 0, 0, 3, 4, 0, 0, 0, 0, 1, 2, 0, 0, 3, 4,
+    }, 0)
+    local jvp_primal, jvp_tangent = sm.jvp(function(x, y)
+        return sm.block_diag({ x, y })
+    end, { a, b }, { sm.ones({ 2, 2 }), sm.tensor({ 1, 0 }, { 1, 2 }) })
+    check.tensor(jvp_primal, { 3, 4 }, { 1, 2, 0, 0, 3, 4, 0, 0, 0, 0, 5, 6 }, 0)
+    check.tensor(jvp_tangent, { 3, 4 }, { 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0 }, 0)
+    check.fails("rank-2 tensors", function() sm.jit(function(x) return sm.block_diag({ x }) end)(sm.ones({ 2, 2, 2 })) end)
+end
+print("PASS fmod/frac, rot90, tril/triu_indices, cartesian_prod, block_diag JIT/vmap/JVP, BF16, gradients, validation")

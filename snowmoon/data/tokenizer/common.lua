@@ -1,6 +1,8 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local tensor = require("snowmoon.core.tensor")
+
 local batch_encoding = require("snowmoon.data.batch_encoding")
 local text = require("snowmoon.data.tokenizer.text")
 
@@ -406,6 +408,42 @@ local function build_vocab(input, special_tokens, added_tokens, name)
     return tokens, map
 end
 
+local function normalize_id_input(value, label)
+    if type(value) == "table" then
+        local state = tensor.state(value)
+        if state then
+            assert(#state.shape == 1, label .. " expects a 1D ID tensor")
+            assert(state.buffer.dtype == "int32" or state.buffer.dtype == "int64",
+                label .. " ID tensor must use int32 or int64")
+            local ids = {}
+            for index = 1, state.shape[1] do ids[index] = tonumber(value:get(index)) end
+            return ids
+        end
+        return value
+    end
+    error(label .. " expects an ID array", 0)
+end
+
+local function normalize_id_batch(value, label)
+    if type(value) == "table" then
+        local state = tensor.state(value)
+        if state then
+            assert(#state.shape == 2, label .. " expects a 2D ID tensor")
+            assert(state.buffer.dtype == "int32" or state.buffer.dtype == "int64",
+                label .. " ID tensor must use int32 or int64")
+            local rows = {}
+            for row = 1, state.shape[1] do
+                local ids = {}
+                for column = 1, state.shape[2] do ids[column] = tonumber(value:get(row, column)) end
+                rows[row] = ids
+            end
+            return rows
+        end
+        return value
+    end
+    error(label .. " expects an ID array array", 0)
+end
+
 local function encode_batch_dispatch(self, texts, options, kind)
     return batch_encoding.encode_batch(self, texts, options, kind)
 end
@@ -420,6 +458,8 @@ return {
     copy_strings = copy_strings,
     default = default,
     encode_batch_dispatch = encode_batch_dispatch,
+    normalize_id_input = normalize_id_input,
+    normalize_id_batch = normalize_id_batch,
     is_added_word_char = is_added_word_char,
     literal_boundaries_ok = literal_boundaries_ok,
     map_normalized_span = map_normalized_span,

@@ -295,6 +295,47 @@ check.fails("finite maximum", function()
         { max_new_tokens = 3, no_repeat_ngram_size = 1 })
 end)
 
+-- suppress_tokens and begin_suppress_tokens ----------------------------------
+local suppress_model = constant_forward({ 5, 4, 3, 2 }, 4)
+local suppress_prompt = prompt_tensor({ { 1 } })
+local suppressed = sm.generation.generate(suppress_model, suppress_prompt,
+    { max_new_tokens = 2, suppress_tokens = { 1 } })
+equal_rows(rows(suppressed.sequences), { { 1, 2, 2 } }, "suppress_tokens every step")
+local begin_suppressed = sm.generation.generate(suppress_model, suppress_prompt,
+    { max_new_tokens = 2, begin_suppress_tokens = { 1 } })
+equal_rows(rows(begin_suppressed.sequences), { { 1, 2, 1 } }, "begin_suppress_tokens first step")
+local disabled_suppress = sm.generation.generate(suppress_model, suppress_prompt,
+    { max_new_tokens = 2, suppress_tokens = false, begin_suppress_tokens = false })
+equal_rows(rows(disabled_suppress.sequences), { { 1, 1, 1 } }, "disabled suppress options")
+local suppressed_eos_model = constant_forward({ 1, 1, 1, 5 }, 4)
+local suppressed_eos = sm.generation.generate(suppressed_eos_model, suppress_prompt,
+    { max_new_tokens = 2, eos_token_id = 4, suppress_tokens = { 4 } })
+equal_rows(rows(suppressed_eos.sequences), { { 1, 1, 1 } }, "suppress_tokens masks EOS")
+check.fails("generation suppress_tokens", function()
+    sm.generation.generate(suppress_model, suppress_prompt,
+        { max_new_tokens = 1, suppress_tokens = { 5 } })
+end)
+check.fails("generation begin_suppress_tokens", function()
+    sm.generation.generate(suppress_model, suppress_prompt,
+        { max_new_tokens = 1, begin_suppress_tokens = { 0 } })
+end)
+local min_keep_model = constant_forward({ 5, 5, 1, 1 }, 4)
+local min_keep_out = sm.generation.generate(min_keep_model, suppress_prompt, {
+    max_new_tokens = 64, do_sample = true, source = sm.random.key(91),
+    top_p = 0.01, min_tokens_to_keep = 2,
+})
+local min_keep_seen = { [1] = false, [2] = false }
+local min_keep_rows = rows(min_keep_out.sequences)
+for index = 3, #min_keep_rows[1] do
+    local token = min_keep_rows[1][index]
+    assert(token == 1 or token == 2, "min_tokens_to_keep admitted a filtered token")
+    min_keep_seen[token] = true
+end
+assert(min_keep_seen[1] and min_keep_seen[2])
+check.fails("generation min_tokens_to_keep must be an integer >= 1", function()
+    sm.generation.generate(min_keep_model, suppress_prompt, { max_new_tokens = 1, min_tokens_to_keep = 0 })
+end)
+
 -- min_new_tokens and min_length suppress EOS ---------------------------------
 local eos_model = constant_forward({ 1, 1, 1, 5 }, 4)
 local min_new = sm.generation.generate(eos_model, prompt_tensor({ { 1 } }),
@@ -1091,6 +1132,14 @@ check.fails("speculative generation does not support bad_words_ids", function()
     sm.generation.generate(spec_forward, spec_prompt, { max_new_tokens = 1,
         assistant_model = spec_assistant, bad_words_ids = { { 2 } } })
 end)
+check.fails("speculative generation does not support suppress token options", function()
+    sm.generation.generate(spec_forward, spec_prompt, { max_new_tokens = 1,
+        assistant_model = spec_assistant, suppress_tokens = { 2 } })
+end)
+check.fails("speculative generation does not support min_tokens_to_keep", function()
+    sm.generation.generate(spec_forward, spec_prompt, { max_new_tokens = 1,
+        assistant_model = spec_assistant, min_tokens_to_keep = 2 })
+end)
 check.fails("speculative generation does not support forced token options", function()
     sm.generation.generate(spec_forward, spec_prompt, { max_new_tokens = 1,
         assistant_model = spec_assistant, forced_tokens = { 2 } })
@@ -1784,4 +1833,33 @@ fails("row_stopping_criteria[1] result entry 1 must be a boolean", function()
     })
 end)
 
-print("PASS " .. device .. " generation: greedy, sampling, beam search, beam indices, beam sampling, diverse beam groups, processors, stopping, streaming, row stopping, cache, speculative decoding, and validation")
+do
+    local bias_prompt = prompt_tensor({ { 1 } }, "int64")
+    local bias_forward = function(ids) return deterministic_logits(ids, 6) end
+    local biased = sm.generation.generate(bias_forward, bias_prompt, { max_new_tokens = 1, logit_bias = { [3] = 100 } })
+    local biased_rows = rows(biased.sequences)
+    assert(#biased_rows == 1 and biased_rows[1][1] == 1 and biased_rows[1][2] == 3,
+        "positive logit_bias must select biased token")
+    local suppressed = sm.generation.generate(bias_forward, bias_prompt, { max_new_tokens = 1, logit_bias = { [1] = 100 } })
+    local suppressed_rows = rows(suppressed.sequences)
+    assert(suppressed_rows[1][2] == 1)
+    check.fails("generation logit_bias must be a table", function()
+        sm.generation.generate(bias_forward, bias_prompt, { max_new_tokens = 1, logit_bias = 1 })
+    end)
+    check.fails("generation logit_bias token ID must be a positive exact integer", function()
+        sm.generation.generate(bias_forward, bias_prompt, { max_new_tokens = 1, logit_bias = { [0] = 1 } })
+    end)
+    check.fails("generation logit_bias values must be finite numbers", function()
+        sm.generation.generate(bias_forward, bias_prompt, { max_new_tokens = 1, logit_bias = { [2] = 0 / 0 } })
+    end)
+    check.fails("generation logit_bias token exceeds vocabulary size", function()
+        sm.generation.generate(bias_forward, bias_prompt, { max_new_tokens = 1, logit_bias = { [99] = 1 } })
+    end)
+    check.fails("speculative generation does not support logit_bias", function()
+        sm.generation.generate(bias_forward, bias_prompt, {
+            max_new_tokens = 1, assistant_model = bias_forward, logit_bias = { [3] = 100 },
+        })
+    end)
+end
+
+print("PASS " .. device .. " generation: greedy, sampling, beam search, beam indices, beam sampling, diverse beam groups, processors, logit bias, stopping, streaming, row stopping, cache, speculative decoding, and validation")

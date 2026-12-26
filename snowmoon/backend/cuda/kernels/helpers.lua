@@ -133,6 +133,9 @@ __device__ float decode_bfloat16(unsigned short bits)
     return __uint_as_float((unsigned int)bits << 16);
 }
 
+]=]
+
+local softmax_input_helper = [=[
 __device__ float softmax_row_input(const sm_softmax_rows &args, sm_index row, int column)
 {
     const sm_index index = row * args.width + column;
@@ -158,5 +161,6 @@ __device__ bool dropout_keep(sm_index index, unsigned int seed, unsigned int thr
 return {
     pointwise_helpers = pointwise_helpers,
     bfloat16_helpers = bfloat16_helpers,
+    softmax_input_helper = softmax_input_helper,
     dropout_helper = dropout_helper,
 }

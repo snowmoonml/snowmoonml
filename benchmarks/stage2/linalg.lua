@@ -144,8 +144,9 @@ end
 local eigh_ms = timed(function() sm.linalg.eigh(matrix8) end, 5)
 local svd_ms = timed(function() sm.linalg.svd(matrix8) end, 5)
 local qr_ms = timed(function() sm.linalg.qr(matrix8) end, 5)
-print(("STAGE2 linalg timing_ms device=%s n=8 eigh=%.4f svd=%.4f qr=%.4f")
-    :format(device, eigh_ms, svd_ms, qr_ms))
+local lu_ms = timed(function() sm.linalg.lu(matrix8) end, 5)
+print(("STAGE2 linalg timing_ms device=%s n=8 eigh=%.4f svd=%.4f qr=%.4f lu=%.4f")
+    :format(device, eigh_ms, svd_ms, qr_ms, lu_ms))
 if device == "cpu" then
     local matrix32 = symmetric_float32(32)
     local values32, vectors32 = sm.linalg.eigh(matrix32)

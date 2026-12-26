@@ -84,6 +84,46 @@ writable:set_(8, 1, 1)
 assert(writable:get(1, 1) == 8 and keep[1][1] == 1)
 callback:free()
 
+do
+    local pointer_w, calls_w, callback_w, keep_w = foreign()
+    pointer_w[0].flags = 0
+    local writable = sm.from_dlpack(pointer_w, { copy = false })
+    assert(not tensor.state(writable).buffer.readonly)
+    writable:set_(9, 1, 1)
+    assert(keep_w[1][1] == 9)
+    writable = nil
+    jit.flush()
+    for _ = 1, 3 do collectgarbage("collect") end
+    assert(calls_w() == 1)
+    callback_w:free()
+
+    local pointer_bad, calls_bad, callback_bad, keep_bad = foreign()
+    pointer_bad[0].flags = 4
+    check.fails("sub-byte padded", function() sm.from_dlpack(pointer_bad, { copy = false }) end)
+    pointer_bad[0].flags = 8
+    check.fails("unsupported DLPack tensor flags", function() sm.from_dlpack(pointer_bad) end)
+    assert(calls_bad() == 0)
+    pointer_bad[0].flags = 2
+    local copied_flag = sm.from_dlpack(pointer_bad, { copy = false })
+    assert(not tensor.state(copied_flag).buffer.readonly)
+    copied_flag = nil
+    jit.flush()
+    for _ = 1, 3 do collectgarbage("collect") end
+    assert(calls_bad() == 1)
+    callback_bad:free()
+
+    local pointer_ro, calls_ro, callback_ro, keep_ro = foreign()
+    pointer_ro[0].flags = 1
+    local read_only_alias = sm.from_dlpack(pointer_ro, { copy = false })
+    assert(tensor.state(read_only_alias).buffer.readonly)
+    check.fails("read-only tensor storage", function() read_only_alias:set_(9, 1, 1) end)
+    read_only_alias = nil
+    jit.flush()
+    for _ = 1, 3 do collectgarbage("collect") end
+    assert(calls_ro() == 1 and keep_ro[1][1] == 1)
+    callback_ro:free()
+end
+
 if device == "cuda" then
     local runtime = require("snowmoon.backend.cuda.runtime").load()
     local source = sm.arange(1, 7, { device = device, dtype = "int32" }):reshape({ 2, 3 }):transpose(1, 2)
@@ -95,7 +135,12 @@ if device == "cuda" then
     dl.data, dl.ndim, dl.shape, dl.strides = state.buffer.data, 2, shape, strides
     dl.device.device_type, dl.device.device_id, dl.dtype.bits, dl.dtype.lanes = 2, runtime.device, 32, 1
     local pointer = ffi.cast("sm_dlpack_legacy *", managed)
-    check.fails("requires CPU storage", function() sm.from_dlpack(pointer, { copy = false }) end)
+    local alias = sm.from_dlpack(pointer, { copy = false })
+    assert(alias:dtype() == "int32" and alias:device() == "cuda")
+    check.tensor(alias, { 3, 2 }, { 1, 4, 2, 5, 3, 6 })
+    check.fails("read-only tensor storage", function() alias:set_(9, 1, 1) end)
+    alias = nil
+    sm.memory.scope(function() end)
     local result = sm.from_dlpack(pointer)
     assert(result:dtype() == "int32" and result:device() == "cuda")
     check.tensor(result, { 3, 2 }, { 1, 4, 2, 5, 3, 6 })

@@ -42,6 +42,7 @@ ASR_CHECKPOINT ?= $(ASR_DATA)/asr-1h.weights
 ASR_STEPS ?= 512
 ASR_OVERFIT_STEPS ?= 600
 ASR_DEVICE ?= cpu
+ONNX_PYTHON ?= python3
 
 ifeq ($(shell uname -s),Darwin)
 export MACOSX_DEPLOYMENT_TARGET ?= 11.0
@@ -49,9 +50,9 @@ endif
 
 .PHONY: luajit test test-ml test-cuda test-cuda-compile fuzz stability milestones cuda-bundle mnist tiny-gpt kws-fetch kws-features kws
 .PHONY: asr-features asr-train asr-evaluate asr-overfit asr-diagnose ctc-native dlpack-native
-.PHONY: quickstart rock check-install install test-rock test-release
+.PHONY: quickstart rock check-install install test-rock test-release test-onnx-external
 .PHONY: performance bench
-.PHONY: test-cuda-allocator test-cuda-lifetime test-cuda-soak test-cuda-trim test-cuda-slow test-cuda-distributed
+.PHONY: test-cuda-allocator test-cuda-lifetime test-cuda-soak test-cuda-trim test-cuda-slow test-cuda-distributed test-cuda-context-parallel
 .PHONY: metal-native test-metal test-rocm test-rocm-compile test-rocm-mnist
 luajit: $(LUAJIT_BUILD)/install/.ready
 
@@ -162,6 +163,11 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/ops/token_sampling_test.lua cpu
 	"$(LUAJIT)" tests/generation_test.lua cpu
 	"$(LUAJIT)" tests/generation_constrained_test.lua cpu
+	"$(LUAJIT)" -e 'require("tests.eval.eval_harness_test")("cpu")'
+	"$(LUAJIT)" tests/diagnostics_test.lua cpu
+	"$(LUAJIT)" tests/data/chat_test.lua cpu
+	"$(LUAJIT)" tests/optim/schedule_stateful_test.lua cpu
+	"$(LUAJIT)" tests/infrastructure_test.lua cpu
 	sh tests/training/random_resume.sh "$(LUAJIT)" cpu
 	"$(LUAJIT)" tests/ops/primitives/concat_test.lua cpu
 	"$(LUAJIT)" tests/ops/cast_conversion_test.lua cpu
@@ -176,6 +182,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" -e 'require("tests.metrics.standard_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.metrics.curves_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.metrics.text_test")("cpu")'
+	"$(LUAJIT)" tests/metrics/chrf_test.lua
 	"$(LUAJIT)" -e 'require("tests.metrics.weighted_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.metrics.report_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.metrics.multilabel_test")("cpu")'
@@ -184,6 +191,14 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/ops/einsum_test.lua cpu
 	"$(LUAJIT)" tests/ops/linalg_test.lua cpu
 	"$(LUAJIT)" tests/ops/decompositions_test.lua cpu
+	"$(LUAJIT)" tests/metrics/agreement_weighted_test.lua
+	"$(LUAJIT)" tests/metrics/report_zero_division_test.lua
+	"$(LUAJIT)" tests/nn/lp_pool_test.lua
+	"$(LUAJIT)" tests/nn/pool2d_ceil_test.lua
+	"$(LUAJIT)" -e 'require("tests.nn.pool2d_ceil_device_test")("cpu")'
+	"$(LUAJIT)" tests/nn/triplet_distance_test.lua
+	"$(LUAJIT)" tests/metrics/multilabel_fbeta_subset_test.lua
+	"$(LUAJIT)" tests/metrics/multilabel_confusion_test.lua
 	"$(LUAJIT)" tests/ops/pinv_test.lua
 	"$(LUAJIT)" tests/ops/linalg_rank_cond_test.lua
 	"$(LUAJIT)" tests/ops/lstsq_test.lua
@@ -191,6 +206,8 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/ops/matrix_power_test.lua
 	"$(LUAJIT)" tests/ops/diag_cross_test.lua
 	"$(LUAJIT)" tests/ops/diagonal_norm_test.lua
+	"$(LUAJIT)" tests/ops/cov_test.lua
+	"$(LUAJIT)" tests/ops/linalg_batch_ops_test.lua
 	"$(LUAJIT)" tests/ops/linalg_more_test.lua
 	"$(LUAJIT)" tests/ops/tensorinv_test.lua
 	"$(LUAJIT)" tests/ops/movedim_multi_dot_test.lua
@@ -263,6 +280,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/core/inspect_helpers_test.lua
 	"$(LUAJIT)" tests/core/allclose_test.lua
 	"$(LUAJIT)" tests/core/logspace_test.lua
+	"$(LUAJIT)" tests/core/geomspace_test.lua
 	"$(LUAJIT)" tests/ops/triangular_solve_test.lua
 	"$(LUAJIT)" tests/ops/primitives/reduction_axes_test.lua cpu
 	"$(LUAJIT)" tests/ops/primitives/cumsum_test.lua cpu
@@ -277,11 +295,14 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/autograd/higher_order_test.lua cpu
 	"$(LUAJIT)" tests/autograd/saved_versions_stress.lua cpu
 	"$(LUAJIT)" tests/autograd/forward_test.lua cpu
+	"$(LUAJIT)" tests/autograd/vmap_jvp_test.lua
+	"$(LUAJIT)" tests/autograd/grad_argnums_test.lua
 	"$(LUAJIT)" tests/jit/vmap_test.lua cpu
 	"$(LUAJIT)" tests/jit/module_test.lua cpu
 	"$(LUAJIT)" tests/jit/cuda_graph_test.lua cpu
 	"$(LUAJIT)" tests/backend/cuda/stream_test.lua cpu
 	"$(LUAJIT)" tests/distributed/data_parallel_test.lua cpu
+	"$(LUAJIT)" tests/distributed/context_parallel_test.lua cpu
 	"$(LUAJIT)" tests/nn/batch_norm_remat_test.lua cpu
 	"$(LUAJIT)" tests/nn/activation_linear_test.lua cpu
 	"$(LUAJIT)" tests/nn/activation_modules_test.lua
@@ -294,6 +315,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/nn/functional_namespace_test.lua
 	"$(LUAJIT)" tests/nn/batch_norm_functional_test.lua
 	"$(LUAJIT)" tests/nn/functional_more_namespace_test.lua
+	"$(LUAJIT)" tests/nn/pairwise_distance_module_test.lua
 	"$(LUAJIT)" tests/nn/nn_cdist_onehot_test.lua
 	"$(LUAJIT)" tests/nn/top_level_nn_exports_test.lua
 	"$(LUAJIT)" tests/nn/top_level_linear_extra_test.lua cpu
@@ -343,6 +365,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/nn/swish_test.lua
 	"$(LUAJIT)" tests/nn/logsumexp_module_test.lua
 	"$(LUAJIT)" tests/nn/dropout_nd_test.lua
+	"$(LUAJIT)" tests/nn/alpha_dropout_test.lua
 	"$(LUAJIT)" tests/nn/binary_hinge_loss_test.lua
 	"$(LUAJIT)" tests/nn/removal_clear_test.lua
 	"$(LUAJIT)" tests/nn/module_dict_test.lua
@@ -362,11 +385,16 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/nn/recurrent_test.lua cpu
 	"$(LUAJIT)" tests/nn/recurrent_stacked_test.lua cpu
 	"$(LUAJIT)" tests/nn/transformer_test.lua cpu
+	"$(LUAJIT)" tests/nn/attention_scope_test.lua cpu
+	"$(LUAJIT)" tests/nn/long_context_test.lua cpu
 	"$(LUAJIT)" -e 'require("tests.nn.llama_model_test")("cpu")'
 	"$(LUAJIT)" tests/nn/packed_documents_test.lua cpu
+	"$(LUAJIT)" -e 'require("tests.nn.llama_context_test")("cpu")'
 	"$(LUAJIT)" tests/nn/tinystories_generate_test.lua cpu
 	"$(LUAJIT)" tests/nn/llama_generate_test.lua cpu
+	"$(LUAJIT)" tests/nn/gpt2_generate_test.lua cpu
 	"$(LUAJIT)" -e 'require("tests.nn.gpt_neo_test")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.nn.gpt2_test")("cpu")'
 	"$(LUAJIT)" tests/nn/embedding_bag_test.lua cpu
 	"$(LUAJIT)" tests/nn/init_test.lua cpu
 	"$(LUAJIT)" tests/nn/init_extra_test.lua cpu
@@ -399,6 +427,8 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/data/tokenizer_test.lua
 	"$(LUAJIT)" tests/data/sentencepiece_test.lua
 	"$(LUAJIT)" tests/data/stream_test.lua
+	"$(LUAJIT)" tests/data/select_test.lua
+	"$(LUAJIT)" tests/data/writers_test.lua
 	"$(LUAJIT)" tests/data/jsonl_test.lua
 	"$(LUAJIT)" tests/data/csv_test.lua
 	"$(LUAJIT)" tests/data/shard_test.lua
@@ -411,6 +441,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/data/map_test.lua
 	"$(LUAJIT)" tests/data/filter_test.lua
 	"$(LUAJIT)" tests/data/array_test.lua
+	"$(LUAJIT)" tests/data/memmap_test.lua
 	"$(LUAJIT)" tests/data/range_test.lua
 	"$(LUAJIT)" tests/data/cycle_test.lua
 	"$(LUAJIT)" tests/data/filter_map_take_test.lua
@@ -521,6 +552,7 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/ops/sigmoid_softplus_test.lua cuda
 	"$(LUAJIT)" -e 'require("tests.nn.resize2d_test")("cuda")'
 	"$(LUAJIT)" -e 'require("tests.nn.pool2d_test")("cuda")'
+	"$(LUAJIT)" -e 'require("tests.nn.pool2d_ceil_device_test")("cuda")'
 	"$(LUAJIT)" tests/nn/group_norm_test.lua cuda
 	"$(LUAJIT)" tests/nn/binary_cross_entropy_test.lua cuda
 	"$(LUAJIT)" tests/nn/regression_loss_test.lua cuda
@@ -540,7 +572,15 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/checkpoint/safetensors_test.lua cuda
 	"$(LUAJIT)" tests/nn/lora_test.lua cuda
 	"$(LUAJIT)" tests/nn/kv_cache_test.lua cuda
+	"$(LUAJIT)" tests/nn/attention_scope_test.lua cuda
+	"$(LUAJIT)" tests/nn/long_context_test.lua cuda
 	"$(LUAJIT)" tests/nn/packed_documents_test.lua cuda
+	"$(LUAJIT)" -e 'require("tests.eval.eval_harness_test")("cuda")'
+	"$(LUAJIT)" tests/diagnostics_test.lua cuda
+	"$(LUAJIT)" tests/data/chat_test.lua cuda
+	"$(LUAJIT)" tests/optim/schedule_stateful_test.lua cuda
+	"$(LUAJIT)" tests/infrastructure_test.lua cuda
+	"$(LUAJIT)" -e 'require("tests.nn.llama_context_test")("cuda")'
 	"$(LUAJIT)" tests/data/document_mask_test.lua cuda
 	"$(LUAJIT)" tests/jit/onnx_export_test.lua cuda
 	"$(LUAJIT)" tests/autograd/value_and_grad_test.lua cuda
@@ -561,6 +601,12 @@ test-cuda: luajit dlpack-native
 
 test-cuda-distributed: luajit
 	sh tests/distributed/data_parallel.sh "$(LUAJIT)"
+
+test-cuda-context-parallel: luajit
+	sh tests/distributed/context_parallel.sh "$(LUAJIT)"
+
+test-onnx-external: luajit
+	PYTHON="$(ONNX_PYTHON)" sh scripts/check_onnx_external.sh
 
 test-cuda-compile: luajit
 	"$(LUAJIT)" tests/backend/cuda/compiler_integration_test.lua

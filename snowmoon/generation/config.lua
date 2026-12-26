@@ -13,7 +13,8 @@ local option_fields = {
     max_new_tokens = true, max_length = true, min_new_tokens = true, min_length = true,
     eos_token_id = true, pad_token_id = true,
     repetition_penalty = true, frequency_penalty = true, presence_penalty = true,
-    no_repeat_ngram_size = true, bad_words_ids = true,
+    no_repeat_ngram_size = true, bad_words_ids = true, suppress_tokens = true,
+    begin_suppress_tokens = true, min_tokens_to_keep = true, logit_bias = true,
     forced_bos_token_id = true, forced_eos_token_id = true, forced_tokens = true,
     prefix_allowed_tokens_fn = true, force_words_ids = true,
     length_penalty = true, early_stopping = true,
@@ -122,6 +123,24 @@ local function parse_bad_words_ids(value, eos_lookup)
     return always, conditional, all_tokens
 end
 
+local function parse_logit_bias(value)
+    if value == nil or value == false then return {} end
+    assert(type(value) == "table" and getmetatable(value) == nil,
+        "generation logit_bias must be a table mapping token IDs to biases")
+    local entries, seen = {}, {}
+    for key, bias in pairs(value) do
+        assert(type(key) == "number" and key >= 1 and key < 2^53 and key % 1 == 0,
+            "generation logit_bias token ID must be a positive exact integer")
+        assert(type(bias) == "number" and bias == bias and math.abs(bias) < math.huge,
+            "generation logit_bias values must be finite numbers")
+        assert(not seen[key], "generation logit_bias contains duplicate token ID")
+        seen[key] = true
+        entries[#entries + 1] = { token = key, bias = bias }
+    end
+    table.sort(entries, function(left, right) return left.token < right.token end)
+    return entries
+end
+
 local function parse_forced_tokens(value)
     if value == nil or value == false then return {} end
     local length = check_dense_array(value, "generation forced_tokens")
@@ -196,6 +215,8 @@ local function parse_config(options, prompt_length, prompt_rows, device)
     assert(config.typical_p > 0 and config.typical_p <= 1, "generation typical_p must be in (0, 1]")
     config.min_p = check_finite(default(options.min_p, 0), "generation min_p")
     assert(config.min_p >= 0 and config.min_p < 1, "generation min_p must be in [0, 1)")
+    config.min_tokens_to_keep = check_integer(default(options.min_tokens_to_keep, 1), 1,
+        "generation min_tokens_to_keep")
     config.source = options.source
     assert(config.source == nil or prng.is_key(config.source) or prng.is_generator(config.source),
         "generation source must be a random key or generator")
@@ -296,6 +317,10 @@ local function parse_config(options, prompt_length, prompt_rows, device)
 
     config.bad_words_always, config.bad_words_conditional, config.bad_words_tokens =
         parse_bad_words_ids(options.bad_words_ids, config.eos_lookup)
+    config.suppress_tokens, config.suppress_lookup =
+        parse_token_ids(options.suppress_tokens, "generation suppress_tokens")
+    config.begin_suppress_tokens, config.begin_suppress_lookup =
+        parse_token_ids(options.begin_suppress_tokens, "generation begin_suppress_tokens")
     config.forced_bos_id = nil
     if options.forced_bos_token_id ~= nil and options.forced_bos_token_id ~= false then
         config.forced_bos_id = check_integer(options.forced_bos_token_id, 1,
@@ -307,6 +332,7 @@ local function parse_config(options, prompt_length, prompt_rows, device)
         config.forced_eos_ids, config.forced_eos_lookup =
             parse_token_ids(options.forced_eos_token_id, "generation forced_eos_token_id")
     end
+    config.logit_bias = parse_logit_bias(options.logit_bias)
     config.forced_tokens = parse_forced_tokens(options.forced_tokens)
     if options.prefix_allowed_tokens_fn == nil or options.prefix_allowed_tokens_fn == false then
         config.prefix_allowed_tokens_fn = nil
@@ -391,6 +417,12 @@ local function parse_config(options, prompt_length, prompt_rows, device)
             "speculative generation does not support repetition/frequency/presence/no-repeat penalties")
         assert(#config.bad_words_always == 0 and #config.bad_words_conditional == 0,
             "speculative generation does not support bad_words_ids")
+        assert(#config.suppress_tokens == 0 and #config.begin_suppress_tokens == 0,
+            "speculative generation does not support suppress token options")
+        assert(config.min_tokens_to_keep == 1,
+            "speculative generation does not support min_tokens_to_keep")
+        assert(#config.logit_bias == 0,
+            "speculative generation does not support logit_bias")
         assert(config.forced_bos_id == nil and not config.has_forced_eos
             and #config.forced_tokens == 0,
             "speculative generation does not support forced token options")

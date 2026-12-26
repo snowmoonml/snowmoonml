@@ -23,7 +23,10 @@ __device__ index_t lower(index_t a, index_t b) { return a < b ? a : b; }
 __device__ index_t upper(index_t a, index_t b) { return a > b ? a : b; }
 
 __device__ index_t divisor(const sm_pool2d &a, index_t row, index_t col) {
-    if (a.include_padding) return a.kh * a.kw;
+    if (a.include_padding) {
+        return (lower(a.height + a.ph, row + a.kh) - row)
+            * (lower(a.width + a.pw, col + a.kw) - col);
+    }
     return (lower(a.height, row + a.kh) - upper(0, row)) * (lower(a.width, col + a.kw) - upper(0, col));
 }
 

@@ -80,7 +80,8 @@ check.fails("diag offset must be an exact integer", function() linalg.diag(vecto
 check.fails("1D or 2D tensor", function() linalg.diag(from_fixture("batch_spd")) end)
 check.fails("supports float32 and float64", function() linalg.diag(sm.indices({ 1, 2 })) end)
 local diag_vector_jit = sm.jit(function(value) return linalg.diag(value) end)
-check.fails("unavailable inside sm.jit", function() diag_vector_jit(vector) end)
+local diag_vector_expected = linalg.diag(vector)
+check.tensor(diag_vector_jit(vector), diag_vector_expected:shape(), diag_vector_expected:to_table({ flat = true }), 0)
 
 local ao = sm.tensor({ 1, 2 }, nil, { device = device })
 local bo = sm.tensor({ 3, 4 }, nil, { device = device })
@@ -203,8 +204,29 @@ check.gradient(function(value, rhs) return linalg.solve(value, rhs) end, {
 })
 check.gradient(function(value) return linalg.inv(value) end, { from_fixture("batch_spd", "float32") })
 check.gradient(function(value) return linalg.det(value) end, { from_fixture("batch_spd", "float32") })
+local shared_vector = from_fixture("b2")
+local batch_shared_vector = linalg.solve(batch_A, shared_vector)
+assert(batch_shared_vector:shape()[1] == 2 and batch_shared_vector:shape()[2] == 2)
+check.tensor(batch_shared_vector:select(1, 1), { 2 },
+    linalg.solve(batch_A:select(1, 1), shared_vector):to_table({ flat = true }), 1e-10)
+check.tensor(batch_shared_vector:select(1, 2), { 2 },
+    linalg.solve(batch_A:select(1, 2), shared_vector):to_table({ flat = true }), 1e-10)
+local broadcast_vector = linalg.solve(batch_A, sm.tensor({ 1, 2 }, { 1, 2 }, { device = device, dtype = "float64" }))
+check.tensor(broadcast_vector, { 2, 2 }, batch_shared_vector:to_table({ flat = true }), 1e-10)
+local shared_matrix = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }, { device = device, dtype = "float64" })
+local batch_shared_matrix = linalg.solve(batch_A, shared_matrix)
+assert(table.concat(batch_shared_matrix:shape(), "x") == "2x2x3")
+for row = 1, 2 do
+    check.tensor(batch_shared_matrix:select(1, row), { 2, 3 },
+        linalg.solve(batch_A:select(1, row), shared_matrix):to_table({ flat = true }), 1e-10)
+end
+local solve_broadcast_grad = sm.grad(function(rhs)
+    return linalg.solve(batch_A, rhs):sum()
+end)(shared_vector)
+assert(solve_broadcast_grad:shape()[1] == 2 and solve_broadcast_grad:cast("float32"):isfinite():all():get())
 check.fails("right-hand side batch dimensions must match", function()
-    linalg.solve(batch_A, from_fixture("batch_b_vec"):slice(1, 1, 1))
+    linalg.solve(batch_A, sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 3, 2 },
+        { device = device, dtype = "float64" }))
 end)
 check.fails("right-hand side must be a vector or matrix", function()
     linalg.solve(spd2, sm.tensor({ 1, 2, 3, 4 }, { 1, 1, 4 }, { device = device, dtype = "float64" }))

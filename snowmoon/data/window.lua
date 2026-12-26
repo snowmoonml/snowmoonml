@@ -5,7 +5,7 @@ local capture = require("snowmoon.core.capture")
 local replay = require("snowmoon.core.replay")
 
 local methods = {}
-local fields = { size = true, stride = true }
+local fields = { size = true, stride = true, drop_last = true }
 local cursor_fields = { version = true, start = true }
 local metatable = { __index = methods }
 
@@ -69,12 +69,18 @@ function methods:read(cursor)
     validate_cursor(self, cursor)
     local records = {}
     local current = copy_value(cursor.start, 0)
+    local exhausted = false
     for index = 1, self._size do
         local record, next_cursor = self._source:read(copy_value(current, 0))
-        if record == nil then return nil end
+        if record == nil then
+            exhausted = true
+            break
+        end
         records[index] = record
         current = copy_value(next_cursor, 0)
     end
+    if #records == 0 or (exhausted and self._drop_last) then return nil end
+    if exhausted then return records, { version = 1, start = copy_value(current, 0) } end
     local advance = copy_value(cursor.start, 0)
     local next_start
     for _ = 1, self._stride do
@@ -106,9 +112,14 @@ return function(source, options)
     end
     local size = integer(options.size, "size", 1)
     local stride = options.stride == nil and 1 or integer(options.stride, "stride", 1)
+    local drop_last = options.drop_last
+    if drop_last == nil then drop_last = true end
+    assert(type(drop_last) == "boolean", "window source drop_last must be a boolean")
     local identity = source:fingerprint()
     assert(type(identity) == "string" and identity ~= "",
         "window source fingerprint must be a nonempty string")
-    return setmetatable({ _source = source, _size = size, _stride = stride,
-        _identity = "window-v1:size=" .. size .. ":stride=" .. stride .. ":" .. identity, _closed = false }, metatable)
+    local suffix = drop_last and "" or ":drop_last=0"
+    return setmetatable({ _source = source, _size = size, _stride = stride, _drop_last = drop_last,
+        _identity = "window-v1:size=" .. size .. ":stride=" .. stride .. suffix .. ":" .. identity,
+        _closed = false }, metatable)
 end

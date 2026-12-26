@@ -80,7 +80,10 @@ registry.define{
 }
 
 return function(document_ids, options)
-    capture.require_eager("building a document mask")
+    local record, transform = capture.current()
+    if not (record and (transform == "ONNX export" or transform == "sm.vmap")) then
+        capture.require_eager("building a document mask")
+    end
     replay.reject("building a document mask")
     assert(options == nil or type(options) == "table", "document_mask options must be a table")
     options = options or {}

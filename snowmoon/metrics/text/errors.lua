@@ -26,21 +26,28 @@ local function check_segments(hypotheses, references, name)
     return count
 end
 
-local function normalize(text, lowercase)
-    return lowercase and text:lower() or text
+local function normalize(text, settings)
+    if settings._strip then text = text:gsub("^%s+", ""):gsub("%s+$", "") end
+    if settings._collapse then text = text:gsub("%s+", " ") end
+    return settings._lowercase and text:lower() or text
 end
 
 local function new_metric(kind, options)
     assert(options == nil or type(options) == "table", "expected metric options table")
     options = options or {}
     for key in pairs(options) do
-        assert(key == "lowercase", "unknown metric option: " .. tostring(key))
+        assert(key == "lowercase" or key == "strip" or key == "collapse_whitespace",
+            "unknown metric option: " .. tostring(key))
     end
-    local lowercase = options.lowercase
+    local lowercase, strip, collapse = options.lowercase, options.strip, options.collapse_whitespace
     if lowercase == nil then lowercase = false end
+    if strip == nil then strip = false end
+    if collapse == nil then collapse = false end
     assert(type(lowercase) == "boolean", kind .. " lowercase must be a boolean")
-    return setmetatable({ _lowercase = lowercase, _errors = 0, _count = 0, _kind = kind },
-        { __index = methods })
+    assert(type(strip) == "boolean", kind .. " strip must be a boolean")
+    assert(type(collapse) == "boolean", kind .. " collapse_whitespace must be a boolean")
+    return setmetatable({ _lowercase = lowercase, _strip = strip, _collapse = collapse,
+        _errors = 0, _count = 0, _kind = kind }, { __index = methods })
 end
 
 local function utf8_characters(text)
@@ -95,15 +102,15 @@ function methods:update(hypotheses, references)
     local errors, reference_units = 0, 0
     if self._kind == "exact_match" then
         for index = 1, count do
-            if normalize(hypotheses[index], self._lowercase) == normalize(references[index], self._lowercase) then
+            if normalize(hypotheses[index], self) == normalize(references[index], self) then
                 errors = errors + 1
             end
         end
         reference_units = count
     else
         for index = 1, count do
-            local reference = normalize(references[index], self._lowercase)
-            local hypothesis = normalize(hypotheses[index], self._lowercase)
+            local reference = normalize(references[index], self)
+            local hypothesis = normalize(hypotheses[index], self)
             local edits, units
             if self._kind == "word_error_rate" then
                 edits, units = word_error_errors(reference, hypothesis)

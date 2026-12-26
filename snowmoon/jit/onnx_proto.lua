@@ -31,6 +31,9 @@ local function attributes(items)
         if type(value) == "table" then
             entry[#entry + 1] = int(20, 7)
             for _, number in ipairs(value) do entry[#entry + 1] = int(8, number) end
+        elseif type(value) == "string" then
+            entry[#entry + 1] = int(20, 3)
+            entry[#entry + 1] = message(4, value)
         else
             entry[#entry + 1] = int(20, 2)
             entry[#entry + 1] = int(3, value)
@@ -43,7 +46,7 @@ end
 local function node(spec)
     local fields = {}
     for _, name in ipairs(spec.inputs) do fields[#fields + 1] = message(1, name) end
-    fields[#fields + 1] = message(2, spec.output)
+    for _, name in ipairs(spec.outputs or { spec.output }) do fields[#fields + 1] = message(2, name) end
     fields[#fields + 1] = message(4, spec.op)
     fields[#fields + 1] = attributes(spec.attributes)
     return table.concat(fields)

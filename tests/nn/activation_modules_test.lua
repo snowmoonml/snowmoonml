@@ -136,13 +136,13 @@ if device == "cuda" then
             local input = source:cast("bfloat16"):requires_grad_()
             local output = call(input)
             assert(output:dtype() == "bfloat16", "native BF16 activation returned wrong dtype")
-            local reference = call(wide):cast("bfloat16")
+            local reference = sm.autocast("float32", call, wide):cast("bfloat16")
             assert((output:cast("float32") - reference:cast("float32")):abs():max():get() <= 0.02,
                 "native BF16 activation differs from composition at " .. index)
             output:cast("float32"):sum():backward()
             assert(input.grad and input.grad:dtype() == "float32" and input.grad:isfinite():all():get())
             local reference_input = wide:detach():requires_grad_()
-            call(reference_input):sum():backward()
+            sm.autocast("float32", call, reference_input):sum():backward()
             assert((input.grad - reference_input.grad):abs():max():get() <= 1e-4,
                 "native BF16 activation gradient differs at " .. index)
         end

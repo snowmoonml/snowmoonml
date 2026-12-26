@@ -8,7 +8,7 @@ local replay = require("snowmoon.core.replay")
 local agreement = {}
 local methods = {}
 
-local option_fields = { num_classes = true, axis = true, ignore_index = true }
+local option_fields = { num_classes = true, axis = true, ignore_index = true, weights = true }
 
 local function new(options)
     assert(options == nil or type(options) == "table", "expected metric options table")
@@ -19,10 +19,14 @@ local function new(options)
     local classes = options.num_classes
     assert(type(classes) == "number" and classes >= 1 and classes < 2^53 and classes % 1 == 0,
         "num_classes must be a positive exact integer")
+    local weights = options.weights
+    if weights == nil then weights = "none" end
+    assert(weights == "none" or weights == "linear" or weights == "quadratic",
+        "cohen_kappa weights must be none, linear, or quadratic")
     local base = confusion.confusion_matrix({
         num_classes = classes, axis = options.axis, ignore_index = options.ignore_index, normalize = "none",
     })
-    return setmetatable({ _matrix = base, _classes = classes }, { __index = methods })
+    return setmetatable({ _matrix = base, _classes = classes, _weights = weights }, { __index = methods })
 end
 
 function methods:update(predictions, targets, options)
@@ -50,12 +54,33 @@ function methods:compute()
         end
     end
     if total == 0 then return 0 end
-    local observed = diagonal / total
-    local expected = 0
-    for index = 1, classes do expected = expected + rows[index] * columns[index] / total end
-    expected = expected / total
-    if expected >= 1 then return 1 end
-    return (observed - expected) / (1 - expected)
+    local observed, expected = 0, 0
+    for row = 1, classes do
+        for column = 1, classes do
+            local weight
+            if self._weights == "none" then
+                weight = row == column and 0 or 1
+            elseif self._weights == "linear" then
+                weight = math.abs(row - column) / (classes - 1)
+            else
+                local difference = (row - column) / (classes - 1)
+                weight = difference * difference
+            end
+            if weight ~= 0 then
+                observed = observed + weight * matrix[row][column]
+                expected = expected + weight * rows[row] * columns[column] / total
+            end
+        end
+    end
+    if expected == 0 then return 1 end
+    return 1 - observed / expected
+end
+
+function methods:reset()
+    capture.require_eager("resetting a metric")
+    replay.reject("resetting a metric")
+    self._matrix:reset()
+    return self
 end
 
 function agreement.cohen_kappa(options)

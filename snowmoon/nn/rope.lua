@@ -10,13 +10,15 @@ local make_tables = require("snowmoon.ops.composites.rope_tables")
 local joining = require("snowmoon.ops.primitives.concat")
 local layout_module = require("snowmoon.core.layout")
 local registry = require("snowmoon.ops.registry")
+local rope_scaling = require("snowmoon.ops.composites.rope_scaling")
 local replay = require("snowmoon.core.replay")
 local op = registry.call
 
 local rope = {}
 local apply_options = { dims = true, layout = true, base = true, position_offset = true, positions = true,
-    tables = true, scaling_factor = true }
-local table_options = { dims = true, base = true, position_offset = true, device = true, scaling_factor = true }
+    tables = true, scaling_factor = true, scaling = true }
+local table_options = { dims = true, base = true, position_offset = true, device = true,
+    scaling_factor = true, scaling = true }
 
 local function options_for(options, allowed, label)
     assert(options == nil or type(options) == "table", label .. " expects an options table")
@@ -53,6 +55,18 @@ local function offset(value, time)
     assert(type(value) == "number" and math.abs(value) < 2^53 and value % 1 == 0
         and value + math.max(0, time - 1) < 2^53, "rope position range must fit exact Lua integers")
     return value
+end
+
+local function scaling_plan(config)
+    assert(config.scaling == nil or config.scaling_factor == nil,
+        "rope scaling and scaling_factor are mutually exclusive")
+    if config.scaling ~= nil then
+        local normalized = rope_scaling.normalize(config.scaling, "rope scaling")
+        if normalized == nil then return 1, nil end
+        if normalized.type == "linear" then return scaling_factor(normalized.factor), nil end
+        return 1, normalized
+    end
+    return scaling_factor(config.scaling_factor), nil
 end
 
 local function position_shape(positions)
@@ -133,26 +147,27 @@ registry.define{
 
 function rope.tables(length_or_positions, options)
     local config = options_for(options, table_options, "rope_tables")
-    local width, theta, scaling = rotary_width(config.dims), base(config.base), scaling_factor(config.scaling_factor)
+    local width, theta = rotary_width(config.dims), base(config.base)
+    local linear, yarn = scaling_plan(config)
     if type(length_or_positions) == "number" then
         local time = length_or_positions
         assert(time >= 0 and time < 2^53 and time % 1 == 0, "rope_tables length must be a nonnegative integer")
         local start = offset(config.position_offset, time)
         capture.require_eager("rope_tables with a length")
         local anchor = tensor.empty({ 0 }, device.normalize(config.device), "float32")
-        return make_tables(anchor, width, theta, time, start, false, scaling)
+        return make_tables(anchor, width, theta, time, start, false, linear, yarn)
     end
     local positions, time = position_shape(length_or_positions)
     assert(config.position_offset == nil, "rope_tables positions and position_offset are mutually exclusive")
     assert(config.device == nil or device.normalize(config.device) == positions.buffer.device,
         "rope_tables positions must be on the requested device")
-    return make_tables(length_or_positions, width, theta, time, 0, true, scaling)
+    return make_tables(length_or_positions, width, theta, time, 0, true, linear, yarn)
 end
 
-local function factors(input, config, state, width, batch, time)
+local function factors(input, config, state, width, batch, time, linear, yarn)
     if config.tables ~= nil then
         assert(config.base == nil and config.positions == nil and config.position_offset == nil
-            and config.scaling_factor == nil,
+            and config.scaling_factor == nil and config.scaling == nil,
             "rope tables already encode base and positions")
         local tables = tensor.state(config.tables)
         assert(tables and tables.buffer.dtype == "float32" and tables.buffer.device == state.buffer.device,
@@ -163,16 +178,16 @@ local function factors(input, config, state, width, batch, time)
             "rope tables must match the batch, time and rotary dimensions")
         return config.tables
     end
-    local theta, scaling = base(config.base), scaling_factor(config.scaling_factor)
+    local theta = base(config.base)
     if config.positions ~= nil then
         assert(config.position_offset == nil, "rope positions and position_offset are mutually exclusive")
         local positions, length = position_shape(config.positions)
         assert(positions.buffer.device == state.buffer.device, "rope positions must be on the input device")
         assert(length == time and (#positions.shape == 1 or positions.shape[1] == batch),
             "rope positions must match the input batch and time dimensions")
-        return make_tables(config.positions, width, theta, time, 0, true, scaling)
+        return make_tables(config.positions, width, theta, time, 0, true, linear, yarn)
     end
-    return make_tables(input, width, theta, time, offset(config.position_offset, time), false, scaling)
+    return make_tables(input, width, theta, time, offset(config.position_offset, time), false, linear, yarn)
 end
 
 function rope.apply(input, options)
@@ -190,7 +205,8 @@ function rope.apply(input, options)
     if width == nil then width = tables and tables.shape[#tables.shape] or depth end
     width = rotary_width(width)
     assert(width <= depth, "rope dims must fit the input head width")
-    local coefficients = factors(input, config, state, width, batch, time)
+    local linear, yarn = scaling_plan(config)
+    local coefficients = factors(input, config, state, width, batch, time, linear, yarn)
     if config.tables ~= nil and state.buffer.device == "cuda"
         and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
         and width == depth and state.count > 0

@@ -168,12 +168,22 @@ extern "C" __global__ void sm_rope_tables_kernel(const __grid_constant__ sm_rope
             token = read_index(args.positions, at, args.index64);
         }
         // Match the CPU table generator by rounding only the finished coefficients.
-        const double frequency = pow((double)args.base, -(double)pair / (double)half);
+        double frequency = pow((double)args.base, -(double)pair / (double)half);
+        if (args.yarn) {
+            const double span = args.yarn_high == args.yarn_low ? 0.001 : args.yarn_high - args.yarn_low;
+            double ramp = ((double)pair - args.yarn_low) / span;
+            if (ramp < 0.0) ramp = 0.0;
+            else if (ramp > 1.0) ramp = 1.0;
+            frequency = (frequency / args.yarn_factor) * ramp + frequency * (1.0 - ramp);
+        }
+        const double phase = args.yarn ? (double)token * frequency
+            : ((double)token / (double)args.scaling) * frequency;
         double sine, cosine;
-        sincos(((double)token / (double)args.scaling) * frequency, &sine, &cosine);
+        sincos(phase, &sine, &cosine);
+        const double attention = args.yarn ? args.attention_factor : 1.0;
         const sm_index output = row * args.width + pair;
-        args.output[output] = (float)cosine;
-        args.output[output + half] = (float)sine;
+        args.output[output] = (float)(cosine * attention);
+        args.output[output + half] = (float)(sine * attention);
     }
 }
 

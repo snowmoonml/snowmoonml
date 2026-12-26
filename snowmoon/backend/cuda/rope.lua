@@ -15,6 +15,11 @@ return function(output, plan, inputs)
         batch_stride = plan.batch_stride, time_stride = plan.time_stride,
         index64 = source and source.buffer.dtype == "int64" and 1 or 0,
         base = plan.base, scaling = plan.scaling or 1,
+        attention_factor = plan.attention or 1,
+        yarn_factor = plan.yarn_factor or 1,
+        yarn_low = plan.low or 0,
+        yarn_high = plan.high or 0,
+        yarn = plan.yarn and 1 or 0,
     }})
     compiler.enqueue("sm_rope_tables_kernel", output.count / 2, args, output, inputs)
 end

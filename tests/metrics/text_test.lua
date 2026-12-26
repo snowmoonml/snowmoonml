@@ -5,6 +5,7 @@ local sm = require("snowmoon")
 local check = require("tests.check")
 local fixture = require("tests.fixtures.metrics_text")
 local rouge_fixture = require("tests.fixtures.metrics_rouge")
+local rouge_extra = require("tests.fixtures.metrics_rouge_extra")
 
 return function(device)
     local placement = { device = device }
@@ -220,6 +221,28 @@ return function(device)
             assert(empty[name].fmeasure == 0)
         end
     end
+    for _, case in ipairs(rouge_extra.stemmer_cases) do
+        local metric = sm.metrics.rouge({ use_stemmer = true })
+        local references = type(case.references) == "string" and { case.references } or { case.references }
+        metric:update(references, case.predictions)
+        local result = metric:compute()
+        for name, expected in pairs(case.expected) do
+            near(result[name].precision, expected.precision, "rouge stemmer " .. case.name .. " " .. name .. " precision")
+            near(result[name].recall, expected.recall, "rouge stemmer " .. case.name .. " " .. name .. " recall")
+            near(result[name].fmeasure, expected.fmeasure, "rouge stemmer " .. case.name .. " " .. name .. " fmeasure")
+        end
+    end
+    for _, case in ipairs(rouge_extra.rouge_n_cases) do
+        local types = { "rouge1", "rouge2", "rouge3", "rouge4", "rouge9" }
+        local metric = sm.metrics.rouge({ rouge_types = types })
+        metric:update({ { case.references } }, case.predictions)
+        local result = metric:compute()
+        for name, expected in pairs(case.expected) do
+            near(result[name].precision, expected.precision, "rougeN " .. case.name .. " " .. name .. " precision")
+            near(result[name].recall, expected.recall, "rougeN " .. case.name .. " " .. name .. " recall")
+            near(result[name].fmeasure, expected.fmeasure, "rougeN " .. case.name .. " " .. name .. " fmeasure")
+        end
+    end
     local rouge_first, rouge_second = rouge_fixture.cases[1], rouge_fixture.cases[2]
     local combined = sm.metrics.rouge()
     combined:update({ rouge_first.references, rouge_second.references },
@@ -242,14 +265,17 @@ return function(device)
         rouge_rollback:update({ "a", "b" }, { "a" })
     end)
     near(rouge_rollback:compute().rouge1.fmeasure, before_rouge, "rouge rollback")
-    check.fails("rouge use_stemmer=true is not supported", function()
-        sm.metrics.rouge({ use_stemmer = true })
+    check.fails("rouge use_stemmer must be a boolean", function()
+        sm.metrics.rouge({ use_stemmer = 1 })
     end)
     check.fails("rouge split_summaries=true is not supported", function()
         sm.metrics.rouge({ split_summaries = true })
     end)
     check.fails("rouge rouge_types entries must be", function()
-        sm.metrics.rouge({ rouge_types = { "rouge3" } })
+        sm.metrics.rouge({ rouge_types = { "rouge0" } })
+    end)
+    check.fails("rouge rouge_types entries must be", function()
+        sm.metrics.rouge({ rouge_types = { "rouge10" } })
     end)
     check.fails("rouge rouge_types must not be empty", function()
         sm.metrics.rouge({ rouge_types = {} })
@@ -270,5 +296,5 @@ return function(device)
         sm.metrics.rouge({ typo = true })
     end)
 
-    print("PASS " .. device .. " text metrics: perplexity, BLEU, and ROUGE")
+    print("PASS " .. device .. " text metrics: perplexity, BLEU, ROUGE stemmer/rougeN")
 end

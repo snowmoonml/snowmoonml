@@ -37,6 +37,12 @@ local function differentiate(graph, fn, config, ...)
             if config.has_aux then return value, gradients, aux end
             return value, gradients
         end
+        if config.has_aux then
+            local outputs = {}
+            for slot = 1, #roots do outputs[slot] = gradients[slot] end
+            outputs[#roots + 1] = aux
+            return unpack(outputs, 1, #roots + 1)
+        end
         return unpack(gradients)
     end)
 end
@@ -49,14 +55,16 @@ local function transform(fn, config)
     end
 end
 
-local function positions(argnums)
+local function positions(argnums, label)
+    label = label or "value_and_grad"
     if argnums == nil then return end
     if type(argnums) == "number" then argnums = { argnums } end
-    assert(layout.dense_length(argnums, "value_and_grad argnums") > 0, "value_and_grad argnums must be nonempty")
+    assert(layout.dense_length(argnums, label .. " argnums") > 0, label .. " argnums must be nonempty")
     local seen = {}
     for _, index in ipairs(argnums) do
-        assert(index >= 1 and index < 2^53 and index % 1 == 0, "value_and_grad argnums must use positive integer positions")
-        assert(not seen[index], "value_and_grad argnums contains a duplicate position")
+        assert(index >= 1 and index < 2^53 and index % 1 == 0,
+            label .. " argnums must use positive integer positions")
+        assert(not seen[index], label .. " argnums contains a duplicate position")
         seen[index] = true
     end
     return layout.copy(argnums)
@@ -64,8 +72,18 @@ end
 
 local functional = {}
 
-function functional.grad(fn)
-    return transform(fn, { name = "grad" })
+function functional.grad(fn, options)
+    if options == nil then return transform(fn, { name = "grad" }) end
+    assert(type(options) == "table", "expected grad options")
+    for key, value in pairs(options) do
+        if key == "has_aux" then
+            assert(type(value) == "boolean", "grad has_aux must be a boolean")
+        else
+            assert(key == "argnums", "invalid grad option: " .. tostring(key))
+        end
+    end
+    return transform(fn, { name = "grad", argnums = positions(options.argnums, "grad"),
+        has_aux = options.has_aux })
 end
 
 function functional.value_and_grad(fn, options)

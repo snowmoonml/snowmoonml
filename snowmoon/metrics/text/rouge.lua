@@ -4,12 +4,18 @@
 local capture = require("snowmoon.core.capture")
 local replay = require("snowmoon.core.replay")
 local bleu = require("snowmoon.metrics.text.bleu")
+local porter = require("snowmoon.metrics.text.porter")
 
 local check_dense_array = bleu.check_dense_array
 local check_segment_references = bleu.check_segment_references
 
 local rouge_methods = {}
-local rouge_valid_types = { rouge1 = true, rouge2 = true, rougeL = true, rougeLsum = true }
+
+local function rouge_order(name)
+    if name == "rougeL" or name == "rougeLsum" then return true end
+    local order = name:match("^rouge([1-9])$")
+    return order ~= nil and tonumber(order) or nil
+end
 
 local function new_rouge(options)
     assert(options == nil or type(options) == "table", "expected metric options table")
@@ -25,8 +31,8 @@ local function new_rouge(options)
     local selected, seen = {}, {}
     for index = 1, length do
         local name = types[index]
-        assert(type(name) == "string" and rouge_valid_types[name],
-            "rouge rouge_types entries must be rouge1, rouge2, rougeL, or rougeLsum")
+        assert(type(name) == "string" and rouge_order(name),
+            "rouge rouge_types entries must be rouge1..rouge9, rougeL, or rougeLsum")
         assert(not seen[name], "rouge rouge_types contains duplicate: " .. name)
         seen[name] = true
         selected[#selected + 1] = name
@@ -34,7 +40,6 @@ local function new_rouge(options)
     local use_stemmer = options.use_stemmer
     if use_stemmer == nil then use_stemmer = false end
     assert(type(use_stemmer) == "boolean", "rouge use_stemmer must be a boolean")
-    assert(not use_stemmer, "rouge use_stemmer=true is not supported")
     local split_summaries = options.split_summaries
     if split_summaries == nil then split_summaries = false end
     assert(type(split_summaries) == "boolean", "rouge split_summaries must be a boolean")
@@ -43,14 +48,18 @@ local function new_rouge(options)
     for _, name in ipairs(selected) do
         sums[name] = { precision = 0, recall = 0, fmeasure = 0 }
     end
-    return setmetatable({ _types = selected, _sums = sums, _count = 0 }, { __index = rouge_methods })
+    return setmetatable({ _types = selected, _sums = sums, _count = 0, _use_stemmer = use_stemmer },
+        { __index = rouge_methods })
 end
 
-local function rouge_tokens(segment)
+local function rouge_tokens(segment, use_stemmer)
     local text = segment:lower()
     text = text:gsub("[^a-z0-9]+", " ")
     local tokens = {}
-    for token in text:gmatch("%S+") do tokens[#tokens + 1] = token end
+    for token in text:gmatch("%S+") do
+        if use_stemmer and #token > 3 then token = porter.stem(token) end
+        tokens[#tokens + 1] = token
+    end
     return tokens
 end
 
@@ -145,13 +154,13 @@ local function rouge_split_sentences(text)
     return sentences
 end
 
-local function rouge_score_lcs_sum(reference_text, prediction_text)
+local function rouge_score_lcs_sum(reference_text, prediction_text, use_stemmer)
     local ref_sentences, pred_sentences = {}, {}
     for _, line in ipairs(rouge_split_sentences(reference_text)) do
-        ref_sentences[#ref_sentences + 1] = rouge_tokens(line)
+        ref_sentences[#ref_sentences + 1] = rouge_tokens(line, use_stemmer)
     end
     for _, line in ipairs(rouge_split_sentences(prediction_text)) do
-        pred_sentences[#pred_sentences + 1] = rouge_tokens(line)
+        pred_sentences[#pred_sentences + 1] = rouge_tokens(line, use_stemmer)
     end
     if #ref_sentences == 0 or #pred_sentences == 0 then
         return { precision = 0, recall = 0, fmeasure = 0 }
@@ -197,18 +206,16 @@ local function rouge_score_lcs_sum(reference_text, prediction_text)
     return { precision = precision, recall = recall, fmeasure = rouge_fmeasure(precision, recall) }
 end
 
-local function rouge_scores(reference_text, prediction_text, types)
+local function rouge_scores(reference_text, prediction_text, types, use_stemmer)
     local result = {}
-    local ref_tokens, pred_tokens = rouge_tokens(reference_text), rouge_tokens(prediction_text)
+    local ref_tokens, pred_tokens = rouge_tokens(reference_text, use_stemmer), rouge_tokens(prediction_text, use_stemmer)
     for _, name in ipairs(types) do
-        if name == "rouge1" then
-            result[name] = rouge_score_ngrams(ref_tokens, pred_tokens, 1)
-        elseif name == "rouge2" then
-            result[name] = rouge_score_ngrams(ref_tokens, pred_tokens, 2)
-        elseif name == "rougeL" then
+        if name == "rougeL" then
             result[name] = rouge_score_lcs(ref_tokens, pred_tokens)
+        elseif name == "rougeLsum" then
+            result[name] = rouge_score_lcs_sum(reference_text, prediction_text, use_stemmer)
         else
-            result[name] = rouge_score_lcs_sum(reference_text, prediction_text)
+            result[name] = rouge_score_ngrams(ref_tokens, pred_tokens, rouge_order(name))
         end
     end
     return result
@@ -229,7 +236,7 @@ function rouge_methods:update(references, predictions)
         local targets = check_segment_references(references[segment], segment, "rouge")
         local best = nil
         for _, target in ipairs(targets) do
-            local scores = rouge_scores(target, prediction, self._types)
+            local scores = rouge_scores(target, prediction, self._types, self._use_stemmer)
             if best == nil then
                 best = scores
             else

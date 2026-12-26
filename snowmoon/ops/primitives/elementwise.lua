@@ -363,7 +363,7 @@ binary("atan2", ffi.C.atan2, {
             node.parents[2] and -g * y / denominator or nil
     end,
 })
-unary("tanh", math.tanh, { save_output = true, backward = function(g, _, output) return g * (1 - output * output) end })
+unary("tanh", math.tanh, { save_output = true, activation_output = true, backward = function(g, _, output) return g * (1 - output * output) end })
 local function sigmoid_backward(gradient, input)
     local tail = math.exp(-math.abs(input))
     local denominator = 1 + tail
@@ -383,7 +383,7 @@ unary("sigmoid", function(input)
     local tail = math.exp(-math.abs(input))
     return input >= 0 and 1 / (1 + tail) or tail / (1 + tail)
 end, {
-    save_inputs = { 1 },
+    save_inputs = { 1 }, activation_output = true,
     backward = function(g, node) return op("sigmoid_backward", g, node.arguments[1]) end,
 })
 unary("softplus", function(input)

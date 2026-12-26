@@ -95,6 +95,14 @@ function methods:next()
     return invoke(self, next_batch, self)
 end
 
+function methods:reset()
+    idle(self, "resetting stream iterator")
+    self._cursor = restore_cursor(self, self._source:initial_cursor())
+    self._position = 0
+    self._exhausted = false
+    return self
+end
+
 function methods:state_dict()
     idle(self, "reading stream iterator state")
     return { version = 1, fingerprint = self._fingerprint, batch_size = self._batch_size,

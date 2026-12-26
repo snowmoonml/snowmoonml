@@ -96,6 +96,36 @@ for _, bytes in ipairs({ 512, 1024 }) do
 end
 collectgarbage("restart")
 
+do
+    local peaked = make_allocator(api)
+    local first_peak = peaked.allocate(100, format)
+    local second_peak = peaked.allocate(100, format)
+    assert(first_peak ~= nil and second_peak ~= nil)
+    peaked.reset_peak()
+    local reset = peaked.stats()
+    assert(reset.peak_allocated_bytes == reset.allocated_bytes
+        and reset.peak_requested_bytes == reset.requested_bytes
+        and reset.peak_reserved_bytes == reset.reserved_bytes)
+    assert(peaked.block_stats()[256].peak_live_blocks == 2)
+    second_peak = nil
+    collectgarbage("collect")
+    local partial = peaked.stats()
+    assert(partial.peak_allocated_bytes == reset.peak_allocated_bytes
+        and partial.peak_requested_bytes == reset.peak_requested_bytes
+        and partial.allocated_bytes == 256 and partial.requested_bytes == 100)
+    first_peak = nil
+    collectgarbage("collect")
+    peaked.reset_peak()
+    local cleared = peaked.stats()
+    assert(cleared.peak_allocated_bytes == 0 and cleared.peak_requested_bytes == 0
+        and cleared.peak_reserved_bytes == cleared.reserved_bytes and cleared.allocated_bytes == 0)
+    assert(peaked.block_stats()[256].peak_live_blocks == 0)
+    peaked.empty_cache()
+    peaked.reset_peak()
+    local empty = peaked.stats()
+    assert(empty.peak_allocated_bytes == 0 and empty.peak_reserved_bytes == 0)
+end
+
 local gc_during_miss = make_allocator(api)
 local function allocate_then_drop()
     assert(gc_during_miss.allocate(64, format) ~= nil)

@@ -1,0 +1,26 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+local sm = require("snowmoon")
+local check = require("tests.check")
+
+local first = sm.tensor({ 1, 2 }, { 2 })
+local second = sm.tensor({ 2, 4 }, { 2 })
+local l1 = sm.nn.PairwiseDistance({ p = 1, eps = 0 })
+check.tensor(l1(first, second), {}, { 3 }, 0)
+local l2 = sm.nn.PairwiseDistance({ p = 2, eps = 0, keepdim = true })
+local value = l2(first, second)
+assert(#value:shape() == 1 and value:shape()[1] == 1 and math.abs(value:get(1) - math.sqrt(5)) < 1e-6)
+local normalized = sm.nn.PairwiseDistance({ p = math.huge, eps = 0 })
+check.tensor(normalized(first, second), {}, { 2 }, 0)
+local default = sm.nn.PairwiseDistance()
+assert(math.abs(default(sm.tensor({ 3 }, { 1 }), sm.tensor({ 3 }, { 1 })):get() - 1e-6) < 1e-9)
+assert(default.p == 2 and default.eps == 1e-6 and default.keepdim == false)
+assert(#default:parameters() == 0)
+check.fails("unknown PairwiseDistance option", function() sm.nn.PairwiseDistance({ extra = true }) end)
+check.fails("PairwiseDistance p must be", function() sm.nn.PairwiseDistance({ p = 3 }) end)
+check.fails("PairwiseDistance eps must be", function() sm.nn.PairwiseDistance({ eps = -1 }) end)
+check.fails("PairwiseDistance keepdim must be a boolean", function()
+    sm.nn.PairwiseDistance({ keepdim = 1 })
+end)
+print("PASS PairwiseDistance module defaults, p/eps/keepdim options, shape, and validation")

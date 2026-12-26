@@ -116,4 +116,54 @@ csv_extra:close()
 check.fails("trim_whitespace must be a boolean", function() sm.data.csv(path, { trim_whitespace = 1 }) end)
 check.fails("comment must be a single", function() sm.data.csv(path, { comment = "##" }) end)
 os.remove(path)
-print("PASS padding_side/return_lengths, source comments, CSV options, and tokenized skip_empty")
+do
+    local long = sm.tensor({ 1, 2, 3, 4 }, { 4 })
+    local short = sm.tensor({ 5, 6 }, { 2 })
+    local right = sm.data.pad_sequence({ long, short }, {
+        max_length = 3, padding_value = 0, return_lengths = true, return_mask = true,
+    })
+    local _, right_lengths, right_mask = sm.data.pad_sequence({ long, short }, {
+        max_length = 3, padding_value = 0, return_lengths = true, return_mask = true,
+    })
+    check.tensor(right, { 2, 3 }, { 1, 2, 3, 5, 6, 0 }, 0)
+    check.tensor(right_lengths, { 2 }, { 3, 2 }, 0)
+    check.tensor(right_mask, { 2, 3 }, { true, true, true, true, true, false }, 0)
+    local left_trunc = sm.data.pad_sequence({ long, short }, {
+        max_length = 3, truncation_side = "left", padding_side = "left", padding_value = 0,
+    })
+    check.tensor(left_trunc, { 2, 3 }, { 2, 3, 4, 0, 5, 6 }, 0)
+    local multiple = sm.data.pad_sequence({ long, short }, { max_length = 3, pad_to_multiple_of = 2, padding_value = 0 })
+    assert(multiple:shape()[1] == 2 and multiple:shape()[2] == 4)
+    check.tensor(multiple, { 2, 4 }, { 1, 2, 3, 0, 5, 6, 0, 0 }, 0)
+    local capped = sm.data.pad_sequence({ short }, { max_length = 8 })
+    assert(capped:shape()[2] == 2)
+    check.fails("max_length must be a positive exact integer", function()
+        sm.data.pad_sequence({ long }, { max_length = 0 })
+    end)
+    check.fails("truncation_side must be 'right' or 'left'", function()
+        sm.data.pad_sequence({ long }, { truncation_side = "center" })
+    end)
+end
+do
+    local tokenizer = {}
+    function tokenizer:state_dict() return { kind = "special-test", format = 1 } end
+    function tokenizer:encode(text, options)
+        local ids = {}
+        if options == nil or options.add_special_tokens ~= false then ids[#ids + 1] = 9 end
+        if text ~= "" then ids[#ids + 1] = 1 end
+        return ids
+    end
+    local source = sm.data.array({ "a" })
+    local with_special = sm.data.tokenized(source, { tokenizer = tokenizer })
+    local first = with_special:read(with_special:initial_cursor())
+    check.tensor(first, { 2 }, { 9, 1 }, 0)
+    local without_special = sm.data.tokenized(source, { tokenizer = tokenizer, add_special_tokens = false })
+    local raw = without_special:read(without_special:initial_cursor())
+    check.tensor(raw, { 1 }, { 1 }, 0)
+    assert(without_special:fingerprint():find(":add_special_tokens=0:", 1, true) ~= nil)
+    assert(with_special:fingerprint():find(":add_special_tokens=0:", 1, true) == nil)
+    check.fails("add_special_tokens must be a boolean", function()
+        sm.data.tokenized(source, { tokenizer = tokenizer, add_special_tokens = 1 })
+    end)
+end
+print("PASS padding_side/return_lengths/truncation, source comments, CSV options, tokenized special control, and skip_empty")

@@ -35,4 +35,34 @@ check.fails("expects {..., time, channels} input", function() sm.nn.ReplicationP
 check.fails("expects {..., depth, height, width, channels} input", function()
     sm.nn.ReplicationPad3d(1)(sm.ones({ 2, 2, 2 }))
 end)
-print("PASS 1D/3D reflection and replication padding")
+do
+    local cases = {
+        { "ReflectionPad1d", sm.nn.ReflectionPad1d(1), sm.tensor({ 1, 2, 3, 4 }, { 1, 4, 1 }) },
+        { "ReplicationPad1d", sm.nn.ReplicationPad1d(1), sm.tensor({ 1, 2, 3, 4 }, { 1, 4, 1 }) },
+        { "CircularPad1d", sm.nn.CircularPad1d(1), sm.tensor({ 1, 2, 3, 4 }, { 1, 4, 1 }) },
+        { "ReflectionPad2d", sm.nn.ReflectionPad2d(1), sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, { 1, 3, 3, 1 }) },
+        { "ReplicationPad2d", sm.nn.ReplicationPad2d(1), sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, { 1, 3, 3, 1 }) },
+        { "CircularPad2d", sm.nn.CircularPad2d(1), sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, { 1, 3, 3, 1 }) },
+        { "ReflectionPad3d", sm.nn.ReflectionPad3d(1), sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 1, 2, 2, 2, 1 }) },
+        { "ReplicationPad3d", sm.nn.ReplicationPad3d(1), sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 1, 2, 2, 2, 1 }) },
+        { "CircularPad3d", sm.nn.CircularPad3d(1), sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 1, 2, 2, 2, 1 }) },
+    }
+    for _, entry in ipairs(cases) do
+        local name, module, input = entry[1], entry[2], entry[3]
+        local eager = module(input)
+        local compiled = sm.jit(module)(input)
+        assert((compiled - eager):abs():max():get() == 0, name .. " JIT parity")
+        local batched = sm.stack({ input, input }, 1)
+        local mapped = sm.vmap(function(sample) return module(sample) end)(batched)
+        local expected_shape = { 2 }
+        for _, extent in ipairs(eager:shape()) do expected_shape[#expected_shape + 1] = extent end
+        assert(table.concat(mapped:shape(), "x") == table.concat(expected_shape, "x"), name .. " vmap shape")
+        assert((mapped:select(1, 1) - eager):abs():max():get() == 0, name .. " vmap parity")
+        local path = os.tmpname() .. ".onnx"
+        sm.export_onnx(path, module, { input }, { overwrite = true })
+        local serialized = assert(io.open(path, "rb")):read("*a")
+        assert(#serialized > 0 and serialized:find("Concat", 1, true) ~= nil, name .. " ONNX export")
+        os.remove(path)
+    end
+end
+print("PASS 1D/3D reflection/replication padding and traceable padding modules")

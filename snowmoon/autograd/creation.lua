@@ -82,6 +82,32 @@ local function randn_like(value, source, options)
     return sampled_like(value, source, options, true, "randn_like")
 end
 
+local function arange(first, stop, step, options)
+    if type(stop) == "table" and step == nil and options == nil then
+        options, stop = stop, nil
+    elseif type(step) == "table" and options == nil then
+        options, step = step, nil
+    end
+    if stop == nil then first, stop = 0, first end
+    if step == nil then step = 1 end
+    options = options or {}
+    assert(type(options) == "table", "arange options must be a table")
+    for key in pairs(options) do
+        assert(key == "dtype" or key == "device" or key == "requires_grad",
+            "unknown arange option: " .. tostring(key))
+    end
+    assert(options.requires_grad == nil or type(options.requires_grad) == "boolean",
+        "requires_grad must be a boolean")
+    local format = dtype.resolve(options.dtype).name
+    assert(format ~= "bool", "arange does not support boolean tensors")
+    if options.requires_grad then
+        assert(dtype.is_floating(format), "arange requires a floating-point dtype when requires_grad is true")
+    end
+    local result = tensor.arange(first, stop, step, { dtype = format, device = options.device })
+    if options.requires_grad then return tape.require_grad(result, true) end
+    return result
+end
+
 local function logspace(start, stop, steps, options)
     if type(steps) == "table" and options == nil then
         options, steps = steps, nil
@@ -118,6 +144,51 @@ local function logspace(start, stop, steps, options)
         local span = stop - start
         for index = 1, steps do
             values[index] = base ^ (start + span * ((index - 1) / denominator))
+        end
+    end
+    local result = tensor.new(values, { steps }, { dtype = format, device = options.device })
+    if options.requires_grad then return tape.require_grad(result, true) end
+    return result
+end
+
+
+local function geomspace(start, stop, steps, options)
+    if type(steps) == "table" and options == nil then
+        options, steps = steps, nil
+    end
+    if steps == nil then steps = 100 end
+    assert(type(start) == "number" and start == start and math.abs(start) < math.huge,
+        "geomspace start must be a finite number")
+    assert(type(stop) == "number" and stop == stop and math.abs(stop) < math.huge,
+        "geomspace stop must be a finite number")
+    assert(start ~= 0 and stop ~= 0, "geomspace start and stop must be nonzero")
+    assert((start < 0) == (stop < 0), "geomspace start and stop must have the same sign")
+    assert(type(steps) == "number" and steps >= 0 and steps < 2^53 and steps % 1 == 0,
+        "geomspace steps must be a non-negative integer")
+    options = options or {}
+    assert(type(options) == "table", "geomspace options must be a table")
+    for key in pairs(options) do
+        assert(key == "dtype" or key == "device" or key == "requires_grad" or key == "endpoint",
+            "unknown geomspace option: " .. tostring(key))
+    end
+    assert(options.requires_grad == nil or type(options.requires_grad) == "boolean",
+        "requires_grad must be a boolean")
+    assert(options.endpoint == nil or type(options.endpoint) == "boolean",
+        "geomspace endpoint must be a boolean")
+    local format = dtype.resolve(options.dtype).name
+    assert(dtype.is_floating(format), "geomspace requires a floating-point dtype")
+    local endpoint = options.endpoint ~= false
+    local values = {}
+    if steps == 1 then
+        values[1] = start
+    elseif steps > 1 then
+        local denominator = endpoint and (steps - 1) or steps
+        local first_log, last_log = math.log(math.abs(start)), math.log(math.abs(stop))
+        local negative = start < 0
+        for index = 1, steps do
+            local exponent = first_log + (last_log - first_log) * ((index - 1) / denominator)
+            local value = math.exp(exponent)
+            values[index] = negative and -value or value
         end
     end
     local result = tensor.new(values, { steps }, { dtype = format, device = options.device })
@@ -162,8 +233,9 @@ end
 
 
 return {
+    arange = arange,
     construct = construct, full = full, like_options = like_options,
     filled_like = filled_like, zeros_like = zeros_like, ones_like = ones_like,
     full_like = full_like, sampled_like = sampled_like, rand_like = rand_like,
-    randn_like = randn_like, logspace = logspace, linspace = linspace,
+    randn_like = randn_like, logspace = logspace, linspace = linspace, geomspace = geomspace,
 }

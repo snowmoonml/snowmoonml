@@ -10,7 +10,7 @@ local report = {}
 local methods = {}
 
 local option_fields = {
-    num_classes = true, axis = true, ignore_index = true, labels = true,
+    num_classes = true, axis = true, ignore_index = true, labels = true, zero_division = true,
 }
 
 local function zero_scores()
@@ -39,10 +39,15 @@ local function new(options)
             selected[index] = id
         end
     end
+    local zero_division = options.zero_division
+    if zero_division == nil or zero_division == "warn" then zero_division = 0 end
+    assert(zero_division == 0 or zero_division == 1,
+        "classification_report zero_division must be 0, 1, or 'warn'")
     local matrix = confusion_metrics.confusion_matrix({
         num_classes = classes, axis = options.axis, ignore_index = options.ignore_index,
     })
-    return setmetatable({ _classes = classes, _labels = selected, _matrix = matrix }, { __index = methods })
+    return setmetatable({ _classes = classes, _labels = selected, _matrix = matrix,
+        _zero_division = zero_division }, { __index = methods })
 end
 
 function methods:update(predictions, targets, options)
@@ -84,9 +89,10 @@ function methods:compute()
         local true_positive = matrix[id][id]
         local support = row_sums[id] or 0
         local predicted = column_sums[id] or 0
-        local precision = predicted > 0 and true_positive / predicted or 0
-        local recall = support > 0 and true_positive / support or 0
-        local f1 = (precision + recall) > 0 and 2 * precision * recall / (precision + recall) or 0
+        local zero_value = self._zero_division
+        local precision = predicted > 0 and true_positive / predicted or zero_value
+        local recall = support > 0 and true_positive / support or zero_value
+        local f1 = (precision + recall) > 0 and 2 * precision * recall / (precision + recall) or zero_value
         entries[index] = {
             class_id = id, precision = precision, recall = recall, f1 = f1, support = support,
         }
@@ -116,11 +122,11 @@ function methods:compute()
         weighted.recall = weighted.recall / weighted_support
         weighted.f1 = weighted.f1 / weighted_support
     end
-    if micro_predicted > 0 then micro.precision = micro_tp / micro_predicted end
-    if micro_support > 0 then micro.recall = micro_tp / micro_support end
-    if micro_predicted + micro_support > 0 then
-        micro.f1 = 2 * micro_tp / (micro_predicted + micro_support)
-    end
+    local zero_value = self._zero_division
+    micro.precision = micro_predicted > 0 and micro_tp / micro_predicted or zero_value
+    micro.recall = micro_support > 0 and micro_tp / micro_support or zero_value
+    micro.f1 = micro_predicted + micro_support > 0
+        and 2 * micro_tp / (micro_predicted + micro_support) or zero_value
     return {
         accuracy = total > 0 and diagonal / total or 0,
         classes = entries,
@@ -153,7 +159,7 @@ local function support_new(options)
     local forwarded = {}
     for key, value in pairs(options) do
         assert(key == "num_classes" or key == "axis" or key == "ignore_index" or key == "labels"
-            or key == "average", "unknown metric option: " .. tostring(key))
+            or key == "average" or key == "zero_division", "unknown metric option: " .. tostring(key))
         if key ~= "average" then forwarded[key] = value end
     end
     local base = new(forwarded)

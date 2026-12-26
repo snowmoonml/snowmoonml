@@ -220,10 +220,25 @@ local function force_token_scores(scores, ids, rows, device)
     return indexed.scatter(result, 2, indices, zeros)
 end
 
+local function apply_logit_bias(logits, entries, vocab, device)
+    if #entries == 0 then return logits end
+    local values = {}
+    for index = 1, vocab do values[index] = 0 end
+    for _, entry in ipairs(entries) do
+        assert(entry.token <= vocab, "generation logit_bias token exceeds vocabulary size")
+        values[entry.token] = values[entry.token] + entry.bias
+    end
+    local bias = tensor.new(values, { 1, vocab }, { dtype = logits:dtype(), device = device })
+    return logits + bias
+end
+
 local function apply_builtin_processors(logits, sequence_rows, sequences, config, rows, device, time,
     context, rows_per_batch)
     local result = logits
     local step = time - config.prompt_length + 1
+    if #config.logit_bias > 0 then
+        result = apply_logit_bias(result, config.logit_bias, result:shape()[2], device)
+    end
     if config.repetition_penalty ~= 1 then
         result = apply_repetition_penalty(result, sequence_rows, config.repetition_penalty, device)
     end
@@ -235,6 +250,12 @@ local function apply_builtin_processors(logits, sequence_rows, sequences, config
     end
     if #config.bad_words_always > 0 or #config.bad_words_conditional > 0 then
         result = apply_bad_words(result, sequence_rows, config, rows, device)
+    end
+    if #config.suppress_tokens > 0 then
+        result = apply_min_length(result, config.suppress_tokens, rows, true, device)
+    end
+    if #config.begin_suppress_tokens > 0 and step == 1 then
+        result = apply_min_length(result, config.begin_suppress_tokens, rows, true, device)
     end
     local block_eos = time < config.min_length or (time - config.prompt_length) < config.min_new_tokens
     result = apply_min_length(result, config.eos_ids, rows, block_eos, device)
@@ -397,6 +418,7 @@ end
 
 return {
     apply_bad_words = apply_bad_words,
+    apply_logit_bias = apply_logit_bias,
     apply_builtin_processors = apply_builtin_processors,
     apply_custom_processors = apply_custom_processors,
     apply_min_length = apply_min_length,

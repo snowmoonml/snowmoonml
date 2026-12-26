@@ -180,6 +180,60 @@ do
     end)
 end
 
+do
+    local layer = projection()
+    lora.attach(layer, { rank = 1, alpha = 2, seed = 23 })
+    factors(layer, { 1, 2 }, { 0.5, -1 })
+    local input = value({ 2, 3 }, { 1, 1, 2 })
+    local before = layer(input)
+    check.tensor(before, { 1, 1, 2 }, { 16, 2 }, 0)
+    assert(lora.merge(layer) == layer and layer.lora.merged == true)
+    check.tensor(layer.weight, { 2, 2 }, { 2, 4, 1, 0 }, 0)
+    check.tensor(layer(input), { 1, 1, 2 }, { 16, 2 }, 0)
+    check.fails("already merged", function() lora.merge(layer) end)
+    local merged_path = os.tmpname() .. ".safetensors"
+    sm.checkpoint.save_adapter(merged_path, layer)
+    check.fails("cannot restore LoRA adapters while merged", function()
+        sm.checkpoint.load_adapter(merged_path, layer)
+    end)
+    os.remove(merged_path)
+    assert(lora.unmerge(layer) == layer and layer.lora.merged == false)
+    check.tensor(layer.weight, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+    check.tensor(layer(input), { 1, 1, 2 }, { 16, 2 }, 0)
+    check.fails("is not merged", function() lora.unmerge(layer) end)
+
+    local shared = pair()
+    lora.attach(shared, { rank = 1, alpha = 2, seed = 17, targets = "all-linear" })
+    factors(shared.left, { 1, 2 }, { 0.5, -1 })
+    factors(shared.right, { -1, 1 }, { 1, 2 })
+    local shared_input = value({ 2, 3, -1, 1, 2, 0 }, { 3, 2 })
+    local shared_before = shared(shared_input)
+    check.fails("shared target weights", function() lora.merge(shared) end)
+    assert(shared.left.lora.merged == false and shared.right.lora.merged == false)
+    assert((shared(shared_input) - shared_before):abs():max():get() == 0)
+    check.tensor(shared.left.weight, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+
+    local bf_weight = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 },
+        { device = device, dtype = "bfloat16" }):requires_grad_()
+    local bf_layer = sm.nn.Linear(2, 2, { weight = bf_weight, bias = false })
+    lora.attach(bf_layer, { rank = 1, alpha = 2, seed = 19, dtype = "bfloat16" })
+    sm.no_grad(function()
+        bf_layer.lora.a:copy_(sm.tensor({ 1, 2 }, { 1, 2 },
+            { device = device, dtype = "bfloat16" }))
+        bf_layer.lora.b:copy_(sm.tensor({ 0.5, -1 }, { 2, 1 },
+            { device = device, dtype = "bfloat16" }))
+    end)
+    local bf_input = sm.tensor({ 2, 3 }, { 1, 1, 2 },
+        { device = device, dtype = "bfloat16" })
+    local bf_before = bf_layer(bf_input)
+    lora.merge(bf_layer)
+    local bf_merged = bf_layer(bf_input)
+    assert((bf_merged:cast("float32") - bf_before:cast("float32")):abs():max():get() <= 0.05)
+    lora.unmerge(bf_layer)
+    local bf_after = bf_layer(bf_input)
+    assert((bf_after:cast("float32") - bf_before:cast("float32")):abs():max():get() <= 0.05)
+end
+
 local base = os.tmpname()
 local path, malformed = base .. ".safetensors", base .. ".bad.safetensors"
 local ok, err = pcall(function()

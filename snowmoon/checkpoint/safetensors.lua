@@ -13,6 +13,15 @@ local safetensors = {}
 local formats = { F32 = "float32", F64 = "float64", F16 = "float16", BF16 = "bfloat16", I32 = "int32", I64 = "int64", BOOL = "bool" }
 local tags = {}
 for tag, name in pairs(formats) do tags[name] = tag end
+local extended = {
+    U8 = { dtype = "int32", bytes = 1, reader = payload.read_uint8_as_int32 },
+    I8 = { dtype = "int32", bytes = 1, reader = payload.read_int8_as_int32 },
+    I16 = { dtype = "int32", bytes = 2, reader = payload.read_int16_as_int32 },
+    U16 = { dtype = "int32", bytes = 2, reader = payload.read_uint16_as_int32 },
+    U32 = { dtype = "int64", bytes = 4, reader = payload.read_uint32_as_int64 },
+    F8_E4M3 = { dtype = "float32", bytes = 1, reader = payload.read_float8_e4m3_as_float32 },
+    F8_E5M2 = { dtype = "float32", bytes = 1, reader = payload.read_float8_e5m2_as_float32 },
+}
 local max_header = 100000000
 
 local function plain_metadata(values)
@@ -54,8 +63,9 @@ local function fields(file, widen_half)
             and getmetatable(info.shape) == json.array and getmetatable(info.data_offsets) == json.array,
             "invalid Safetensors tensor descriptor: " .. name)
         local half = info.dtype == "F16" and widen_half
-        local format = assert(half and "float32" or formats[info.dtype],
-            "unsupported Safetensors dtype " .. info.dtype .. " for " .. name)
+        local extension = extended[info.dtype]
+        local format = half and "float32" or (extension and extension.dtype or formats[info.dtype])
+        assert(format, "unsupported Safetensors dtype " .. info.dtype .. " for " .. name)
         for _, extent in ipairs(info.shape) do
             assert(type(extent) == "number", "invalid Safetensors tensor shape: " .. name)
         end
@@ -65,10 +75,11 @@ local function fields(file, widen_half)
             and start >= 0 and start % 1 == 0 and finish % 1 == 0
             and start <= finish and finish <= data_size, "invalid Safetensors offsets: " .. name)
         local _, count = layout.contiguous(info.shape)
-        local element_size = half and 2 or dtype.resolve(format).bytes
+        local element_size = half and 2 or (extension and extension.bytes or dtype.resolve(format).bytes)
         assert((finish - start) % element_size == 0 and (finish - start) / element_size == count,
             "Safetensors tensor byte count does not match shape: " .. name)
-        entries[#entries + 1] = { name = name, dtype = format, shape = info.shape, half = half, start = start, finish = finish }
+        entries[#entries + 1] = { name = name, dtype = format, shape = info.shape, half = half,
+            tag = info.dtype, reader = extension and extension.reader or nil, start = start, finish = finish }
     end
     table.sort(entries, function(a, b)
         if a.start == b.start then return a.finish < b.finish end
@@ -85,6 +96,7 @@ end
 
 local function read_entry(bytes, entry, format)
     local length = entry.finish - entry.start
+    if entry.reader then return entry.reader(bytes, entry.shape, length) end
     if entry.half then return payload.read_half_as_float(bytes, entry.shape, length) end
     if entry.dtype == "bfloat16" and format == "float32" then
         return payload.read_bfloat16_as_float(bytes, entry.shape, length)
@@ -122,7 +134,9 @@ function safetensors.reader(file, widen_half)
             layout.dense_length(options.shape, "Safetensors shape")
             assert(layout.same_shape(options.shape, entry.shape), "Safetensors shape mismatch for " .. name)
         end
-        assert(options.source_dtype == nil or options.source_dtype == (entry.half and "float16" or entry.dtype),
+        local source_dtype = entry.half and "float16" or entry.dtype
+        assert(options.source_dtype == nil or options.source_dtype == source_dtype
+            or options.source_dtype == entry.tag,
             "Safetensors source dtype mismatch for " .. name)
         local target = device.normalize(options.device)
         local format = dtype.resolve(options.dtype == nil and entry.dtype or options.dtype).name

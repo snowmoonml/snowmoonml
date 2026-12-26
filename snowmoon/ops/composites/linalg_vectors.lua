@@ -2,14 +2,24 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local capture = require("snowmoon.core.capture")
+local dtype = require("snowmoon.core.dtype")
+local einsum = require("snowmoon.ops.composites.einsum")
 local replay = require("snowmoon.core.replay")
 local joining = require("snowmoon.ops.primitives.concat")
 local layout = require("snowmoon.core.layout")
+local order = require("snowmoon.ops.primitives.order")
 local pad = require("snowmoon.ops.primitives.pad")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
 
 local linalg = {}
+
+local function normalize_axis(value, rank)
+    if type(value) == "number" and value % 1 == 0 and value < 0 and math.abs(value) < 2^53 then
+        return rank + value + 1
+    end
+    return value
+end
 
 local function require_float_tensor(value, name)
     local state = assert(tensor.state(value), name .. " expects a tensor")
@@ -18,19 +28,58 @@ local function require_float_tensor(value, name)
     return state
 end
 
+function linalg.trace(input, options)
+    local state = require_float_tensor(input, "trace")
+    local shape = state.shape
+    assert(#shape >= 2, "trace expects a tensor with at least two dimensions")
+    if options == nil then
+        assert(shape[#shape - 1] == shape[#shape], "trace requires equal trailing matrix dimensions")
+        return einsum("...ii->...", input)
+    end
+    assert(type(options) == "table", "linalg.trace options must be a table")
+    for key in pairs(options) do
+        assert(key == "offset" or key == "dim1" or key == "dim2",
+            "unknown linalg.trace option: " .. tostring(key))
+    end
+    local offset = options.offset == nil and 0 or options.offset
+    assert(type(offset) == "number" and offset > -2^53 and offset < 2^53 and offset % 1 == 0,
+        "linalg.trace offset must be an exact integer")
+    if options.dim1 ~= nil or options.dim2 ~= nil then
+        assert(options.dim1 ~= nil and options.dim2 ~= nil,
+            "linalg.trace dim1 and dim2 must be provided together")
+        local diagonal = linalg.diagonal(input, { offset = offset, dim1 = options.dim1, dim2 = options.dim2 })
+        return diagonal:sum(#diagonal:shape(), false)
+    end
+    if offset == 0 and shape[#shape - 1] == shape[#shape] then return einsum("...ii->...", input) end
+    local diagonal = linalg.diagonal(input, { offset = offset })
+    return diagonal:sum(#diagonal:shape(), false)
+end
+
 function linalg.diag_embed(input, options)
     local state = require_float_tensor(input, "diag_embed")
     if options == nil then options = {} end
     assert(type(options) == "table", "linalg.diag_embed options must be a table")
     for key in pairs(options) do
-        assert(key == "offset", "unknown linalg.diag_embed option: " .. tostring(key))
+        assert(key == "offset" or key == "dim1" or key == "dim2",
+            "unknown linalg.diag_embed option: " .. tostring(key))
     end
     local offset = options.offset == nil and 0 or options.offset
     assert(type(offset) == "number" and offset > -2^53 and offset < 2^53 and offset % 1 == 0,
         "linalg.diag_embed offset must be an exact integer")
-    capture.require_eager("linalg.diag_embed")
     local rank = #state.shape
     assert(rank >= 1 and state.shape[rank] > 0, "linalg.diag_embed expects a nonempty vector on the last axis")
+    local output_rank = rank + 1
+    local dim1, dim2 = options.dim1, options.dim2
+    if dim1 == nil and dim2 == nil then
+        dim1, dim2 = rank, output_rank
+    else
+        assert(dim1 ~= nil and dim2 ~= nil,
+            "linalg.diag_embed dim1 and dim2 must be provided together")
+        dim1, dim2 = normalize_axis(dim1, output_rank), normalize_axis(dim2, output_rank)
+        assert(type(dim1) == "number" and dim1 >= 1 and dim1 <= output_rank and dim1 % 1 == 0
+            and type(dim2) == "number" and dim2 >= 1 and dim2 <= output_rank and dim2 % 1 == 0
+            and dim1 ~= dim2, "linalg.diag_embed dim1 and dim2 must be distinct valid one-based axes")
+    end
     local length = state.shape[rank]
     local batch_rank = rank - 1
     local batches = 1
@@ -40,14 +89,6 @@ function linalg.diag_embed(input, options)
     local start_row = math.max(1, 1 - offset)
     local before = start_row - 1
     local after = size - before - length
-    local values = {}
-    for _ = 1, size * size do values[#values + 1] = 0 end
-    for index = 1, length do
-        local row = before + index
-        values[(row - 1) * size + row + offset] = 1
-    end
-    local selector = tensor.new(values, { 1, size, size },
-        { device = state.buffer.device, dtype = state.buffer.dtype })
     local padded
     if batch_rank == 0 then
         padded = pad(input, { { before, after } })
@@ -59,12 +100,47 @@ function linalg.diag_embed(input, options)
         paddings[#paddings + 1] = { before, after }
         padded = pad(input, paddings)
     end
-    local vector = padded:reshape({ batches, size, 1 })
-    local result = selector * vector
+    local mask
+    if batches > 0 then
+        local probe = padded:reshape({ batches, size }):select(1, 1)
+        local zeros = probe * 0
+        local iota = order.argsort(zeros, 1):cast(state.buffer.dtype)
+        local rows, columns = iota:unsqueeze(2), iota:unsqueeze(1)
+        mask = registry.call("eq", registry.call("sub", columns, rows), offset):cast(state.buffer.dtype)
+    else
+        capture.require_eager("linalg.diag_embed with an empty batch")
+        local values = {}
+        for _ = 1, size * size do values[#values + 1] = 0 end
+        for index = 1, length do
+            local row = before + index
+            values[(row - 1) * size + row + offset] = 1
+        end
+        mask = tensor.new(values, { size, size },
+            { device = state.buffer.device, dtype = state.buffer.dtype })
+    end
+    local expanded = padded:reshape({ batches, size, 1 })
+    local result = expanded * mask
+    result = result:reshape({ batches, size, size })
     local shape = {}
     for axis = 1, batch_rank do shape[axis] = state.shape[axis] end
     shape[#shape + 1], shape[#shape + 2] = size, size
-    return result:reshape(shape)
+    result = result:reshape(shape)
+    if dim1 ~= rank or dim2 ~= output_rank then
+        local order = {}
+        local batch_position = 0
+        for axis = 1, output_rank do
+            if axis == dim1 then
+                order[axis] = rank
+            elseif axis == dim2 then
+                order[axis] = output_rank
+            else
+                batch_position = batch_position + 1
+                order[axis] = batch_position
+            end
+        end
+        result = result:permute(order)
+    end
+    return result
 end
 
 function linalg.cross(left, right, options)
@@ -85,6 +161,7 @@ function linalg.cross(left, right, options)
         end
         if options.dim ~= nil then dim = options.dim end
     end
+    dim = normalize_axis(dim, rank)
     assert(type(dim) == "number" and dim >= 1 and dim <= rank and dim % 1 == 0,
         "cross dim must be a valid one-based axis")
     assert(left_state.shape[dim] == 3, "cross operands must have extent 3 on the selected axis")
@@ -100,7 +177,8 @@ function linalg.diagonal(input, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "linalg.diagonal options must be a table")
     for key in pairs(options) do
-        assert(key == "offset", "unknown linalg.diagonal option: " .. tostring(key))
+        assert(key == "offset" or key == "dim1" or key == "dim2",
+            "unknown linalg.diagonal option: " .. tostring(key))
     end
     local offset = options.offset == nil and 0 or options.offset
     assert(type(offset) == "number" and offset > -2^53 and offset < 2^53 and offset % 1 == 0,
@@ -108,10 +186,29 @@ function linalg.diagonal(input, options)
     local shape = state.shape
     local rank = #shape
     assert(rank >= 2, "linalg.diagonal expects a matrix with at least two dimensions")
-    local rows, columns = shape[rank - 1], shape[rank]
-    assert(rows > 0 and columns > 0, "linalg.diagonal expects a non-empty trailing matrix")
-    local batch_shape = {}
-    for axis = 1, rank - 2 do batch_shape[axis] = shape[axis] end
+    local dim1, dim2 = options.dim1, options.dim2
+    if dim1 == nil and dim2 == nil then
+        dim1, dim2 = rank - 1, rank
+    else
+        assert(dim1 ~= nil and dim2 ~= nil,
+            "linalg.diagonal dim1 and dim2 must be provided together")
+        dim1, dim2 = normalize_axis(dim1, rank), normalize_axis(dim2, rank)
+        assert(type(dim1) == "number" and dim1 >= 1 and dim1 <= rank and dim1 % 1 == 0
+            and type(dim2) == "number" and dim2 >= 1 and dim2 <= rank and dim2 % 1 == 0
+            and dim1 ~= dim2, "linalg.diagonal dim1 and dim2 must be distinct valid one-based axes")
+    end
+    local rows, columns = shape[dim1], shape[dim2]
+    assert(rows > 0 and columns > 0, "linalg.diagonal expects a non-empty matrix")
+    local order, batch_shape = {}, {}
+    for axis = 1, rank do
+        if axis ~= dim1 and axis ~= dim2 then
+            order[#order + 1] = axis
+            batch_shape[#batch_shape + 1] = shape[axis]
+        end
+    end
+    order[#order + 1], order[#order + 2] = dim1, dim2
+    local work = input
+    if dim1 ~= rank - 1 or dim2 ~= rank then work = input:permute(order) end
     local first = math.max(1, 1 - offset)
     local last = math.min(rows, columns - offset)
     local length = last >= first and (last - first + 1) or 0
@@ -124,7 +221,7 @@ function linalg.diagonal(input, options)
     local entries = {}
     for position = 0, length - 1 do
         local row = first + position
-        local entry = input:select(rank - 1, row):select(rank - 1, row + offset)
+        local entry = work:select(rank - 1, row):select(rank - 1, row + offset)
         entries[#entries + 1] = entry
     end
     return joining.stack(entries, #batch_shape + 1)
@@ -139,33 +236,68 @@ function linalg.vector_norm(input, options)
             "unknown linalg.vector_norm option: " .. tostring(key))
     end
     local ord = options.ord == nil and 2 or options.ord
-    assert(ord == 1 or ord == 2 or ord == math.huge or ord == -math.huge,
-        "linalg.vector_norm ord must be 1, 2, inf, or -inf")
+    local valid_ord = type(ord) == "number" and ord == ord
+        and (math.abs(ord) < math.huge or ord == math.huge or ord == -math.huge)
+    assert(valid_ord, "linalg.vector_norm ord must be 0, a finite number, inf, or -inf")
     local axis = options.axis
     local keepdim = options.keepdim
     if keepdim == nil then keepdim = false end
     assert(type(keepdim) == "boolean", "linalg.vector_norm keepdim must be a boolean")
-    if axis ~= nil then
+    if type(axis) == "table" then
+        assert(#axis > 0, "linalg.vector_norm axis array must not be empty")
+        local normalized = {}
+        local seen = {}
+        for key in pairs(axis) do
+            assert(type(key) == "number" and key >= 1 and key <= #axis and key % 1 == 0,
+                "linalg.vector_norm axis must be a dense array of valid one-based axes")
+        end
+        for index = 1, #axis do
+            local extent = normalize_axis(axis[index], #state.shape)
+            assert(type(extent) == "number" and extent >= 1 and extent <= #state.shape
+                and extent % 1 == 0 and not seen[extent],
+                "linalg.vector_norm axis must contain unique valid one-based axes")
+            seen[extent] = true
+            normalized[index] = extent
+        end
+        axis = normalized
+    elseif axis ~= nil then
+        axis = normalize_axis(axis, #state.shape)
         assert(type(axis) == "number" and axis >= 1 and axis <= #state.shape and axis % 1 == 0,
             "linalg.vector_norm axis must be a valid one-based axis")
     elseif keepdim then
         error("linalg.vector_norm keepdim requires axis", 0)
     end
+    local reduce_axis = axis
     local magnitude = registry.call("abs", input)
     if axis == nil then
+        if ord == 0 then
+            local nonzero = registry.call("sub", 1, registry.call("eq", input, 0))
+            return nonzero:sum():cast(state.buffer.dtype)
+        end
         if ord == 1 then return magnitude:sum() end
         if ord == 2 then
             return registry.call("sqrt", registry.call("mul", input, input):sum())
         end
         if ord == math.huge then return magnitude:max() end
-        return registry.call("neg", registry.call("max", registry.call("neg", magnitude)))
+        if ord == -math.huge then
+            return registry.call("neg", registry.call("max", registry.call("neg", magnitude)))
+        end
+        return registry.call("pow", registry.call("pow", magnitude, ord):sum(), 1 / ord)
     end
-    if ord == 1 then return magnitude:sum(axis, keepdim) end
+    if ord == 0 then
+        local nonzero = registry.call("sub", 1, registry.call("eq", input, 0))
+        return nonzero:sum(reduce_axis, keepdim):cast(state.buffer.dtype)
+    end
+    if ord == 1 then return magnitude:sum(reduce_axis, keepdim) end
     if ord == 2 then
-        return registry.call("sqrt", registry.call("mul", input, input):sum(axis, keepdim))
+        return registry.call("sqrt", registry.call("mul", input, input):sum(reduce_axis, keepdim))
     end
-    if ord == math.huge then return magnitude:max(axis, keepdim) end
-    return registry.call("neg", registry.call("max", registry.call("neg", magnitude), axis, keepdim))
+    if ord == math.huge then return magnitude:max(reduce_axis, keepdim) end
+    if ord == -math.huge then
+        return registry.call("neg", registry.call("max", registry.call("neg", magnitude), reduce_axis, keepdim))
+    end
+    return registry.call("pow",
+        registry.call("pow", magnitude, ord):sum(reduce_axis, keepdim), 1 / ord)
 end
 
 function linalg.polar(input)
@@ -210,36 +342,52 @@ function linalg.vander(input, options)
     return joining.stack(entries, 2)
 end
 
-function linalg.matrix_exp(input)
+local function matrix_identity(input, n, format)
+    local rank = #tensor.state(input).shape
+    local row_axis, column_axis = rank - 1, rank
+    local probe = input:select(column_axis, 1)
+    local zeros = probe * 0
+    local iota = order.argsort(zeros, row_axis):cast(format)
+    return iota:unsqueeze(column_axis):eq(iota:unsqueeze(row_axis)):cast(format)
+end
+
+function linalg.matrix_exp(input, options)
     local state = require_float_tensor(input, "matrix_exp")
     local shape = state.shape
     local rank = #shape
     assert(rank >= 2 and shape[rank - 1] == shape[rank] and shape[rank] > 0,
         "linalg.matrix_exp expects a non-empty square matrix on the trailing two dimensions")
-    capture.require_eager("linalg.matrix_exp")
-    replay.reject("linalg.matrix_exp")
-    local n = shape[rank]
-    local batch_shape = {}
-    for axis = 1, rank - 2 do batch_shape[axis] = shape[axis] end
+    if options == nil then options = {} end
+    assert(type(options) == "table", "linalg.matrix_exp options must be a table")
+    for key in pairs(options) do
+        assert(key == "scaling" or key == "degree", "unknown linalg.matrix_exp option: " .. tostring(key))
+    end
+    local explicit_scaling = options.scaling
+    if explicit_scaling ~= nil then
+        assert(type(explicit_scaling) == "number" and explicit_scaling >= 0 and explicit_scaling < 2^53
+            and explicit_scaling % 1 == 0,
+            "linalg.matrix_exp scaling must be a non-negative exact integer")
+    end
+    local degree_limit = options.degree == nil and 18 or options.degree
+    assert(type(degree_limit) == "number" and degree_limit >= 0 and degree_limit < 2^53
+        and degree_limit % 1 == 0, "linalg.matrix_exp degree must be a non-negative exact integer")
     local format = state.buffer.dtype
-    local norm = input:abs():max():get()
-    local scaling = 0
-    local scaled_norm = norm
-    while scaled_norm > 0.5 do
-        scaling = scaling + 1
-        scaled_norm = scaled_norm / 2
+    local scaling = explicit_scaling
+    if scaling == nil then
+        capture.require_eager("linalg.matrix_exp")
+        replay.reject("linalg.matrix_exp")
+        local norm = input:abs():max():get()
+        scaling = 0
+        local scaled_norm = norm
+        while scaled_norm > 0.5 do
+            scaling = scaling + 1
+            scaled_norm = scaled_norm / 2
+        end
     end
     local scaled = input / (2 ^ scaling)
-    local linalg_main = require("snowmoon.ops.composites.linalg")
-    local result = linalg_main.eye(n, { dtype = format, device = state.buffer.device })
-    if #batch_shape > 0 then
-        local expanded = {}
-        for axis = 1, #batch_shape do expanded[axis] = batch_shape[axis] end
-        expanded[#expanded + 1], expanded[#expanded + 2] = n, n
-        result = result:expand(expanded)
-    end
+    local result = matrix_identity(input, shape[rank], format)
     local term = result
-    for degree = 1, 18 do
+    for degree = 1, degree_limit do
         term = term:matmul(scaled) / degree
         result = result + term
     end
@@ -345,30 +493,261 @@ function linalg.matrix_norm(input, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "linalg.matrix_norm options must be a table")
     for key in pairs(options) do
-        assert(key == "ord", "unknown linalg.matrix_norm option: " .. tostring(key))
+        assert(key == "ord" or key == "keepdim" or key == "dim",
+            "unknown linalg.matrix_norm option: " .. tostring(key))
     end
     local ord = options.ord == nil and "fro" or options.ord
-    assert(ord == "fro" or ord == 1 or ord == -1 or ord == math.huge or ord == -math.huge,
-        "linalg.matrix_norm ord must be 'fro', 1, -1, inf, or -inf")
+    assert(ord == "fro" or ord == "nuc" or ord == 1 or ord == -1 or ord == 2 or ord == -2
+        or ord == math.huge or ord == -math.huge,
+        "linalg.matrix_norm ord must be 'fro', 'nuc', 1, -1, 2, -2, inf, or -inf")
+    local keepdim = options.keepdim
+    if keepdim == nil then keepdim = false end
+    assert(type(keepdim) == "boolean", "linalg.matrix_norm keepdim must be a boolean")
     local shape = state.shape
     local rank = #shape
-    assert(rank >= 2 and shape[rank - 1] > 0 and shape[rank] > 0,
+    assert(rank >= 2, "linalg.matrix_norm expects at least two dimensions")
+    local dim1, dim2 = rank - 1, rank
+    if options.dim ~= nil then
+        local dim = options.dim
+        assert(type(dim) == "table" and #dim == 2,
+            "linalg.matrix_norm dim must be a dense array of two axes")
+        for key in pairs(dim) do
+            assert(type(key) == "number" and key >= 1 and key <= 2 and key % 1 == 0,
+                "linalg.matrix_norm dim must be a dense array of two axes")
+        end
+        dim1, dim2 = normalize_axis(dim[1], rank), normalize_axis(dim[2], rank)
+        assert(type(dim1) == "number" and dim1 >= 1 and dim1 <= rank and dim1 % 1 == 0
+            and type(dim2) == "number" and dim2 >= 1 and dim2 <= rank and dim2 % 1 == 0
+            and dim1 ~= dim2, "linalg.matrix_norm dim must contain two distinct valid one-based axes")
+    end
+    assert(shape[dim1] > 0 and shape[dim2] > 0,
         "linalg.matrix_norm expects a non-empty trailing matrix")
-    local magnitude = registry.call("abs", input)
+    local source, restore = input, nil
+    if dim1 ~= rank - 1 or dim2 ~= rank then
+        local order = {}
+        for axis = 1, rank do
+            if axis ~= dim1 and axis ~= dim2 then order[#order + 1] = axis end
+        end
+        order[#order + 1], order[#order + 2] = dim1, dim2
+        source = input:permute(order)
+        restore = {}
+        local position = 0
+        for axis = 1, rank do
+            if axis == dim1 then restore[axis] = rank - 1
+            elseif axis == dim2 then restore[axis] = rank
+            else
+                position = position + 1
+                restore[axis] = position
+            end
+        end
+    end
+    local function finish(value)
+        if keepdim and restore then return value:permute(restore) end
+        return value
+    end
+    if ord == "nuc" or ord == 2 or ord == -2 then
+        local linalg_main = require("snowmoon.ops.composites.linalg")
+        local _, values = linalg_main.svd(source)
+        local singular_axis = rank - 1
+        local result
+        if ord == "nuc" then
+            result = values:sum(singular_axis, keepdim)
+        elseif ord == 2 then
+            result = values:max(singular_axis, keepdim)
+        else
+            result = values:min(singular_axis, keepdim)
+        end
+        if keepdim then result = result:unsqueeze(rank) end
+        return finish(result)
+    end
+    local magnitude = registry.call("abs", source)
     if ord == "fro" then
-        local squares = registry.call("mul", input, input)
-        local row_sums = squares:sum(rank, false)
-        local total = row_sums:sum(rank - 1, false)
-        return registry.call("sqrt", total)
+        local squares = registry.call("mul", source, source)
+        local row_sums = squares:sum(rank, keepdim)
+        local total = row_sums:sum(rank - 1, keepdim)
+        return finish(registry.call("sqrt", total))
     end
     if ord == 1 or ord == -1 then
-        local sums = magnitude:sum(rank - 1, false)
-        if ord == 1 then return sums:max(rank - 1, false) end
-        return registry.call("neg", registry.call("max", registry.call("neg", sums), rank - 1, false))
+        local sums = magnitude:sum(rank - 1, keepdim)
+        local reduce_axis = keepdim and rank or rank - 1
+        if ord == 1 then return finish(sums:max(reduce_axis, keepdim)) end
+        return finish(registry.call("neg", registry.call("max", registry.call("neg", sums), reduce_axis, keepdim)))
     end
-    local sums = magnitude:sum(rank, false)
-    if ord == math.huge then return sums:max(rank - 1, false) end
-    return registry.call("neg", registry.call("max", registry.call("neg", sums), rank - 1, false))
+    local sums = magnitude:sum(rank, keepdim)
+    if ord == math.huge then return finish(sums:max(rank - 1, keepdim)) end
+    return finish(registry.call("neg", registry.call("max", registry.call("neg", sums), rank - 1, keepdim)))
+end
+
+function linalg.outer(left, right)
+    local left_state = require_float_tensor(left, "outer")
+    local right_state = require_float_tensor(right, "outer")
+    assert(#left_state.shape == 1 and #right_state.shape == 1, "outer expects two 1D tensors")
+    return einsum("i,j->ij", left, right)
+end
+
+function linalg.dot(left, right)
+    local left_state = require_float_tensor(left, "dot")
+    local right_state = require_float_tensor(right, "dot")
+    assert(#left_state.shape == 1 and #right_state.shape == 1, "dot expects two 1D tensors")
+    assert(left_state.shape[1] == right_state.shape[1], "dot tensors must have matching lengths")
+    return einsum("i,i->", left, right)
+end
+
+function linalg.vecdot(left, right, options)
+    local left_state = require_float_tensor(left, "linalg.vecdot")
+    local right_state = require_float_tensor(right, "linalg.vecdot")
+    assert(left_state.buffer.device == right_state.buffer.device
+        and left_state.buffer.dtype == right_state.buffer.dtype,
+        "linalg.vecdot operands must share device and dtype")
+    assert(layout.same_shape(left_state.shape, right_state.shape),
+        "linalg.vecdot operands must have matching shapes")
+    local rank = #left_state.shape
+    assert(rank >= 1, "linalg.vecdot expects at least one dimension")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "linalg.vecdot options must be a table")
+    for key in pairs(options) do
+        assert(key == "axis" or key == "keepdim", "unknown linalg.vecdot option: " .. tostring(key))
+    end
+    local axis = options.axis == nil and rank or normalize_axis(options.axis, rank)
+    assert(type(axis) == "number" and axis >= 1 and axis <= rank and axis % 1 == 0,
+        "linalg.vecdot axis must be a valid one-based axis")
+    local keepdim = options.keepdim
+    if keepdim == nil then keepdim = false end
+    assert(type(keepdim) == "boolean", "linalg.vecdot keepdim must be a boolean")
+    return registry.call("sum", registry.call("mul", left, right), axis, keepdim)
+end
+
+function linalg.matrix_transpose(input)
+    local state = assert(tensor.state(input), "linalg.matrix_transpose expects a tensor")
+    local rank = #state.shape
+    assert(rank >= 2, "linalg.matrix_transpose expects at least two dimensions")
+    return registry.call("transpose", input, rank - 1, rank)
+end
+
+local function prefix_compatible(shape, prefix, batch_shape)
+    if prefix > #batch_shape then return false end
+    for axis = 1, #batch_shape do
+        local rhs_dimension = axis <= #batch_shape - prefix and 1
+            or shape[axis - (#batch_shape - prefix)]
+        if rhs_dimension ~= batch_shape[axis] and rhs_dimension ~= 1 then return false end
+    end
+    return true
+end
+
+local function broadcast_rhs(state, batch_shape, n, right_hand_side, name)
+    local rhs = assert(tensor.state(right_hand_side), name .. " expects a tensor right-hand side")
+    assert(rhs.buffer.dtype == "float32" or rhs.buffer.dtype == "float64",
+        name .. " supports float32 and float64 tensors")
+    assert(rhs.buffer.device == state.buffer.device and rhs.buffer.dtype == state.buffer.dtype,
+        name .. " matrix and right-hand side must share a device and dtype")
+    local shape = rhs.shape
+    local rank = #shape
+    local b = #batch_shape
+    local vector_core = rank >= 1 and shape[rank] == n
+    local matrix_core = rank >= 2 and shape[rank - 1] == n
+    local vector_ok = vector_core and prefix_compatible(shape, rank - 1, batch_shape)
+    local matrix_ok = matrix_core and prefix_compatible(shape, rank - 2, batch_shape)
+    local vector
+    if rank == b + 1 and vector_core and prefix_compatible(shape, rank - 1, batch_shape) then
+        vector = true
+    elseif rank == b + 2 and matrix_core and prefix_compatible(shape, rank - 2, batch_shape) then
+        vector = false
+    elseif matrix_ok then
+        vector = false
+    elseif vector_ok then
+        vector = true
+    elseif (rank == 1 or rank == b + 1) and not vector_core then
+        error(name .. " right-hand side matrix dimension must match the matrix", 0)
+    elseif rank == b + 2 and not matrix_core then
+        error(name .. " right-hand side matrix dimension must match the matrix", 0)
+    elseif (vector_core or matrix_core) and (rank == 1 or rank <= b + 2) then
+        error(name .. " right-hand side batch dimensions must match the matrix", 0)
+    else
+        error(name .. " right-hand side must be a vector or matrix matching the matrix batch dimensions", 0)
+    end
+    local prefix = vector and rank - 1 or rank - 2
+    local width = vector and 1 or shape[rank]
+    if vector then
+        assert(shape[rank] == n, name .. " right-hand side matrix dimension must match the matrix")
+    else
+        assert(shape[rank - 1] == n, name .. " right-hand side matrix dimension must match the matrix")
+    end
+    local target = {}
+    for axis = 1, b do target[axis] = batch_shape[axis] end
+    target[b + 1] = n
+    if not vector then target[b + 2] = width end
+    local need_expand = prefix < b
+    for axis = 1, b do
+        local rhs_dimension = axis <= b - prefix and 1 or shape[axis - (b - prefix)]
+        assert(rhs_dimension == batch_shape[axis] or rhs_dimension == 1,
+            name .. " right-hand side batch dimensions must match the matrix")
+        if rhs_dimension ~= batch_shape[axis] then need_expand = true end
+    end
+    local expanded = right_hand_side
+    if need_expand then
+        expanded = expanded:expand(target)
+        if not layout.is_contiguous(tensor.state(expanded)) then expanded = expanded:contiguous() end
+    end
+    return expanded, tensor.state(expanded), vector, width
+end
+
+local function square_arguments(matrix, right_hand_side, name)
+    local state = require_float_tensor(matrix, name)
+    local shape = state.shape
+    local rank = #shape
+    assert(rank >= 2 and shape[rank - 1] == shape[rank],
+        name .. " expects a square matrix on the trailing two dimensions")
+    local n = shape[rank]
+    assert(n > 0, name .. " expects a non-empty matrix")
+    local batch_shape = {}
+    for axis = 1, rank - 2 do
+        assert(shape[axis] > 0, name .. " batch dimensions must be positive")
+        batch_shape[axis] = shape[axis]
+    end
+    if right_hand_side == nil then return state, n, batch_shape end
+    local expanded, rhs, vector, width = broadcast_rhs(state, batch_shape, n, right_hand_side, name)
+    return state, n, batch_shape, rhs, vector, width, expanded
+end
+linalg._square_arguments = square_arguments
+linalg._broadcast_rhs = broadcast_rhs
+
+local function upper_option(options, name)
+    if options == nil then options = {} end
+    assert(type(options) == "table", name .. " options must be a table")
+    for key in pairs(options) do
+        assert(key == "upper", "unknown " .. name .. " option: " .. tostring(key))
+    end
+    local upper = options.upper
+    if upper == nil then upper = false end
+    assert(type(upper) == "boolean", name .. " upper must be a boolean")
+    return upper
+end
+
+function linalg.cholesky_solve(matrix, right_hand_side, options)
+    local state = square_arguments(matrix, right_hand_side, "linalg.cholesky_solve")
+    local upper = upper_option(options, "linalg.cholesky_solve")
+    local linalg_main = require("snowmoon.ops.composites.linalg")
+    local factor = linalg_main.cholesky(matrix, { upper = upper })
+    local rank = #state.shape
+    local transpose = factor:transpose(rank - 1, rank)
+    if upper then
+        local intermediate = linalg_main.solve_triangular(transpose, right_hand_side, { upper = false })
+        return linalg_main.solve_triangular(factor, intermediate, { upper = true })
+    end
+    local intermediate = linalg_main.solve_triangular(factor, right_hand_side, { upper = false })
+    return linalg_main.solve_triangular(transpose, intermediate, { upper = true })
+end
+
+function linalg.cholesky_inverse(factor, options)
+    local state, n = square_arguments(factor, nil, "linalg.cholesky_inverse")
+    local upper = upper_option(options, "linalg.cholesky_inverse")
+    local linalg_main = require("snowmoon.ops.composites.linalg")
+    local identity = matrix_identity(factor, n, state.buffer.dtype)
+    local rank = #state.shape
+    local inverse_factor = linalg_main.solve_triangular(factor, identity, { upper = upper })
+    local transpose = inverse_factor:transpose(rank - 1, rank)
+    if upper then return inverse_factor:matmul(transpose) end
+    return transpose:matmul(inverse_factor)
 end
 
 function linalg.cg(matrix, right_hand_side, options)
@@ -387,7 +766,8 @@ function linalg.cg(matrix, right_hand_side, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "linalg.cg options must be a table")
     for key in pairs(options) do
-        assert(key == "max_iterations" or key == "tolerance", "unknown linalg.cg option: " .. tostring(key))
+        assert(key == "max_iterations" or key == "tolerance" or key == "x0" or key == "preconditioner",
+            "unknown linalg.cg option: " .. tostring(key))
     end
     local max_iterations = options.max_iterations == nil and math.max(1, 4 * size) or options.max_iterations
     assert(type(max_iterations) == "number" and max_iterations >= 1 and max_iterations < 2^53
@@ -395,23 +775,63 @@ function linalg.cg(matrix, right_hand_side, options)
     local tolerance = options.tolerance == nil and 1e-6 or options.tolerance
     assert(type(tolerance) == "number" and tolerance > 0 and tolerance < math.huge,
         "linalg.cg tolerance must be positive and finite")
+    local preconditioner, apply_preconditioner = options.preconditioner
+    if preconditioner == nil then
+        apply_preconditioner = function(residual) return residual end
+    elseif preconditioner == "jacobi" then
+        local diagonal = linalg.diagonal(matrix)
+        assert(diagonal:isfinite():all():get() and diagonal:min():get() > 0,
+            "linalg.cg jacobi preconditioner requires positive finite diagonal")
+        apply_preconditioner = function(residual) return residual / diagonal end
+    elseif type(preconditioner) == "function" then
+        apply_preconditioner = function(residual)
+            local result = preconditioner(residual)
+            local state = assert(tensor.state(result), "linalg.cg preconditioner must return a tensor")
+            assert(#state.shape == 1 and state.shape[1] == size,
+                "linalg.cg preconditioner must return a vector matching the matrix")
+            assert(state.buffer.device == matrix_state.buffer.device
+                and state.buffer.dtype == matrix_state.buffer.dtype,
+                "linalg.cg preconditioner must return a tensor sharing matrix dtype and device")
+            return result
+        end
+    else
+        error("linalg.cg preconditioner must be 'jacobi' or a function", 2)
+    end
     local function dot(left, right)
         return (left * right):sum():get()
     end
-    local x = tensor.full({ size }, 0, { device = matrix_state.buffer.device, dtype = matrix_state.buffer.dtype })
-    local residual = right_hand_side
-    local direction = residual
+    local x
+    if options.x0 == nil then
+        x = tensor.full({ size }, 0, { device = matrix_state.buffer.device, dtype = matrix_state.buffer.dtype })
+    else
+        local initial = assert(tensor.state(options.x0), "linalg.cg x0 must be a tensor")
+        assert(#initial.shape == 1 and initial.shape[1] == size,
+            "linalg.cg x0 must be a vector matching the matrix")
+        assert(initial.buffer.device == matrix_state.buffer.device
+            and initial.buffer.dtype == matrix_state.buffer.dtype,
+            "linalg.cg x0 must share dtype and device with the matrix")
+        x = options.x0
+    end
+    local residual = options.x0 == nil and right_hand_side
+        or (right_hand_side - registry.call("matmul", matrix, x))
     local residual_squared = dot(residual, residual)
     local rhs_norm = math.sqrt(dot(right_hand_side, right_hand_side))
-    if rhs_norm == 0 then return x, 0, 0 end
-    local iterations, final_residual = 0, math.sqrt(residual_squared)
+    local initial_norm = math.sqrt(residual_squared)
+    if initial_norm == 0 then return x, 0, 0 end
+    if rhs_norm == 0 then rhs_norm = initial_norm end
+    local preconditioned = apply_preconditioner(residual)
+    local rho = dot(residual, preconditioned)
+    assert(rho == rho and rho > 0 and rho < math.huge,
+        "linalg.cg preconditioner must be symmetric positive definite")
+    local direction = preconditioned
+    local iterations, final_residual = 0, initial_norm
     for iteration = 1, max_iterations do
         iterations = iteration
         local product = registry.call("matmul", matrix, direction)
         local denominator = dot(direction, product)
         assert(denominator == denominator and denominator > 0 and denominator < math.huge,
             "linalg.cg matrix must be symmetric positive definite")
-        local alpha = residual_squared / denominator
+        local alpha = rho / denominator
         x = x + direction * alpha
         residual = residual - product * alpha
         local next_squared = dot(residual, residual)
@@ -420,11 +840,101 @@ function linalg.cg(matrix, right_hand_side, options)
             residual_squared = next_squared
             break
         end
-        local beta = next_squared / residual_squared
-        direction = residual + direction * beta
-        residual_squared = next_squared
+        local next_preconditioned = apply_preconditioner(residual)
+        local next_rho = dot(residual, next_preconditioned)
+        assert(next_rho == next_rho and next_rho > 0 and next_rho < math.huge,
+            "linalg.cg preconditioner must be symmetric positive definite")
+        local beta = next_rho / rho
+        direction = next_preconditioned + direction * beta
+        preconditioned = next_preconditioned
+        residual_squared, rho = next_squared, next_rho
     end
     return x, iterations, final_residual
+end
+
+function linalg.cov(input, options)
+    local state = require_float_tensor(input, "cov")
+    local shape, rank = state.shape, #state.shape
+    assert(rank <= 2, "linalg.cov expects a scalar, 1D, or 2D tensor")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "linalg.cov options must be a table")
+    for key in pairs(options) do
+        assert(key == "correction" or key == "fweights" or key == "aweights",
+            "unknown linalg.cov option: " .. tostring(key))
+    end
+    local correction = options.correction == nil and 1 or options.correction
+    assert(type(correction) == "number" and correction >= 0 and correction < 2^53
+        and correction % 1 == 0, "linalg.cov correction must be a non-negative exact integer")
+    local variables, observations
+    local X
+    if rank == 0 then
+        variables, observations, X = 1, 1, input:reshape({ 1, 1 })
+    elseif rank == 1 then
+        variables, observations = 1, shape[1]
+        X = input:contiguous():reshape({ 1, observations })
+    else
+        variables, observations, X = shape[1], shape[2], input
+    end
+    assert(variables >= 1 and observations >= 1,
+        "linalg.cov requires non-empty variables and observations")
+    local format, device = state.buffer.dtype, state.buffer.device
+    local function weight_vector(value, name, integer)
+        local weight = assert(tensor.state(value), "linalg.cov " .. name .. " must be a tensor")
+        assert(weight.buffer.device == device, "linalg.cov " .. name .. " must share the input device")
+        if integer then
+            assert(dtype.is_integer(weight.buffer.dtype), "linalg.cov fweights must have an integer dtype")
+        else
+            assert(weight.buffer.dtype == format, "linalg.cov aweights must match the input dtype")
+        end
+        assert(#weight.shape == 1 and weight.shape[1] == observations,
+            "linalg.cov " .. name .. " must have shape {" .. observations .. "}")
+        if not capture.current() and not replay.current() then
+            assert(value:min():get() >= 0, "linalg.cov " .. name .. " must be non-negative")
+        end
+        return integer and registry.call("cast", value, format) or value
+    end
+    local numerator, denominator
+    if options.fweights == nil and options.aweights == nil then
+        local centered = X - X:mean(2, true)
+        numerator = registry.call("matmul", centered, centered:transpose(1, 2))
+        denominator = math.max(0, observations - correction)
+    else
+        local fweights = options.fweights ~= nil and weight_vector(options.fweights, "fweights", true) or nil
+        local aweights = options.aweights ~= nil and weight_vector(options.aweights, "aweights", false) or nil
+        local weights = fweights and aweights and registry.call("mul", fweights, aweights) or fweights or aweights
+        local total = weights:sum()
+        if not capture.current() and not replay.current() then
+            assert(total:get() > 0, "linalg.cov requires positive total weight")
+        end
+        local weighted_a = aweights and registry.call("mul", weights, aweights):sum() or total
+        local raw_denominator = total - (weighted_a / total) * correction
+        denominator = registry.call("where", registry.call("lt", raw_denominator, 0), 0, raw_denominator)
+        local shaped_weights = weights:reshape({ 1, observations })
+        local weighted = registry.call("mul", X, shaped_weights)
+        local centered = X - weighted:sum(2, true) / total
+        numerator = registry.call("matmul", registry.call("mul", centered, shaped_weights),
+            centered:transpose(1, 2))
+    end
+    local result = numerator / denominator
+    if rank <= 1 then return result:contiguous():reshape({}) end
+    return result
+end
+
+function linalg.corrcoef(input)
+    local covariance = linalg.cov(input)
+    local state = tensor.state(covariance)
+    if #state.shape == 0 then
+        local magnitude = registry.call("sqrt", registry.call("mul", covariance, covariance))
+        return covariance / magnitude
+    end
+    local diagonal = linalg.diagonal(covariance)
+    local standard = registry.call("sqrt", registry.call("abs", diagonal))
+    local size = tensor.state(diagonal).shape[1]
+    local denominator = registry.call("mul", standard:reshape({ size, 1 }), standard:reshape({ 1, size }))
+    local result = covariance / denominator
+    local lower = registry.call("lt", result, -1)
+    local upper = registry.call("lt", 1, result)
+    return registry.call("where", upper, 1, registry.call("where", lower, -1, result))
 end
 
 return linalg

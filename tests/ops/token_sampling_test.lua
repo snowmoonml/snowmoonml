@@ -90,6 +90,28 @@ same(a, b)
 local empty = sample(sm.zeros({ 0, 3 }, { device = device }), { source = rng })
 assert(empty:shape()[1] == 0 and rng:state_dict().block_low == 68)
 
+-- min_tokens_to_keep keeps at least the requested prefix under top-p/top-k/min-p.
+do
+    local tied = tensor({ 5, 5, 1, 1 }, { 1, 4 }):expand({ 512, 4 })
+    local draws = sample(tied, { top_p = 0.01, min_tokens_to_keep = 2, source = key, dtype = "int32" })
+    local counts = { 0, 0, 0, 0 }
+    for _, value in ipairs(draws:to_table({ flat = true })) do
+        local id = tonumber(value)
+        counts[id] = counts[id] + 1
+    end
+    assert(counts[1] > 0 and counts[2] > 0 and counts[3] == 0 and counts[4] == 0)
+    local topk = tensor({ 5, 5, 1, 1 }, { 1, 4 }):expand({ 512, 4 })
+    local topk_draws = sample(topk, { top_k = 1, min_tokens_to_keep = 2, source = key, dtype = "int32" })
+    local top_counts = { 0, 0, 0, 0 }
+    for _, value in ipairs(topk_draws:to_table({ flat = true })) do
+        local id = tonumber(value)
+        top_counts[id] = top_counts[id] + 1
+    end
+    assert(top_counts[1] > 0 and top_counts[2] > 0 and top_counts[3] == 0 and top_counts[4] == 0)
+end
+check.fails("min_tokens_to_keep must be", function()
+    sample(logits, { source = rng, min_tokens_to_keep = 0 })
+end)
 check.fails("requires a random key or generator", function() sample(logits, { temperature = 0.8 }) end)
 check.fails("top_p must be", function() sample(logits, { top_p = 0, source = rng }) end)
 check.fails("top_k must be", function() sample(logits, { top_k = -1, source = rng }) end)

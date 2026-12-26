@@ -223,7 +223,7 @@ return function(device)
         check.fails("rope_scaling type is unsupported", function()
             local bad = {}
             for key, value in pairs(config) do bad[key] = value end
-            bad.rope_scaling = { type = "yarn", factor = 2 }
+            bad.rope_scaling = { type = "dynamic", factor = 2 }
             llama.config_from_hf(bad)
         end)
         check.fails("rope_scaling factor must be finite", function()

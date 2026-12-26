@@ -69,4 +69,93 @@ function payload.read_bfloat16_as_float(bytes, shape, length)
     return read_narrow_as_float(bytes, shape, length, function(bits) return bit.lshift(bits, 16) end)
 end
 
+local function read_converted(bytes, shape, length, output_dtype, element_size, write)
+    local value = tensor.empty(shape, "cpu", output_dtype)
+    local target = tensor.state(value).buffer.data
+    local block = math.floor(chunk_size / element_size) * element_size
+    for offset = 0, length - 1, block do
+        local count = math.min(block, length - offset)
+        local part = bytes(count)
+        for index = 0, count / element_size - 1 do
+            write(target, offset / element_size + index, part, index)
+        end
+    end
+    return value
+end
+
+local function signed(byte, bits)
+    local limit = 2 ^ (bits - 1)
+    return byte >= limit and byte - 2 ^ bits or byte
+end
+
+function payload.read_uint8_as_int32(bytes, shape, length)
+    return read_converted(bytes, shape, length, "int32", 1, function(target, index, part, slot)
+        ffi.cast("int32_t *", target)[index] = ffi.cast("const uint8_t *", part)[slot]
+    end)
+end
+
+function payload.read_int8_as_int32(bytes, shape, length)
+    return read_converted(bytes, shape, length, "int32", 1, function(target, index, part, slot)
+        ffi.cast("int32_t *", target)[index] = signed(ffi.cast("const uint8_t *", part)[slot], 8)
+    end)
+end
+
+function payload.read_uint16_as_int32(bytes, shape, length)
+    return read_converted(bytes, shape, length, "int32", 2, function(target, index, part, slot)
+        ffi.cast("int32_t *", target)[index] = ffi.cast("const uint16_t *", part)[slot]
+    end)
+end
+
+function payload.read_int16_as_int32(bytes, shape, length)
+    return read_converted(bytes, shape, length, "int32", 2, function(target, index, part, slot)
+        ffi.cast("int32_t *", target)[index] = signed(ffi.cast("const uint16_t *", part)[slot], 16)
+    end)
+end
+
+function payload.read_uint32_as_int64(bytes, shape, length)
+    return read_converted(bytes, shape, length, "int64", 4, function(target, index, part, slot)
+        ffi.cast("int64_t *", target)[index] = ffi.cast("int64_t", ffi.cast("const uint32_t *", part)[slot])
+    end)
+end
+
+local function read_float8(bytes, shape, length, exponent_bits, mantissa_bits, bias, finite_only)
+    local exponent_mask = (1 << exponent_bits) - 1
+    local mantissa_mask = (1 << mantissa_bits) - 1
+    local half_mantissa = 2 ^ (mantissa_bits - 1)
+    return read_converted(bytes, shape, length, "float32", 1, function(target, index, part, slot)
+        local byte = ffi.cast("const uint8_t *", part)[slot]
+        local sign = byte >= 128
+        local exponent = math.floor((byte % 128) / (1 << mantissa_bits))
+        local mantissa = byte % (1 << mantissa_bits)
+        local value
+        if exponent == exponent_mask then
+            if finite_only then
+                if mantissa == mantissa_mask then
+                    value = 0 / 0
+                else
+                    value = (1 + mantissa / (1 << mantissa_bits)) * 2 ^ (exponent - bias)
+                end
+            elseif mantissa == 0 then
+                value = math.huge
+            else
+                value = 0 / 0
+            end
+        elseif exponent == 0 then
+            value = mantissa * 2 ^ (1 - bias - mantissa_bits)
+        else
+            value = (1 + mantissa / (1 << mantissa_bits)) * 2 ^ (exponent - bias)
+        end
+        if sign and value == value then value = -value end
+        ffi.cast("float *", target)[index] = value
+    end)
+end
+
+function payload.read_float8_e4m3_as_float32(bytes, shape, length)
+    return read_float8(bytes, shape, length, 4, 3, 7, true)
+end
+
+function payload.read_float8_e5m2_as_float32(bytes, shape, length)
+    return read_float8(bytes, shape, length, 5, 2, 15, false)
+end
+
 return payload

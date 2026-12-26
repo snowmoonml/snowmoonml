@@ -6,6 +6,7 @@ local sm = require("snowmoon")
 local json = require("snowmoon.core.json")
 local nn = sm.nn
 local Module = nn.Module
+local rope_scaling = require("snowmoon.ops.composites.rope_scaling")
 local tensor = require("snowmoon.core.tensor")
 
 local llama = {}
@@ -28,6 +29,52 @@ local function read_file(path)
     local content = file:read("*a")
     file:close()
     return content
+end
+
+local function partial_rotary(value, head_dim)
+    if value == nil or value == json.null then value = 1 end
+    assert(type(value) == "number" and value == value and value > 0 and value <= 1
+        and math.abs(value) < math.huge, "Llama partial_rotary_factor must be finite in (0, 1]")
+    local width = head_dim * value
+    assert(math.abs(width - math.floor(width + 0.5)) <= 1e-9,
+        "Llama partial_rotary_factor must produce an even integer rotary dimension")
+    width = math.floor(width + 0.5)
+    assert(width >= 2 and width <= head_dim and width % 2 == 0,
+        "Llama partial_rotary_factor must produce a positive even rotary dimension no larger than head_dim")
+    return value, width
+end
+
+local function no_rope_schedule(config, layers)
+    local raw = config.no_rope_layers
+    if raw == json.null then raw = nil end
+    local interval = config.no_rope_layer_interval
+    if interval == json.null then interval = nil end
+    if interval ~= nil then
+        assert(type(interval) == "number" and interval >= 1 and interval < 2^53 and interval % 1 == 0,
+            "Llama no_rope_layer_interval must be a positive exact integer")
+    end
+    local result = {}
+    if raw ~= nil then
+        assert(type(raw) == "table", "Llama no_rope_layers must be a dense array")
+        local count = 0
+        for key in pairs(raw) do
+            assert(type(key) == "number" and key >= 1 and key <= #raw and key % 1 == 0,
+                "Llama no_rope_layers must be a dense array")
+            count = count + 1
+        end
+        assert(count == #raw, "Llama no_rope_layers must be a dense array")
+        assert(#raw == layers, "Llama no_rope_layers must have one entry per layer")
+        for index = 1, layers do
+            local flag = raw[index]
+            assert(flag == 0 or flag == 1, "Llama no_rope_layers entries must be 0 or 1")
+            result[index] = flag
+        end
+    elseif interval ~= nil then
+        for index = 1, layers do result[index] = (index % interval ~= 0) and 1 or 0 end
+    else
+        for index = 1, layers do result[index] = 1 end
+    end
+    return result, interval or 4
 end
 
 function llama.config_from_hf(config)
@@ -77,18 +124,12 @@ function llama.config_from_hf(config)
     if format == json.null then format = nil end
     if format == nil then format = "float32" end
     assert(format == "float32" or format == "bfloat16", "Llama dtype must be float32 or bfloat16")
-    local rope_scaling_factor = 1
-    if config.rope_scaling ~= nil and config.rope_scaling ~= json.null then
-        local scaling = config.rope_scaling
-        assert(type(scaling) == "table", "Llama rope_scaling must be an object")
-        for key in pairs(scaling) do
-            assert(key == "type" or key == "factor", "unknown Llama rope_scaling field: " .. tostring(key))
-        end
-        assert(scaling.type == "linear", "Llama rope_scaling type is unsupported")
-        assert(type(scaling.factor) == "number" and scaling.factor >= 1 and scaling.factor < math.huge,
-            "Llama rope_scaling factor must be finite and at least 1")
-        rope_scaling_factor = scaling.factor
-    end
+    local partial_rotary_factor = partial_rotary(config.partial_rotary_factor, head_dim)
+    local raw_scaling = config.rope_scaling
+    if raw_scaling == json.null then raw_scaling = nil end
+    local scaling = rope_scaling.normalize(raw_scaling, "Llama rope_scaling", max_positions)
+    local rope_scaling_factor = scaling and scaling.type == "linear" and scaling.factor or 1
+    local no_rope_layers, no_rope_layer_interval = no_rope_schedule(config, layers)
     return {
         vocab_size = vocab, hidden_size = width, num_attention_heads = heads,
         num_key_value_heads = kv_heads, head_dim = head_dim, intermediate_size = intermediate,
@@ -97,7 +138,11 @@ function llama.config_from_hf(config)
         tie_word_embeddings = config.tie_word_embeddings == true,
         attention_bias = config.attention_bias == true,
         mlp_bias = config.mlp_bias == true,
+        rope_scaling = scaling,
         rope_scaling_factor = rope_scaling_factor,
+        partial_rotary_factor = partial_rotary_factor,
+        no_rope_layers = no_rope_layers,
+        no_rope_layer_interval = no_rope_layer_interval,
         dtype = format,
         architectures = architectures, initializer_range = initializer_range,
         bos_token_id = bos_id, eos_token_id = eos_id, pad_token_id = pad_id,
@@ -123,28 +168,43 @@ function llama.new(config, device)
     local seed = config.seed == nil and 100 or config.seed
     local attention_bias = config.attention_bias == true
     local mlp_bias = config.mlp_bias == true
-    local rope_scaling_factor = config.rope_scaling_factor or 1
-    assert(type(rope_scaling_factor) == "number" and rope_scaling_factor >= 1
-        and rope_scaling_factor < math.huge, "Llama rope_scaling factor must be finite and at least 1")
+    local partial_rotary_factor, rotary_width = partial_rotary(config.partial_rotary_factor, head_dim)
+    local raw_scaling = config.rope_scaling
+    if raw_scaling == json.null then raw_scaling = nil end
+    if raw_scaling == nil and config.rope_scaling_factor ~= nil and config.rope_scaling_factor ~= 1 then
+        raw_scaling = { type = "linear", factor = config.rope_scaling_factor }
+    end
+    local scaling = rope_scaling.normalize(raw_scaling, "Llama rope_scaling", maximum)
+    local no_rope_layers, no_rope_layer_interval = no_rope_schedule(config, depth)
     local format = config.dtype or "float32"
     assert(format == "float32" or format == "bfloat16", "Llama dtype must be float32 or bfloat16")
     local embed = nn.Embedding(vocabulary, width, { seed = seed + 1, device = device, dtype = format })
     local layers = nn.ModuleList()
     for index = 1, depth do
-        local function layer_forward(self, hidden, rotary, cache, attention_mask)
+        local function layer_forward(self, hidden, rotary, cache, attention_mask, context_parallel, document_ids)
             if tensor.state(hidden) and hidden:dtype() == "bfloat16" then
-                return layer_forward(self, hidden:cast("float32"), rotary, cache, attention_mask):cast("bfloat16")
+                return layer_forward(self, hidden:cast("float32"), rotary, cache, attention_mask,
+                    context_parallel, document_ids):cast("bfloat16")
             end
             local steps_batch, steps_time = unpack(hidden:shape())
             local norm = self.input_norm(hidden)
             local query = self.q_proj(norm):reshape({ steps_batch, steps_time, heads, head_dim }):transpose(2, 3)
             local key = self.k_proj(norm):reshape({ steps_batch, steps_time, kv_heads, head_dim }):transpose(2, 3)
             local value = self.v_proj(norm):reshape({ steps_batch, steps_time, kv_heads, head_dim }):transpose(2, 3)
-            query = nn.rope(query, rotary)
-            key = nn.rope(key, rotary)
-            local attention_options = { causal = true, cache = cache }
-            if attention_mask ~= nil then attention_options.attention_mask = attention_mask end
-            local attended = nn.scaled_dot_product_attention(query, key, value, attention_options)
+            if rawget(self, "use_rope") then
+                query = nn.rope(query, rotary)
+                key = nn.rope(key, rotary)
+            end
+            local attended
+            if context_parallel then
+                local attention_options = { causal = true }
+                if document_ids ~= nil then attention_options.document_ids = document_ids end
+                attended = context_parallel:attention(query, key, value, attention_options)
+            else
+                local attention_options = { causal = true, cache = cache }
+                if attention_mask ~= nil then attention_options.attention_mask = attention_mask end
+                attended = nn.scaled_dot_product_attention(query, key, value, attention_options)
+            end
             if attended:dtype() ~= hidden:dtype() then attended = attended:cast(hidden:dtype()) end
             attended = attended:transpose(2, 3):contiguous():reshape({ steps_batch, steps_time, width })
             hidden = hidden + self.o_proj(attended)
@@ -153,6 +213,7 @@ function llama.new(config, device)
             return hidden + self.down_proj(nn.swiglu(gate, self.up_proj(post)))
         end
         local layer = nn.Module(layer_forward)
+        rawset(layer, "use_rope", no_rope_layers[index] == 1)
         layer:register_module("input_norm", nn.RMSNorm(width, { epsilon = epsilon, device = device, dtype = format }))
         layer:register_module("q_proj", nn.Linear(width, heads * head_dim, { seed = seed + 10 + index, device = device, bias = attention_bias, dtype = format }))
         layer:register_module("k_proj", nn.Linear(width, kv_heads * head_dim, { seed = seed + 20 + index, device = device, bias = attention_bias, dtype = format }))
@@ -169,25 +230,65 @@ function llama.new(config, device)
         local steps_batch, steps_time = unpack(ids:shape())
         assert(#ids:shape() == 2 and steps_batch > 0 and steps_time > 0,
             "Llama expects [batch, time] token IDs")
-        local caches, attention_mask
+        local caches, attention_mask, position_ids, context_parallel, document_ids
         if options ~= nil then
             assert(type(options) == "table", "Llama forward options must be a table")
             for key in pairs(options) do
-                assert(key == "caches" or key == "attention_mask",
+                assert(key == "caches" or key == "attention_mask" or key == "position_ids"
+                    or key == "context_parallel" or key == "document_ids",
                     "unknown Llama forward option: " .. tostring(key))
             end
-            caches, attention_mask = options.caches, options.attention_mask
+            caches, attention_mask, position_ids, context_parallel, document_ids =
+                options.caches, options.attention_mask, options.position_ids, options.context_parallel,
+                options.document_ids
+            assert(document_ids == nil or context_parallel ~= nil,
+                "Llama document_ids requires context_parallel")
             if caches ~= nil then
                 assert(type(caches) == "table" and #caches == depth,
                     "Llama caches must provide one KVCache per layer")
             end
+            if context_parallel ~= nil then
+                assert(type(context_parallel) == "table" and type(context_parallel.attention) == "function"
+                    and type(context_parallel.rank) == "function" and type(context_parallel.size) == "function",
+                    "Llama context_parallel must be a context parallel object")
+                assert(caches == nil, "Llama context_parallel cannot be combined with caches")
+                assert(attention_mask == nil, "Llama context_parallel cannot be combined with attention_mask")
+            end
         end
         local offset = caches and caches[1]:length() or 0
-        assert(offset + steps_time <= context, "Llama input exceeds context")
-        local rotary = { tables = self.rotary:slice(1, offset + 1, offset + steps_time) }
+        if context_parallel then
+            offset = context_parallel:rank() * steps_time
+            assert(steps_time * context_parallel:size() <= context, "Llama input exceeds context")
+        else
+            assert(offset + steps_time <= context, "Llama input exceeds context")
+        end
+        if document_ids ~= nil then
+            local document_state = tensor.state(document_ids)
+            assert(document_state and document_state.buffer.device == ids:device()
+                and (document_state.buffer.dtype == "int32" or document_state.buffer.dtype == "int64"),
+                "Llama document_ids must be an int32 or int64 tensor on the input device")
+            assert(#document_state.shape == 2 and document_state.shape[1] == steps_batch
+                and document_state.shape[2] == steps_time,
+                "Llama document_ids must have shape [batch, time]")
+        end
+        local rotary
+        if position_ids ~= nil then
+            local position_state = tensor.state(position_ids)
+            assert(position_state and position_state.buffer.device == ids:device()
+                and (position_state.buffer.dtype == "int32" or position_state.buffer.dtype == "int64"),
+                "Llama position_ids must be an int32 or int64 tensor on the input device")
+            assert(#position_state.shape == 2 and position_state.shape[1] == steps_batch
+                and position_state.shape[2] == steps_time, "Llama position_ids must have shape [batch, time]")
+            local table_options = { dims = rotary_width, base = theta, device = ids:device() }
+            if scaling ~= nil then table_options.scaling = scaling end
+            rotary = { tables = nn.rope_tables(position_ids, table_options) }
+        else
+            rotary = { tables = self.rotary:slice(1, offset + 1, offset + steps_time) }
+        end
         local hidden = self.embed(ids)
         for i = 1, #self.layers do
-            hidden = self.layers[i](hidden, rotary, caches and caches[i] or nil, attention_mask)
+            hidden = self.layers[i](hidden, rotary, caches and caches[i] or nil, attention_mask,
+                context_parallel, document_ids)
         end
         return self.head(self.norm(hidden))
     end)
@@ -199,8 +300,9 @@ function llama.new(config, device)
     else
         model:register_module("head", nn.Linear(width, vocabulary, { seed = seed + 80, device = device, bias = false, dtype = format }))
     end
-    local rotary = nn.rope_tables(context, { dims = head_dim, base = theta,
-        scaling_factor = rope_scaling_factor, device = device })
+    local table_options = { dims = rotary_width, base = theta, device = device }
+    if scaling ~= nil then table_options.scaling = scaling end
+    local rotary = nn.rope_tables(context, table_options)
     model:register_buffer("rotary", rotary, { persistent = false })
     local normalized = llama.config_from_hf({
         model_type = "llama", vocab_size = vocabulary, hidden_size = width,
@@ -211,7 +313,8 @@ function llama.new(config, device)
         max_position_embeddings = maximum, rms_norm_eps = epsilon, rope_theta = theta,
         tie_word_embeddings = config.tie_word_embeddings == true, context = context,
         attention_bias = attention_bias, mlp_bias = mlp_bias,
-        rope_scaling = rope_scaling_factor ~= 1 and { type = "linear", factor = rope_scaling_factor } or nil,
+        rope_scaling = scaling, partial_rotary_factor = partial_rotary_factor,
+        no_rope_layers = no_rope_layers, no_rope_layer_interval = no_rope_layer_interval,
         dtype = format, architectures = config.architectures,
         initializer_range = config.initializer_range,
     })
@@ -353,9 +456,53 @@ function llama.save_pretrained(model, directory, options)
     local tie = config.tie_word_embeddings and "true" or "false"
     local attention_bias = config.attention_bias and "true" or "false"
     local mlp_bias = config.mlp_bias and "true" or "false"
-    local rope_scaling = "null"
-    if config.rope_scaling_factor and config.rope_scaling_factor ~= 1 then
+    local function number_text(value) return string.format("%.17g", value) end
+    local function scaling_text(value)
+        if value == nil then return "null" end
+        local parts = {
+            string.format('"type":"%s"', value.type),
+            '"factor":' .. number_text(value.factor),
+        }
+        if value.type == "yarn" then
+            parts[#parts + 1] = '"original_max_position_embeddings":' .. value.original_max_position_embeddings
+            if value.attention_factor ~= nil then
+                parts[#parts + 1] = '"attention_factor":' .. number_text(value.attention_factor)
+            end
+            if value.beta_fast ~= nil then parts[#parts + 1] = '"beta_fast":' .. number_text(value.beta_fast) end
+            if value.beta_slow ~= nil then parts[#parts + 1] = '"beta_slow":' .. number_text(value.beta_slow) end
+            if value.truncate ~= nil then
+                parts[#parts + 1] = '"truncate":' .. (value.truncate and "true" or "false")
+            end
+            if value.mscale ~= nil then parts[#parts + 1] = '"mscale":' .. number_text(value.mscale) end
+            if value.mscale_all_dim ~= nil then
+                parts[#parts + 1] = '"mscale_all_dim":' .. number_text(value.mscale_all_dim)
+            end
+        end
+        return "{" .. table.concat(parts, ",") .. "}"
+    end
+    local rope_scaling = scaling_text(config.rope_scaling)
+    if config.rope_scaling == nil and config.rope_scaling_factor and config.rope_scaling_factor ~= 1 then
         rope_scaling = string.format('{"type":"linear","factor":%.17g}', config.rope_scaling_factor)
+    end
+    local partial_field = ""
+    if config.partial_rotary_factor ~= nil and config.partial_rotary_factor ~= 1 then
+        partial_field = string.format('"partial_rotary_factor":%.17g,', config.partial_rotary_factor)
+    end
+    local no_rope_field = ""
+    if config.no_rope_layers ~= nil then
+        local has_no_rope = false
+        for _, flag in ipairs(config.no_rope_layers) do
+            if flag == 0 then has_no_rope = true end
+        end
+        if has_no_rope then
+            local entries = {}
+            for index, flag in ipairs(config.no_rope_layers) do entries[index] = tostring(flag) end
+            no_rope_field = '"no_rope_layers":[' .. table.concat(entries, ",") .. '],'
+            if config.no_rope_layer_interval ~= nil then
+                no_rope_field = no_rope_field
+                    .. string.format('"no_rope_layer_interval":%d,', config.no_rope_layer_interval)
+            end
+        end
     end
     local token_fields = ""
     for _, field in ipairs({ "bos_token_id", "eos_token_id", "pad_token_id" }) do
@@ -372,11 +519,12 @@ function llama.save_pretrained(model, directory, options)
         arch_fields = '"architectures":[' .. table.concat(entries, ",") .. '],'
     end
     config_file:write(string.format(
-        '{"model_type":"llama","vocab_size":%d,"hidden_size":%d,"num_attention_heads":%d,"num_key_value_heads":%d,"head_dim":%d,"intermediate_size":%d,"num_hidden_layers":%d,"max_position_embeddings":%d,"rms_norm_eps":%.17g,"rope_theta":%.17g,"tie_word_embeddings":%s,%s"initializer_range":%.17g,%s"attention_bias":%s,"mlp_bias":%s,"rope_scaling":%s,"torch_dtype":"%s"}',
+        '{"model_type":"llama","vocab_size":%d,"hidden_size":%d,"num_attention_heads":%d,"num_key_value_heads":%d,"head_dim":%d,"intermediate_size":%d,"num_hidden_layers":%d,"max_position_embeddings":%d,"rms_norm_eps":%.17g,"rope_theta":%.17g,%s%s"tie_word_embeddings":%s,%s"initializer_range":%.17g,%s"attention_bias":%s,"mlp_bias":%s,"rope_scaling":%s,"torch_dtype":"%s"}',
         config.vocab_size, config.hidden_size, config.num_attention_heads, config.num_key_value_heads,
         config.head_dim, config.intermediate_size, config.num_hidden_layers, config.max_position_embeddings,
-        config.rms_norm_eps, config.rope_theta, tie, token_fields, config.initializer_range or 0.02,
-        arch_fields, attention_bias, mlp_bias, rope_scaling, config.dtype or "float32"))
+        config.rms_norm_eps, config.rope_theta, partial_field, no_rope_field, tie, token_fields,
+        config.initializer_range or 0.02, arch_fields, attention_bias, mlp_bias, rope_scaling,
+        config.dtype or "float32"))
     config_file:close()
     return weight_path
 end
