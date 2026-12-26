@@ -29,6 +29,13 @@ export LUA_PATH="$scratch/?.lua;$scratch/?/init.lua;;"
 "$runner" -e 'require("tests.nn.opt_model_test")("cpu")'
 "$runner" tests/nn/opt_generate_test.lua cpu
 "$runner" tests/nn/opt_train_test.lua cpu
+"$runner" -e 'require("tests.nn.t5_model_test")("cpu")'
+"$runner" tests/nn/t5_generate_test.lua cpu
+"$runner" tests/nn/t5_train_test.lua cpu
+"$runner" -e 'require("tests.nn.gpt_neox_model_test")("cpu")'
+"$runner" tests/nn/gpt_neox_generate_test.lua cpu
+"$runner" tests/nn/gpt_neox_train_test.lua cpu
+"$runner" tests/data/kws_cli_test.lua
 "$runner" tests/nn/qwen2_mistral_cli_test.lua cpu
 "$runner" tests/jit/trace_serialize_test.lua cpu
 "$runner" -e 'require("tests.nn.gpt2_test")("cpu")'

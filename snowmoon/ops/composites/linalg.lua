@@ -22,7 +22,7 @@ linalg.diag_embed = linalg_vectors.diag_embed
 linalg.cross = linalg_vectors.cross
 linalg.diagonal = linalg_vectors.diagonal
 linalg.vector_norm = linalg_vectors.vector_norm
-linalg.cg = linalg_vectors.cg
+linalg.cg = require("snowmoon.ops.composites.linalg_cg")
 linalg.bicgstab = linalg_iterative.bicgstab
 linalg.gmres = linalg_iterative.gmres
 linalg.matrix_norm = linalg_vectors.matrix_norm
@@ -742,7 +742,7 @@ function linalg.lu_solve(P, L, U, right_hand_side, options)
     assert(l_state.buffer.device == p_state.buffer.device and u_state.buffer.device == p_state.buffer.device
         and l_state.buffer.dtype == p_state.buffer.dtype and u_state.buffer.dtype == p_state.buffer.dtype,
         "linalg.lu_solve P, L, and U must share device and dtype")
-    local direct = linalg_direct.lu_solve(P, L, U, rhs_value, p_state, l_state, u_state,
+    local direct = linalg_direct.lu_solve(P, L, U, right_hand_side, p_state, l_state, u_state,
         n, batch_shape, vector, transpose)
     if direct ~= nil then return direct end
     local rank = #batch_shape + 2

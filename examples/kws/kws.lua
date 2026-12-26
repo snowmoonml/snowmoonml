@@ -10,13 +10,14 @@ Train a Speech Commands classifier using a prepared feature cache.
   --device cpu|cuda               Training device (default: cpu)
   --steps N                      Optimizer updates (default: 1)
   --eval-split validation|test    Split to score (default: validation)
+  --train-only                   Save a training boundary without evaluation
   --checkpoint PATH              Save named model+optimizer+training state to this file
   --resume PATH                  Resume named state or published legacy weights
   --overwrite                    Replace an existing --checkpoint path
   --logits-out PATH              Save evaluation logits as little-endian float32
   -h, --help                     Show this help and exit
 ]], { "data", "steps", "device", "eval-split", "checkpoint", "resume", "logits-out" },
-    nil, { overwrite = true })
+    nil, { overwrite = true, ["train-only"] = true })
 
 local options, positional = cli.read(arg)
 local root = options.data or "build/speech-commands/features-v1"
@@ -26,9 +27,8 @@ local split = options["eval-split"] or "validation"
 if split ~= "validation" and split ~= "test" then cli.fail("--eval-split must be validation or test") end
 local checkpoint_path, resume_path, logits_path =
     options.checkpoint, options.resume, options["logits-out"]
-if logits_path and logits_path == checkpoint_path then cli.fail("--logits-out needs a separate path") end
-if resume_path and resume_path == checkpoint_path and not options.overwrite then
-    cli.fail("--checkpoint needs --overwrite when resuming from the same path")
+if options["train-only"] and (logits_path or not checkpoint_path) then
+    cli.fail("--train-only requires --checkpoint and excludes --logits-out")
 end
 
 local sm = require("snowmoon")
@@ -37,7 +37,19 @@ local model = require("examples.kws.kws_model")
 local prediction = require("examples.kws.prediction")
 local kws_checkpoint = require("examples.kws.kws_checkpoint")
 local files = require("snowmoon.core.checkpoint_file")
-local json = require("snowmoon.core.json")
+local snapshot = require("examples.kws.logits_snapshot")
+
+if checkpoint_path then checkpoint_path = files.destination(checkpoint_path) end
+if resume_path then resume_path = files.destination(resume_path) end
+if logits_path then
+    logits_path = files.destination(logits_path)
+    for _, output in ipairs({ logits_path, logits_path .. ".json" }) do
+        if output == checkpoint_path or output == resume_path then cli.fail("--logits-out needs separate paths") end
+    end
+end
+if resume_path and resume_path == checkpoint_path and not options.overwrite then
+    cli.fail("--checkpoint needs --overwrite when resuming from the same path")
+end
 
 if resume_path and not files.exists(resume_path) then
     cli.fail("--resume checkpoint does not exist: " .. resume_path)
@@ -45,8 +57,11 @@ end
 
 local class_count, batch_size, seed, learning_rate = #speech.classes, 32, 9137, 0.001
 local train = speech.open(root, "train", device)
-local evaluation = speech.open(root, split, device)
-if split == "test" then assert(evaluation.count == 4890, "expected all 4,890 official test clips") end
+local evaluation
+if not options["train-only"] then
+    evaluation = speech.open(root, split, device)
+    if split == "test" then assert(evaluation.count == 4890, "expected all 4,890 official test clips") end
+end
 local network = model(speech.bands, class_count, device)
 local parameters = network:parameters()
 local optimizer = sm.optim.AdamW(parameters, { lr = learning_rate })
@@ -77,8 +92,8 @@ local parameter_count = 0
 for _, parameter in ipairs(parameters) do parameter_count = parameter_count + parameter:numel() end
 
 io.stdout:setvbuf("line")
-print(("Speech Commands v0.02 | %s | %d parameters | %d train / %d %s clips | feature %s")
-    :format(device, parameter_count, train.count, evaluation.count, split, train.identity))
+print(("Speech Commands v0.02 | %s | %d parameters | %d train clips | feature %s")
+    :format(device, parameter_count, train.count, train.identity))
 local interval = math.max(1, math.min(100, math.ceil(steps / 4)))
 local start, total_loss, batches = os.time(), 0, 0
 for step = state.step + 1, steps do
@@ -111,6 +126,8 @@ if checkpoint_path then
     network = restored
 end
 
+if not evaluation then return end
+
 local correct, by_class = 0, {}
 for class = 1, class_count do by_class[class] = 0 end
 print(("Evaluating all %d %s clips"):format(evaluation.count, split))
@@ -129,34 +146,23 @@ end
 if logits_path then
     local ffi = require("ffi")
     local tensor = require("snowmoon.core.tensor")
-    local checkpoint = require("examples.training_checkpoint")
     assert(ffi.abi("le"), "expected a little-endian logits snapshot")
-    checkpoint.with_file(logits_path, "wb", function(file)
+    snapshot.write(logits_path, {
+        engine_version = sm.version,
+        model_identity = kws_checkpoint.model_identity(network),
+        split = split,
+        feature_identity = evaluation.identity,
+        classes = speech.classes,
+        class_count = class_count,
+        clip_count = evaluation.count,
+        batch_size = batch_size,
+        steps = state.step,
+    }, function(file)
         sm.no_grad(evaluate, function(logits)
             local state = tensor.state(logits)
             assert(file:write(ffi.string(state.buffer.data + state.offset, state.count * ffi.sizeof("float"))))
         end)
     end)
-    local classes = {}
-    for index, class in ipairs(speech.classes) do classes[index] = class end
-    local metadata = {
-        format = 1,
-        logits_format = "float32-le",
-        engine_version = sm.version,
-        model_identity = kws_checkpoint.model_identity(network),
-        split = split,
-        feature_identity = evaluation.identity,
-        classes = setmetatable(classes, json.array),
-        class_count = class_count,
-        clip_count = evaluation.count,
-        batch_size = batch_size,
-        steps = state.step,
-    }
-    local metadata_path = logits_path .. ".json"
-    local destination = files.destination(metadata_path)
-    files.atomic_write(destination, function(file)
-        assert(file:write(json.encode(setmetatable(metadata, json.object)), "\n"))
-    end, true, true)
 else
     sm.no_grad(evaluate)
 end

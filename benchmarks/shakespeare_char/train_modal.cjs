@@ -14,13 +14,14 @@ if (!["rehearse", "finish", "convergence"].includes(mode) || !/^im-[a-zA-Z0-9]+$
 }
 
 const root = path.resolve(__dirname, "../..");
+const sourceRoot = path.resolve(process.env.SNOWMOON_SHK_SOURCE_ROOT || root);
 const volumeName = "snowmoon-shakespeare-checkpoints";
 const lifetime = { rehearse: 250, finish: 3350, convergence: 1200 }[mode];
 
 function bundle(archive) {
   const result = spawnSync("tar", ["--no-xattrs", "-czf", archive, "snowmoon.lua", "snowmoon", "examples",
     "third-party/luajit.commit", "build/tiny-shakespeare.txt", "benchmarks/shakespeare_char/compare_convergence.lua"], {
-    cwd: root, stdio: "inherit", env: { ...process.env, COPYFILE_DISABLE: "1" },
+    cwd: sourceRoot, stdio: "inherit", env: { ...process.env, COPYFILE_DISABLE: "1" },
   });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`Source bundle failed with status ${result.status}`);
@@ -53,7 +54,7 @@ async function main() {
       volumes: { "/checkpoints": volume }, command: ["sleep", String(lifetime)],
     });
     console.log(`Modal sandbox: ${sandbox.sandboxId} | volume: ${volumeName}/${runName} | cap: ${lifetime} s`);
-    if (archive && !interrupted) await sandbox.filesystem.copyFromLocal(archive, "/tmp/char-source.tar.gz");
+    if (archive && !interrupted) await sandbox.filesystem.writeBytes(readFileSync(archive), "/tmp/char-source.tar.gz");
     if (interrupted) return;
 
     const execution = await sandbox.exec(["timeout", "--kill-after=5s", `${lifetime - 15}s`,

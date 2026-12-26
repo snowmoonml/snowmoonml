@@ -1,45 +1,30 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
-local ffi = require("ffi")
 local sm = require("snowmoon")
 local speech = require("examples.kws.speech_commands")
 local prediction = require("examples.kws.prediction")
 local model = require("examples.kws.kws_model")
 local checkpoint = require("examples.training_checkpoint")
 local kws_checkpoint = require("examples.kws.kws_checkpoint")
-local json = require("snowmoon.core.json")
+local snapshot = require("examples.kws.logits_snapshot")
 
 local root, project = assert(arg[1], "expected Speech Commands directory"), assert(arg[2], "expected project directory")
-assert(ffi.abi("le"), "expected little-endian CUDA test logits")
 local classes, batch_size = #speech.classes, 32
 local network = model(speech.bands, classes, "cpu")
 local steps = kws_checkpoint.load_weights(project .. "/kws.chk", network)
 assert(steps == 3072, "expected the 3,072-update project checkpoint")
-local paths = speech.test_paths(root)
 local test = speech.open(root .. "/features-v1", "test", "cpu")
 assert(test.count == 4890)
+local gpu = snapshot.read(project .. "/kws-test-logits.f32", {
+    split = "test", steps = steps, class_count = classes, clip_count = test.count,
+    classes = speech.classes, feature_identity = test.identity,
+    model_identity = kws_checkpoint.model_identity(network),
+})
+local verified = speech.verify(root .. "/features-v1", root, "test")
+assert(verified == test.identity, "test cache changed while opening replay artifacts")
+local paths = speech.test_paths(root)
 for label, count in ipairs(test.counts) do assert(#paths[label] == count, "test order and cache differ") end
-local metadata_file = assert(io.open(project .. "/kws-test-logits.f32.json", "rb"),
-    "missing KWS logits metadata file")
-local metadata = json.decode(metadata_file:read("*a"))
-metadata_file:close()
-assert(type(metadata) == "table" and metadata.format == 1 and metadata.logits_format == "float32-le",
-    "invalid KWS logits metadata format")
-assert(metadata.split == "test", "KWS logits metadata split mismatch")
-assert(metadata.class_count == classes and metadata.clip_count == test.count,
-    "KWS logits metadata shape/clip count mismatch")
-assert(metadata.feature_identity == test.identity, "KWS logits metadata feature identity mismatch")
-assert(metadata.model_identity == kws_checkpoint.model_identity(network),
-    "KWS logits metadata model identity mismatch")
-local gpu = checkpoint.with_file(project .. "/kws-test-logits.f32", "rb", function(file)
-    local bytes = assert(file:read("*a"))
-    local count = #bytes / ffi.sizeof("float")
-    assert(count == test.count * classes, "wrong CUDA snapshot size")
-    local result = ffi.new("float[?]", count)
-    ffi.copy(result, bytes, #bytes)
-    return result
-end)
 
 local checked, correct, disagreed = 0, 0, 0
 local max, squared, norm = 0, 0, 0
@@ -80,6 +65,7 @@ local relative = math.sqrt(squared / norm)
 print(("CPU vs CUDA | %d clips | top-1 %.2f%% (%d/%d) | %d disagreements | max abs %.9g | relative L2 %.9g")
     :format(checked, 100 * correct / checked, correct, checked, disagreed, max, relative))
 assert(checked == test.count and disagreed == 0 and max <= 5e-4 and relative <= 1e-5, "CPU and CUDA predictions differ")
+assert(correct * 1000 >= 882 * checked, "Speech Commands top-1 accuracy is below the v1 target of 88.2%")
 
 local examples = {}
 for _, label in ipairs({ 1, 2, 3, 11, 12 }) do examples[#examples + 1] = assert(matches[label]) end

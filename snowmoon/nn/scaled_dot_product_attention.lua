@@ -16,6 +16,8 @@ local layout = require("snowmoon.core.layout")
 local precision = require("snowmoon.core.precision")
 local registry = require("snowmoon.ops.registry")
 local replay = require("snowmoon.core.replay")
+local remat = require("snowmoon.autograd.remat")
+local remat_policy = require("snowmoon.autograd.remat_policy")
 local op = registry.call
 local tensor = require("snowmoon.core.tensor")
 local tape = require("snowmoon.autograd.tape")
@@ -262,12 +264,40 @@ local function storage_cast(input, output)
     return storage and output:cast(storage) or output
 end
 
-function attention.run(query, key, value, options)
-    local config = validate_options(options)
+local function execute(query, key, value, config)
     local output
     if config.cache ~= nil then output = run_cached(query, key, value, config)
     else output = run(query, key, value, config) end
     return storage_cast(query, output)
+end
+
+function attention.run(query, key, value, options)
+    local config = validate_options(options)
+    if config.cache == nil and not capture.current() and not replay.current()
+        and not registry.higher_order() and not registry.forward_active() and tape.recording() then
+        local q, k = state(query, "query"), state(key, "key")
+        local count = q.shape[1] * q.shape[2] * q.shape[3] * k.shape[3]
+        local bytes = count < 2^53 and count * dtype.resolve(q.buffer.dtype).bytes or 2^53 - 1
+        if remat_policy.select("attention", bytes) then
+            local mask, bias = config.attention_mask, config.bias
+            local mask_argument = mask or query
+            local bias_argument = bias or key
+            local plain = {}
+            for name, value_option in pairs(config) do
+                if name ~= "attention_mask" and name ~= "bias" then plain[name] = value_option end
+            end
+            local has_mask, has_bias = mask ~= nil, bias ~= nil
+            local wrapped = remat.wrap(function(query_value, key_value, value_value, mask_value, bias_value)
+                local inner = {}
+                for name, value_option in pairs(plain) do inner[name] = value_option end
+                if has_mask then inner.attention_mask = mask_value end
+                if has_bias then inner.bias = bias_value end
+                return storage_cast(query_value, run(query_value, key_value, value_value, inner))
+            end)
+            return wrapped(query, key, value, mask_argument, bias_argument)
+        end
+    end
+    return execute(query, key, value, config)
 end
 
 function attention.cached(query, key, value, cache, project)

@@ -593,6 +593,178 @@ pipes restored the default and description cells in Astro and cleared Fern's
 MDX warning. Fern reported zero errors and two warnings for redirects and
 theme contrast.
 
+### Independent review of the batches 37–40 release candidate
+
+Engine `27c8627` and docs `4035e06` add four batches of adapter, runtime, and
+numerical work. The recorded batch 40 L4 runs cover OPT model, generation,
+training, and DLPack fixture checks. The adapter breadth gives the existing
+training and inference contracts more coverage. Prioritize an installed,
+reproducible workload on release hardware before adding model families or
+claiming a distributed scaling result. Keep time-to-quality and the measured
+memory or communication bottleneck as the inputs to the next optimization.
+
+| Area | Finding and correction |
+| --- | --- |
+| OPT cache and checkpoint parity | A chunk-only mask sliced past its end during cached decoding. Pad the mask with valid cached keys before computing positions and attention. Full masks preserve cached padding. OPT now shares the embedding parameter for tied heads, skips nonexistent affine weights, widens F16 Safetensors payloads, and preserves prior untied exports. An independent two-step resume using the batch 40 engine checkpoint matched the old four-step checkpoint byte for byte. The OPT trainer remains dropout-free. [Transformers OPT implementation](https://raw.githubusercontent.com/huggingface/transformers/v4.57.6/src/transformers/models/opt/modeling_opt.py) |
+| Mistral checkpoint semantics | The adapter preserved `sliding_window` in config while attending to the entire prefix. It now passes the window to the existing scoped attention paths, including cached decoding and context parallelism. The output projection also uses `num_attention_heads * head_dim` as its input width. A full-attention oracle with an explicitly masked window matched eager, JIT, and cached forwards. Old trainer checkpoints whose context exceeds their configured window require a new run or a weights-only start. [Transformers Mistral implementation](https://raw.githubusercontent.com/huggingface/transformers/v4.57.6/src/transformers/models/mistral/modeling_mistral.py) |
+| ONNX ceil-mode average pooling | External validation exposed 28 mismatches in 96 3D average-pooling cases. Partial windows now use explicit zero extension, sum, and the same divisor as eager execution. The 96-case rerun matched exactly, including explicit padding and divisor overrides. [ONNX AveragePool specification](https://onnx.ai/onnx/operators/onnx__AveragePool.html) |
+
+The full CPU suite, installed release, and clean CUDA-bundle CPU check
+passed. The installed release now runs the OPT model, generation, and trainer
+regressions and validated 134 ONNX graphs externally with maximum absolute
+floating error `3.81469727e-6`. All 13 Stage 4 CPU workloads completed and
+their correctness records passed validation, including the pinned TinyStories
+workloads. A separate 16-case FP32/FP64 solve probe covered batch broadcasting
+and refinement on both axes with maximum residual `5.96e-8`. Mistral CLI
+resume matched uninterrupted training with a context larger than its window.
+The docs passed 369 rendered pages, 1,760 API checks, and 28 runnable examples.
+Fern reported zero errors and two warnings for redirects and theme contrast.
+GPU evidence for the committed batches comes from their recorded runs. The
+updated adapter paths, official Speech Commands restart and replay, and the
+grouped AdamW NCCL topology restart remain GPU qualification work.
+
+### Batch 41 release qualification
+
+This batch prioritizes the open v1 gates in §8. The engine and docs bases are
+`27c8627` and `4035e06`. The package and CUDA runs use the current working
+trees. Logs and candidate metadata are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch41/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Package input identity | The rock hashes its staged inputs, including the entry file, launcher, native sources, and pinned LuaJIT revision. Changing each of those four inputs in isolation changed the digest. |
+| 2. Candidate evidence | `scripts/verify.sh` records both source revisions, the LuaJIT pin, per-gate results, and evidence checksums. |
+| 3. Paired docs gate | Full verification builds the paired site before checking rendered links, API coverage, and Lua examples. The candidate build passed 369 pages, 1,760 API checks, and 28 examples. |
+| 4. Pinned pretrained gate | The optional `--pretrained` gate runs TinyStories import and inference, fine-tuning, and long-context replay against the pinned model. All three passed their fixture tolerances and emitted valid Stage 4 records. |
+| 5. Installed Speech Commands rehearsal | The release suite and clean CUDA source archive exercise prepare, train, checkpoint, and replay with synthetic WAVs. The installed rehearsal uses the package from a separate consumer directory. |
+| 6. Official Speech Commands restart | A fresh cache built from the checksummed official archives provided 85,513 training clips. Two L4 runs matched their final named checkpoint, test logits, and metadata byte for byte after restarting at update 1,536 of 3,072. Both reached 89.00% (4,352/4,890). |
+| 7. Speech Commands replay identity | A fresh CPU process verified the checkpoint, split, class order, cache, and payload identities. All CUDA labels agreed, the maximum absolute logit error was `1.53e-5`, and the relative L2 error was `2.95e-7`. All eight raw WAVs reproduced their cached predictions. |
+| 8. NCCL topology restart | On two A10 GPUs, separate 2-rank, 1-rank, and 2-rank jobs published and restored grouped AdamW state. Each job's next update matched dense weights and both moments for uneven shards and a parameter missing locally on one rank. The same-world collective rejection and context-parallel suites also passed. |
+| 9. CUDA adapter qualification | The L4 runs passed OPT and Qwen2/Mistral model and cache parity, OPT generation and training resume, Qwen2/Mistral CLI resume, and JIT trace replay. |
+| 10. Sustained single-GPU context gate | The A10G completed contexts 256, 512, and 1,024 at 88,197, 93,325, and 89,389 tokens/s in the respective 12-update sweeps. At 1,024 it used 102 distinct batches and matched the resumed checkpoint byte for byte across the update-98 restart. Validation loss was `2.50816557` on this short run. The 1,024-token sweep peaked at 2,530 MiB allocated and 2,607 MiB reserved. |
+
+All ten increments are verified. The remaining release work includes freezing
+the candidate, running the broader platform matrix, and reproducing the
+long-run Shakespeare quality target with its full validation schedule.
+
+### Batch 42 candidate qualification
+
+The engine and paired docs archives use bases `27c8627` and `4035e06`.
+The manifest and logs are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch42/`.
+The original archive supplied the full Shakespeare run. The revised runtime
+fixes Linux CPU casts and model teardown. Replaying the update-250 checkpoint
+through update 258 on A10G produced identical losses, weights, both AdamW
+moments, data position, and dropout RNG state across the two runtimes.
+The later archives change only the CUDA generation fixtures and the
+LibTorch comparison harness.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Freeze the candidate | `scripts/freeze_candidate.py` archives tracked and nonignored source files and records both revisions and SHA-256 digests. Two freezes of the same revised working trees produced identical archives. |
+| 2. macOS CPU, packaging, and docs | The revised archive passed `make test-ml`, installed package and clean source archive checks, all 768 fuzz cases, 134 external ONNX evaluations, and all three pinned TinyStories workloads. The paired docs checked 369 rendered pages, 1,760 API entries, and 28 runnable examples. |
+| 3. Linux CPU | The revised archive passed `make test-ml`, all 768 fuzz cases, and 32 fresh-process `where` runs. Exact-range int64 casts convert to a Lua number before the FFI float cast to avoid the traced cdata conversion failure. Wider integers retain the direct round-to-float32 path. |
+| 4. T4 CUDA | All 132 commands in `make test-cuda` passed across four segments. The run also passed 512 additional fuzz cases and NVRTC compilation for compute targets 75, 86, and 89. GPT-J and OPT verify that T4 rejects BF16 matmul with a compute-capability diagnostic. |
+| 5. L4 precision | FP32, BF16 matmul and activation scopes passed on L4, including FP32 gradient storage and backward across autocast boundaries. GPT-J and OPT successfully generated in both BF16 modes on L4. Tiny GPT's independent Lua check matched logits, loss, gradients, and updates within `7.5e-8`. |
+| 6. CUDA lifetime | The L4 checks replaced the model 50 times in both reload and trim modes. A 10,000-update automatic-GC run added 12,288 reserved bytes in the final 2,500 updates (0.082%), recorded zero pressure retries, and reached zero live and reserved bytes after teardown and trim. Module traversal passes its result explicitly to a shared visitor so LuaJIT traces do not retain a model's parameter list via closure upvalues. |
+| 7. MNIST and Speech Commands | The revised archive reached 97.29% (9,729/10,000) on MNIST after ten AdamW epochs. Speech Commands reached 89.00% (4,352/4,890). The update-1,536 restart reproduced the final checkpoint and logits byte for byte. Fresh CPU replay agreed with all 4,890 CUDA labels and all eight raw-WAV replay predictions. |
+| 8. Shakespeare quality and scale | The 5,000-update A10G FP32 run resumed at update 250 with the same 200-batch validation loss. Its best loss was `1.46906707` nats at update 1,750, and its final loss was `1.69898410`. The resumed phase ran at 55,752 tokens/s. The separate BF16 context sweep reached 89,943 tokens/s at 1,024. It used 102 distinct batches and reproduced the final checkpoint byte for byte after restarting at update 98. Training peaked at 2,530 MiB allocated and 2,607 MiB reserved in the 1,024-token run. |
+| 9. Independent training references | The full-size GPT update matched LibTorch 2.10.0 on A10G, with a maximum logit error of `1.61e-6` and parameter-delta error of `4.71e-8`. DLRM replay passed across two AdamW updates. LibriSpeech CTC matched across 32 updates with a maximum training loss difference of `0.00474548`. Both CTC implementations reached 86.306% CER at update 32. The speech recipe's quality milestone remains open. |
+| 10. Installed consumer and public surface | A headless Notebook opened an `.ipynb`, identified the installed rock, and returned the gradient `[2, 4, 6]`. The installed launcher restored batch 41's Speech Commands checkpoint at update 3,072, including both AdamW moments, and verified the saved logit fingerprints. The v1 scope records supported interfaces and the final 1.0 checkpoint baseline to retain. |
+
+All ten increments passed. The Shakespeare run reached its best checkpoint
+about 15 minutes after the rehearsal started, including the process restart.
+LibTorch independently scored the final checkpoint at `1.69898409` nats
+over the same 200 held-out batches. Keep the update-1,750 checkpoint as the
+quality artifact.
+
+### Batch 43 installed workflows and recipe qualification
+
+The batch uses the `27c8627` engine and `4035e06` docs bases, including their
+working-tree changes. The archives, logs, and distributables are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch43/`. The release rocks
+use the current `0.1.0-1` version and the pinned LuaJIT build.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Frozen package identity | Archive builds can set both Git revisions. The installed verifier checks those revisions, the generated build ID, and every installed Lua module against the candidate. Archive runs skip the Git diff gate when the extracted tree has no checkout metadata. |
+| 2. Linux CPU package | A newly built Linux x86_64 rock passed the launcher, installed training restart, and release suite from isolated directories. |
+| 3. Linux CUDA package | The full installed release suite passed on L4. CUDA diagnostics and the grouped AdamW restart passed, and the CPU- and CUDA-tested rocks unpack to identical contents. External ONNX validation ran on macOS and passed all 134 graphs. |
+| 4. TinyStories L4 inference | Pinned GPT-Neo weights passed tokenizer ID, reference logits, cached/padded decode, and generation parity. The largest observed logit error was `6.73e-5` against a `5e-4` limit. |
+| 5. TinyStories L4 fine-tuning | The independent gradient error was `1.69e-4` against a `1e-3` limit. The restored model had identical logits and retained tied embeddings. |
+| 6. TinyStories L4 local window | The 260-token fixture crossed the 256-token window, and the 200/60 cache split matched the reference within `1.24e-4`. The automated gate verifies the model and tokenizer digests before running all three workloads. |
+| 7. Standalone Speech Commands demo | The bundle includes the trained checkpoint, eight WAV samples with attribution, their reference predictions, and the Lua entry point. The installed launcher reproduced all eight labels from raw audio. |
+| 8. Backward checkpoint compatibility | The Linux consumer read the batch 41 checkpoint at update 3,072, restored both AdamW moments, and verified the saved logits and model fingerprint. |
+| 9. Real-corpus GPT-2 restart and export | CPU and L4 runs used the same 338,025-token Shakespeare corpus and tokenizer. The eight-update runs reproduced their checkpoints and exports byte for byte after restarting at update three. The exporter stages config before writing weights and rejects an implicit sharded output that would be hidden by an existing single-file model. |
+| 10. ASR decoder decision | Five-speaker leave-one-out evaluation at update 512 measured 99.95% WER for greedy decoding and 100.10% after selecting a blank penalty. Retain the decoder default. Further ASR training quality remains open. |
+
+All ten increments are verified in the batch manifest. The refreshed macOS
+release suite and paired docs gate also passed. The standalone Speech
+Commands bundle is 434,012 bytes, and the installed macOS launcher took a
+median 141 ms to load the model and score one WAV in a fresh process.
+
+### Batch 44 model, data, and runtime closure
+
+This batch continues on the working trees containing batches 41–43; the
+committed bases remain engine `27c8627` and docs `4035e06`. Logs and the
+manifest are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch44/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. T5 encoder-decoder adapter | Added `examples/t5/t5_model.lua` with HF config/state mapping, shared embeddings, relative-position bucket bias, RMSNorm, pre/post cross-attention, ReLU and gated-GELU FFNs, tied/untied heads, padding masks, KV-cache prefill/decode, compiled forwards, persistence, and an independent NumPy fixture/tests. |
+| 2. T5 cached generation CLI | Added `examples/t5/generate.lua` with cached greedy/sampling generation, precision/context validation, stop/penalty options, and CPU/CUDA tests. |
+| 3. T5 seq2seq training CLI | Added `examples/t5/train.lua` for paired `source<TAB>target` TSV data with deterministic exact sampler v2, model/tokenizer/data/precision identity pinning, fresh-process resume parity, relocation, and context-preserving export. |
+| 4. WebDataset tar source | Added `snowmoon/data/webdataset.lua` (`sm.data.webdataset`) with checksum-validated ustar parsing, PAX/GNU long-name support, keyed field grouping, content fingerprints, close semantics, and stream checkpoint resume tests. |
+| 5. Transactional model-directory publication | Added `snowmoon/core/model_directory.lua`; all GPT-2/Llama/GPT-Neo/BERT/DistilBERT/GPT-J/OPT/T5 `save_pretrained` exporters now stage files in a sibling directory and atomically swap while preserving unrelated files and leaving old directories intact on failed/interrupted writes. |
+| 6. Batched preconditioned CG | Extended `sm.linalg.cg` (new `snowmoon/ops/composites/linalg_cg.lua`) to batched matrices, broadcast vector/matrix right-hand sides, shared warm starts, and per-system Jacobi/callable preconditioners with batched solution/iteration/residual parity and gradients. |
+| 7. CTC higher-order differentiation | Added a differentiable log-space trellis fallback with finite unreachable-state guards when higher-order transforms are active, enabling `sm.jvp`, reverse-over-JVP/JVP-over-reverse, and Hessian-vector products with finite-difference tests and CUDA parity. |
+| 8. ONNX fixture expansion | Added externally validated fixtures for T5 forward, einsum, multi_dot/orth, 1D/adaptive pooling, and geometric padding; external validation passes 140/140 graphs (`max_float_abs_error=3.81469727e-6`). |
+| 9. Profile CUDA CPU tensor accounting | `sm.profile_cuda` reports process CPU tensor storage allocated/peak/allocations before/after/delta matching `sm.profile`; CUDA profiling tests cover the fields. |
+| 10. Matched packing-budget probe | Added `benchmarks/stage4/packing_budget.lua` comparing packed document-isolation training against unpacked per-document sequences at identical optimizer steps and active-target counts, with initial-loss/gradient parity and final-loss checks on CPU and CUDA. |
+
+Focused verification passed: T5 model/generation/training, WebDataset,
+atomic model-directory publication, batched CG, CTC/asr, profiling,
+float64 modules, adapter training suites, ONNX export + external validation
+(140/140), layers (424 Lua files), and rockspec (423 modules). Docs check
+passed for 1,761 API symbols across 370 rendered pages. `make
+test-cuda-bundle` and `make test-rock` passed (installed build identity
+`8a9579946eb7fc2ef40957bfeaf2e79c1894e032f0e75644bffc84267c04c990`).
+Modal L4 passed the core suite (`[private Modal run]`: T5 model,
+T5 generation, CTC/asr, profiling), the trainer suite
+(`[private Modal run]`: T5 training, packing budget), and ONNX
+export (`[private Modal run]`), driver `620.70.10`.
+
+### Batch 46 model, iterative, data, and runtime breadth
+
+This batch continues on the working trees containing batches 41–45; the
+committed bases remain engine `27c8627` and docs `4035e06`. Logs and the
+manifest are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch46/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. GPT-NeoX causal adapter | Added `examples/gpt_neox/gpt_neox_model.lua` with HF config/state mapping, interleaved biased QKV projection, split-half partial rotary embeddings, parallel/sequential residual LayerNorm blocks, activation variants, tied/untied heads, KV-cache prefill/decode, compiled forwards, persistence, real-checkpoint derived-buffer acceptance, and independent NumPy fixture/tests. |
+| 2. GPT-NeoX generation CLI | Added `examples/gpt_neox/generate.lua` with cached greedy/sampling generation, precision/context validation, and CPU/CUDA tests. |
+| 3. GPT-NeoX training CLI | Added `examples/gpt_neox/train.lua` with exact sampler v2, model/tokenizer/data/precision identity pinning, fresh-process resume, relocation, and context-preserving export tests. |
+| 4. Batched BiCGSTAB | Extended `sm.linalg.bicgstab` to batched matrices, right-aligned/broadcast vector or matrix right-hand sides, shared warm starts, and per-system Jacobi/callable preconditioners with allocation, parity, iterations/residual, gradient, and validation tests. |
+| 5. Batched GMRES | Extended `sm.linalg.gmres` with the same batched/broadcast RHS and per-system reset/restart/preconditioner behavior, parity tests, and gradients. |
+| 6. WebDataset brace shards | Added brace-range (`{0000..0007}`, descending) and comma-alternative expansion to `sm.data.webdataset`, preserving zero padding, deduplicating expanded paths, and aligning fingerprints with explicit shard arrays. |
+| 7. Direct CPU LU-solve broadcasts | Extended `sm.linalg.lu_solve` direct CPU path to shared/right-aligned broadcast vector and matrix RHS in one result allocation, including transposed solves, with parity/allocation tests. |
+| 8. Attention remat policy | Added `attention` mode to `sm.remat_scope`; non-cached eager feed-forward scaled-dot-product attention calls are wrapped as explicit replay regions with mask/bias tensor arguments, score-volume thresholds, report counts, and no-grad/higher-order/capture fallbacks. |
+| 9. ONNX fixture expansion | Added externally validated fixtures for `tensorinv`, `normalize`, 1D geometric padding, and GPT-NeoX forward; external validation passes 143/143 graphs (`max_float_abs_error=3.81469727e-6`). |
+| 10. DLPack edge coverage | Added CPU/CUDA DLPack coverage for native nonzero `byte_offset` zero-copy/copy reads, bool array round-trips, read-only copied-export resale, and rank-64/65 bounds. |
+
+Focused verification passed: GPT-NeoX model/generation/training, bicgstab,
+gmres, triangular/LU solves, WebDataset, remat, DLPack, T5 regressions,
+model-directory publication/race, layers (424 Lua files), and rockspec (423
+modules). Docs check passed for 1,761 API symbols across 370 rendered pages.
+`make test-cuda-bundle` and `make test-rock` passed (installed build identity
+`a4565c20fe8aa68e443ffe2b1a83b7fd68f8fe941bfcd6b8383d17e6d35ce48e`).
+Modal L4 passed the core suite (`[private Modal run]`: GPT-NeoX
+model/generation, batched BiCGSTAB/GMRES, remat), trainer suite
+(`[private Modal run]`: GPT-NeoX training), and interop suite
+(`[private Modal run]`: ONNX export and DLPack CUDA), driver
+`620.70.10`.
+
 ### Historical Phase 0 baseline
 
 **Baseline audit status: 0A COMPLETE, 0B COMPLETE, 0C COMPLETE.** The frozen
@@ -5050,8 +5222,10 @@ above and wait for user selection before implementing an item.
   unused source tails, float32/float64 fixtures; 114/114 externally validated).
   Batch 35 added copied CPU DLPack widening for signed/unsigned 8/16/32-bit
   integers and sharded global checkpoint publication/load through the standard
-  checkpoint codec. Remaining C5: broader DLPack revision edges, additional
-  ONNX ops, and further checkpoint compatibility cases.
+  checkpoint codec. Batch 46 added GPT-NeoX/Einsum/tensorinv/normalize/1D-padding ONNX
+  fixtures (143/143 graphs) and DLPack byte-offset/bool/rank edges. Remaining
+  C5: broader DLPack revision edges, additional ONNX ops, and further
+  checkpoint compatibility cases.
 
 - **Next-ten C5/E1/C3 batch (uncommitted):** Added direct ONNX `isnan`/
   `isinf`/`isfinite` and `logaddexp` lowerings with deterministic export tests;
@@ -6725,6 +6899,7 @@ above and wait for user selection before implementing an item.
   batch 35 added CPU/CUDA compiled `sm.jit` parity coverage for Llama,
   GPT-Neo, and BERT classifier/token/QA heads; batch 37/38 added CPU peak
   reset, CUDA graph pooling coverage, and sharded/mmap checkpoint reads;
+  batch 44 added CPU tensor storage counters to `profile_cuda`; batch 46 added the `attention` remat policy mode;
   remaining offload/rematerialization/profiling breadth.
 
 ### Phase 4 — Ecosystem, models, and data
@@ -6745,7 +6920,8 @@ above and wait for user selection before implementing an item.
   positions, `document_mask`, ignored cross-document/separator/padding
   targets); batch 33 added JSONL `skip_rows` cursor/fingerprint/error support;
   batch 34 added CSV `columns` and JSONL `fields` projection with
-  fingerprint/cursor/validation coverage; remaining hub/Parquet-ish breadth.
+  fingerprint/cursor/validation coverage; batch 46 added WebDataset brace-range/alternative shard
+  expansion; remaining hub/Parquet-ish breadth.
 - [~] **E2 Pretrained model state mapping.** Documented HuggingFace/PyTorch
   config-to-Snowmoon model constructors and weight mapping/loading (Safetensors),
   including tied weights and sharded indexes; validate on small real configs.
@@ -6773,8 +6949,9 @@ above and wait for user selection before implementing an item.
   configs/projection biases with independent NumPy fixtures and added a
   deterministic BERT sequence-classification trainer CLI; batch 38 added
   Qwen2/Mistral cached inference and training/generation CLI integration plus
-  DistilBERT classifier training. Remaining broader model/config coverage and
-  real pretrained checkpoint runs.
+  DistilBERT classifier training. Batch 46 added GPT-NeoX causal config/state mapping, cached
+  generation, and training/resume CLI with independent NumPy parity fixtures.
+  Remaining broader model/config coverage and real pretrained checkpoint runs.
 - [~] **E3 Training recipes.** Mature reference examples beyond toy sizes where
   hardware allows: small GPT, Llama-style, seq2seq, speech, vision; track
   convergence/parity and performance. Progress: batch 29 added deterministic
@@ -6999,15 +7176,20 @@ Use the current evidence above and §3 to set priorities.
    gate.** Run `make test-ml`, the installed release check, and the three
    Stage 4 TinyStories workloads with the pinned artifact. The batches 31–32
    CPU run verified the default `arange` dtype and JSON-null import. Rerun the
-   matching CUDA cases for the candidate. Keep the DLPack multi-hop read-only
+   matching CUDA cases for the candidate. Batch 43 passed the pinned L4
+   inference, fine-tuning, and local-window checks. Keep the DLPack multi-hop read-only
    and saved-version tests, and qualify the external consumer lifecycle
    before expanding zero-copy support. Run the GPT-2 recipe through a real
-   data update and fresh-process resume on the candidate GPU. Qualify
-   publication of its entire model directory when overwriting an existing
-   artifact. The Llama exporter now stages config and respects overwrite for
+   data update and fresh-process resume on the candidate GPU. Batch 43 passed
+   the real-corpus GPT-2 restart on CPU and L4, including identical exports
+   within each backend. Keep interrupted model-directory publication in the
+   release backlog. The GPT-2 and Llama exporters stage config and respect overwrite for
    that file. GPT-Neo and DistilBERT use the same publication order. Keep the
    no-clobber checks in the clean bundle. Keep the interrupted sharded-weight
-   publication and frozen module trace tests in the installed release gate.
+   publication, frozen module trace, OPT tied and masked-cache replay, and
+   Mistral window parity tests in the installed release gate. The batch 41 L4
+   fixtures qualify the revised adapter paths. Preserve the same checks when
+   accepting a revised baseline.
 2. **Maintain the accepted workload records and automate the candidate
    gates.** Stage 4 now checks required metrics, numeric loss, error bounds,
    duration and throughput, and recorded workload identity. Re-accept
@@ -7028,10 +7210,12 @@ Use the current evidence above and §3 to set priorities.
    example as the product demonstration. Make first inference possible from
    an installed package, recipe bundle, pinned weights, and a small input
    fixture. The synthetic Speech Commands fixture verifies exact
-   fresh-process resume and cache identity. Rebuild the official feature
-   manifests, run training and restart on the chosen GPU, and replay its
-   logits with matching model and feature identities before publishing
-   official-set results.
+   fresh-process resume and cache identity. Batch 41 rebuilt the official
+   manifests, ran the L4 restart, and replayed all logits on CPU with matching
+   model and feature identities. Batch 42 reproduced the checkpoint and test
+   logits on the revised frozen runtime and opened them from the installed
+   macOS rock. Batch 43 verified first inference from the standalone WAV bundle
+   on installed macOS and Linux packages. Retain these artifacts with the published run.
    Keep measured startup and payload size as release evidence. Use the
    existing six-layer Shakespeare recipe and the 256/512/1024
    sweeps in [`docs/v1.md`](docs/v1.md#release-checklist). At the longest
@@ -7039,7 +7223,12 @@ Use the current evidence above and §3 to set priorities.
    fresh-process restart across a schedule boundary. Record held-out loss,
    time to the existing validation target when reached, input and active
    tokens/s, and device and allocator peaks. Pin data order, expected update
-   count, effective batch, precision, and evaluation cadence. Compare BF16,
+   count, effective batch, precision, and evaluation cadence. Batch 41 passed
+   the context sweep and exact restart at 1,024 tokens. Keep the longer
+   quality run with the full held-out evaluation schedule as a separate gate.
+   Publish the best checkpoint and report its held-out loss beside the final
+   checkpoint's held-out loss. Use the best checkpoint for this recipe when
+   validation worsens as training loss continues to fall. Compare BF16,
    microbatch size, and recomputation only where the measured memory or
    throughput warrants it. Retain the TinyStories import, reference logits,
    generation, prefill, and decode as the pretrained path. Use warm/cold and
@@ -7067,11 +7256,11 @@ Use the current evidence above and §3 to set priorities.
 5. **Scale only after identifying the bottleneck.** Use Stage 5's measured
    single-node comparisons. Add collective timing, per-rank peaks, and
    same-world-size recovery evidence before broadening distributed support.
-   For global sharded optimizer state, run the collective restore rejection
-   and grouped two-to-one cases on NCCL. Reproduce next-update parity after
-   a fresh-process restart across different world sizes, including parameter
-   groups and uneven shards. Choose the next engine, kernel, or parallelism
-   change from those results.
+   Batch 41 passed the collective restore rejection and grouped 2-to-1-to-2
+   next-update parity checks on NCCL. Batch 42 repeated the topology replay
+   on the revised runtime after changing module traversal. Run `make test-cuda-topology` again
+   when changing the distributed checkpoint or optimizer contract. Use
+   measured collective cost and memory to choose the next change.
 
 Use §4 for scope approval and risk-tiered verification. Keep the Phase 0
 snapshot as historical evidence and record current candidate results separately.

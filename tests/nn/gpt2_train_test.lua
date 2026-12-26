@@ -4,6 +4,7 @@
 local sm = require("snowmoon")
 local gpt2 = require("examples.gpt2.gpt2_model")
 local train_module = require("examples.gpt2.train")
+local files = require("snowmoon.core.checkpoint_file")
 
 local device = arg[1] or "cpu"
 local directory, tokenizer_dir, corpus, checkpoint, output = os.tmpname(), os.tmpname(),
@@ -122,6 +123,26 @@ local saved_output = train("--steps 4 --batch-size 2 --output '" .. output .. "'
 local output64 = train("--steps 4 --batch-size 2 --output '" .. output .. "' --overwrite")
 assert(output64 == saved_output)
 local restored = gpt2.from_pretrained(output, { device = device })
+local weights = output .. "/model.safetensors"
+local config_path = files.destination(output .. "/config.json")
+local function contents(path)
+    return files.with_file(path, "rb", function(handle) return assert(handle:read("*a")) end)
+end
+local before_weights, before_config = contents(weights), contents(config_path)
+local write_atomic = files.atomic_write
+files.atomic_write = function(path, ...)
+    if path:sub(-12) == "/config.json" then error("injected GPT-2 config staging failure") end
+    return write_atomic(path, ...)
+end
+local staged, problem = pcall(gpt2.save_pretrained, model, output, { overwrite = true })
+files.atomic_write = write_atomic
+assert(not staged and problem:find("injected GPT-2 config staging failure", 1, true))
+assert(contents(weights) == before_weights and contents(config_path) == before_config,
+    "failed GPT-2 config staging changed the old model directory")
+local sharded, shadowed = pcall(gpt2.save_pretrained, model, output, { overwrite = true, max_shard_size = 64 })
+assert(not sharded and shadowed:find("requires a directory without model.safetensors", 1, true))
+assert(contents(weights) == before_weights and contents(config_path) == before_config,
+    "rejected GPT-2 sharded export changed the old model directory")
 local initial = gpt2.from_pretrained(directory, { device = device })
 local probe_ids = sm.indices({ 1, 2, 3, 4 }, { 1, 4 }, { device = device })
 local trained_logits = restored(probe_ids)

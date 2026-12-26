@@ -861,7 +861,7 @@ local api = registry.export({
         lines_write = require("snowmoon.data.writers").lines_write, bytes_write = require("snowmoon.data.writers").bytes_write,
         chat = chat_data,
         bytes = require("snowmoon.data.bytes"), prefetch = require("snowmoon.data.prefetch"),
-        wav = wav, log_mel = log_mel, word_errors = word_errors },
+        wav = wav, log_mel = log_mel, word_errors = word_errors, webdataset = require("snowmoon.data.webdataset") },
     tokenizer = tokenizer,
     eval = evaluation,
     diagnostics = diagnostics,

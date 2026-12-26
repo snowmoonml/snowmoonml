@@ -11,6 +11,7 @@ source=$4
 device=$5
 corpus=${6:-}
 baseline=${7:-}
+archived_checkpoint=${SNOWMOON_RELEASE_CHECKPOINT:-}
 runner="$prefix/bin/luajit"
 
 case "$device" in
@@ -20,6 +21,10 @@ esac
 case "$baseline" in
     ''|/*) ;;
     *) baseline="$PWD/$baseline" ;;
+esac
+case "$archived_checkpoint" in
+    ''|/*) ;;
+    *) archived_checkpoint="$PWD/$archived_checkpoint" ;;
 esac
 
 checksum() {
@@ -32,6 +37,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 mkdir "$scratch/consumer"
 checksum "$rock"
+if [ -n "$archived_checkpoint" ]; then checksum "$archived_checkpoint"; fi
 tree="$scratch/installed tree"
 "$rocks" --lua-dir="$prefix" --lua-version=5.1 --tree="$tree" \
     install --deps-mode=one "$rock"
@@ -54,6 +60,10 @@ assert(type(build.source_checksum) == "string" and build.source_checksum:match("
 assert(type(build.luajit_revision) == "string" and #build.luajit_revision >= 7)
 assert(build.package_version == "0.1.0-1" and type(build.platform) == "string" and build.platform ~= "")
 assert(type(build.docs_revision) == "string" and build.docs_revision ~= "")
+local engine = os.getenv("SNOWMOON_ENGINE_REVISION")
+local docs = os.getenv("SNOWMOON_DOCS_REVISION")
+if engine and engine ~= "" then assert(build.source_revision == engine, "installed engine revision mismatch") end
+if docs and docs ~= "" then assert(build.docs_revision == docs, "installed docs revision mismatch") end
 print("PASS installed build identity " .. build.id .. " revision " .. build.source_revision)
 '
 
@@ -72,7 +82,7 @@ cp -R "$source/tests/release/consumer" "$scratch/training project"
 (
     cd "$scratch/training project"
     unset LUA_PATH LUA_CPATH SNOWMOON_LUAJIT
-    sh check.sh "$tree/bin/snowmoon" "$device"
+    sh check.sh "$tree/bin/snowmoon" "$device" "$archived_checkpoint"
 )
 if [ -z "$corpus" ]; then exit 0; fi
 
@@ -88,6 +98,8 @@ fi
 
 mkdir "$scratch/suite"
 cp -R "$source/tests" "$source/examples" "$scratch/suite/"
+mkdir -p "$scratch/suite/benchmarks/kws"
+cp "$source/benchmarks/kws/restart.sh" "$scratch/suite/benchmarks/kws/"
 cd "$scratch/suite"
 export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH="$tree/lib/lua/5.1/?.so"
 "$runner" tests/interop/dlpack_test.lua "$device"
@@ -163,6 +175,7 @@ TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.pool2d_test")(os.getenv("T
 "$tree/bin/snowmoon" run tests/data/prefetch_test.lua
 "$tree/bin/snowmoon" run tests/data/jsonl_test.lua
 "$tree/bin/snowmoon" run tests/data/csv_test.lua
+"$tree/bin/snowmoon" run tests/data/webdataset_test.lua
 "$tree/bin/snowmoon" run tests/data/shard_test.lua
 "$tree/bin/snowmoon" run tests/data/shuffle_test.lua
 "$tree/bin/snowmoon" run tests/data/slice_test.lua
@@ -184,6 +197,7 @@ TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.pool2d_test")(os.getenv("T
 "$runner" tests/checkpoint/config_test.lua
 "$runner" tests/checkpoint/metadata_test.lua
 "$runner" tests/checkpoint/read_tensor_test.lua
+"$runner" tests/data/kws_cli_test.lua
 "$runner" tests/nn/lora_test.lua "$device"
 "$runner" tests/nn/kv_cache_test.lua "$device"
 "$runner" tests/ops/token_sampling_test.lua "$device"
@@ -199,6 +213,9 @@ TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rope_test")(os.getenv("TES
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rms_norm_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.llama_model_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.qwen2_mistral_test")(os.getenv("TEST_DEVICE"))'
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.opt_model_test")(os.getenv("TEST_DEVICE"))'
+"$runner" tests/nn/opt_generate_test.lua "$device"
+"$runner" tests/nn/opt_train_test.lua "$device"
 "$runner" tests/nn/tinystories_generate_test.lua "$device"
 "$runner" tests/nn/llama_generate_test.lua "$device"
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.gpt_neo_test")(os.getenv("TEST_DEVICE"))'
@@ -304,5 +321,7 @@ TEST_DEVICE="$device" "$runner" -e 'require("tests.ops.composites.softmax_test")
 "$runner" tests/metrics/aliases_test.lua
 "$runner" tests/core/inspect_helpers_test.lua
 "$runner" tests/core/allclose_test.lua
+"$runner" tests/core/model_directory_test.lua
+sh tests/release/model_directory_race.sh "$runner"
 "$runner" tests/core/logspace_test.lua
 "$runner" tests/ops/triangular_solve_test.lua

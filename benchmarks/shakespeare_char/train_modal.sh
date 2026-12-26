@@ -21,16 +21,32 @@ elif [ -f "$run/completed.txt" ]; then
 fi
 
 cd "$(mktemp -d)"
+sha256sum "$run/source.tar.gz"
 tar -xzf "$run/source.tar.gz"
 runner="/opt/snowmoon/build/luajit/$(cat third-party/luajit.commit)/install/bin/luajit"
 
 train() {
     local steps=$1
-    shift
-    "$runner" examples/tiny_gpt/shakespeare_char.lua build/tiny-shakespeare.txt "$steps" cuda 8 200 "$@"
+    local output=$2
+    shift 2
+    local resume=()
+    if [ "$#" -gt 0 ]; then resume=(--resume "$1" --overwrite); fi
+    "$runner" examples/tiny_gpt/shakespeare_char.lua --data build/tiny-shakespeare.txt \
+        --steps "$steps" --device cuda --microbatch 8 --validation-batches 200 \
+        --checkpoint "$output" "${resume[@]}"
 }
 
-checkpoint_step() { head -n 3 "$1" | tail -n 1; }
+checkpoint_step() {
+    SNOWMOON_INSPECT_CHECKPOINT="$1" "$runner" -e '
+        local files = require("snowmoon.core.checkpoint_file")
+        local codec = require("snowmoon.checkpoint.codec")
+        local state = files.with_file(os.getenv("SNOWMOON_INSPECT_CHECKPOINT"), "rb", function(file)
+            return codec.read(file, { training = true }).training
+        end)
+        assert(type(state) == "table" and type(state.step) == "number", "missing checkpoint step")
+        print(state.step)
+    '
+}
 validation() { awk -v step="$1" '$1 == "Validation" && $2 == step && $4 == "loss" { line = $0 }
     END { if (!line) exit 1; print line }' "$2"; }
 
@@ -63,7 +79,11 @@ elif [ "$mode" = rehearse ]; then
     sync /checkpoints
     printf 'Persisted update 250 on Modal Volume\n'
 else
-    test -s "$run/rehearsal-validation.txt"
+    if [ ! -s "$run/rehearsal-validation.txt" ]; then
+        test "$(checkpoint_step "$run/rehearsal.chk")" = 250
+        validation 250 "$run/rehearsal.log" > "$run/rehearsal-validation.txt.partial"
+        mv "$run/rehearsal-validation.txt.partial" "$run/rehearsal-validation.txt"
+    fi
     checkpoint="$run/rehearsal.chk"
     if [ -f "$run/latest.chk" ]; then
         checkpoint="$run/latest.chk"

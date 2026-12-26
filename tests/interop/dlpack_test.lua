@@ -313,6 +313,52 @@ do
     misaligned_release:free()
 end
 
+do
+    local base = sm.arange(1, 13, { dtype = "int64" }):reshape({ 3, 4 })
+    local sliced = base:slice(2, 2, 3)
+    local handle = sm.to_dlpack(sliced, { copy = false })
+    local pointer = handle:take()
+    assert(pointer.dl_tensor.byte_offset == 8)
+    local copied_offset = sm.from_dlpack(pointer)
+    check.tensor(copied_offset, { 3, 2 }, { 2, 3, 6, 7, 10, 11 }, 0)
+    local view_handle = sm.to_dlpack(sliced, { copy = false })
+    local view_pointer = view_handle:take()
+    local aliased = sm.from_dlpack(view_pointer, { copy = false })
+    local base_state, alias_state = tensor.state(base), tensor.state(aliased)
+    assert(ffi.cast("uintptr_t", alias_state.buffer.data)
+        == ffi.cast("uintptr_t", base_state.buffer.data) + 8)
+    check.tensor(aliased, { 3, 2 }, { 2, 3, 6, 7, 10, 11 }, 0)
+    aliased:set_(99, 1, 1)
+    assert(base:get(1, 2) == 99LL)
+    aliased = nil
+    jit.flush()
+    for _ = 1, 3 do collectgarbage("collect") end
+
+    local booleans = sm.tensor({ 1, 0, 1, 1 }, { 2, 2 }, { dtype = "bool" })
+    local boolean_copy = sm.from_dlpack(sm.to_dlpack(booleans))
+    assert(boolean_copy:dtype() == "bool" and boolean_copy:get(1, 1) == true
+        and boolean_copy:get(1, 2) == false and boolean_copy:get(2, 1) == true)
+    local readonly_export = sm.to_dlpack(booleans, { copy = true, read_only = true }):take()
+    assert(readonly_export.version.major == 1 and readonly_export.flags == 3ULL)
+    local readonly_alias = sm.from_dlpack(readonly_export, { copy = false })
+    assert(tensor.state(readonly_alias).buffer.readonly)
+    check.fails("read-only tensor storage", function() readonly_alias:set_(false, 1, 1) end)
+    readonly_alias = nil
+    jit.flush()
+    for _ = 1, 3 do collectgarbage("collect") end
+
+    local rank64_shape = {}
+    for index = 1, 64 do rank64_shape[index] = 1 end
+    local rank64 = sm.tensor({ 1 }, rank64_shape)
+    local rank64_copy = sm.from_dlpack(sm.to_dlpack(rank64))
+    assert(#rank64_copy:shape() == 64 and rank64_copy:numel() == 1)
+    local rank65_shape = {}
+    for index = 1, 65 do rank65_shape[index] = 1 end
+    check.fails("rank exceeds 64", function()
+        sm.to_dlpack(sm.tensor({ 1 }, rank65_shape))
+    end)
+end
+
 if device == "cuda" then
     local runtime = require("snowmoon.backend.cuda.runtime").load()
     local source = sm.arange(1, 7, { device = device, dtype = "int32" }):reshape({ 2, 3 }):transpose(1, 2)

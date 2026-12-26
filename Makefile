@@ -50,7 +50,7 @@ endif
 
 .PHONY: luajit test test-ml test-cuda test-cuda-compile fuzz stability milestones cuda-bundle mnist tiny-gpt kws-fetch kws-features kws
 .PHONY: asr-features asr-train asr-evaluate asr-overfit asr-diagnose ctc-native dlpack-native
-.PHONY: quickstart rock check-install install test-rock test-release test-onnx-external test-cuda-bundle
+.PHONY: quickstart rock check-install install test-rock test-release test-onnx-external test-cuda-bundle test-cuda-topology
 .PHONY: performance bench
 .PHONY: test-cuda-allocator test-cuda-lifetime test-cuda-soak test-cuda-trim test-cuda-slow test-cuda-distributed test-cuda-context-parallel
 .PHONY: metal-native test-metal test-rocm test-rocm-compile test-rocm-mnist
@@ -113,12 +113,21 @@ rock: luajit
 		cp native/dlpack.c "$$staging/native/"; \
 		cp -R native/metal "$$staging/native/"; \
 		cp -R bin snowmoon "$$staging"; \
+		mkdir "$$staging/third-party"; \
+		cp third-party/luajit.commit "$$staging/third-party/"; \
 		version="$(ROCK_VERSION)"; \
 		if command -v sha256sum >/dev/null 2>&1; then sha_cmd="sha256sum"; else sha_cmd="shasum -a 256"; fi; \
-		revision=$$(git rev-parse HEAD 2>/dev/null || printf source); \
-		if [ -n "$$(git status --porcelain 2>/dev/null)" ]; then revision="$$revision-dirty"; fi; \
+		revision=$${SNOWMOON_ENGINE_REVISION:-}; \
+		if [ -z "$$revision" ]; then \
+			revision=source; \
+			if [ "$$(git rev-parse --show-toplevel 2>/dev/null || true)" = "$$(pwd -P)" ]; then \
+				revision=$$(git rev-parse HEAD); \
+				if [ -n "$$(git status --porcelain)" ]; then revision="$$revision-dirty"; fi; \
+			fi; \
+		fi; \
+		case "$$revision" in *[!A-Za-z0-9._+-]*) echo 'Invalid SNOWMOON_ENGINE_REVISION' >&2; exit 1 ;; esac; \
 		luajit_revision=$$(cat third-party/luajit.commit); \
-		checksum=$$( { find snowmoon -type f -name '*.lua' -print | LC_ALL=C sort | while IFS= read -r f; do printf 'lua %s ' "$$f"; $$sha_cmd "$$f" | awk '{print $$1}'; done; printf 'rockspec '; $$sha_cmd "$(ROCKSPEC)" | awk '{print $$1}'; } | $$sha_cmd | awk '{print $$1}' ); \
+		checksum=$$(sh scripts/package_source_checksum.sh "$$staging" "$(ROCKSPEC)"); \
 		platform=$$(printf '%s-%s' "$$(uname -s | tr '[:upper:]' '[:lower:]')" "$$(uname -m)"); \
 		docs_revision=$$(printf '%s' "$${SNOWMOON_DOCS_REVISION:-unrecorded}" | tr -cd 'A-Za-z0-9._+-'); \
 		[ -n "$$docs_revision" ] || docs_revision=unrecorded; \
@@ -294,6 +303,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/metrics/aliases_test.lua
 	"$(LUAJIT)" tests/core/inspect_helpers_test.lua
 	"$(LUAJIT)" tests/core/allclose_test.lua
+	"$(LUAJIT)" tests/core/model_directory_test.lua
 	"$(LUAJIT)" tests/core/logspace_test.lua
 	"$(LUAJIT)" tests/core/geomspace_test.lua
 	"$(LUAJIT)" tests/ops/triangular_solve_test.lua
@@ -421,6 +431,12 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" -e 'require("tests.nn.opt_model_test")("cpu")'
 	"$(LUAJIT)" tests/nn/opt_generate_test.lua cpu
 	"$(LUAJIT)" tests/nn/opt_train_test.lua cpu
+	"$(LUAJIT)" -e 'require("tests.nn.t5_model_test")("cpu")'
+	"$(LUAJIT)" tests/nn/t5_generate_test.lua cpu
+	"$(LUAJIT)" tests/nn/t5_train_test.lua cpu
+	"$(LUAJIT)" -e 'require("tests.nn.gpt_neox_model_test")("cpu")'
+	"$(LUAJIT)" tests/nn/gpt_neox_generate_test.lua cpu
+	"$(LUAJIT)" tests/nn/gpt_neox_train_test.lua cpu
 	"$(LUAJIT)" tests/nn/qwen2_mistral_cli_test.lua cpu
 	"$(LUAJIT)" tests/nn/distilbert_classifier_train_test.lua cpu
 	"$(LUAJIT)" -e 'require("tests.nn.bert_model_test")("cpu")'
@@ -462,6 +478,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/data/writers_test.lua
 	"$(LUAJIT)" tests/data/jsonl_test.lua
 	"$(LUAJIT)" tests/data/csv_test.lua
+	"$(LUAJIT)" tests/data/webdataset_test.lua
 	"$(LUAJIT)" tests/data/kws_cache_test.lua
 	"$(LUAJIT)" tests/data/kws_cli_test.lua
 	"$(LUAJIT)" tests/data/shard_test.lua
@@ -575,6 +592,12 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" -e 'require("tests.nn.opt_model_test")("cuda")'
 	"$(LUAJIT)" tests/nn/opt_generate_test.lua cuda
 	"$(LUAJIT)" tests/nn/opt_train_test.lua cuda
+	"$(LUAJIT)" -e 'require("tests.nn.t5_model_test")("cuda")'
+	"$(LUAJIT)" tests/nn/t5_generate_test.lua cuda
+	"$(LUAJIT)" tests/nn/t5_train_test.lua cuda
+	"$(LUAJIT)" -e 'require("tests.nn.gpt_neox_model_test")("cuda")'
+	"$(LUAJIT)" tests/nn/gpt_neox_generate_test.lua cuda
+	"$(LUAJIT)" tests/nn/gpt_neox_train_test.lua cuda
 	"$(LUAJIT)" tests/nn/distilbert_classifier_train_test.lua cuda
 	"$(LUAJIT)" -e 'require("tests.metrics.extra_test")("cuda")'
 	"$(LUAJIT)" -e 'require("tests.metrics.classification_test")("cuda")'
@@ -657,6 +680,9 @@ test-cuda-distributed: luajit
 test-cuda-context-parallel: luajit
 	sh tests/distributed/context_parallel.sh "$(LUAJIT)"
 
+test-cuda-topology: luajit
+	sh tests/distributed/topology_restart.sh "$(LUAJIT)"
+
 test-onnx-external: luajit
 	PYTHON="$(ONNX_PYTHON)" sh scripts/check_onnx_external.sh
 
@@ -689,9 +715,9 @@ cuda-bundle:
 		COPYFILE_DISABLE=1 tar --no-xattrs -cf "$$scratch/source.tar" Makefile LICENSE LICENSE-BSD-3-Clause third-party/luajit.commit snowmoon.lua snowmoon tests native/dlpack.c \
 		benchmarks/clock.lua benchmarks/train_steps.lua benchmarks/train_steps.sh benchmarks/dlrm/workload.lua \
 		examples/mnist examples/tiny_gpt examples/kws examples/asr examples/llama examples/gpt2 \
-		examples/tinystories examples/bert examples/gptj examples/opt examples/cli.lua examples/data_fingerprint.lua \
+		examples/tinystories examples/bert examples/gptj examples/opt examples/t5 examples/gpt_neox examples/cli.lua examples/data_fingerprint.lua \
 		examples/run_settings.lua examples/training_checkpoint.lua examples/quickstart.lua \
-		benchmarks/stage4/regression.lua; \
+		benchmarks/kws benchmarks/stage4/regression.lua; \
 		gzip -n -c "$$scratch/source.tar" > "$$scratch/source.tar.gz"; \
 		mv "$$scratch/source.tar.gz" build/snowmoon-cuda.tar.gz
 

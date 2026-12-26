@@ -142,8 +142,8 @@ end
 function direct.lu_solve(permutation, lower, upper, right_hand_side, p_state, l_state, u_state,
     n, batch_shape, vector, transpose)
     local rhs_state = tensor.state(right_hand_side)
-    if p_state.buffer.device ~= "cpu" or l_state.buffer.device ~= "cpu" or u_state.buffer.device ~= "cpu"
-        or rhs_state.buffer.device ~= "cpu"
+    if not rhs_state or p_state.buffer.device ~= "cpu" or l_state.buffer.device ~= "cpu"
+        or u_state.buffer.device ~= "cpu" or rhs_state.buffer.device ~= "cpu"
         or not layout.is_contiguous(p_state) or not layout.is_contiguous(l_state)
         or not layout.is_contiguous(u_state) or not layout.is_contiguous(rhs_state)
         or p_state.buffer.dtype ~= l_state.buffer.dtype or p_state.buffer.dtype ~= u_state.buffer.dtype
@@ -153,17 +153,36 @@ function direct.lu_solve(permutation, lower, upper, right_hand_side, p_state, l_
         or registry.tracked(right_hand_side) or registry.forward_active() or registry.higher_order() then
         return nil
     end
-    local batch_rank = #batch_shape
+    local batch_rank_rhs = #rhs_state.shape
+    local core = vector and 1 or 2
+    if batch_rank_rhs < core then return nil end
+    local rhs_batch_rank = batch_rank_rhs - core
+    if rhs_batch_rank > #batch_shape then return nil end
+    if vector then
+        if rhs_state.shape[#rhs_state.shape] ~= n then return nil end
+    else
+        if rhs_state.shape[batch_rank_rhs - 1] ~= n then return nil end
+    end
+    local rhs_batch_shape = {}
+    for axis = 1, rhs_batch_rank do rhs_batch_shape[axis] = rhs_state.shape[axis] end
+    for axis = 1, #batch_shape do
+        local rhs_dimension = axis <= #batch_shape - rhs_batch_rank and 1
+            or rhs_batch_shape[axis - (#batch_shape - rhs_batch_rank)]
+        if rhs_dimension ~= batch_shape[axis] and rhs_dimension ~= 1 then return nil end
+    end
+    local batches = batches_of(batch_shape)
+    local batch_map = broadcast_batch_map(batch_shape, rhs_batch_shape, batches)
+    local rank = #batch_shape
     local shape, width = {}, 1
-    for index = 1, batch_rank do shape[index] = batch_shape[index] end
+    for index = 1, rank do shape[index] = batch_shape[index] end
     shape[#shape + 1] = n
     if not vector then
-        width = rhs_state.shape[batch_rank + 2]
+        width = rhs_state.shape[#rhs_state.shape]
         shape[#shape + 1] = width
     end
     local result = tensor.empty(shape, "cpu", p_state.buffer.dtype)
     if cpu_solve.lu_solve(p_state, l_state, u_state, rhs_state, tensor.state(result),
-        batches_of(batch_shape), n, width, transpose) then
+        batches, n, width, transpose, batch_map) then
         return result
     end
 end

@@ -19,6 +19,16 @@ local config = { layers = 6, heads = 6, width = 384, context = 256, dropout = ar
 local run = training(data, config, arg[7] or "cuda", batch, microbatch)
 local workload = "Shakespeare " .. run.device
 local float_bytes = ffi.sizeof("float")
+local parameter_bytes = run.parameter_count * float_bytes
+local logits_bytes = batch * config.context * data.vocabulary * float_bytes
+-- Each parameter is written before the update and again with its gradient and both moments.
+local expected_bytes = 5 * parameter_bytes + logits_bytes
+local actual_bytes = assert(snapshot:seek("end"))
+if actual_bytes ~= expected_bytes then
+    replay.fail(workload, ("LibTorch snapshot contains %d bytes, expected %d. Rebuild the reference with current libtorch.cpp.")
+        :format(actual_bytes, expected_bytes))
+end
+assert(snapshot:seek("set", 0))
 
 local function bytes(file, count)
     local contents = assert(file:read(count), "missing snapshot data")
@@ -36,6 +46,11 @@ end
 local function host_bytes(value)
     local host, state = host_state(value)
     return ffi.string(state.buffer.data, host:numel() * float_bytes)
+end
+
+local function token_bytes(value)
+    -- The LibTorch fixture encodes small token IDs as float32.
+    return host_bytes(value:to("cpu"):cast("float32"))
 end
 
 local function float_values(contents)
@@ -135,8 +150,8 @@ local function update(step)
     local offset = 1
     local loss, norm, lr = run:update(function(x, y)
         local count = microbatch * config.context * float_bytes
-        if host_bytes(x) ~= inputs:sub(offset, offset + count - 1)
-            or host_bytes(y) ~= labels:sub(offset, offset + count - 1) then
+        if token_bytes(x) ~= inputs:sub(offset, offset + count - 1)
+            or token_bytes(y) ~= labels:sub(offset, offset + count - 1) then
             replay.fail(workload, ("update %d | microbatch %d differs from the training fixture")
                 :format(step, (offset - 1) / count + 1))
         end

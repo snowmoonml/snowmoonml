@@ -258,6 +258,30 @@ Shifting the starting Snowmoon classifier bias by `0.1` for every class
 triggered the initial logit comparison. A uniform shift preserves the CTC loss
 and greedy output, so agreement in those metrics alone would miss the change.
 
+### Blank score calibration on development speakers
+
+The batch 43 probe holds the step-512 model fixed and runs one forward pass
+per development batch. It subtracts 0, 0.5, 1, 2, or 4 from the blank logit
+before greedy decoding. For each of the five development speakers, it
+selects a penalty by WER on the other four and scores the held-out speaker.
+The training speakers are disjoint from all five development speakers.
+
+```sh
+luajit benchmarks/asr/blank_penalty.lua \
+  build/asr-development-baseline/train.cache \
+  build/asr-development-baseline/dev.cache \
+  build/asr-development-baseline/step-512.checkpoint
+```
+
+| Decoder | WER | CER |
+| --- | ---: | ---: |
+| Greedy baseline | 99.95% (1,957/1,958) | 85.79% |
+| Penalty selected on the other speakers | 100.10% (1,960/1,958) | 85.37% |
+
+A fixed penalty of 4 reduced CER to 78.50% while WER rose to 101.33%.
+The held-out comparison supports retaining greedy decoding for this recipe.
+The probe used 61 development utterances and reserved official test-clean.
+
 If a comparison fails, the log identifies the update and metric or the exact
 utterance, frame, and class for an initial logits mismatch. It prints a replay
 command using the same LibTorch library, caches, and initial checkpoint. Change

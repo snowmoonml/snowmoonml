@@ -176,13 +176,33 @@ do
         sm.linalg.lu_solve(P, L, t({ 1, 0, 0, 0, 1, 0, 0, 0, 1 }, { 3, 3 }), vector)
     end)
     local shared_rhs = t({ 1, 2 }, { 2 })
-    local broadcast_solution = sm.linalg.lu_solve(bP, bL, bU, shared_rhs)
+    local broadcast_solution, shared_allocations = check.allocations(function()
+        return sm.linalg.lu_solve(bP, bL, bU, shared_rhs)
+    end)
+    assert(shared_allocations == 1, "direct shared-RHS lu_solve should allocate one result")
     assert(table.concat(broadcast_solution:shape(), "x") == "2x2")
     for row = 1, 2 do
         check.tensor(broadcast_solution:select(1, row), { 2 },
             sm.linalg.lu_solve(bP:select(1, row), bL:select(1, row), bU:select(1, row), shared_rhs)
                 :to_table({ flat = true }), 1e-10)
     end
+    local shared_matrix_rhs = t({ 1, 2, 3, 4 }, { 1, 2, 2 })
+    local shared_matrix_solution, shared_matrix_allocations = check.allocations(function()
+        return sm.linalg.lu_solve(bP, bL, bU, shared_matrix_rhs)
+    end)
+    assert(shared_matrix_allocations == 1, "direct broadcast-matrix-RHS lu_solve should allocate one result")
+    assert(table.concat(shared_matrix_solution:shape(), "x") == "2x2x2")
+    for row = 1, 2 do
+        local expected_row = sm.linalg.lu_solve(bP:select(1, row), bL:select(1, row), bU:select(1, row),
+            shared_matrix_rhs:select(1, 1))
+        check.tensor(shared_matrix_solution:select(1, row), { 2, 2 },
+            expected_row:to_table({ flat = true }), 1e-10)
+    end
+    local shared_transpose, shared_transpose_allocations = check.allocations(function()
+        return sm.linalg.lu_solve(bP, bL, bU, shared_rhs, { transpose = true })
+    end)
+    assert(shared_transpose_allocations == 1, "direct shared-RHS transposed lu_solve should allocate one result")
+    assert(table.concat(shared_transpose:shape(), "x") == "2x2")
     local tri_batched = t({ 2, 0, 1, 3, 4, 0, 2, 5 }, { 2, 2, 2 })
     local tri_shared = t({ 2, 7 }, { 2 })
     local tri_solved = sm.linalg.solve_triangular(tri_batched, tri_shared, { upper = false })

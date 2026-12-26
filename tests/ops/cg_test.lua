@@ -114,4 +114,59 @@ do
     end)
 end
 
+do
+    local batched = sm.tensor({ 4, 1, 1, 3, 9, 2, 2, 5 }, { 2, 2, 2 })
+    local batched_rhs = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 })
+    local batched_solution, batched_iterations, batched_residual = sm.linalg.cg(batched, batched_rhs)
+    assert(table.concat(batched_solution:shape(), "x") == "2x2")
+    local expected_batched = sm.linalg.solve(batched, batched_rhs)
+    check.tensor(batched_solution, { 2, 2 }, expected_batched:to_table({ flat = true }), 1e-6)
+    assert(batched_iterations >= 1 and batched_residual <= 1e-5)
+    local shared = sm.linalg.cg(batched, sm.tensor({ 1, 2 }, { 2 }))
+    for batch = 1, 2 do
+        local solved = sm.linalg.solve(batched:select(1, batch), sm.tensor({ 1, 2 }, { 2 }))
+        check.tensor(shared:select(1, batch), { 2 }, solved:to_table({ flat = true }), 1e-6)
+    end
+    local batched_matrix = sm.tensor({ 1, 0, 0, 2, 3, 0, 0, 4 }, { 2, 2, 2 })
+    local matrix_rhs = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 2, 2, 2 })
+    local matrix_solution = sm.linalg.cg(batched_matrix, matrix_rhs,
+        { tolerance = 1e-10, preconditioner = "jacobi" })
+    local expected_matrix = sm.linalg.solve(batched_matrix, matrix_rhs)
+    check.tensor(matrix_solution, { 2, 2, 2 }, expected_matrix:to_table({ flat = true }), 1e-6)
+    local shared_matrix = sm.linalg.cg(batched_matrix, sm.tensor({ 1, 2, 3, 4 }, { 1, 2, 2 }))
+    assert(table.concat(shared_matrix:shape(), "x") == "2x2x2")
+    for batch = 1, 2 do
+        local expected_row = sm.linalg.solve(batched_matrix:select(1, batch),
+            sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }))
+        check.tensor(shared_matrix:select(1, batch), { 2, 2 },
+            expected_row:to_table({ flat = true }), 1e-6)
+    end
+    local exact = sm.linalg.solve(batched, batched_rhs)
+    local warm = sm.linalg.cg(batched, batched_rhs, { x0 = exact })
+    assert(select(2, sm.linalg.cg(batched, batched_rhs, { x0 = exact })) == 0)
+    check.tensor(warm, { 2, 2 }, expected_batched:to_table({ flat = true }), 1e-6)
+    local shared_warm = sm.linalg.cg(batched, sm.tensor({ 1, 2 }, { 2 }),
+        { preconditioner = function(r) return r * 0.5 end })
+    assert(table.concat(shared_warm:shape(), "x") == "2x2")
+    local batched_grad = sm.grad(function(b)
+        return sm.linalg.cg(batched, b):sum()
+    end)(batched_rhs)
+    local solve_grad = sm.grad(function(b)
+        return sm.linalg.solve(batched, b):sum()
+    end)(batched_rhs)
+    check.tensor(batched_grad, { 2, 2 }, solve_grad:to_table({ flat = true }), 1e-4)
+    local higher = sm.tensor({
+        4, 0, 0, 2, 2, 0, 0, 3, 6, 0, 0, 4, 5, 0, 0, 8,
+    }, { 2, 2, 2, 2 })
+    local higher_rhs = sm.ones({ 2, 2, 2 })
+    local higher_solution, higher_iterations = sm.linalg.cg(higher, higher_rhs)
+    assert(table.concat(higher_solution:shape(), "x") == "2x2x2"
+        and higher_iterations >= 1 and higher_iterations <= 4)
+    check.tensor(higher_solution, { 2, 2, 2 },
+        { 1 / 4, 1 / 2, 1 / 2, 1 / 3, 1 / 6, 1 / 4, 1 / 5, 1 / 8 }, 1e-6)
+    check.fails("batch dimensions must match the matrix", function()
+        sm.linalg.cg(batched, sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 3, 2 }))
+    end)
+end
+
 print("PASS linalg.cg SPD solves, iterations, residual, warm-start x0, preconditioners, gradients, validation")

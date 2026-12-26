@@ -108,7 +108,7 @@ local function ctc_loss_tensor(logits, targets, lengths, blank)
     local log_probs = logits - logsumexp.apply(logits, 3, true)
     local anchor = log_probs:select(1, 1):select(1, 1):select(1, 1)
     local zero = op("mul", anchor, 0)
-    local neg_inf = op("sub", zero, math.huge)
+    local neg_inf = op("sub", zero, 1e30)
     local batch = #plan.frames
     local total
     for b = 1, batch do
@@ -153,6 +153,9 @@ return function(logits, targets, lengths, blank)
     if record then
         assert(transform == "ONNX export",
             "CTC loss with dynamic targets is unavailable inside " .. tostring(transform))
+        return ctc_loss_tensor(logits, targets, lengths, blank)
+    end
+    if registry.higher_order() then
         return ctc_loss_tensor(logits, targets, lengths, blank)
     end
     local state = assert(tensor.state(logits), "CTC expects a logits tensor")

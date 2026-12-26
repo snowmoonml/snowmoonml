@@ -827,6 +827,12 @@ local ok, err = pcall(function()
         assert_export("average_pool3d_divisor_override_ceil_onnx", function(value)
             return sm.nn.functional.avg_pool3d(value, 2, { stride = 2, ceil_mode = true, divisor_override = 5 })
         end, { volume }, { "Pad", "ReduceSum", "Div" })
+        local partial = sm.arange(1, 25, { device = device, dtype = "float32" }):reshape({ 1, 2, 3, 4, 1 })
+        assert_export("average_pool3d_ceil_partial_windows_onnx", function(value)
+            return sm.nn.functional.avg_pool3d(value, 2, { stride = 2, ceil_mode = true }),
+                sm.nn.functional.avg_pool3d(value, 3, { stride = 3, ceil_mode = true, count_include_pad = false }),
+                sm.nn.functional.avg_pool3d(value, 3, { stride = 2, padding = 1, ceil_mode = true })
+        end, { partial }, { "Pad", "ReduceSum", "Div" })
     end
 
     do
@@ -868,6 +874,79 @@ local ok, err = pcall(function()
                 sm.nn.kl_div(sm.nn.log_softmax(value, 2), sm.nn.softmax(target, 2)),
                 sm.nn.triplet_margin_loss(value, target, negative)
         end, { logits, targets, variances, third }, {})
+    end
+
+    do
+        local first = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device })
+        local second = sm.tensor({ 1, 0, 0, 1 }, { 2, 2 }, { device = device })
+        assert_export("einsum_onnx", function(left, right)
+            return sm.einsum("ij,jk->ik", left, right)
+        end, { first, second }, { "MatMul" })
+        assert_export("multi_dot_orth_onnx", function(left, right)
+            return sm.linalg.multi_dot({ left, right }), sm.linalg.orth(left)
+        end, { first, second }, { "MatMul" })
+        local sequence = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 1, 6, 1 }, { device = device })
+        assert_export("pool1d_adaptive_onnx", function(value)
+            return sm.nn.functional.max_pool1d(value, 2, { stride = 2 }),
+                sm.nn.functional.avg_pool1d(value, 2, { stride = 2 })
+        end, { sequence }, { "MaxPool", "AveragePool" })
+        assert_export("adaptive_pool1d_onnx", function(value)
+            return sm.nn.functional.adaptive_max_pool1d(value, 3),
+                sm.nn.functional.adaptive_avg_pool1d(value, 3)
+        end, { sequence }, {})
+        local image = sm.tensor({ 1, 2, 3, 4 }, { 1, 2, 2, 1 }, { device = device })
+        assert_export("geometric_padding_onnx", function(value)
+            return sm.nn.ReflectionPad2d(1)(value), sm.nn.ReplicationPad2d(1)(value),
+                sm.nn.CircularPad2d(1)(value)
+        end, { image }, { "Slice" })
+        local t5 = require("examples.t5.t5_model")
+        local fixture = require("tests.fixtures.t5_reference")
+        local t5_config = {}
+        for key, value in pairs(fixture.config) do t5_config[key] = value end
+        t5_config.dtype = "float32"
+        local t5_model = t5.new(t5.config_from_hf(t5_config), device)
+        local weights = {}
+        for name, entry in pairs(fixture.tensors) do
+            weights[name] = sm.tensor(entry.values, entry.shape, { device = device, dtype = "float32" })
+        end
+        t5.load_hf_weights(t5_model, weights)
+        local source_ids = sm.indices(fixture.inputs.source_ids, { 1, 3 }, { device = device, dtype = "int64" })
+        local decoder_ids = sm.indices(fixture.inputs.decoder_ids, { 1, 3 }, { device = device, dtype = "int64" })
+        local mask = sm.tensor(fixture.inputs.attention_mask, { 1, 3 }, { device = device, dtype = "float32" })
+        assert_export("t5_forward_onnx", function(source, decoder, encoder_mask)
+            return t5_model(source, { decoder_input_ids = decoder, attention_mask = encoder_mask })
+        end, { source_ids, decoder_ids, mask }, { "Gather", "MatMul", "Reshape" }, nil)
+    end
+
+    do
+        local tensorinv_input = sm.tensor({
+            4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 4,
+        }, { 2, 2, 2, 2 }, { device = device, dtype = "float64" })
+        local normalize_input = sm.tensor({ 3, 4 }, { 1, 2 }, { device = device, dtype = "float64" })
+        assert_export("tensorinv_normalize_onnx", function(inverse_input, normalize_value)
+            return sm.linalg.tensorinv(inverse_input), sm.nn.normalize(normalize_value, { axis = 2, p = 2 })
+        end, { tensorinv_input, normalize_input }, {})
+        local sequence = sm.tensor({ 1, 2, 3 }, { 1, 3, 1 }, { device = device })
+        assert_export("padding_1d_onnx", function(value)
+            return sm.nn.ReflectionPad1d(1)(value), sm.nn.ReplicationPad1d(1)(value),
+                sm.nn.CircularPad1d(1)(value)
+        end, { sequence }, { "Slice" })
+        local neox = require("examples.gpt_neox.gpt_neox_model")
+        local fixture = require("tests.fixtures.gpt_neox_reference")
+        local neox_config = {}
+        for key, value in pairs(fixture.config) do neox_config[key] = value end
+        neox_config.dtype = "float32"
+        local neox_model = neox.new(neox.config_from_hf(neox_config), device)
+        local weights = {}
+        for name, entry in pairs(fixture.tensors) do
+            weights[name] = sm.tensor(entry.values, entry.shape, { device = device, dtype = "float32" })
+        end
+        neox.load_hf_weights(neox_model, weights)
+        local ids = sm.indices(fixture.inputs.ids, { 1, 4 }, { device = device, dtype = "int64" })
+        local mask = sm.tensor(fixture.inputs.attention_mask, { 1, 4 }, { device = device, dtype = "float32" })
+        assert_export("gpt_neox_forward_onnx", function(input_ids, attention_mask)
+            return neox_model(input_ids, { attention_mask = attention_mask })
+        end, { ids, mask }, { "MatMul", "Gather" }, nil)
     end
 
     local gpt2 = require("examples.gpt2.gpt2_model")

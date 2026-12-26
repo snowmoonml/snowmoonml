@@ -168,7 +168,9 @@ local function int64_to_float32(value)
     local negative = value < 0LL
     local magnitude = ffi.cast("uint64_t", value)
     if negative then magnitude = 0ULL - magnitude end
-    if magnitude <= 9007199254740992ULL then return dtype.scalar(value) end
+    -- This range is exactly representable as a Lua number. Keep the cdata
+    -- conversion separate from the scalar float cast on LuaJIT traces.
+    if magnitude <= 9007199254740992ULL then return dtype.scalar(tonumber(value)) end
 
     -- Converting through a Lua number can round a wide integer twice.
     local _, exponent = math.frexp(tonumber(magnitude / 4294967296ULL))

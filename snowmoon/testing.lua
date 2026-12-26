@@ -398,10 +398,12 @@ function testing.profile_cuda(fn, ...)
     local finish_allocations = observe_allocations(stack)
     local memory_before = cuda_device.stats()
     local lua_before = collectgarbage("count")
+    local tensor_before = storage.cpu_stats()
     local started = os.clock()
     local ok, results = pcall(function() return pack(fn(unpack(args, 1, args.n))) end)
     local cpu_elapsed = (os.clock() - started) * 1000
     local lua_after = collectgarbage("count")
+    local tensor_after = storage.cpu_stats()
     registry.observe_profile(nil)
     profiling_active = false
     local total_allocations, total_allocated_bytes = finish_allocations()
@@ -463,6 +465,13 @@ function testing.profile_cuda(fn, ...)
         total_allocated_bytes = total_allocated_bytes,
         lua_heap_kb_before = lua_before, lua_heap_kb_after = lua_after,
         lua_heap_kb_delta = lua_after - lua_before,
+        tensor_allocated_bytes_before = tensor_before.allocated_bytes,
+        tensor_allocated_bytes_after = tensor_after.allocated_bytes,
+        tensor_allocated_bytes_delta = tensor_after.allocated_bytes - tensor_before.allocated_bytes,
+        tensor_peak_allocated_bytes_before = tensor_before.peak_allocated_bytes,
+        tensor_peak_allocated_bytes_after = tensor_after.peak_allocated_bytes,
+        tensor_allocations_before = tensor_before.allocations,
+        tensor_allocations_after = tensor_after.allocations,
         memory_before = memory_before, memory_after = memory_after, operations = operations }
     return report, unpack(results, 1, results.n)
 end

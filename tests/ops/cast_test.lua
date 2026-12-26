@@ -40,6 +40,12 @@ check.tensor(sm.cast(int32, "float32"), { 3 }, { -1, 2, 3 })
 local int64 = sm.indices({ 1, 2, 3 })
 assert(int64:cast("float64"):dtype() == "float64")
 check.tensor(int64:cast("float64"), { 3 }, { 1, 2, 3 })
+local narrow = sm.tensor({ 0LL, -3LL, 16777217LL, -9007199254740992LL }, { 2, 2 }, { dtype = "int64" })
+local floating = sm.tensor({ 0.5, -2.5, 3, -4 }, { 2, 2 }, { dtype = "float64" })
+for _ = 1, 64 do
+    check.tensor(narrow:transpose(1, 2):cast("float32"), { 2, 2 }, { 0, 16777216, -3, -9007199254740992 })
+    check.tensor(floating:cast("float32"), { 2, 2 }, { 0.5, -2.5, 3, -4 })
+end
 local bools = sm.tensor({ true, false }, nil, { dtype = "bool" })
 check.tensor(bools:cast("float32"), { 2 }, { 1, 0 })
 check.tensor(int32:cast("bool"), { 3 }, { true, true, true })

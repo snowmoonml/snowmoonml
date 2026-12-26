@@ -61,23 +61,29 @@ local function copy_list(list, valid, label)
     return result
 end
 
-local function collect(module, list, visit, seen_modules, seen_tensors, prefix)
+local function collect(module, list, visit, result, seen_modules, seen_tensors, prefix)
     if seen_modules[module] then return end
     seen_modules[module] = true
     for _, entry in ipairs(module[list]) do
         if not seen_tensors or not seen_tensors[entry.value] then
             if seen_tensors then seen_tensors[entry.value] = true end
-            visit(entry, prefix and (prefix .. entry.name))
+            visit(result, entry, prefix and (prefix .. entry.name))
         end
     end
     for _, entry in ipairs(module._children) do
-        collect(entry.value, list, visit, seen_modules, seen_tensors, prefix and (prefix .. entry.name .. "."))
+        collect(entry.value, list, visit, result, seen_modules, seen_tensors, prefix and (prefix .. entry.name .. "."))
     end
+end
+
+-- A traced traversal can keep its visitor alive. Pass the result explicitly
+-- so the visitor has no per-model tensors in its upvalues.
+local function append_parameter(result, entry)
+    result[#result + 1] = bound(entry.value)
 end
 
 function methods:parameters()
     local result = {}
-    collect(self, "_parameters", function(entry) result[#result + 1] = bound(entry.value) end, {}, {})
+    collect(self, "_parameters", append_parameter, result, {}, {})
     return result
 end
 
@@ -196,11 +202,13 @@ function methods:to(target, format)
     return self
 end
 
+local function append_named_member(result, entry, name)
+    result[#result + 1] = { name, bound(entry.value), entry.persistent }
+end
+
 local function named_members(module, list, seen_tensors)
     local entries = {}
-    collect(module, list, function(entry, name)
-        entries[#entries + 1] = { name, bound(entry.value), entry.persistent }
-    end, {}, seen_tensors, "")
+    collect(module, list, append_named_member, entries, {}, seen_tensors, "")
     local index = 0
     return function()
         index = index + 1
@@ -570,26 +578,28 @@ function methods:update_buffer(name, value)
     error("module has no registered buffer named " .. tostring(name), 2)
 end
 
-local function state_tensors(module)
-    local values, names, storage = {}, {}, {}
-    local function add(entry, name)
-        local value = bound(entry.value)
-        local buffer = tensor.state(value).buffer
-        local first = storage[buffer]
-        if first then
-            assert(values[first] == value, "module state tensors share storage: " .. first .. " and " .. name)
-            return
-        end
-        values[name] = value
-        names[#names + 1] = name
-        storage[buffer] = name
+local function add_state(result, entry, name)
+    local value = bound(entry.value)
+    local buffer = tensor.state(value).buffer
+    local first = result.storage[buffer]
+    if first then
+        assert(result.values[first] == value, "module state tensors share storage: " .. first .. " and " .. name)
+        return
     end
+    result.values[name] = value
+    result.names[#result.names + 1] = name
+    result.storage[buffer] = name
+end
 
-    collect(module, "_parameters", add, {}, {}, "")
-    collect(module, "_buffers", function(entry, name)
-        if entry.persistent then add(entry, name) end
-    end, {}, nil, "")
-    return values, names, storage
+local function add_persistent_state(result, entry, name)
+    if entry.persistent then add_state(result, entry, name) end
+end
+
+local function state_tensors(module)
+    local result = { values = {}, names = {}, storage = {} }
+    collect(module, "_parameters", add_state, result, {}, {}, "")
+    collect(module, "_buffers", add_persistent_state, result, {}, nil, "")
+    return result.values, result.names, result.storage
 end
 
 function methods:_checkpoint_state_dict()

@@ -4,6 +4,7 @@
 -- Minimal GPT-J causal decoder with HuggingFace config/state-dict mapping.
 -- Architecture reference: transformers 4.30.2 modeling_gptj.py / configuration_gptj.py.
 local sm = require("snowmoon")
+local model_directory = require("snowmoon.core.model_directory")
 local files = require("snowmoon.core.checkpoint_file")
 local json = require("snowmoon.core.json")
 local nn = sm.nn
@@ -396,16 +397,20 @@ function gptj.save_pretrained(model, directory, options)
         pad_token_id = config.pad_token_id, architectures = config.architectures,
     }
     local content = json.encode(table) .. "\n"
-    files.atomic_write(config_path, function(file)
-        assert(file:write(content))
-        assert(file:flush())
-        sm.checkpoint.write_tensors(weight_path, cpu_tensors, write_options)
-    end, options.overwrite == true, true)
+    model_directory.publish(directory, options.overwrite == true,
+        function(staging)
+            local staged_config = staging .. "/config.json"
+            local staged_weight = model_directory.output(staging, weights)
+            files.atomic_write(staged_config, function(file)
+                assert(file:write(content))
+                assert(file:flush())
+                sm.checkpoint.write_tensors(staged_weight, cpu_tensors, write_options)
+            end, options.overwrite == true, true)
+        end)
     return weight_path
 end
 
-function gptj.from_pretrained(directory, options)
-    assert(type(directory) == "string" and directory ~= "", "GPT-J directory must be a nonempty string")
+local function load_pretrained(directory, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "GPT-J from_pretrained options must be a table")
     for key in pairs(options) do
@@ -436,6 +441,11 @@ function gptj.from_pretrained(directory, options)
     end
     local model = gptj.new(config, options.device)
     return gptj.load_hf_weights(model, directory .. "/" .. weights)
+end
+
+function gptj.from_pretrained(directory, options)
+    assert(type(directory) == "string" and directory ~= "", "GPT-J directory must be a nonempty string")
+    return model_directory.read(directory, load_pretrained, options)
 end
 
 return gptj

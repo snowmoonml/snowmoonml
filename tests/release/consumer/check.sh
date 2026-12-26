@@ -5,6 +5,7 @@
 set -eu
 launcher=$1
 device=$2
+baseline=${3:-}
 total=24
 split=11
 
@@ -22,6 +23,14 @@ head -n "$split" partial.log > partial-updates.log
 cmp expected-partial.log partial-updates.log
 tail -n "+$((split + 1))" full.log > expected-resumed.log
 cmp expected-resumed.log resumed.log
+
+if [ -n "$baseline" ]; then
+    "$launcher" run train.lua "$device" "$total" baseline-resumed.chk "$baseline" > baseline-resumed.log
+    cmp "$baseline" baseline-resumed.chk.loaded
+    cmp full.chk baseline-resumed.chk
+    cmp expected-resumed.log baseline-resumed.log
+    echo "PASS $device archived checkpoint restores and produces the same continuation"
+fi
 
 "$launcher" run checkpoint_errors.lua "$device"
 awk 'END { if (NF != 5 || $5 >= 0.15 || $5 < 0) exit 1; print }' full.log

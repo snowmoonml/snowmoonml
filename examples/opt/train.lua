@@ -229,6 +229,18 @@ local function run(options)
     model_hash.field("opt-model-v1")
     feed_value(model_hash, config, 0)
     local model_identity = model_hash.finish()
+    local legacy_model_identity
+    if not config.tie_word_embeddings then
+        -- The earlier trainer always used untied weights and normalized these rates to defaults.
+        local legacy_config = {}
+        for key, value in pairs(config) do legacy_config[key] = value end
+        legacy_config.tie_word_embeddings = nil
+        legacy_config.dropout, legacy_config.attention_dropout, legacy_config.layerdrop = 0.1, 0, 0
+        local legacy_hash = new_hash()
+        legacy_hash.field("opt-model-v1")
+        feed_value(legacy_hash, legacy_config, 0)
+        legacy_model_identity = legacy_hash.finish()
+    end
     local tokenizer_hash = new_hash()
     tokenizer_hash.field("opt-tokenizer-v1")
     feed_value(tokenizer_hash, tokenizer:state_dict(), 0)
@@ -255,7 +267,9 @@ local function run(options)
             "checkpoint training settings do not match current options")
         assert(saved.sampler_version == 2,
             "unsupported OPT training checkpoint sampler version; restart from a version 2 checkpoint")
-        assert(saved.model_identity == model_identity, "checkpoint model identity mismatch")
+        assert(saved.model_identity == model_identity
+            or (legacy_model_identity ~= nil and saved.model_identity == legacy_model_identity),
+            "checkpoint model identity mismatch")
         assert(saved.tokenizer_identity == tokenizer_identity, "checkpoint tokenizer identity mismatch")
         assert(saved.precision == precision, "checkpoint training precision mismatch")
         assert(saved.data_identity == data_identity, "checkpoint training data identity mismatch")

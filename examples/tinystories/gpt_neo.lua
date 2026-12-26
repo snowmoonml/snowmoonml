@@ -7,6 +7,7 @@
 -- window_size tokens and support contexts up to max_positions.
 
 local sm = require("snowmoon")
+local model_directory = require("snowmoon.core.model_directory")
 local capture = require("snowmoon.core.capture")
 local files = require("snowmoon.core.checkpoint_file")
 local nn = sm.nn
@@ -534,11 +535,16 @@ function gpt_neo.save_pretrained(model, directory, options)
         config.max_positions, config.window_size, config.context, config.intermediate_size,
         config.activation_function, config.layer_norm_epsilon, table.concat(layers, ","), token_fields,
         config.initializer_range or 0.02, arch_fields, tie, config.dtype or "float32")
-    files.atomic_write(config_path, function(file)
-        assert(file:write(content))
-        assert(file:flush())
-        sm.checkpoint.write_tensors(weight_path, cpu_tensors, write_options)
-    end, options.overwrite == true, true)
+    model_directory.publish(directory, options.overwrite == true,
+        function(staging)
+            local staged_config = staging .. "/config.json"
+            local staged_weight = model_directory.output(staging, weights)
+            files.atomic_write(staged_config, function(file)
+                assert(file:write(content))
+                assert(file:flush())
+                sm.checkpoint.write_tensors(staged_weight, cpu_tensors, write_options)
+            end, options.overwrite == true, true)
+        end)
     return weight_path
 end
 
@@ -549,8 +555,7 @@ local function read_file(path)
     return content
 end
 
-function gpt_neo.from_pretrained(directory, options)
-    assert(type(directory) == "string" and directory ~= "", "GPT-Neo directory must be a nonempty string")
+local function load_pretrained(directory, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "GPT-Neo from_pretrained options must be a table")
     for key in pairs(options) do
@@ -588,6 +593,11 @@ function gpt_neo.from_pretrained(directory, options)
     file:close()
     local model = gpt_neo.new(config, options.device)
     return gpt_neo.load_hf_weights(model, path)
+end
+
+function gpt_neo.from_pretrained(directory, options)
+    assert(type(directory) == "string" and directory ~= "", "GPT-Neo directory must be a nonempty string")
+    return model_directory.read(directory, load_pretrained, options)
 end
 
 return gpt_neo

@@ -102,6 +102,48 @@ sm.remat_scope({ mode = "auto", min_bytes = 0, report = report }, function()
 end)
 assert(report.gelu == 2)
 
+do
+    local q = sample({ 1, 2, 4, 3 }, 11):requires_grad_()
+    local k = sample({ 1, 2, 4, 3 }, 12):requires_grad_()
+    local v = sample({ 1, 2, 4, 3 }, 13):requires_grad_()
+    local mask = sm.tensor({ 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, { 1, 1, 4, 4 },
+        { device = device })
+    local bias = sample({ 1, 2, 4, 4 }, 14):requires_grad_()
+    local function forward()
+        return sm.nn.scaled_dot_product_attention(q, k, v, {
+            causal = true, attention_mask = mask, bias = bias, scale = 0.5,
+        })
+    end
+    local eager = forward()
+    local gradient_seed = sample({ 1, 2, 4, 3 }, 15)
+    eager:backward(gradient_seed)
+    local qg, kg, vg, bg = q.grad:clone(), k.grad:clone(), v.grad:clone(), bias.grad:clone()
+    for _, value in ipairs({ q, k, v, bias }) do value:zero_grad() end
+    local report = {}
+    local replayed = sm.remat_scope({ mode = "attention", report = report }, forward)
+    close(replayed, eager, 1e-10)
+    replayed:backward(gradient_seed)
+    close(q.grad, qg, 1e-10)
+    close(k.grad, kg, 1e-10)
+    close(v.grad, vg, 1e-10)
+    close(bias.grad, bg, 1e-10)
+    assert(report.attention == 1, "explicit attention remat should report one replay")
+    for _, value in ipairs({ q, k, v, bias }) do value:zero_grad() end
+    local auto_report = {}
+    sm.remat_scope({ mode = "auto", min_bytes = 2^53 - 1, report = auto_report }, forward)
+    assert(auto_report.attention == nil)
+    sm.remat_scope({ mode = "auto", min_bytes = 0, report = auto_report }, forward)
+    assert(auto_report.attention == 1)
+    local off_report = {}
+    sm.remat_scope({ mode = "off", report = off_report }, forward)
+    assert(off_report.attention == nil)
+    local no_grad_report = {}
+    sm.no_grad(function()
+        sm.remat_scope({ mode = "attention", report = no_grad_report }, forward)
+    end)
+    assert(no_grad_report.attention == nil)
+end
+
 if device == "cuda" then
     local layer = sm.nn.LayerNorm(192, nil, device, false)
     local rows = sample({ 4, 192 }, 1):requires_grad_()

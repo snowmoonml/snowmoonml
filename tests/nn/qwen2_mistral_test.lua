@@ -55,6 +55,29 @@ return function(device)
                 and exported[prefix .. "v_proj.bias"] == nil
                 and exported[prefix .. "o_proj.bias"] == nil
                 and config.sliding_window == 4)
+            local scoped_config = llama.config_from_hf(raw)
+            scoped_config.sliding_window = 2
+            local scoped = llama.load_hf_weights(llama.new(scoped_config, device), exported)
+            local mask = sm.tensor({ 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0 },
+                { 4, 4 }, { device = device, dtype = config.dtype })
+            sm.no_grad(function()
+                local expected = model(ids, { attention_mask = mask })
+                assert((expected - logits):abs():max():get() > tolerance)
+                assert((scoped(ids) - expected):abs():max():get() <= tolerance)
+                assert((sm.jit(scoped)(ids) - expected):abs():max():get() <= tolerance)
+                for _, cache in ipairs(caches) do cache:reset() end
+                local prefix_logits = scoped(first_ids, { caches = caches })
+                local suffix_logits = scoped(second_ids, { caches = caches })
+                assert((sm.concat({ prefix_logits, suffix_logits }, 2) - expected):abs():max():get() <= tolerance)
+            end)
+
+            local projected_config = llama.config_from_hf(raw)
+            projected_config.head_dim = config.head_dim * 2
+            local projected = llama.new(projected_config, device)
+            local weight = llama.hf_tensors(projected)[prefix .. "o_proj.weight"]
+            assert(weight:shape()[1] == config.hidden_size
+                and weight:shape()[2] == config.num_attention_heads * projected_config.head_dim)
+            assert(projected(ids):isfinite():all():get())
         end
         local fresh = llama.new(llama.config_from_hf(raw), device)
         llama.load_hf_weights(fresh, exported)

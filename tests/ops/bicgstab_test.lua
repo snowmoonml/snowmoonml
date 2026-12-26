@@ -118,4 +118,55 @@ for _, case in ipairs({
     assert(math.abs(solved:get(2) / scale + 1) < 1e-5)
 end
 
+
+do
+    local batched = tensor({ 4, 1, 2, 3, 5, 2, 1, 4 }, { 2, 2, 2 })
+    local batched_rhs = tensor({ 1, 2, 3, 4 }, { 2, 2 })
+    local batched_solution, batched_iterations, batched_residual =
+        sm.linalg.bicgstab(batched, batched_rhs)
+    assert(table.concat(batched_solution:shape(), "x") == "2x2")
+    local expected_batched = sm.linalg.solve(batched, batched_rhs)
+    check.tensor(batched_solution, { 2, 2 }, expected_batched:to_table({ flat = true }), tolerance)
+    assert(batched_iterations >= 1 and batched_iterations <= 8 and batched_residual <= 1e-5)
+    local jacobi = sm.linalg.bicgstab(batched, batched_rhs, { preconditioner = "jacobi" })
+    check.tensor(jacobi, { 2, 2 }, expected_batched:to_table({ flat = true }), tolerance)
+    local shared = sm.linalg.bicgstab(batched, tensor({ 1, 2 }, { 2 }))
+    for batch = 1, 2 do
+        local solved = sm.linalg.solve(batched:select(1, batch), tensor({ 1, 2 }, { 2 }))
+        check.tensor(shared:select(1, batch), { 2 }, solved:to_table({ flat = true }), tolerance)
+    end
+    local matrix_rhs = tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 2, 2, 2 })
+    local matrix_solution = sm.linalg.bicgstab(batched, matrix_rhs)
+    local expected_matrix = sm.linalg.solve(batched, matrix_rhs)
+    check.tensor(matrix_solution, { 2, 2, 2 }, expected_matrix:to_table({ flat = true }), tolerance)
+    local shared_matrix = sm.linalg.bicgstab(batched, tensor({ 1, 2, 3, 4 }, { 1, 2, 2 }))
+    assert(table.concat(shared_matrix:shape(), "x") == "2x2x2")
+    for batch = 1, 2 do
+        local expected_row = sm.linalg.solve(batched:select(1, batch), tensor({ 1, 2, 3, 4 }, { 2, 2 }))
+        check.tensor(shared_matrix:select(1, batch), { 2, 2 },
+            expected_row:to_table({ flat = true }), tolerance)
+    end
+    local exact = sm.linalg.solve(batched, batched_rhs)
+    local exact_solution, exact_iterations, exact_residual = sm.linalg.bicgstab(batched, batched_rhs,
+        { x0 = exact })
+    check.tensor(exact_solution, { 2, 2 }, expected_batched:to_table({ flat = true }), tolerance)
+    assert(exact_iterations == 0 and exact_residual <= (device == "cuda" and 1e-4 or 1e-10))
+    local warm = sm.linalg.bicgstab(batched, batched_rhs, { x0 = tensor({ 0.1, 0.2, 0.3, 0.1 }, { 2, 2 }) })
+    assert(table.concat(warm:shape(), "x") == "2x2")
+    local batched_grad = sm.grad(function(b) return sm.linalg.bicgstab(batched, b):sum() end)(batched_rhs)
+    local solve_grad = sm.grad(function(b) return sm.linalg.solve(batched, b):sum() end)(batched_rhs)
+    check.tensor(batched_grad, { 2, 2 }, solve_grad:to_table({ flat = true }), device == "cuda" and 5e-4 or 2e-4)
+    local higher = tensor({
+        4, 0, 0, 2, 2, 0, 0, 3, 6, 0, 0, 4, 5, 0, 0, 8,
+    }, { 2, 2, 2, 2 })
+    local higher_solution, higher_iterations = sm.linalg.bicgstab(higher, sm.ones({ 2, 2, 2 }, { device = device }))
+    assert(table.concat(higher_solution:shape(), "x") == "2x2x2"
+        and higher_iterations >= 1 and higher_iterations <= 8)
+    check.tensor(higher_solution, { 2, 2, 2 },
+        { 1 / 4, 1 / 2, 1 / 2, 1 / 3, 1 / 6, 1 / 4, 1 / 5, 1 / 8 }, tolerance)
+    check.fails("batch dimensions must match the matrix", function()
+        sm.linalg.bicgstab(batched, tensor({ 1, 2, 3, 4, 5, 6 }, { 3, 2 }))
+    end)
+end
+
 print("PASS " .. device .. " linalg.bicgstab nonsymmetric solves, iterations, residual, x0, preconditioners, gradients, float64, validation")

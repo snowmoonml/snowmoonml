@@ -5,6 +5,7 @@
 -- Architecture reference: transformers 4.30.2 modeling_gpt2.py / configuration_gpt2.py.
 
 local sm = require("snowmoon")
+local model_directory = require("snowmoon.core.model_directory")
 local binding = require("snowmoon.nn.parameter_binding")
 local checkpoint_file = require("snowmoon.core.checkpoint_file")
 local dtype = require("snowmoon.core.dtype")
@@ -540,15 +541,24 @@ function gpt2.save_pretrained(model, directory, options)
         assert(not checkpoint_file.is_directory(path), "GPT-2 output path is a directory: " .. path)
         if not options.overwrite then checkpoint_file.require_new(path) end
     end
-    sm.checkpoint.write_tensors(weight_path, cpu_tensors, write_options)
-    checkpoint_file.atomic_write(config_destination, function(file)
-        assert(file:write(config_content))
-    end, options.overwrite == true, true)
+    model_directory.publish(directory, options.overwrite == true,
+        function(staging)
+            if options.weights == nil and max_shard_size ~= nil then
+                assert(not checkpoint_file.exists(staging .. "/model.safetensors"),
+                    "GPT-2 sharded export requires a directory without model.safetensors")
+            end
+            local staged_config = staging .. "/config.json"
+            local staged_weight = model_directory.output(staging, weights)
+            checkpoint_file.atomic_write(staged_config, function(file)
+                assert(file:write(config_content))
+                assert(file:flush())
+                sm.checkpoint.write_tensors(staged_weight, cpu_tensors, write_options)
+            end, options.overwrite == true, true)
+        end)
     return weight_path
 end
 
-function gpt2.from_pretrained(directory, options)
-    assert(type(directory) == "string" and directory ~= "", "GPT-2 directory must be a nonempty string")
+local function load_pretrained(directory, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "GPT-2 from_pretrained options must be a table")
     for key in pairs(options) do
@@ -582,6 +592,11 @@ function gpt2.from_pretrained(directory, options)
     file:close()
     local model = gpt2.new(config, options.device)
     return gpt2.load_hf_weights(model, path)
+end
+
+function gpt2.from_pretrained(directory, options)
+    assert(type(directory) == "string" and directory ~= "", "GPT-2 directory must be a nonempty string")
+    return model_directory.read(directory, load_pretrained, options)
 end
 
 return gpt2

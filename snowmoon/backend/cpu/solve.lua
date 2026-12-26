@@ -431,7 +431,7 @@ function cpu.solve_refined(matrix, rhs, output, batches, n, width, name, refine,
     return true
 end
 
-function cpu.lu_solve(permutation, lower, upper, rhs, output, batches, n, width, transpose)
+function cpu.lu_solve(permutation, lower, upper, rhs, output, batches, n, width, transpose, batch_map)
     local p_data, p_offset = permutation.buffer.data, permutation.offset
     local l_data, l_offset = lower.buffer.data, lower.offset
     local u_data, u_offset = upper.buffer.data, upper.offset
@@ -441,7 +441,8 @@ function cpu.lu_solve(permutation, lower, upper, rhs, output, batches, n, width,
         local p_base = p_offset + batch * n * n
         local l_base = l_offset + batch * n * n
         local u_base = u_offset + batch * n * n
-        local rhs_base = right_offset + batch * n * width
+        local rhs_batch = batch_map and batch_map[batch + 1] or batch
+        local rhs_base = right_offset + rhs_batch * n * width
         if not finite(p_data, p_base, n * n) or not finite(l_data, l_base, n * n)
             or not finite(u_data, u_base, n * n) or not finite(right, rhs_base, n * width) then
             return false

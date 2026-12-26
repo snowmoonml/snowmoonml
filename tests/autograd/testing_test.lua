@@ -94,6 +94,11 @@ if device == "cuda" then
     assert(report_cuda.total_calls > 0 and report_cuda.total_cpu_ms >= 0 and report_cuda.total_gpu_ms >= 0)
     assert(report_cuda.total_allocations > 0 and report_cuda.total_allocated_bytes > 0)
     assert(report_cuda.lua_heap_kb_before >= 0 and report_cuda.lua_heap_kb_after >= 0)
+    assert(report_cuda.tensor_allocated_bytes_before >= 0 and report_cuda.tensor_allocated_bytes_after >= 0
+        and report_cuda.tensor_allocated_bytes_delta
+            == report_cuda.tensor_allocated_bytes_after - report_cuda.tensor_allocated_bytes_before
+        and report_cuda.tensor_peak_allocated_bytes_after >= report_cuda.tensor_peak_allocated_bytes_before
+        and report_cuda.tensor_allocations_after >= report_cuda.tensor_allocations_before)
     assert(type(report_cuda.memory_before) == "table" and type(report_cuda.memory_after) == "table")
     for _, snapshot in ipairs({ report_cuda.memory_before, report_cuda.memory_after }) do
         assert(snapshot.allocated_bytes >= 0 and snapshot.reserved_bytes >= snapshot.allocated_bytes

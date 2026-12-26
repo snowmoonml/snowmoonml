@@ -9,6 +9,7 @@ return {
     do_layer_norm_before = true, _remove_final_layer_norm = false, activation_function = "relu",
     enable_bias = true, layer_norm_elementwise_affine = true, dropout = 0, attention_dropout = 0,
     layerdrop = 0, init_std = 0.02, dtype = "float64", seed = 81, context = 6, pad_token_id = 1,
+    tie_word_embeddings = false,
   },
   inputs = { ids = { 2, 4, 1, 3 } },
   tensors = {

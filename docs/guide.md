@@ -1031,12 +1031,16 @@ at least 1 MiB. To change
 the threshold or count the regions it selects, pass
 `{ mode = "auto", min_bytes = 2^20, report = counts }` as the first
 argument. The table receives counts under `gelu`, `relu`, `silu`,
-`layer_norm`, and `batch_norm`.
+`layer_norm`, `batch_norm`, and `attention`.
 The specialized GELU projection uses ordinary eager operations when BF16
 activation storage is enabled. Contiguous CPU BF16 tanh-approximation GELU uses
 the fused CPU row kernel directly (BF16 output, FP32 gradients), matching the
 existing CUDA native BF16 GELU path; exact/non-contiguous/transformed calls
-retain the FP32-promotion fallback.
+retain the FP32-promotion fallback. `sm.remat_scope("attention", fn, ...)` wraps non-cached eager
+feed-forward scaled-dot-product attention calls as explicit replay regions with
+the attention mask and bias passed as tensor arguments; its size estimate uses
+the score tensor volume and cached/no-grad/higher-order/capture paths fall back
+to the ordinary graph.
 
 ### Custom backward rules
 
@@ -1199,7 +1203,8 @@ use during capture/replay are rejected. Synchronize asynchronous GPU work before
 timing GPU segments. On CUDA, `sm.testing.profile_cuda(fn, ...)` records timing
 events around each registered operation and the whole call, synchronizes once,
 and reports per-operation counts with `gpu_inclusive_ms`/`gpu_exclusive_ms`
-plus `total_gpu_ms`, CPU wall time, and allocation counts/bytes. Metadata/view
+plus `total_gpu_ms`, CPU wall time, tensor-buffer allocation counts/bytes, and
+process CPU tensor storage counters before/after/delta. Metadata/view
 operations report zero GPU time without recording events to keep the timeline
 accurate. Event overhead makes very small kernels look larger, so use it for
 relative GPU shares.
@@ -2245,6 +2250,11 @@ so identical content can move paths and edited content is rejected on restore.
 For a source whose content identity is verified externally, pass
 `{ fingerprint = stable_id }` to skip that scan. Keep source files immutable
 while reading. The default fingerprint detects accidental content changes.
+`sm.data.webdataset(shards, options)` streams local `.tar` WebDataset shards
+(one path or a dense path list, with brace range/alternative expansion) as
+keyed field tables, validates ustar headers, supports PAX path/size and GNU
+long-name records, hashes all shard bytes for resumable relocation-safe
+fingerprints, and composes with `sm.data.stream`.
 `sm.data.jsonl(path, options)` layers strict one-JSON-value-per-line decoding
 onto that line source, validates `max_depth` (default 64), includes the JSONL
 decoder/depth in its fingerprint, and reports malformed records with their
@@ -3517,12 +3527,40 @@ are distinguishable even when the API version remains `0.1.0-1`.
 `examples/opt/opt_model.lua` provides an OPT adapter (`config_from_hf`, `new`,
 `load_hf_weights`, `hf_tensors`, `save_pretrained`, `from_pretrained`) with
 learned positional embeddings using the OPT offset, `word_embed_proj_dim`
-input/output projections, pre-LayerNorm decoder layers, tied/untied LM heads,
+input/output projections, pre- and post-LayerNorm decoder layers, tied/untied LM heads,
 padding masks, KV-cache prefill/decode, compiled forwards, and Safetensors/
-sharded persistence. `examples/opt/generate.lua` and `examples/opt/train.lua`
-provide cached generation and identity-pinned deterministic training/resume
+sharded persistence. F16 weights widen on import. OPT forward masks mark
+valid keys with zero or `false`. A chunk-only mask during cached decoding
+assumes valid cached keys. Pass a full key mask to retain cached padding.
+`examples/opt/generate.lua` and `examples/opt/train.lua` provide cached
+generation and dropout-free, identity-pinned deterministic training/resume
 CLIs (exact uint64 sampler v2, model/tokenizer/data/precision identity, FP32/
 FP64 resume parity, and context-preserving export).
+
+`examples/gpt_neox/gpt_neox_model.lua` provides a GPT-NeoX adapter
+(`config_from_hf`, `new`, `load_hf_weights`, `hf_tensors`, `save_pretrained`,
+`from_pretrained`) with interleaved biased QKV projections, split-half partial
+rotary embeddings, parallel or sequential residual LayerNorm blocks,
+ReLU/GELU/GELU-new/SiLU/tanh/SELU MLPs, tied/untied heads, padding masks, and
+cached prefill/decode. HF derived buffers (`attention.bias`,
+`attention.masked_bias`, `rotary_emb.inv_freq`) are validated and accepted on
+import. `examples/gpt_neox/generate.lua` and `examples/gpt_neox/train.lua`
+provide cached generation and deterministic next-token training/resume with
+exact sampler v2 identity, precision pinning, relocation, and context-preserving
+export.
+
+`examples/t5/t5_model.lua` provides a T5 encoder-decoder adapter
+(`config_from_hf`, `new`, `load_hf_weights`, `hf_tensors`, `save_pretrained`,
+`from_pretrained`, `new_caches`) with shared embeddings, relative-position
+bucket biases, RMSNorm, pre-norm encoder/decoder blocks and cross-attention,
+ReLU/gated-GELU FFNs, tied/untied heads, padding masks, and cached
+prefill/decode parity. `examples/t5/generate.lua` and `examples/t5/train.lua`
+provide cached generation and deterministic `source<TAB>target` seq2seq
+training/resume with exact sampler v2, model/tokenizer/data/precision identity
+pinning, relocation, and context-preserving export. All model `save_pretrained`
+exporters stage files in a sibling directory and atomically replace the target
+directory while preserving unrelated files and leaving the previous directory
+unchanged on failure.
 
 `examples/gpt2/train.lua` trains or resumes an HF-style GPT-2 decoder
 (`--model`, `--data`, `--steps`, `--context`, `--batch-size`, `--lr`, `--seed`,
@@ -3544,7 +3582,9 @@ fresh-process resume with model/tokenizer/data/precision/mask-probability
 identity and context-preserving export.
 
 The reusable `examples/llama/llama_model.lua` example builds a Llama-style GQA/RoPE/RMSNorm/SwiGLU decoder from
-HuggingFace Llama configs (`config_from_hf`), supports `torch_dtype`/`dtype`
+HuggingFace Llama, Qwen2, and Mistral configs (`config_from_hf`). Mistral applies
+the configured `sliding_window` in causal attention and supports explicit
+head dimensions. The adapter supports `torch_dtype`/`dtype`
 BF16 parameter storage and export/from_pretrained dtype overrides, preserves
 optional `bos_token_id`/`eos_token_id`/`pad_token_id`, `architectures`, and
 `initializer_range` metadata plus `save_pretrained { overwrite = true }`, optional
@@ -3764,7 +3804,11 @@ shaped `[batch, time, classes]`, one array of one-based labels per sample,
 and optional valid frame counts for padded batches. The blank defaults to
 class 1. The loss averages the negative log likelihood across the batch,
 dividing each sample's loss by its target length or one for an empty target.
-`sm.nn.ctc_decode(logits, lengths, blank)` returns greedy token sequences.
+Eager higher-order CTC transforms (`sm.jvp`, reverse-over-JVP, Hessian-vector
+products) use a differentiable log-space trellis fallback with finite guards
+for unreachable states; ordinary first-order and ONNX static-target paths keep
+the alignment kernels/composition. `sm.nn.ctc_decode(logits, lengths, blank)`
+returns greedy token sequences.
 Pass `true` as the fourth argument to also receive a second array with the
 number of blank frames for each sample.
 `sm.data.word_errors(reference, hypothesis)` returns the edit count and
@@ -4373,7 +4417,10 @@ micro/macro/weighted summaries, label selection, logits, and masks/weights.
 
 
 Added `sm.linalg.cg`/`sm.cg`/`Tensor:cg` eager symmetric positive-definite
-conjugate gradient solver with iterations/residual reporting.
+conjugate gradient solver with iterations/residual reporting. Batched matrices,
+broadcast vector/matrix right-hand sides, shared warm starts, and per-system
+Jacobi/callable preconditioning are supported with maximum iteration/residual
+reporting.
 
 
 Added optimizer `register_step_pre_hook`/`register_step_post_hook` with
@@ -4502,3 +4549,25 @@ with checkpoint identity and FP64 parity; `BertForTokenClassification` adapter;
 CSV `columns` and JSONL `fields` projection; BatchNorm CUDA activation storage
 under autocast; `GradScaler:step_with_grads`; profiling Lua-heap and CUDA
 allocator memory snapshots; and explicit `layer_norm` remat policy mode.
+
+
+Batch 44 additions: T5 encoder-decoder adapter with independent NumPy logits
+fixture, cached generation CLI, and deterministic paired-TSV training/resume
+CLI; WebDataset `.tar` shard source with PAX/GNU long-name parsing and
+resumable content fingerprints; transactional model-directory publication
+wrapping all adapter exporters; batched/broadcast preconditioned
+`linalg.cg`; differentiable higher-order CTC trellis fallback (including
+Hessian-vector products); six new externally validated ONNX fixtures covering
+T5 forward, einsum, multi_dot/orth, 1D/adaptive pooling, and geometric padding
+(140/140 graphs); CPU tensor storage counters in `profile_cuda`; and a
+matched active-token packing-budget workload probe.
+
+
+Batch 46 additions: GPT-NeoX causal adapter with independent NumPy fixture and
+cached generation/training CLIs; batched and broadcast-right-hand-side
+`linalg.bicgstab`/`linalg.gmres`; direct one-allocation CPU broadcast/shared-RHS
+`linalg.lu_solve`; WebDataset brace-range/alternative shard expansion;
+`attention` remat policy mode; expanded ONNX fixtures for tensorinv,
+normalize, 1D geometric padding, and GPT-NeoX forward (143/143 externally
+validated graphs); and CPU/CUDA DLPack native byte-offset, bool, read-only-copy,
+and rank-limit coverage.

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 const { spawnSync } = require("node:child_process");
-const { mkdirSync, readFileSync } = require("node:fs");
+const { mkdirSync, mkdtempSync, readFileSync } = require("node:fs");
 const { createRequire } = require("node:module");
 const path = require("node:path");
 
@@ -27,7 +27,8 @@ async function prepareImage(modal, app, archive, gpt, kws, cancelled) {
   }
   if (gpt) commands.push("RUN make -s tiny-gpt GPT_STEPS=4 GPT_DEVICE=cpu");
   if (kws) {
-    commands.push("RUN make -s kws-features && rm -r build/speech-commands/train build/speech-commands/test build/speech-commands/*.tar.gz");
+    commands.push("RUN apt-get update && apt-get install -y --no-install-recommends libopenblas0-pthread && rm -rf /var/lib/apt/lists/*");
+    commands.push("RUN make -s kws-features && find build/speech-commands/train -mindepth 1 -maxdepth 1 -type d -exec rm -r {} + && rm build/speech-commands/*.tar.gz");
   }
   const builder = modal.images.fromRegistry(baseImage).dockerfileCommands(commands);
   for (let attempt = 1; ; attempt++) {
@@ -47,6 +48,7 @@ async function main() {
   const kws = mode.endsWith("-kws");
   const benchmark = mode === "--run-kws-benchmark";
   const projectKws = mode === "--run-kws-project";
+  const prepareKws = mode === "--prepare-kws";
   const verify = mode === "--verify-cuda";
   const verifyGpt = mode === "--verify-gpt";
   const gptSteps = process.env.SNOWMOON_GPT_VERIFY_STEPS || "4096";
@@ -71,25 +73,26 @@ async function main() {
     : ["lua-1", "native-1", "threaded-1", "threaded-2", "native-2", "lua-2"];
   const useArchive = verify || verifyGpt || verifyAllocator || verifyLifetime || verifyLongLifetime
     || verifySoak || verifyTrim || verifyClean || verifyPerformance;
-  const reuse = benchmark || projectKws || useArchive || verifyAsr;
+  const reuse = benchmark || projectKws || prepareKws || useArchive || verifyAsr;
   const imageId = process.argv[3];
   const action = reuse ? "--run" : gpt || kws ? mode.slice(0, -4) : mode;
-  const extended = verifyGpt || verifySoak || verifyLongLifetime || verifyClean;
-  const lifetimeMs = extended ? 300_000 : reuse ? 120_000 : 90_000;
-  const commandTimeout = extended ? "275s" : reuse ? "105s" : "75s";
+  const extended = verifyGpt || verifySoak || verifyLongLifetime || verifyClean || projectKws;
+  const lifetimeMs = projectKws ? 480_000 : extended ? 300_000 : reuse ? 120_000 : 90_000;
+  const commandTimeout = projectKws ? "450s" : extended ? "275s" : reuse ? "105s" : "75s";
   if (!["L4", "T4", "A10G"].includes(gpu)) throw new Error("Expected L4, T4, or A10G for SNOWMOON_MODAL_GPU");
   const expectedArguments = verifyAsr && process.argv[5] ? 6 : verifyAsr ? 5 : 4;
   if (reuse ? process.argv.length !== expectedArguments || !/^im-[A-Za-z0-9]+$/.test(imageId)
       || (verifyAsr && !["verify", "batch-split", "native", "profile", "device-profile", "device-replay", "split-replay", "packed-replay"].includes(asrCheck))
                 : process.argv.length > 3 || !["--plan", "--prepare", "--run"].includes(action)) {
-    throw new Error("Usage: node examples/modal_cuda.cjs [--plan|--prepare|--run][-gpt|-kws] or [--run-kws-benchmark|--run-kws-project|--verify-cuda|--verify-gpt|--verify-allocator|--verify-lifetime|--verify-long-lifetime|--verify-soak|--verify-trim|--verify-clean|--verify-performance] IMAGE_ID or --verify-asr IMAGE_ID FIXTURE_DIRECTORY [batch-split|native|profile|device-profile|device-replay|split-replay|packed-replay]");
+    throw new Error("Usage: node examples/modal_cuda.cjs [--plan|--prepare|--run][-gpt] or [--prepare-kws|--run-kws-benchmark|--run-kws-project|--verify-cuda|--verify-gpt|--verify-allocator|--verify-lifetime|--verify-long-lifetime|--verify-soak|--verify-trim|--verify-clean|--verify-performance] IMAGE_ID or --verify-asr IMAGE_ID FIXTURE_DIRECTORY [batch-split|native|profile|device-profile|device-replay|split-replay|packed-replay]");
   }
   let archive;
-  if (verifyAsr || projectKws) {
+  if (verifyAsr || projectKws || prepareKws) {
     const fixture = asrReplay ? ["train.cache", "dev.cache", "initial.chk"] : ["batch.cache", "initial.chk"];
     const sources = verifyAsr ? ["Makefile", "native/cpu/ctc.c", "examples/asr", "benchmarks/asr", "benchmarks/clock.lua",
       "tests/reference.lua", "tests/check.lua", "tests/asr.lua", "-C",
-      path.resolve(process.argv[4]), ...fixture] : ["examples/cli.lua", "examples/kws"];
+      path.resolve(process.argv[4]), ...fixture] : ["examples/cli.lua", "examples/data_fingerprint.lua", "examples/kws",
+      "benchmarks/kws/prepare_release.sh", "benchmarks/kws/restart.sh", "benchmarks/kws/project.lua"];
     const bundle = spawnSync("tar", ["--no-xattrs", "-czf", "-", "snowmoon.lua", "snowmoon", "third-party/luajit.commit",
       "examples/training_checkpoint.lua", ...sources],
     { cwd: root, maxBuffer: (asrReplay ? 96 : 8) * 1024 * 1024, env: { ...process.env, COPYFILE_DISABLE: "1" } });
@@ -133,16 +136,50 @@ async function main() {
       () => cancelled);
     if (cancelled) throw new Error("Cancelled before GPU allocation");
     console.log(`${reuse ? "Reusing prepared image" : "CPU image ready"}: ${image.imageId}`);
+    if (prepareKws) {
+      sandbox = await modal.sandboxes.create(app, image, {
+        cpu: 4, timeoutMs: 900_000, command: ["sleep", "900"],
+      });
+      console.log(`Modal CPU preparation sandbox: ${sandbox.sandboxId}`);
+      await sandbox.filesystem.writeBytes(archive, "/tmp/snowmoon-kws-source.tar.gz");
+      const run = await sandbox.exec(["timeout", "--kill-after=5s", "720s", "sh", "-eu", "-c", `
+        scratch=$(mktemp -d)
+        trap 'rm -rf "$scratch" /tmp/snowmoon-kws-source.tar.gz' EXIT
+        cd "$scratch"
+        tar -xzf /tmp/snowmoon-kws-source.tar.gz
+        runner="/opt/snowmoon/build/luajit/$(cat third-party/luajit.commit)/install/bin/luajit"
+        root=/opt/snowmoon/build/speech-commands
+        sh benchmarks/kws/prepare_release.sh "$runner" "$root"
+        find "$root/train" -mindepth 1 -maxdepth 1 -type d -exec rm -r {} +
+        rm -f "$root"/*.tar.gz
+        if ! ldconfig -p | grep 'libopenblas.so.0' >/dev/null; then
+          apt-get update
+          apt-get install -y --no-install-recommends libopenblas0-pthread
+          apt-get clean
+        fi
+      `]);
+      const [status] = await Promise.all([run.wait(),
+        run.stdout.pipeTo(new WritableStream({ write: chunk => process.stdout.write(chunk) })),
+        run.stderr.pipeTo(new WritableStream({ write: chunk => process.stderr.write(chunk) }))]);
+      if (status !== 0) throw new Error(`Speech Commands cache preparation exited with status ${status}`);
+      const prepared = await sandbox.snapshotFilesystem({ timeoutMs: 120_000 });
+      console.log(`KWS release image ready: ${prepared.imageId}`);
+      return;
+    }
     if (action === "--prepare") return;
 
     if (verifyAsr || projectKws) {
       const asrReport = asrPackedReplay ? "asr-ctc-packed" : asrAlignmentReplay ? "asr-ctc-split" : asrReplay ? "asr-cuda-replay"
         : asrDeviceProfile ? "asr-device-ctc" : "asr-gpu-profile";
-      const output = path.join(root, "build/release-checks", asrProfile || asrReplay ? `${asrReport}/${gpu.toLowerCase()}` : "kws-project");
-      if (projectKws || asrProfile || asrReplay) mkdirSync(output, { recursive: true });
+      const reports = path.join(root, "build/release-checks");
+      if (projectKws) mkdirSync(reports, { recursive: true });
+      const output = projectKws ? mkdtempSync(path.join(reports, "kws-project-"))
+        : path.join(reports, `${asrReport}/${gpu.toLowerCase()}`);
+      if (asrProfile || asrReplay) mkdirSync(output, { recursive: true });
       sandbox = await modal.sandboxes.create(app, image, {
         ...(asrProfile || asrReplay ? { cpu: 4, cpuLimit: 4 } : {}),
-        gpu, runtime: "gvisor", blockNetwork: true, timeoutMs: lifetimeMs, command: ["sleep", "120"],
+        gpu, runtime: "gvisor", blockNetwork: true, timeoutMs: lifetimeMs,
+        command: ["sleep", String(lifetimeMs / 1000)],
       });
       console.log(`Modal sandbox: ${sandbox.sandboxId}`);
       if (cancelled) return;
@@ -209,9 +246,12 @@ async function main() {
           fi
           "$runner" benchmarks/asr/frozen_step.lua "$check" . cuda
         else
-          "$runner" examples/kws/kws.lua --data /opt/snowmoon/build/speech-commands/features-v1 \
-            --steps 3072 --device cuda --eval-split test \
-            --checkpoint /tmp/kws.chk --logits-out /tmp/kws-test-logits.f32
+          nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+          sh benchmarks/kws/restart.sh "$runner" /opt/snowmoon/build/speech-commands/features-v1 /tmp/kws-project cuda
+          mkdir /tmp/kws-project/clips
+          CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 SNOWMOON_OPENBLAS=libopenblas.so.0 \
+            "$runner" benchmarks/kws/project.lua /opt/snowmoon/build/speech-commands /tmp/kws-project
+          tar -czf /tmp/kws-replay.tar.gz -C /tmp/kws-project predictions.tsv clips
         fi
       `, "sh", mode, asrCheck, ...(asrAlignmentReplay ? alignmentVariants : asrVariants)]);
       const [status] = await Promise.all([run.wait(),
@@ -238,9 +278,10 @@ async function main() {
         console.log(`Saved speech step timings: ${output}`);
       }
       if (projectKws) {
-        for (const file of ["kws.chk", "kws-test-logits.f32", "kws-test-logits.f32.json"]) {
-          await sandbox.filesystem.copyToLocal(`/tmp/${file}`, path.join(output, file));
+        for (const file of ["restart.chk", "kws.chk", "kws-test-logits.f32", "kws-test-logits.f32.json"]) {
+          await sandbox.filesystem.copyToLocal(`/tmp/kws-project/${file}`, path.join(output, file));
         }
+        await sandbox.filesystem.copyToLocal("/tmp/kws-replay.tar.gz", path.join(output, "kws-replay.tar.gz"));
         console.log(`Saved checkpoint and test logits: ${output}`);
       }
       return;

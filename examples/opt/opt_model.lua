@@ -4,6 +4,7 @@
 -- Minimal OPT causal decoder with HuggingFace config/state-dict mapping.
 -- Architecture reference: transformers 4.30.2 modeling_opt.py / configuration_opt.py.
 local sm = require("snowmoon")
+local model_directory = require("snowmoon.core.model_directory")
 local files = require("snowmoon.core.checkpoint_file")
 local json = require("snowmoon.core.json")
 local nn = sm.nn
@@ -85,9 +86,12 @@ function opt.config_from_hf(config)
     local affine = config.layer_norm_elementwise_affine
     if affine == nil then affine = true end
     assert(type(affine) == "boolean", "OPT layer_norm_elementwise_affine must be a boolean")
+    local tie = config.tie_word_embeddings
+    if tie == nil then tie = true end
+    assert(type(tie) == "boolean", "OPT tie_word_embeddings must be a boolean")
     local format = config.dtype or config.torch_dtype
     if format == json.null then format = nil end
-    if format == nil then format = "float32" end
+    if format == nil or format == "float16" then format = "float32" end
     assert(format == "float32" or format == "float64" or format == "bfloat16",
         "OPT dtype must be float32, float64, or bfloat16")
     local context = config.context == nil and maximum
@@ -119,6 +123,7 @@ function opt.config_from_hf(config)
         remove_final_layer_norm = remove_final_layer_norm,
         activation_function = activation, dropout = dropout, attention_dropout = attention_dropout,
         layerdrop = layerdrop, enable_bias = enable_bias, layer_norm_elementwise_affine = affine,
+        tie_word_embeddings = tie,
         dtype = format, seed = seed, init_std = initializer,
         bos_token_id = optional_token_id(config.bos_token_id, "OPT bos_token_id"),
         eos_token_id = optional_token_id(config.eos_token_id, "OPT eos_token_id"),
@@ -126,14 +131,13 @@ function opt.config_from_hf(config)
     }
 end
 
-local function position_embedding(self, mask, ids, caches)
-    local offset = caches and caches[1]:length() or 0
+local function position_embedding(self, mask, offset, time)
     if mask == nil then
-        return self.default_positions:slice(2, offset + 1, offset + ids:shape()[2])
+        return self.default_positions:slice(2, offset + 1, offset + time)
     end
     local valid = mask:eq(0):cast("float32")
     local cumulative = sm.cumsum(valid, 2) * valid + 2
-    return cumulative:cast("int32"):slice(2, offset + 1, offset + ids:shape()[2])
+    return cumulative:cast("int32"):slice(2, offset + 1, offset + time)
 end
 
 function opt.new(config, device)
@@ -159,6 +163,9 @@ function opt.new(config, device)
     local remove_final = config.remove_final_layer_norm == true or config._remove_final_layer_norm == true
     local affine = config.layer_norm_elementwise_affine == nil and true
         or config.layer_norm_elementwise_affine
+    local tie = config.tie_word_embeddings
+    if tie == nil then tie = true end
+    assert(type(tie) == "boolean", "OPT tie_word_embeddings must be a boolean")
     local activation = activation_name(config.activation_function)
     local act = activation_module(activation)
 
@@ -236,21 +243,17 @@ function opt.new(config, device)
             assert(#mask_state.shape == 2 and mask_state.shape[1] == batch
                 and (mask_state.shape[2] == key_length or mask_state.shape[2] == time),
                 "OPT attention_mask must have shape [batch, time] or [batch, past + time]")
+            local mask_dtype = format == "bfloat16" and "float32" or format
+            if mask_state.buffer.dtype ~= mask_dtype then mask = mask:cast(mask_dtype) end
+            if mask_state.shape[2] == time and offset > 0 then
+                mask = mask:pad({ { 0, 0 }, { offset, 0 } }, { value = 0 })
+            end
         end
-        local position_indices = position_embedding(self, mask, ids, caches)
+        local position_indices = position_embedding(self, mask, offset, time)
         local hidden_states = self.embed(ids)
         if self.project_in ~= nil then hidden_states = self.project_in(hidden_states) end
         hidden_states = hidden_states + self.positions(position_indices)
-        local attention_mask
-        if mask ~= nil then
-            local mask_state = tensor.state(mask)
-            local mask_dtype = format == "bfloat16" and "float32" or format
-            local mask_value = mask_state.buffer.dtype == mask_dtype and mask or mask:cast(mask_dtype)
-            if mask_state.shape[2] == time and key_length ~= time then
-                mask_value = mask_value:pad({ { 0, 0 }, { offset, 0 } }, { value = 0 })
-            end
-            attention_mask = mask_value:unsqueeze(2):expand({ batch, time, key_length })
-        end
+        local attention_mask = mask and mask:unsqueeze(2):expand({ batch, time, key_length })
         for index = 1, #self.layers do
             hidden_states = self.layers[index](hidden_states, attention_mask, caches and caches[index] or nil)
         end
@@ -272,7 +275,7 @@ function opt.new(config, device)
             dtype = format, affine = affine }))
     end
     model:register_module("head", nn.Linear(word_dim, vocab, { seed = seed + 70, device = device,
-        bias = false, dtype = format }))
+        bias = false, dtype = format, weight = tie and embed.weight or nil }))
     model:register_buffer("default_positions",
         sm.arange(3, maximum + 3, { device = device, dtype = "int32" }):reshape({ 1, maximum }),
         { persistent = false })
@@ -282,7 +285,9 @@ function opt.new(config, device)
         max_position_embeddings = maximum, word_embed_proj_dim = word_dim,
         do_layer_norm_before = do_before, _remove_final_layer_norm = remove_final,
         activation_function = activation, enable_bias = bias,
-        layer_norm_elementwise_affine = affine, dtype = format, seed = seed, context = context,
+        layer_norm_elementwise_affine = affine, tie_word_embeddings = tie,
+        dtype = format, seed = seed, context = context,
+        dropout = config.dropout, attention_dropout = config.attention_dropout, layerdrop = config.layerdrop,
         init_std = config.init_std or config.initializer_range,
         pad_token_id = config.pad_token_id, bos_token_id = config.bos_token_id,
         eos_token_id = config.eos_token_id, architectures = config.architectures,
@@ -292,7 +297,7 @@ function opt.new(config, device)
     return model
 end
 
-local function copy_parameter(target, source, label)
+local function copy_parameter(target, source, label, check_tied)
     local target_state, source_state = assert(tensor.state(target)), assert(tensor.state(source))
     assert(source_state.buffer.dtype == "float32" or source_state.buffer.dtype == "float64"
         or source_state.buffer.dtype == "bfloat16",
@@ -306,14 +311,20 @@ local function copy_parameter(target, source, label)
         local value = source_state.buffer.device == target_state.buffer.device
             and source or source:to(target_state.buffer.device)
         if value:dtype() ~= target_state.buffer.dtype then value = value:cast(target_state.buffer.dtype) end
-        target:copy_(value)
+        if check_tied then
+            assert(target:eq(value):all():get(), "HF OPT tied head does not match its embeddings")
+        else
+            target:copy_(value)
+        end
     end)
 end
 
 function opt.load_hf_weights(model, path_or_tensors)
     local config = assert(rawget(model, "config"), "expected an OPT model")
     local tensors = path_or_tensors
-    if type(path_or_tensors) == "string" then tensors = sm.checkpoint.read_tensors(path_or_tensors) end
+    if type(path_or_tensors) == "string" then
+        tensors = sm.checkpoint.read_tensors(path_or_tensors, { float16 = "float32" })
+    end
     assert(type(tensors) == "table", "OPT weights must be a tensor table or Safetensors path")
     local used = {}
     local function take(key)
@@ -360,16 +371,16 @@ function opt.load_hf_weights(model, path_or_tensors)
             end
         end
     end
-    if model.final_norm ~= nil then
+    if model.final_norm ~= nil and model.final_norm.weight ~= nil then
         for _, name in ipairs({ "weight", "bias" }) do
             local key = "model.decoder.final_layer_norm." .. name
             copy_parameter(model.final_norm[name], take(key), key)
         end
     end
     if tensors["lm_head.weight"] ~= nil then
-        copy_parameter(model.head.weight, take("lm_head.weight"), "lm_head.weight")
-    else
-        sm.no_grad(function() model.head.weight:copy_(model.embed.weight) end)
+        copy_parameter(model.head.weight, take("lm_head.weight"), "lm_head.weight", config.tie_word_embeddings)
+    elseif not config.tie_word_embeddings then
+        error("missing HF OPT tensor: lm_head.weight", 0)
     end
     for key in pairs(tensors) do
         assert(used[key], "unexpected HF OPT tensor: " .. tostring(key))
@@ -407,11 +418,11 @@ function opt.hf_tensors(model)
             if config.enable_bias then put(prefix .. "." .. name .. ".bias", block[name].bias) end
         end
     end
-    if model.final_norm ~= nil then
+    if model.final_norm ~= nil and model.final_norm.weight ~= nil then
         put("model.decoder.final_layer_norm.weight", model.final_norm.weight)
         put("model.decoder.final_layer_norm.bias", model.final_norm.bias)
     end
-    put("lm_head.weight", model.head.weight)
+    if not config.tie_word_embeddings then put("lm_head.weight", model.head.weight) end
     return tensors
 end
 
@@ -447,31 +458,39 @@ function opt.save_pretrained(model, directory, options)
         word_embed_proj_dim = config.word_embed_proj_dim,
         do_layer_norm_before = config.do_layer_norm_before,
         _remove_final_layer_norm = config.remove_final_layer_norm,
-        activation_function = config.activation_function, dropout = 0, attention_dropout = 0,
-        layerdrop = 0, enable_bias = config.enable_bias,
+        activation_function = config.activation_function, dropout = config.dropout,
+        attention_dropout = config.attention_dropout, layerdrop = config.layerdrop,
+        enable_bias = config.enable_bias, tie_word_embeddings = config.tie_word_embeddings,
         layer_norm_elementwise_affine = config.layer_norm_elementwise_affine,
         init_std = config.init_std, torch_dtype = config.dtype, context = config.context,
         bos_token_id = config.bos_token_id, eos_token_id = config.eos_token_id,
         pad_token_id = config.pad_token_id, architectures = config.architectures,
     }
     local content = json.encode(table) .. "\n"
-    files.atomic_write(config_path, function(file)
-        assert(file:write(content))
-        assert(file:flush())
-        sm.checkpoint.write_tensors(weight_path, cpu_tensors, write_options)
-    end, options.overwrite == true, true)
+    model_directory.publish(directory, options.overwrite == true,
+        function(staging)
+            local staged_config = staging .. "/config.json"
+            local staged_weight = model_directory.output(staging, weights)
+            files.atomic_write(staged_config, function(file)
+                assert(file:write(content))
+                assert(file:flush())
+                sm.checkpoint.write_tensors(staged_weight, cpu_tensors, write_options)
+            end, options.overwrite == true, true)
+        end)
     return weight_path
 end
 
-function opt.from_pretrained(directory, options)
-    assert(type(directory) == "string" and directory ~= "", "OPT directory must be a nonempty string")
+local function load_pretrained(directory, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "OPT from_pretrained options must be a table")
     for key in pairs(options) do
         assert(key == "device" or key == "context" or key == "seed" or key == "weights" or key == "dtype",
             "unknown OPT from_pretrained option: " .. tostring(key))
     end
-    local config = opt.config_from_hf(json.decode(read_file(directory .. "/config.json")))
+    local raw_config = json.decode(read_file(directory .. "/config.json"))
+    -- Earlier Snowmoon exports used separate head weights and always wrote context.
+    if raw_config.tie_word_embeddings == nil and raw_config.context ~= nil then raw_config.tie_word_embeddings = false end
+    local config = opt.config_from_hf(raw_config)
     if options.context ~= nil then
         assert(positive_integer(options.context, "OPT context") <= config.max_position_embeddings,
             "OPT context cannot exceed max_position_embeddings")
@@ -495,6 +514,11 @@ function opt.from_pretrained(directory, options)
     end
     local model = opt.new(config, options.device)
     return opt.load_hf_weights(model, directory .. "/" .. weights)
+end
+
+function opt.from_pretrained(directory, options)
+    assert(type(directory) == "string" and directory ~= "", "OPT directory must be a nonempty string")
+    return model_directory.read(directory, load_pretrained, options)
 end
 
 return opt

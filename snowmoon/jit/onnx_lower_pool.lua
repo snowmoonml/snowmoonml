@@ -46,7 +46,8 @@ function pool.translate(env, kind, args, output)
         assert(output.shape[2] > 0 and output.shape[3] > 0 and output.shape[4] > 0,
             "ONNX pool3d requires positive output spatial extents")
         local dilated = dilation[1] ~= 1 or dilation[2] ~= 1 or dilation[3] ~= 1
-        if not maximum and (dilated or divisor ~= nil) then
+        -- Ceil mode extends the final window without counting the added cells in the divisor.
+        if not maximum and (ceil_mode or dilated or divisor ~= nil) then
             local batch, depth, height, width, channels = unpack(source.shape)
             local unfold_env, unfold_args = env, args
             if ceil_mode then
@@ -55,8 +56,7 @@ function pool.translate(env, kind, args, output)
                 local dimensions = { depth, height, width }
                 for axis = 1, 3 do
                     local out = output.shape[axis + 1]
-                    local need = (out - 1) * strides[axis] + (kernel[axis] - 1) * dilation[axis]
-                        + strides[axis]
+                    local need = (out - 1) * strides[axis] + (kernel[axis] - 1) * dilation[axis] + 1
                     local minimum = dimensions[axis] + 2 * padding[axis]
                     if need < minimum then need = minimum end
                     before[axis] = padding[axis]

@@ -1,7 +1,6 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
-local sm = require("snowmoon")
 local opt = require("examples.opt.opt_model")
 
 local directory, tokenizer_dir = os.tmpname(), os.tmpname()
@@ -51,10 +50,16 @@ assert(precision64 ~= "" and not precision64:find("traceback", 1, true)
 local invalid = run_generate("--temperature 0.8 --top-p 0")
 assert(invalid:find("--top-p must be in (0, 1]", 1, true))
 if device == "cuda" then
+    local supports_bf16 = require("snowmoon.backend.cuda.matmul").supports_fast_bfloat16()
     for _, precision in ipairs({ "bfloat16", "bfloat16_activations" }) do
         local result = run_generate("--precision " .. precision)
-        assert(result ~= "" and not result:find("traceback", 1, true),
-            "OPT " .. precision .. " generation failed: " .. result)
+        if supports_bf16 then
+            assert(result ~= "" and not result:find("traceback", 1, true),
+                "OPT " .. precision .. " generation failed: " .. result)
+        else
+            assert(result:find("requires CUDA compute capability 8.0 or newer", 1, true),
+                "OPT should reject " .. precision .. " on this GPU")
+        end
     end
 else
     local rejected = run_generate("--precision bfloat16")

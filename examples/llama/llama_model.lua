@@ -3,6 +3,7 @@
 
 -- Minimal Llama-style decoder with HuggingFace config/state-dict mapping.
 local sm = require("snowmoon")
+local model_directory = require("snowmoon.core.model_directory")
 local files = require("snowmoon.core.checkpoint_file")
 local json = require("snowmoon.core.json")
 local nn = sm.nn
@@ -167,7 +168,7 @@ function llama.config_from_hf(config)
         or positive_integer(config.num_key_value_heads, "Llama num_key_value_heads")
     assert(heads % kv_heads == 0, "Llama num_attention_heads must be divisible by num_key_value_heads")
     local head_dim = config.head_dim == nil and width / heads or positive_integer(config.head_dim, "Llama head_dim")
-    assert(width % heads == 0 and head_dim == math.floor(head_dim), "Llama hidden_size must divide by num_attention_heads")
+    assert(head_dim == math.floor(head_dim), "Llama hidden_size must divide by num_attention_heads when head_dim is omitted")
     local intermediate = positive_integer(config.intermediate_size, "Llama intermediate_size")
     local layers = positive_integer(config.num_hidden_layers, "Llama num_hidden_layers")
     local max_positions = positive_integer(config.max_position_embeddings, "Llama max_position_embeddings")
@@ -270,16 +271,23 @@ function llama.new(config, device)
             local attended
             if context_parallel then
                 local attention_options = { causal = true }
+                if sliding_window ~= nil and steps_time * context_parallel:size() > sliding_window then
+                    attention_options.window_size = sliding_window
+                end
                 if document_ids ~= nil then attention_options.document_ids = document_ids end
                 if attention_mask ~= nil then attention_options.attention_mask = attention_mask end
                 attended = context_parallel:attention(query, key, value, attention_options)
             else
                 local attention_options = { causal = true, cache = cache }
+                if sliding_window ~= nil and (steps_time + (cache and cache:length() or 0) > sliding_window
+                    or (cache and cache:window_size() ~= nil)) then
+                    attention_options.window_size = sliding_window
+                end
                 if attention_mask ~= nil then attention_options.attention_mask = attention_mask end
                 attended = nn.scaled_dot_product_attention(query, key, value, attention_options)
             end
             if attended:dtype() ~= hidden:dtype() then attended = attended:cast(hidden:dtype()) end
-            attended = attended:transpose(2, 3):contiguous():reshape({ steps_batch, steps_time, width })
+            attended = attended:transpose(2, 3):contiguous():reshape({ steps_batch, steps_time, heads * head_dim })
             hidden = hidden + self.o_proj(attended)
             local post = self.post_norm(hidden)
             local gate = self.gate_proj(post)
@@ -291,7 +299,7 @@ function llama.new(config, device)
         layer:register_module("q_proj", nn.Linear(width, heads * head_dim, { seed = seed + 10 + index, device = device, bias = projection_bias.q, dtype = format }))
         layer:register_module("k_proj", nn.Linear(width, kv_heads * head_dim, { seed = seed + 20 + index, device = device, bias = projection_bias.k, dtype = format }))
         layer:register_module("v_proj", nn.Linear(width, kv_heads * head_dim, { seed = seed + 30 + index, device = device, bias = projection_bias.v, dtype = format }))
-        layer:register_module("o_proj", nn.Linear(width, width, { seed = seed + 40 + index, device = device, bias = projection_bias.o, dtype = format }))
+        layer:register_module("o_proj", nn.Linear(heads * head_dim, width, { seed = seed + 40 + index, device = device, bias = projection_bias.o, dtype = format }))
         layer:register_module("post_norm", nn.RMSNorm(width, { epsilon = epsilon, device = device, dtype = format }))
         layer:register_module("gate_proj", nn.Linear(width, intermediate, { seed = seed + 50 + index, device = device, bias = mlp_bias, dtype = format }))
         layer:register_module("up_proj", nn.Linear(width, intermediate, { seed = seed + 60 + index, device = device, bias = mlp_bias, dtype = format }))
@@ -619,16 +627,20 @@ function llama.save_pretrained(model, directory, options)
         partial_field, no_rope_field, extra_fields, tie, token_fields,
         config.initializer_range or 0.02, arch_fields, rope_scaling,
         config.dtype or "float32")
-    files.atomic_write(config_path, function(file)
-        assert(file:write(config_content))
-        assert(file:flush())
-        sm.checkpoint.write_tensors(weight_path, cpu_tensors, write_options)
-    end, options.overwrite == true, true)
+    model_directory.publish(directory, options.overwrite == true,
+        function(staging)
+            local staged_config = staging .. "/config.json"
+            local staged_weight = model_directory.output(staging, weights)
+            files.atomic_write(staged_config, function(file)
+                assert(file:write(config_content))
+                assert(file:flush())
+                sm.checkpoint.write_tensors(staged_weight, cpu_tensors, write_options)
+            end, options.overwrite == true, true)
+        end)
     return weight_path
 end
 
-function llama.from_pretrained(directory, options)
-    assert(type(directory) == "string" and directory ~= "", "Llama directory must be a nonempty string")
+local function load_pretrained(directory, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "Llama from_pretrained options must be a table")
     for key in pairs(options) do
@@ -662,6 +674,11 @@ function llama.from_pretrained(directory, options)
     file:close()
     local model = llama.new(config, options.device)
     return llama.load_hf_weights(model, path)
+end
+
+function llama.from_pretrained(directory, options)
+    assert(type(directory) == "string" and directory ~= "", "Llama directory must be a nonempty string")
+    return model_directory.read(directory, load_pretrained, options)
 end
 
 return llama

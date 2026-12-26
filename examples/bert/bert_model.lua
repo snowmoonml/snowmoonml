@@ -5,6 +5,7 @@
 -- Architecture reference: transformers 4.30.2 modeling_bert.py / configuration_bert.py.
 
 local sm = require("snowmoon")
+local model_directory = require("snowmoon.core.model_directory")
 local binding = require("snowmoon.nn.parameter_binding")
 local files = require("snowmoon.core.checkpoint_file")
 local json = require("snowmoon.core.json")
@@ -718,16 +719,20 @@ function bert.save_pretrained(model, directory, options)
     config_copy.hidden_dropout_prob = config.hidden_dropout_prob
     config_copy.attention_probs_dropout_prob = config.attention_probs_dropout_prob
     local content = json.encode(config_copy) .. "\n"
-    files.atomic_write(config_path, function(file)
-        assert(file:write(content))
-        assert(file:flush())
-        sm.checkpoint.write_tensors(weight_path, cpu_tensors, write_options)
-    end, options.overwrite == true, true)
+    model_directory.publish(directory, options.overwrite == true,
+        function(staging)
+            local staged_config = staging .. "/config.json"
+            local staged_weight = model_directory.output(staging, weights)
+            files.atomic_write(staged_config, function(file)
+                assert(file:write(content))
+                assert(file:flush())
+                sm.checkpoint.write_tensors(staged_weight, cpu_tensors, write_options)
+            end, options.overwrite == true, true)
+        end)
     return directory .. "/" .. weights
 end
 
-function bert.from_pretrained(directory, options)
-    assert(type(directory) == "string" and directory ~= "", "BERT directory must be a nonempty string")
+local function load_pretrained(directory, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "BERT from_pretrained options must be a table")
     for key in pairs(options) do
@@ -800,6 +805,11 @@ function bert.from_pretrained(directory, options)
     elseif is_question_answering then model = bert.new_for_question_answering(config, options.device)
     else model = bert.new(config, options.device) end
     return bert.load_hf_weights(model, path)
+end
+
+function bert.from_pretrained(directory, options)
+    assert(type(directory) == "string" and directory ~= "", "BERT directory must be a nonempty string")
+    return model_directory.read(directory, load_pretrained, options)
 end
 
 return bert

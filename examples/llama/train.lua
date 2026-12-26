@@ -227,6 +227,9 @@ local function run(options)
     end
     local model_hash = new_hash()
     model_hash.field("llama-model-v1")
+    if config.model_type == "mistral" and config.sliding_window ~= nil and context > config.sliding_window then
+        model_hash.field("mistral-sliding-window")
+    end
     feed_value(model_hash, config, 0)
     local model_identity = model_hash.finish()
     local tokenizer_hash = new_hash()

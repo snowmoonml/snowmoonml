@@ -5,6 +5,8 @@ local sm = require("snowmoon")
 local speech = require("examples.kws.speech_commands")
 local kws_model = require("examples.kws.kws_model")
 local kws_checkpoint = require("examples.kws.kws_checkpoint")
+local snapshot = require("examples.kws.logits_snapshot")
+local check = require("tests.check")
 local legacy = require("examples.training_checkpoint")
 
 local source, features = os.tmpname(), os.tmpname()
@@ -94,7 +96,8 @@ local full = expect_ok(run_cli("--steps 2 --checkpoint '" .. full_checkpoint .. 
     .. logits_out .. "'"), "KWS full run")
 assert(full:find("feature " .. train_manifest.identity, 1, true), "feature identity missing from CLI output")
 assert(full:find("Step 2/2", 1, true), full)
-expect_ok(run_cli("--steps 1 --checkpoint '" .. partial_checkpoint .. "'"), "KWS partial run")
+local partial = expect_ok(run_cli("--steps 1 --train-only --checkpoint '" .. partial_checkpoint .. "'"), "KWS partial run")
+assert(partial:find("Step 1/1", 1, true) and not partial:find("Evaluating", 1, true), partial)
 local resumed = expect_ok(run_cli("--steps 2 --resume '" .. partial_checkpoint .. "' --checkpoint '"
     .. resumed_checkpoint .. "'"), "KWS resumed run")
 assert(resumed:find("Step 2/2", 1, true), resumed)
@@ -103,13 +106,38 @@ assert(read_file(full_checkpoint) == read_file(resumed_checkpoint),
 local checkpoint_prefix = read_file(full_checkpoint):sub(1, 8)
 assert(checkpoint_prefix == "Snowmoon", "KWS checkpoint must use the named checkpoint format")
 local metadata = require("snowmoon.core.json").decode(read_file(logits_out .. ".json"))
-assert(metadata.format == 1 and metadata.split == "validation" and metadata.logits_format == "float32-le")
+assert(metadata.format == 2 and metadata.split == "validation" and metadata.logits_format == "float32-le")
 assert(metadata.feature_identity == validation_manifest.identity)
 local metadata_network = kws_model(speech.bands, #speech.classes, "cpu")
 local metadata_optimizer = sm.optim.AdamW(metadata_network:parameters(), { lr = 0.001 })
 kws_checkpoint.load(full_checkpoint, metadata_network, metadata_optimizer)
 assert(metadata.model_identity == kws_checkpoint.model_identity(metadata_network),
     "KWS logits metadata model identity differs from checkpoint model")
+snapshot.read(logits_out, metadata)
+local logits_bytes = read_file(logits_out)
+write(logits_out, string.char((logits_bytes:byte(1) + 1) % 256) .. logits_bytes:sub(2))
+check.fails("payload fingerprint mismatch", function() snapshot.read(logits_out, metadata) end)
+write(logits_out, logits_bytes)
+local changed_steps = {}
+for key, value in pairs(metadata) do changed_steps[key] = value end
+changed_steps.steps = 3
+check.fails("steps mismatch", function() snapshot.read(logits_out, changed_steps) end)
+local sidecar_path = logits_out .. ".json"
+local current_sidecar = read_file(sidecar_path)
+local old_sidecar = require("snowmoon.core.json").decode(current_sidecar)
+old_sidecar.format, old_sidecar.logits_fingerprint = 1, nil
+write(sidecar_path, require("snowmoon.core.json").encode(old_sidecar))
+snapshot.read(logits_out, metadata)
+write(sidecar_path, current_sidecar)
+local colliding = run_cli("--steps 2 --checkpoint '" .. logits_out .. ".json' --logits-out '" .. logits_out .. "'")
+assert(colliding:find("needs separate paths", 1, true), colliding)
+local rehearsal = features .. "/restart-rehearsal"
+local command = string.format("sh benchmarks/kws/restart.sh '%s' '%s' '%s' cpu 2 1 validation 2>&1",
+    runner, features, rehearsal)
+local rehearsal_process = assert(io.popen(command, "r"))
+local rehearsal_log = rehearsal_process:read("*a")
+rehearsal_process:close()
+assert(rehearsal_log:find("PASS cpu fresh-process Speech Commands restart", 1, true), rehearsal_log)
 
 -- Training data identity is validated on resume.
 local source_other, features_other = os.tmpname(), os.tmpname()
