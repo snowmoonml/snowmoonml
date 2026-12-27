@@ -1,7 +1,7 @@
 # Snowmoon 0.1.0
 
 Release tag: **`v0.1.0`**  
-Release version: **`0.1.0`**
+LuaRocks package version: **`0.1.0-1`**
 
 Snowmoon 0.1.0 is the first public release of the LuaJIT machine-learning
 engine. It includes eager tensors and autograd, neural-network layers and

@@ -683,7 +683,7 @@ quality artifact.
 The batch uses the `27c8627` engine and `4035e06` docs bases, including their
 working-tree changes. The archives, logs, and distributables are in
 `snowmoon-stage-next-ten-batch43/`. The release rocks
-use the current `0.1.0` version and the pinned LuaJIT build.
+use the current `0.1.0-1` version and the pinned LuaJIT build.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -1136,7 +1136,7 @@ installed release checks, clean CUDA bundle extraction, paired docs, and the
 pinned TinyStories workloads. The installed release replayed all eight
 Speech Commands clips and reproduced the GPT-2 restart and export on the
 338,025-token corpus. The retained replay fixture comes from the current
-`0.1.0` package. Archive a new fixture when the final package is built.
+`0.1.0-1` package. Archive a new fixture when the final package is built.
 Same-candidate Linux x86_64, CUDA, and NCCL qualification remain open.
 
 ### Batch 57 matched TinyStories context training and prefill
@@ -2111,7 +2111,7 @@ installs and the CPU quickstart. The Linux check ran in a separate offline
 Ubuntu 24.04 container. The local assets and checksums are under
 `snowmoon-install-check/assets/`.
 
-Release preparation uses tag `v0.1.0` and release version `0.1.0`.
+Release preparation uses tag `v0.1.0` for LuaRocks package version `0.1.0-1`.
 The candidate manifest and every evidence checksum were re-verified before
 publication: engine archive `d971e506…`, docs archive `0328baca…`, candidate
 manifest `96490af7…`, and matrix `0cf7eb1b…`; all five profiles are `pass` on
@@ -7439,7 +7439,7 @@ above and wait for user selection before implementing an item.
      head dimension `1` or query-head count, reshape to GQA groups in ring mode,
      pass through SDPA in all-gather, with 2-rank A10 float32/float64 parity.
  10. **R1 version consistency:** `sm.version` now matches
-     `require("snowmoon.version")`/release `0.1.0`; metadata test and docs
+     `require("snowmoon.version")`/rockspec `0.1.0-1`; metadata test and docs
      updated.
   Focused verification passed: dedicated `tests/nn/float64_modules_test.lua`
   CPU/CUDA, existing linear/bilinear/embedding/embedding_bag/conv1d/conv2d/
@@ -8383,7 +8383,7 @@ above and wait for user selection before implementing an item.
   breaking changes, compatibility tests for checkpoints/Safetensors/ONNX.
   Baseline revision/manifest capture starts in Stage 1; full policy work waits
   for release milestones. Batch 27 aligned `sm.version` with the package/rockspec
-  version (`0.1.0`) and added a metadata assertion.
+  version (`0.1.0-1`) and added a metadata assertion.
 - [~] **R2 Backend support matrix (continuous from Stage 1).** Explicitly verify
   CPU/CUDA/Metal/ROCm support per op and document limits; add skip/error tests
   rather than silent assumptions.
@@ -8467,7 +8467,7 @@ quality result remains the separate L4 run in the table above.
 | --- | --- | --- |
 | Training resume | The public KWS `--checkpoint` writes a weights-only file and the CLI rejected `--resume`. A temporary recipe using named components and persisted sampler state matched eight uninterrupted updates against a 4+4 fresh-process restart. Logged losses, sampler state, and final checkpoint bytes matched. A different supplied dataset identity was rejected. | Adopt the existing named checkpoint API for recoverable training state. Include the model, optimizer moments, sampler state, completed update, and exact dataset identity. Keep a compatible read path for the published legacy KWS weights. Qualify the public command through batch order, losses, optimizer state, and final bytes. |
 | Feature and evaluation identity | Replacing one WAV without changing the class count left the cached feature record byte-identical after preparation. A clean build produced different features. The stale cached logits differed from raw WAV inference by up to `1.48879` on the changed clip. Rebuilt cache and raw WAV logits matched exactly. | Pin the ordered relative source paths, source content, split, label order, and feature recipe in the cache manifest. Reuse only a complete cache generation that matches this identity. Add same-count replacement and reorder cases. Require exact model and split IDs before comparing GPU logits with CPU replay. |
-| Build provenance | The batch 26 and 27 rocks contained different engine source files and both displayed `0.1.0`. Batch 27 emitted `unrecorded` for the engine revision when the caller omitted it from provenance. | Bind the installed artifact to a build ID and source identity. Include its checksum, LuaJIT revision, platform, and the paired docs revision in release evidence. Expose the installed build identity through `doctor` or an accompanying manifest. Keep the API version stable across development builds as appropriate. |
+| Build provenance | The batch 26 and 27 rocks contained different engine source files and both displayed `0.1.0-1`. Batch 27 emitted `unrecorded` for the engine revision when the caller omitted it from provenance. | Bind the installed artifact to a build ID and source identity. Include its checksum, LuaJIT revision, platform, and the paired docs revision in release evidence. Expose the installed build identity through `doctor` or an accompanying manifest. Keep the API version stable across development builds as appropriate. |
 | Clean CUDA preparation | The Modal image preparation runs `test-ml` from the `cuda-bundle` extraction. The archive omits the Llama, GPT-2, and GPT-Neo adapters and `benchmarks/stage4/regression.lua`. Their four CPU checks failed after a clean extraction and passed after supplying those files in the temporary extraction. | Validate the archive's test dependency closure in a clean directory before image preparation. The full CPU suite must pass from that bundle after the `arange` blocker is repaired. Keep bundled recipe sources, runtime binaries, and upstream datasets identifiable by artifact. |
 
 Give new users a short offline inference path from a pinned model and a small
