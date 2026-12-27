@@ -67,7 +67,7 @@ local provenance = sm.diagnostics.provenance({
     hardware = { os = "fixture-os" },
 })
 assert(provenance.schema == "snowmoon.diagnostics.provenance.v1")
-assert(provenance.engine.version == "0.1.0-1" and provenance.engine.revision == "test-rev")
+assert(provenance.engine.version == "0.1.0" and provenance.engine.revision == "test-rev")
 assert(provenance.config_hash == hash_b and provenance.config.steps == 8)
 assert(provenance.dataset.identity == "diagnostics-fixture-v1" and provenance.dataset.tokens == 128)
 assert(provenance.seeds.base.data == 9137 and provenance.seeds.effective.data == 9137)

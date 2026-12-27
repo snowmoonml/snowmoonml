@@ -628,7 +628,7 @@ grouped AdamW NCCL topology restart remain GPU qualification work.
 This batch prioritizes the open v1 gates in §8. The engine and docs bases are
 `27c8627` and `4035e06`. The package and CUDA runs use the current working
 trees. Logs and candidate metadata are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch41/`.
+`snowmoon-stage-next-ten-batch41/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -651,7 +651,7 @@ long-run Shakespeare quality target with its full validation schedule.
 
 The engine and paired docs archives use bases `27c8627` and `4035e06`.
 The manifest and logs are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch42/`.
+`snowmoon-stage-next-ten-batch42/`.
 The original archive supplied the full Shakespeare run. The revised runtime
 fixes Linux CPU casts and model teardown. Replaying the update-250 checkpoint
 through update 258 on A10G produced identical losses, weights, both AdamW
@@ -682,8 +682,8 @@ quality artifact.
 
 The batch uses the `27c8627` engine and `4035e06` docs bases, including their
 working-tree changes. The archives, logs, and distributables are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch43/`. The release rocks
-use the current `0.1.0-1` version and the pinned LuaJIT build.
+`snowmoon-stage-next-ten-batch43/`. The release rocks
+use the current `0.1.0` version and the pinned LuaJIT build.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -707,7 +707,7 @@ median 141 ms to load the model and score one WAV in a fresh process.
 
 This batch continues on the working trees containing batches 41–43; the
 committed bases remain engine `27c8627` and docs `4035e06`. Logs and the
-manifest are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch44/`.
+manifest are in `snowmoon-stage-next-ten-batch44/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -738,7 +738,7 @@ export (`[private Modal run]`), driver `620.70.10`.
 
 This batch continues on the working trees containing batches 41–45; the
 committed bases remain engine `27c8627` and docs `4035e06`. Logs and the
-manifest are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch46/`.
+manifest are in `snowmoon-stage-next-ten-batch46/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -769,7 +769,7 @@ model/generation, batched BiCGSTAB/GMRES, remat), trainer suite
 
 This batch continues on the working trees containing batches 41–46; the
 committed bases remain engine `6463798` and docs `0c61516`. Logs and the
-manifest are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch47/`.
+manifest are in `snowmoon-stage-next-ten-batch47/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -797,12 +797,12 @@ Modal L4 passed BLOOM model/generation/training
 CUDA profiling (`[private Modal run]`), two-rank L4 context-parallel
 parity (`[private Modal run]`), and four-rank A10G context-parallel
 parity (`[private Modal run]`), driver `620.70.10`. Evidence is in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch47/`.
+`snowmoon-stage-next-ten-batch47/`.
 
 ### Batch 48 Falcon, zigzag all-gather, offload, and data breadth
 
 This batch continues on the working trees containing batch 47. Logs and the
-manifest are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch48/`.
+manifest are in `snowmoon-stage-next-ten-batch48/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -830,12 +830,12 @@ CPU offload, RMSNorm remat, precision/recurrent/bilinear activation storage,
 and BF16 parameter modules), two-rank L4 context-parallel parity
 (`[private Modal run]`), and four-rank A10G context-parallel parity
 (`[private Modal run]`), driver `620.70.10`. Evidence is in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch48/`.
+`snowmoon-stage-next-ten-batch48/`.
 
 ### Batch 49 ViT, tokenizer JSON, CSV types, and runtime breadth
 
 This batch continues on the working trees containing batch 48. Logs and the
-manifest are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch49/`.
+manifest are in `snowmoon-stage-next-ten-batch49/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -868,7 +868,7 @@ fresh/resume/mismatch/diagnose logs are in the same evidence directory.
 
 This batch continues on the working trees containing batches 47–49; the
 committed bases remain engine `6463798` and docs `0c61516`. Logs and the
-manifest are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch50/`.
+manifest are in `snowmoon-stage-next-ten-batch50/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -902,7 +902,7 @@ context-parallel benchmark (`[private Modal run]`), driver `620.70.10`.
 
 This review covers the engine and docs working trees over `6463798` and
 `0c61516`. The frozen source pair and its SHA-256 checksums are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch51/qualification/`.
+`snowmoon-stage-next-ten-batch51/qualification/`.
 The first integration run caught a stale JIT expectation for the newly
 supported keyed `vmap` path. The final candidate pairs that test correction
 with the input and resume fixes below.
@@ -923,7 +923,7 @@ with the input and resume fixes below.
 Nine increments are verified. The docs build checked 371 rendered pages
 and 1,765 engine API symbols. The separate CPU stability run completed
 1,000 training updates. The candidate gates and archived release artifacts
-are indexed by `/path/to/workspace/projects/snowmoon-stage-next-ten-batch51/manifest.json`.
+are indexed by `snowmoon-stage-next-ten-batch51/manifest.json`.
 
 The CPU-first tensor, autograd, JIT, and backend boundaries support an
 installed single-GPU release. Keep Speech Commands and TinyStories as the
@@ -985,12 +985,12 @@ local dry runs for all six presets. The three TinyStories presets also
 worked with the native tokenizer files alone. A mocked test exercised all
 four context-parallel reporting combinations. See the source and test
 checksums in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch52/SHA256SUMS`.
+`snowmoon-stage-next-ten-batch52/SHA256SUMS`.
 
 ### Batch 53 installed qualification and matched workload evidence
 
 The candidate and result logs are under
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch53/`. The corrected
+`snowmoon-stage-next-ten-batch53/`. The corrected
 engine archive is `candidate-fixed/engine.tar.gz` with SHA-256
 `5a0e5c40285e58b7ff7b8499be1b55437a9cb52b78c39343d53d8a3fd6b024bd`.
 The initial archive differs only in the GPT-2 replay script and the
@@ -1042,7 +1042,7 @@ The GPU workload evidence uses the Batch 53 frozen engine archive
 `5a0e5c40285e58b7ff7b8499be1b55437a9cb52b78c39343d53d8a3fd6b024bd`.
 The batch's benchmark and docs changes have a separate local candidate.
 Logs and artifacts are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch54/`.
+`snowmoon-stage-next-ten-batch54/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -1073,7 +1073,7 @@ The frozen engine and paired docs archives are
 `97bfd2472ed1668d5e2fcb482e147577cfa1fb1d8d6c01d09df2e85cbd97f0e7`
 and `0d7d96c41a96424a3b084ded6bd7b21d2bd799074b110b9212f04da980f48921`.
 The recorded manifest and evidence are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch55/`. This evidence
+`snowmoon-stage-next-ten-batch55/`. This evidence
 entry was written after freezing the engine.
 
 | Increment | Acceptance evidence |
@@ -1111,7 +1111,7 @@ manifest. The engine digest is
 `5725a833aad9ebc6573fd92889fa1d04083cf2f7148a5f200399bf8a465fcb1f`.
 The docs digest is
 `0d7d96c41a96424a3b084ded6bd7b21d2bd799074b110b9212f04da980f48921`.
-Evidence is in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch56/`.
+Evidence is in `snowmoon-stage-next-ten-batch56/`.
 This evidence entry was added after freezing the engine.
 
 | Increment | Acceptance evidence |
@@ -1136,12 +1136,12 @@ installed release checks, clean CUDA bundle extraction, paired docs, and the
 pinned TinyStories workloads. The installed release replayed all eight
 Speech Commands clips and reproduced the GPT-2 restart and export on the
 338,025-token corpus. The retained replay fixture comes from the current
-`0.1.0-1` package. Archive a new fixture when the final 1.0 package is built.
+`0.1.0` package. Archive a new fixture when the final package is built.
 Same-candidate Linux x86_64, CUDA, and NCCL qualification remain open.
 
 ### Batch 57 matched TinyStories context training and prefill
 
-Evidence is in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch57/`.
+Evidence is in `snowmoon-stage-next-ten-batch57/`.
 The frozen engine digest is
 `71ae06699940fb220966a9c413464f4ae1868bbca08f728b93f5ece92ec2a5de`
 and the paired docs digest is
@@ -1174,7 +1174,7 @@ Fresh Linux x86_64, CUDA, and two-GPU NCCL qualification remain open.
 
 ### Batch 58 TinyStories training memory and exact replay
 
-Evidence is in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch58/`.
+Evidence is in `snowmoon-stage-next-ten-batch58/`.
 The frozen engine digest is
 `36b087e4281edd174e283c1232316875c35828b4a7f2f431cff65a26008d731e`
 and the paired docs digest is
@@ -1211,7 +1211,7 @@ Fresh Linux x86_64, live CUDA, and two-GPU NCCL qualification remain open.
 
 ### Batch 59 release matrix, same-size recovery, and packing throughput
 
-Evidence is in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch59/`.
+Evidence is in `snowmoon-stage-next-ten-batch59/`.
 The engine archive digest is
 `2a61c68734e92021bd2a2029a6c2750842b211f80c6d489834d9e26701e33c99`
 and the paired docs digest is
@@ -1244,7 +1244,7 @@ The engine archive digest is
 and the paired docs digest is
 `65b67a2cfec867d548e10817e25bb392a9ccd6d34334f2785d1bb8b664281654`.
 Logs and retained evidence are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch60/`. This entry was
+`snowmoon-stage-next-ten-batch60/`. This entry was
 written after freezing the source.
 
 | Increment | Acceptance evidence |
@@ -1272,7 +1272,7 @@ The engine archive digest is
 and the paired docs digest is
 `2ab96ce63289cff4920a6288a84a809dc42fb85941bd7271dd7eb52702fb0f1c`.
 Logs and retained evidence are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch61/`. This entry was
+`snowmoon-stage-next-ten-batch61/`. This entry was
 written after freezing the source.
 
 | Increment | Acceptance evidence |
@@ -1294,7 +1294,7 @@ candidate completes on those hosts.
 
 ### Batch 62 pinned release inputs and focused verification
 
-Focused evidence is in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch62/`.
+Focused evidence is in `snowmoon-stage-next-ten-batch62/`.
 The full macOS qualification was stopped after input and docs preflight.
 Its completion record is 130. Batch 61 remains the latest qualified
 macOS candidate. The matrix rejected the interrupted run.
@@ -1314,7 +1314,7 @@ macOS candidate. The matrix rejected the interrupted run.
 
 ### Batch 63 Shakespeare quality and resume evidence
 
-Focused evidence is in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch63/`.
+Focused evidence is in `snowmoon-stage-next-ten-batch63/`.
 This batch used a small CPU model, the pinned Tiny Shakespeare corpus, and
 synthetic failure fixtures. The full training and release qualification
 suites remain scheduled for the end of the release milestone.
@@ -1336,7 +1336,7 @@ suites remain scheduled for the end of the release milestone.
 
 This batch continues on the working trees containing batches 47–63; the
 committed bases remain engine `6463798` and docs `0c61516`. Logs, the manifest,
-and checksums are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch64b/`.
+and checksums are in `snowmoon-stage-next-ten-batch64b/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -1374,7 +1374,7 @@ at context 64 (erased-fact control 6/24 at both lengths).
 
 This batch continues on the working trees containing batches 47–64; the
 committed bases remain engine `6463798` and docs `0c61516`. Logs, the manifest,
-and checksums are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch65/`.
+and checksums are in `snowmoon-stage-next-ten-batch65/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -1405,7 +1405,7 @@ test-cuda-bundle` and `make test-rock` passed (installed build identity
 
 This batch continues on the working trees containing batches 47–65; the
 committed bases remain engine `6463798` and docs `0c61516`. Logs, the manifest,
-and checksums are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch66/`.
+and checksums are in `snowmoon-stage-next-ten-batch66/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -1436,7 +1436,7 @@ links/anchors passing. Modal L4 passed the remat/precision core suite
 
 This batch continues on the working trees containing batches 47–66; the
 committed bases remain engine `6463798` and docs `0c61516`. Logs, the manifest,
-and checksums are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch67/`.
+and checksums are in `snowmoon-stage-next-ten-batch67/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -1468,7 +1468,7 @@ two-rank L4 collectives suite including `reduce_scatter`, `product`, and
 
 This batch continues on the working trees containing batches 47–67; the
 committed bases remain engine `6463798` and docs `0c61516`. Logs, the manifest,
-and checksums are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch68/`.
+and checksums are in `snowmoon-stage-next-ten-batch68/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -1499,7 +1499,7 @@ collectives including `all_to_all` (`[private Modal run]`).
 
 This batch continues on the working trees containing batches 47–68; the
 committed bases remain engine `6463798` and docs `0c61516`. Logs, the manifest,
-and checksums are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch69/`.
+and checksums are in `snowmoon-stage-next-ten-batch69/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -1531,7 +1531,7 @@ two-rank collectives including `reduce_scatter` product and `gather` passed
 
 This batch continues on the working trees containing batches 47–69; the
 committed bases remain engine `6463798` and docs `0c61516`. Logs, the manifest,
-and checksums are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch70/`.
+and checksums are in `snowmoon-stage-next-ten-batch70/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -1560,7 +1560,7 @@ two-rank collectives including `send`/`recv` passed (`[private Modal run]`).
 ### Batch 71 ASR accumulation and best-checkpoint continuity
 
 Focused logs and replay artifacts are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch71/`. The combined
+`snowmoon-stage-next-ten-batch71/`. The combined
 release qualification stays scheduled for the end of the milestone.
 
 | Increment | Acceptance evidence |
@@ -1578,7 +1578,7 @@ release qualification stays scheduled for the end of the milestone.
 
 ### Batch 72 selective NPZ I/O and NumPy interoperability
 
-Focused evidence is in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch72/`.
+Focused evidence is in `snowmoon-stage-next-ten-batch72/`.
 The full release suites remain scheduled for the end of the milestone.
 
 | Increment | Acceptance evidence |
@@ -1597,7 +1597,7 @@ The full release suites remain scheduled for the end of the milestone.
 ### Batch 73 pinned context-extension replay and reporting
 
 Focused evidence and checkpoints are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch73/`. The real CPU
+`snowmoon-stage-next-ten-batch73/`. The real CPU
 comparison used one seed and two optimizer updates per arm. Full training
 and release qualification remain scheduled for the end of the milestone.
 
@@ -1616,7 +1616,7 @@ and release qualification remain scheduled for the end of the milestone.
 
 ### Batch 74 KV-cache rollback, CPU reorder, and prefill evidence
 
-Focused logs are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch74/`.
+Focused logs are in `snowmoon-stage-next-ten-batch74/`.
 Full release and accelerator qualification remain scheduled for the end of
 the milestone.
 
@@ -1636,7 +1636,7 @@ the milestone.
 ### Batch 75 Atomic pretrained weight layout changes
 
 Focused logs and the TinyStories probe are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch75/`.
+`snowmoon-stage-next-ten-batch75/`.
 Full release and accelerator qualification remain scheduled for the end of
 the milestone.
 
@@ -1660,7 +1660,7 @@ follow-ups.
 ### Batch 76 Interrupted pretrained export recovery
 
 Focused logs and the TinyStories recovery probe are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch76/`.
+`snowmoon-stage-next-ten-batch76/`.
 Verification used macOS CPU. Linux and accelerator qualification remain
 scheduled for the end of the milestone.
 
@@ -1685,7 +1685,7 @@ automatic reclamation.
 ### Batch 77 Standalone Safetensors shard publication and rollback
 
 Focused logs and the pinned TinyStories fault probe are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch77/`.
+`snowmoon-stage-next-ten-batch77/`.
 Verification used macOS CPU. Full release and accelerator qualification
 remain scheduled for the end of the milestone.
 
@@ -1709,7 +1709,7 @@ Reclamation of these files is a separate follow-up.
 ### Batch 78 Selective Safetensors reads and header-only inspection
 
 Focused logs and the TinyStories before-and-after probe are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch78/`.
+`snowmoon-stage-next-ten-batch78/`.
 Verification used macOS CPU. Full release and accelerator qualification
 remain scheduled for the end of the milestone.
 
@@ -1732,7 +1732,7 @@ checkpoint validation contract.
 ### Batch 79 Standalone sharded checkpoint crash recovery
 
 Focused logs and the pinned TinyStories recovery probe are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch79/`.
+`snowmoon-stage-next-ten-batch79/`.
 Verification used macOS CPU. Full release and accelerator qualification
 remain scheduled for the end of the milestone.
 
@@ -1758,7 +1758,7 @@ remain follow-ups.
 ### Batch 80 Raw pretrained evidence in the release matrix
 
 Focused logs and the three fresh TinyStories CPU results are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch80/`.
+`snowmoon-stage-next-ten-batch80/`.
 Full release and accelerator qualification remain scheduled for the end of
 the milestone.
 
@@ -1781,7 +1781,7 @@ required GPU hosts still supplies the release evidence.
 ### Batch 81 Raw two-rank context-parallel evidence
 
 Focused logs and the historical rank-record probe are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch81/`.
+`snowmoon-stage-next-ten-batch81/`.
 The changed release checks ran on macOS CPU using synthetic rank records.
 
 | Increment | Acceptance evidence |
@@ -1803,7 +1803,7 @@ for the end of the milestone.
 ### Batch 82 GPT-2 restart evidence from the installed replay
 
 Focused logs and a fresh installed CPU replay are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch82/`.
+`snowmoon-stage-next-ten-batch82/`.
 The checks use the same pinned corpus and tokenizer as the release recipe.
 
 | Increment | Acceptance evidence |
@@ -1825,7 +1825,7 @@ and full qualification remain scheduled for the end of the milestone.
 ### Batch 83 Bind installed test evidence to the retained package
 
 Focused logs, a freshly built macOS rock, and its package source snapshot are
-in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch83/`.
+in `snowmoon-stage-next-ten-batch83/`.
 This batch used installed CPU smoke checks and offline package inspection.
 
 | Increment | Acceptance evidence |
@@ -1850,7 +1850,7 @@ and full release qualification remain open.
 This batch continues on the working trees containing batches 47–83 and the
 user's uncommitted release/recovery changes; the committed bases remain engine
 `6463798` and docs `0c61516`. Logs, the manifest, and checksums are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch84/`.
+`snowmoon-stage-next-ten-batch84/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -1881,7 +1881,7 @@ changed in this batch.
 This batch continues on the working trees containing batches 47–84 and the
 user's uncommitted release/recovery changes; the committed bases remain engine
 `6463798` and docs `0c61516`. Logs, the manifest, and checksums are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch85/`.
+`snowmoon-stage-next-ten-batch85/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -1912,7 +1912,7 @@ changed in this batch.
 This batch continues on the working trees containing batches 47–85 and the
 user's uncommitted release/recovery changes; the committed bases remain engine
 `6463798` and docs `0c61516`. Logs, the manifest, and checksums are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch86/`.
+`snowmoon-stage-next-ten-batch86/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -1943,7 +1943,7 @@ changed in this batch.
 This batch continues on the working trees containing batches 47–86 and the
 user's uncommitted release/recovery changes; the committed bases remain engine
 `6463798` and docs `0c61516`. Logs, the manifest, and checksums are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch87/`.
+`snowmoon-stage-next-ten-batch87/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -1971,7 +1971,7 @@ changed in this batch.
 
 ### Batch 88 negative-axis indexing breadth and ONNX loss/activation coverage
 
-Continuation on the working trees containing batches 47–87 and user release/recovery changes; committed bases remain engine `6463798` and docs `0c61516`. Evidence: `/path/to/workspace/projects/snowmoon-stage-next-ten-batch88/`.
+Continuation on the working trees containing batches 47–87 and user release/recovery changes; committed bases remain engine `6463798` and docs `0c61516`. Evidence: `snowmoon-stage-next-ten-batch88/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -1990,7 +1990,7 @@ Focused CPU tests, ONNX (177/177 graphs, max_float_abs_error=3.81469727e-6), doc
 
 ### Batch 89 negative-axis indexing and functional math aliases
 
-Continuation on the working trees containing batches 47–88 and user release/recovery changes; committed bases remain engine `6463798` and docs `0c61516`. Evidence: `/path/to/workspace/projects/snowmoon-stage-next-ten-batch89/`.
+Continuation on the working trees containing batches 47–88 and user release/recovery changes; committed bases remain engine `6463798` and docs `0c61516`. Evidence: `snowmoon-stage-next-ten-batch89/`.
 
 | Increment | Acceptance evidence |
 | --- | --- |
@@ -2009,7 +2009,7 @@ Focused CPU tests, docs (1,799 API symbols, 372 pages, links/anchors), layers (4
 
 ### Batch 90 functional math aliases and ONNX math/loss coverage
 
-Continuation on batches 47–89 and user release changes; evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch90/`.
+Continuation on batches 47–89 and user release changes; evidence in `snowmoon-stage-next-ten-batch90/`.
 
 | Increment | Evidence |
 | --- | --- |
@@ -2028,7 +2028,7 @@ Focused CPU, layers (434 files), rockspec (433 modules), docs (1,807 symbols, 37
 
 ### Batch 91 functional trigonometric/hyperbolic aliases and ONNX coverage
 
-Continuation on batches 47–90 and user changes; evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch91/`.
+Continuation on batches 47–90 and user changes; evidence in `snowmoon-stage-next-ten-batch91/`.
 
 | Increment | Evidence |
 | --- | --- |
@@ -2047,7 +2047,7 @@ Focused CPU, layers (434 files), rockspec (433 modules), docs (1,822 symbols, 37
 
 ### Batch 92 functional reductions, RReLU eval export, and ONNX op fixtures
 
-Continuation on batches 47–91 and user changes; evidence `/path/to/workspace/projects/snowmoon-stage-next-ten-batch92/`.
+Continuation on batches 47–91 and user changes; evidence `snowmoon-stage-next-ten-batch92/`.
 
 | Increment | Evidence |
 | --- | --- |
@@ -2069,7 +2069,7 @@ Focused CPU, layers (434 files), rockspec (433 modules), docs (1,824 symbols, 37
 This batch reviews the changes in batches 84–92 against the preceding frozen
 candidate. The next qualification pass uses one paired engine and docs archive
 and retains its raw logs under
-`/path/to/workspace/projects/snowmoon-release-batch83.hShLsr/batch93/`.
+`snowmoon-release-batch83/batch93/`.
 
 | Increment | Release check |
 | --- | --- |
@@ -2096,7 +2096,7 @@ The first T4 release run exposed a Llama CLI test that required BF16 success
 on a device without native BF16. The corrected test exercised both BF16 modes
 on T4 and L4, requiring a capability error on T4 and generated output on L4.
 The revised freeze and qualification evidence are under
-`/path/to/workspace/projects/snowmoon-release-batch83.hShLsr/batch93/hardware-test-fix/`.
+`snowmoon-release-batch83/batch93/hardware-test-fix/`.
 The matrix passed all five profiles on the same engine and docs archives.
 The hosts were local macOS ARM64, the Data Hatchery x86-64 staging VPS,
 and Modal with T4, L4, and two A10 GPUs. The VPS run used a resource-limited
@@ -2109,9 +2109,9 @@ qualified rock with LuaJIT and writes the platform archive, checksum, and
 download installer. The macOS ARM64 and Linux x86-64 bundles passed fresh
 installs and the CPU quickstart. The Linux check ran in a separate offline
 Ubuntu 24.04 container. The local assets and checksums are under
-`/path/to/workspace/projects/snowmoon-install-check.IkctR3/assets/`.
+`snowmoon-install-check/assets/`.
 
-Release preparation uses tag `v0.1.0` for LuaRocks package version `0.1.0-1`.
+Release preparation uses tag `v0.1.0` and release version `0.1.0`.
 The candidate manifest and every evidence checksum were re-verified before
 publication: engine archive `d971e506…`, docs archive `0328baca…`, candidate
 manifest `96490af7…`, and matrix `0cf7eb1b…`; all five profiles are `pass` on
@@ -2133,19 +2133,19 @@ rebuilt LuaJIT from a fresh fetch, verified the engine snapshot passes
 CPU/docs/Modal L4 gates on the working tree (no test failures). Snapshot
 patches/untracked archives/hashes/logs/audit are stored outside the tracked
 snapshot in `build/baseline/0A/` with a safe archival copy at
-`/path/to/workspace/projects/snowmoon-baseline-0A/`; exact Modal runner and
+`snowmoon-baseline-0A/`; exact Modal runner and
 node_modules recovery are in that snapshot. 0B added
 `benchmarks/phase0b/{workloads.lua,modal.cjs,corpus.txt}` and measured fixed
 small-GPT training, fresh-process checkpoint resume, KV-cache inference and
 tensor microbenchmarks on macOS arm64 CPU and Modal NVIDIA L4; results and
 blockers are in `build/baseline/0B/manifest.json` with safe copy at
-`/path/to/workspace/projects/snowmoon-baseline-0B/`. 0C added
+`snowmoon-baseline-0B/`. 0C added
 `benchmarks/phase0b/{regression.lua,regression_policy.lua,backend_matrix.json,check_backend_matrix.lua}`,
 measured 3-run noise thresholds from separate accepted/candidate records,
 verified clean-install (`install --check-build` and `make test-rock` after
 synchronizing 75 missing rockspec module entries), and established the backend
 support matrix; artifacts are in `build/baseline/0C/manifest.json` with safe
-copy at `/path/to/workspace/projects/snowmoon-baseline-0C/`. Phase 0 checkpoints
+copy at `snowmoon-baseline-0C/`. Phase 0 checkpoints
 and definitions of done:
 
 | Checkpoint | Definition of done (separate audit result from pass/fail status) |
@@ -2628,7 +2628,7 @@ behavior alone does not prove native mixed-precision acceleration.
   25.5 → 8.4–9.0 us. Full CPU `make test-ml`, `tests/ops.lua`, `tests/layers.lua`,
   module lifetime, and Modal L4 full suite pass. Evidence:
   `build/baseline/0C/candidate-reduction/{cpu,modal}.log` and
-  `/path/to/workspace/projects/snowmoon-stage2-candidate/`. Audit notes: existing
+  `snowmoon-stage2-candidate/`. Audit notes: existing
   storage/version/allocator-fence/multistream tests cover shared storage,
   writable-view rejection, saved-version invalidation, stream-scoped retirement,
   and `memory.scope` GC-only behavior; no invariant failures were exposed by
@@ -2641,8 +2641,8 @@ behavior alone does not prove native mixed-precision acceleration.
   protection, JIT custom-operator replay, declared view-alias tangents, and
   explicit missing-rule/in-place rejection. CPU focused tests, `make test-ml`,
   layers/module lifetime, docs checks, and Modal L4 focused CUDA tests passed.
-  Evidence: `/path/to/workspace/projects/snowmoon-stage2-remat-candidate/` and
-  `/path/to/workspace/projects/snowmoon-stage2-jvp-candidate/`.
+  Evidence: `snowmoon-stage2-remat-candidate/` and
+  `snowmoon-stage2-jvp-candidate/`.
 
 #### Stage 3 — Profiling, memory and mixed precision
 - Bring performance/memory work forward (`S1`, `S4`, mixed precision `S3`):
@@ -2681,7 +2681,7 @@ behavior alone does not prove native mixed-precision acceleration.
   from `5.769 ms` to `1.072 ms` (~5.4x); CPU/CUDA parity tests (widths 1–513,
   offset rows, gradients, GroupNorm/InstanceNorm) and LayerNorm `jvp(grad)` vs
   `grad(grad)` tests passed, as did full CPU `make test-ml`; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-layernorm/`. Single-run Stage4 CPU
+  `snowmoon-stage3-cpu-layernorm/`. Single-run Stage4 CPU
   training timing was noisy (`41.17 ms` vs prior ~`42.39 ms`) and is not claimed
   as a workload speedup. Added analogous fused CPU `RMSNorm` row backend
   (`backend/cpu/rms_norm.lua`, `rms_norm_cpu_rows`) with float32-aligned
@@ -2689,13 +2689,13 @@ behavior alone does not prove native mixed-precision acceleration.
   4x24x64 forward+backward microbenchmark median moved from `1.852 ms` to
   `0.986 ms` (~1.88x), LibTorch forward/gradient/BF16/JIT/module tests and a new
   `jvp(grad)` vs `grad(grad)` check passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-rmsnorm/`. Added fused CPU
+  `snowmoon-stage3-cpu-rmsnorm/`. Added fused CPU
   tanh-approximation GELU (`backend/cpu/gelu.lua`, `gelu_tanh_cpu`) with
   analytic derivative backward, saved-input version checking, and
   transform/capture/layout fallbacks; CPU `4x24x64` forward+backward median
   moved from `2.193 ms` to `0.724 ms` (~3.0x), with output/gradient/JVP-HVP and
   CPU/CUDA contiguous parity tests passing; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-gelu/`. Added fused CPU
+  `snowmoon-stage3-cpu-gelu/`. Added fused CPU
   cross-entropy rows (`backend/cpu/cross_entropy.lua`) for contiguous eager
   float32 integer-target unsmoothed rows with at least 16 classes, preserving
   small-tail gradients without cancellation and saved-input version checks;
@@ -2704,19 +2704,19 @@ behavior alone does not prove native mixed-precision acceleration.
   on the composition to preserve the exact convergence trajectory of toy
   regression fixtures; `categorical_targets_test`, `cross_entropy_test`,
   `hf_models.lua`, and full `make test-ml` passed. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-cross-entropy/`. Added explicit
+  `snowmoon-stage3-cpu-cross-entropy/`. Added explicit
   softmax backward/JVP/higher-order rules (recomputing output from saved input
   for mutation compatibility) and enabled tracked CPU fusion for row width >= 8
   via `registry.tracked`; CPU `2x4x8x8` softmax forward+backward median moved
   from `1.254 ms` to `0.986 ms` (~1.27x), with CPU/CUDA tests, JVP/HVP parity,
   layers, `hf_models`, and full `make test-ml` passing; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-softmax/`. Added a fused CPU
+  `snowmoon-stage3-cpu-softmax/`. Added a fused CPU
   `log_softmax` last-axis kernel (`backend/cpu/log_softmax.lua`) with float32
   rounding, saved-input version checks, and composition fallback for small
   tracked rows/transforms/JIT; CPU `2x4x8x8` forward+backward median moved from
   `1.146 ms` to `0.248 ms` (~4.6x), with CPU/CUDA tests, log-softmax JVP/HVP
   parity, and full `make test-ml` passing; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-log-softmax/`.
+  `snowmoon-stage3-cpu-log-softmax/`.
 
 #### Stage 4 — Scale and refine end-to-end training and pretrained inference workloads
 - Scale/refine the 0B minimal benchmarks into real transformer workloads:
@@ -2741,7 +2741,7 @@ behavior alone does not prove native mixed-precision acceleration.
   driver 620.70.10): validation 3.257483 -> 2.901937, resume max error 0,
   inference parity 1.86e-7/reference 2.64e-7/reset 1.80e-7, prefill 1.625 ms/
   decode 1.437 ms per token, 65.3 MB peak allocated. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-workload/`.
+  `snowmoon-stage4-workload/`.
 - Extended cached Attention/TinyGPT with padding and pairwise masks in
   `snowmoon/nn/attention.lua` and `examples/tiny_gpt/tiny_gpt_model.lua`:
   cached `padding_mask` uses `{batch, offset + time}` (zero valid, nonzero
@@ -2754,7 +2754,7 @@ behavior alone does not prove native mixed-precision acceleration.
   masked prefill/decode parity and valid-prefix parity against unpadded
   sequences: CPU parity/prefix 0; Modal L4 (`[private Modal run]`,
   driver 620.70.10) parity 1.86e-7, prefix 2.16e-7. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-masked-cache/`. Full CPU `make test-ml`,
+  `snowmoon-stage4-masked-cache/`. Full CPU `make test-ml`,
   layers, module lifetime, docs checks, and clean Modal L4 transformer +
   non-causal encoder tests (`[private Modal run]`) passed.
 - Extended Stage 4 training/resume with native BF16 CUDA mixed precision:
@@ -2765,7 +2765,7 @@ behavior alone does not prove native mixed-precision acceleration.
   max errors `0`, median step `5.503 ms` (`16319.96` tok/s) vs FP32
   `8.215 ms` (`10618.54` tok/s) in the same run, `probe_dtype=bfloat16`;
   CPU `all` reports mixed skipped. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-mixed/`.
+  `snowmoon-stage4-mixed/`.
 - Added native FP16 Stage 4 training/resume with `sm.autocast("float16")` and
   `sm.optim.GradScaler` (`initial_scale=4096`, `growth_interval=8`), saving and
   restoring scaler state (`scale` and `growth_tracker`) alongside parameters and
@@ -2776,19 +2776,19 @@ behavior alone does not prove native mixed-precision acceleration.
   parameter/optimizer/loss/validation/scale/tracker max errors `0`; median step
   `8.760 ms` (`8335.58 tok/s`), peak allocated `155,466,752` bytes. CPU `all`
   reports FP16 skipped. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-fp16/`. Expanded `GradScaler` coverage
+  `snowmoon-stage4-fp16/`. Expanded `GradScaler` coverage
   across SGD, Adam, AdamW, Adamax, NAdam, Adadelta, Adafactor, Shampoo, Muon,
   and SOAP: scaled updates match plain unscaled updates, non-finite gradients
   skip atomically without parameter writes, and scale backoff is verified; CPU
   and Modal L4 (`[private Modal run]`) passed. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-gradscaler-optimizers/`. Added
+  `snowmoon-stage3-gradscaler-optimizers/`. Added
   `sm.optim.MasterWeights(parameters)`: dense low-precision/CPU-CUDA source
   parameters mapped to independent FP32 master leaves, model/master load and
   copy-back with dtype rounding, atomic gradient validation/sync, AdamW step
   parity, and validated checkpoint state/prepare/load; documented in
   `grad-scaler.md`/guide and tested on CPU and L4 CUDA in
   `tests/optim/master_weights_test.lua`; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-master-weights/`. Extended coverage
+  `snowmoon-stage3-master-weights/`. Extended coverage
   with GradScaler+MasterWeights integration: syncing scaled source gradients,
   FP32 AdamW step parity, overflow atomic skip/scale backoff, and low-precision
   copy-back; CPU and L4 CUDA (`[private Modal run]`) passed. Added
@@ -2804,12 +2804,12 @@ behavior alone does not prove native mixed-precision acceleration.
   `total_gpu_ms`/`total_cpu_ms`; rejects nested profiling/capture/replay,
   cleans up events after errors, and is documented/tested on CPU host and L4
   CUDA (`tests/autograd/testing_test.lua`); evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cuda-profile/`. Refined
+  `snowmoon-stage3-cuda-profile/`. Refined
   `profile_cuda` to pass the registry view flag and skip event creation for
   metadata/view operations, reporting their calls with zero GPU time and
   attributing nested GPU work to the nearest timing parent; added CUDA
   zero-time reshape assertion in `testing_test.lua`; evidence refreshed in
-  `/path/to/workspace/projects/snowmoon-stage3-cuda-profile/`. Used the profiler on
+  `snowmoon-stage3-cuda-profile/`. Used the profiler on
   eager CPU TinyStories GPT-Neo forward (`matmul` dominates at 65 calls /
   ~71 ms; attention `where`+`softmax` next) to identify a broadcast-mask
   `cpu.where` row fast path: when a branch is contiguous and the other is a
@@ -2825,7 +2825,7 @@ behavior alone does not prove native mixed-precision acceleration.
   (~19.7x), and single-run GPT-Neo forward profile `softmax` exclusive
   `9.53 -> 1.14 ms` (total `95.57 -> 88.92 ms`). Full CPU `make test-ml` and
   `make test-rock` green; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-softmax-scratch/`. Added a
+  `snowmoon-stage3-cpu-softmax-scratch/`. Added a
   direct causal attention path for full square float32 attention with
   `scale = 1` (GPT-Neo unscaled attention), avoiding redundant row-mask
   `where` ops while retaining the generic path for masks/bias/GQA/other scales;
@@ -2835,7 +2835,7 @@ behavior alone does not prove native mixed-precision acceleration.
   pretrained parity/prefill/decode checks (`[private Modal run]`,
   prefill `10.703 ms`, decode `6.530 ms`) passed; full CPU `make test-ml` and
   `make test-rock` green. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-attention-scale1/`. Optimized pure
+  `snowmoon-stage3-attention-scale1/`. Optimized pure
   CPU non-narrow dense matmul in `backend/cpu/matmul.lua` with output-row
   blocking (four rows initially, extended to eight rows plus four-row/scalar
   tails): each right-hand value is loaded once per k step for the block,
@@ -2847,7 +2847,7 @@ behavior alone does not prove native mixed-precision acceleration.
   tied-finetune CPU fixture parity passed. Added blocked/transposed/batched
   row-block tests to `tests/ops/matmul_test.lua`; full CPU `make test-ml` and
   `make test-rock` green; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-matmul-row-tiling/`. Tried
+  `snowmoon-stage3-cpu-matmul-row-tiling/`. Tried
   two-step inner-loop unrolling in the blocked matmul and reverted after engine
   benchmarks regressed (`2.6608 -> 2.8442 ms`, GPT-Neo `42.225 -> 45.230 ms`).
   Ran the accepted Phase 0B CPU regression gate on the optimized candidate:
@@ -2860,7 +2860,7 @@ behavior alone does not prove native mixed-precision acceleration.
   bias, GQA, offsets, non-float32; added fast-vs-generic output/gradient parity
   coverage for scales `0`, `0.5`, `-1.25`, and focused CPU/L4 CUDA tests passed
   (`[private Modal run]`); evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-attention-scaled-fast-path/`. Lowered
+  `snowmoon-stage3-attention-scaled-fast-path/`. Lowered
   the CUDA fused causal-softmax width threshold from `>128` to all positive
   widths `<=1024`; the warp-row kernel now covers widths 2/13/64/128 as well
   as 129/257/512/1024, with allocation/stat-retention, mask/dropout/offset,
@@ -2868,7 +2868,7 @@ behavior alone does not prove native mixed-precision acceleration.
   median improved `10.703 -> 9.363 ms` with parity preserved (`prompt error
   4.34e-5`, all generation/beam flags true) and peak CUDA allocation dropped
   `366,808,832 -> 361,947,904` bytes; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-causal-softmax-small-widths/`.
+  `snowmoon-stage4-cuda-causal-softmax-small-widths/`.
   Added a single-query full-visibility causal attention fast path for
   `query_offset >= keys - 1` with no mask/bias/dropout, routing directly through
   score scale/divisor, softmax, and value product (and skipping the identity
@@ -2878,7 +2878,7 @@ behavior alone does not prove native mixed-precision acceleration.
   pretrained parity remains green (`[private Modal run]`, all generation/
   beam flags true; peak allocation `361,602,304` bytes; decode/prefill timing
   within run-to-run noise). Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-single-query-causal-attention/`.
+  `snowmoon-stage4-single-query-causal-attention/`.
   Added fused CUDA inference LayerNorm affine support in the existing
   warp-row kernels (`layer_norm_affine_rows`, optional weight/bias pointers)
   for untracked eager float32 contiguous rows width `<=512`, with composition
@@ -2888,7 +2888,7 @@ behavior alone does not prove native mixed-precision acceleration.
   `9.363 -> 8.821 ms` and decode `6.623 -> 5.224 ms` with unchanged fixture
   errors and all parity flags true; peak CUDA allocation dropped
   `361,947,904 -> 352,041,472` bytes. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-layernorm-affine-inference/`.
+  `snowmoon-stage4-cuda-layernorm-affine-inference/`.
   Added fused CUDA tanh-approximation GELU forward/backward kernels
   (`gelu_tanh` internal op, `sm_gelu_tanh_forward/backward`) for contiguous
   eager float32 inputs with analytic derivative backward, composition fallback
@@ -2900,21 +2900,21 @@ behavior alone does not prove native mixed-precision acceleration.
   and `decode 5.224 -> 4.433 ms`, peak allocation `352,041,472 -> 299,254,272`
   bytes, with fixture errors below tolerance (`prompt 3.76e-5`, `cached 5.33e-5`)
   and all parity flags true. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-gelu-tanh/`. Extended the fused
+  `snowmoon-stage4-cuda-gelu-tanh/`. Extended the fused
   CUDA tanh GELU op to contiguous BF16 inputs/outputs under explicit
   `sm.autocast({ activations = "bfloat16" })`, decoding/encoding BF16 and
   returning FP32 gradients with composition fallback for other policies,
   strided gradients, transforms, and capture; added BF16 autocast forward/
   backward/dtype coverage to `gelu_test.lua` and verified L4 CUDA
   (`[private Modal run]`); evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-gelu-tanh-bf16/`. Added fused
+  `snowmoon-stage4-cuda-gelu-tanh-bf16/`. Added fused
   CUDA RMSNorm forward/backward kernels (`sm_rms_norm_forward/backward` plus
   weight-gradient reduction) and internal `rms_norm_cuda_rows` op for
   contiguous eager float32 input/weight rows width `<=512`, with CPU/CUDA
   LibTorch fixture parity and BF16/JVP/JIT composition fallbacks; L4
   microbenchmark on `{4,24,64}` moved forward `0.260 -> 0.040 ms` (~6.5x) and
   `sm.grad` gradient `3.720 -> 1.700 ms` (~2.2x); evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-rmsnorm-fused/`. Extended fused
+  `snowmoon-stage4-cuda-rmsnorm-fused/`. Extended fused
   CUDA RMSNorm to BF16 inputs/outputs and FP32/BF16 weight combinations with
   FP32 gradients; existing exact BF16 output fixture and added BF16 gradient
   dtype/finiteness checks pass on CPU/L4 (`[private Modal run]`). Added fused
@@ -2925,7 +2925,7 @@ behavior alone does not prove native mixed-precision acceleration.
   CPU/CUDA parity coverage in `softmax_test.lua`; L4 `{4,24,256}`
   microbenchmark moved forward `0.660 -> 0.119 ms` and `sm.grad` gradient
   `1.925 -> 1.260 ms`; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-log-softmax/`. Extended CUDA
+  `snowmoon-stage4-cuda-log-softmax/`. Extended CUDA
   LayerNorm affine fusion to tracked float32 contiguous rows width `<=512` via
   `layer_norm_affine_cuda_rows` (fused forward normalize+affine with saved
   statistics, fused weight/bias gradient reduction kernel, existing
@@ -2934,7 +2934,7 @@ behavior alone does not prove native mixed-precision acceleration.
   training `total_step` median improved `8.101 -> 7.099 ms` (forward
   `2.736 -> 2.479`, backward `4.996 -> 4.299`) with identical validation
   trajectory/resume parity; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-layernorm-affine-training/`.
+  `snowmoon-stage4-cuda-layernorm-affine-training/`.
 - Resolved the external pretrained-inference blocker with a real pinned
   HuggingFace GPT-Neo checkpoint: added `examples/tinystories/gpt_neo.lua`,
   `benchmarks/stage4/pretrained.lua`, `prepare_tinystories.py`,
@@ -2998,7 +2998,7 @@ behavior alone does not prove native mixed-precision acceleration.
   (`[private Modal run]`) prompt `4.39e-5`, cached `1.35e-4`, cold
   forward `14.47 s` vs warmed `46.66 ms` (first call compiles the CUDA kernels);
   evidence updated in
-  `/path/to/workspace/projects/snowmoon-stage4-pretrained-tinystories/`.
+  `snowmoon-stage4-pretrained-tinystories/`.
   Tried a fused qkv projection in an alternating same-process CPU microbenchmark;
   two runs disagreed in direction (135.227->128.976 ms and 163.867->171.703 ms
   full prompt), so the experiment was reverted rather than claiming an unstable
@@ -3006,7 +3006,7 @@ behavior alone does not prove native mixed-precision acceleration.
   on L4, `[private Modal run]` and `[private Modal run]` unit) are
   preserved in evidence logs. Weights remain
   external, not committed; fixture provenance/hashes are recorded. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-pretrained-tinystories/`.
+  `snowmoon-stage4-pretrained-tinystories/`.
 - **Checkpoint-resume parity:** compare an uninterrupted N-step run against a
   halfway save/restart in a fresh process and continuation. Compare parameters,
   optimizer state, loss, RNG state, data position, and scheduler/scaler state
@@ -3030,32 +3030,32 @@ behavior alone does not prove native mixed-precision acceleration.
   Makefile CPU gate, and release check; `tests/data/jsonl_test.lua`,
   `make test-ml`, `make test-rock`, layers (314 files), and docs checks (`277`
   pages / `528` API symbols) passed. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-jsonl-source/`. Added checkpointable
+  `snowmoon-stage4-jsonl-source/`. Added checkpointable
   `sm.data.csv(path, options)` source built on `sm.data.lines` with strict
   single-line RFC 4180 parsing, doubled-quote handling, configurable
   delimiter/quote, optional header skip/access, derived fingerprint, cursor
   validation after header, malformed byte-offset errors, idempotent close, and
   stream/checkpoint restore compatibility; exported `sm.data.csv`, added to
   rockspec/docs/Makefile/release check, tests in `tests/data/csv_test.lua`;
-  evidence in `/path/to/workspace/projects/snowmoon-stage4-csv-source/`. Added
+  evidence in `snowmoon-stage4-csv-source/`. Added
   checkpointable `sm.data.shard(source, { index = i, count = n })` wrapper
   keeping deterministic strided records while preserving wrapped-source
   cursor validation, derived shard fingerprint, atomic error propagation,
   idempotent close delegation, and stream/checkpoint restore compatibility;
   exported through `sm.data.shard`, documented, tested in
   `tests/data/shard_test.lua` and wired into CPU/release gates; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-sharded-source/`. Added
+  `snowmoon-stage4-sharded-source/`. Added
   `sm.data.pad_sequence(sequences, { padding_value = 0 })` for batch-first
   padding/stacking of dense same-rank tensor sequences (dtype/device validation,
   empty leading lengths, bool/integer/float support, detached output) and
   documented it as a stream collate helper; tests in
   `tests/data/pad_sequence_test.lua` passed on CPU and L4 CUDA; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-pad-sequence/`. Added
+  `snowmoon-stage4-pad-sequence/`. Added
   `sm.data.pack_sequences(sequences, { length, separator, padding_value,
   drop_last })` for fixed-length packed token rows with separators, partial-row
   padding/drop_last, empty-sequence handling, dtype/device validation, and
   detached output; CPU/L4 tests passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-pack-sequences/`.
+  `snowmoon-stage4-pack-sequences/`.
 
 - **CUDA residual/bias fusion (uncommitted):** Added internal ternary `add3`
   pointwise CUDA/CPU op (broadcast strides, backward unbroadcasting, JIT) and
@@ -3064,7 +3064,7 @@ behavior alone does not prove native mixed-precision acceleration.
   `prefill 6.303 -> 5.695 ms`, `decode 4.433 -> 3.931 ms`, peak allocation
   `299,254,272 -> 292,209,152` bytes, parity preserved within `5e-4`; added
   `tests/ops/add3_test.lua` (CPU/CUDA). Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-residual-bias-fusion/`.
+  `snowmoon-stage4-cuda-residual-bias-fusion/`.
 
 - **CUDA fused RoPE apply (uncommitted):** Added `rope_apply_cuda` internal op
   and strided-table/input CUDA kernel for contiguous eager float32 full-width
@@ -3074,7 +3074,7 @@ behavior alone does not prove native mixed-precision acceleration.
   fast-vs-composition forward/gradient parity assertions in `rope_test.lua`;
   L4 `{2,4,32,16}` microbenchmark moved forward `0.882 -> 0.124 ms` and
   `sm.grad` gradient `2.539 -> 0.857 ms`; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-rope-apply/`. Extended fused RoPE
+  `snowmoon-stage4-cuda-rope-apply/`. Extended fused RoPE
   apply to BF16 I/O (with FP32 gradients) under the same full-width table/strided
   path; added BF16 forward parity validation in `rope_test.lua` and L4 CUDA
   pass (`[private Modal run]`).
@@ -3085,7 +3085,7 @@ behavior alone does not prove native mixed-precision acceleration.
   `allocations`/`allocated_bytes` via a temporary `tensor.empty` observer
   restored on all paths; added CPU/CUDA assertions in `testing_test.lua` and
   documentation updates; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-profile-hook/`.
+  `snowmoon-stage3-profile-hook/`.
 
 - **Stage 4 Llama-style workload (uncommitted):** Added
   `benchmarks/stage4/llama.lua` and `llama_modal.cjs` for a deterministic
@@ -3097,14 +3097,14 @@ behavior alone does not prove native mixed-precision acceleration.
   `checkpoint_parameter_error=0`, `checkpoint_logits_error=0`,
   `cached_max_error=1.91e-6`, `decode_max_error=8.58e-6`; timing printed
   (`forward 2.81 ms`, `backward 4.35 ms`, `total_step 7.10 ms` on L4).
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-llama-workload/`.
+  Evidence in `snowmoon-stage4-llama-workload/`.
 
 - **CUDA SwiGLU fusion (uncommitted):** Added public `sm.nn.swiglu(gate, up)`
   with fused CUDA float32 forward/backward kernels (one launch computes both
   gate/up gradients) and composition fallback for other devices/dtypes/layouts/
   transforms/capture; updated Llama Stage 4 workload to use it and added
   `tests/nn/swiglu_test.lua`; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-swiglu/`. Extended fused swiglu
+  `snowmoon-stage4-cuda-swiglu/`. Extended fused swiglu
   to BF16 I/O under explicit `sm.autocast({ activations = "bfloat16" })` with
   FP32 gradients and composition fallback; added BF16 dtype/gradient/finite
   checks in `swiglu_test.lua`; added fused CPU float32 SwiGLU forward/backward
@@ -3117,7 +3117,7 @@ behavior alone does not prove native mixed-precision acceleration.
   `layer_norm.backward_affine_input` and the tracked affine LayerNorm backward
   rule. Added CPU/CUDA `layer_norm_test` parity/gradient/JVP/JIT coverage; L4
   focused test passed (`[private Modal run]`); evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-layernorm-fused-backward/`.
+  `snowmoon-stage4-cuda-layernorm-fused-backward/`.
 
 - **Resize2d JIT support (uncommitted):** Added internal
   `resize_axis_lookup` op and backend table generator (index/weight tensors with
@@ -3125,7 +3125,7 @@ behavior alone does not prove native mixed-precision acceleration.
   nearest/bilinear resize traces/replays and differentiates under `sm.jit`;
   added compiled nearest/bilinear and gradient checks to `resize2d_test.lua`;
   CPU/L4 CUDA passed (`[private Modal run]`); evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-resize2d-jit/`. Added a
+  `snowmoon-stage4-resize2d-jit/`. Added a
   `resize_axis_lookup` batching rule sharing the logical lookup table per
   mapped example and lifting it through indexed rules, so `sm.vmap(resize2d)`
   works for nearest/bilinear; added CPU/CUDA mapped parity checks and refreshed
@@ -3139,7 +3139,7 @@ behavior alone does not prove native mixed-precision acceleration.
   without overwriting existing paths; added
   `tests/release/stage4_regression_test.sh` to the CPU gate and documented the
   workflow; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-regression-checker/`.
+  `snowmoon-stage4-regression-checker/`.
 
 - **R3 packaging coverage (uncommitted):** Added
   `tests/release/rockspec_coverage.lua` asserting every
@@ -3148,7 +3148,7 @@ behavior alone does not prove native mixed-precision acceleration.
   `tests/release/check.sh` with layer-norm, resize2d, GELU, softmax, add3,
   saved-version stress, profiling, and master-weight tests; `sh -n` and
   full CPU gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-release-packaging/`.
+  `snowmoon-stage4-release-packaging/`.
 
 - **CPU fused weighted RMSNorm (uncommitted):** Added internal
   `rms_norm_weighted_cpu_rows` with fused float32 row forward, input-gradient,
@@ -3160,7 +3160,7 @@ behavior alone does not prove native mixed-precision acceleration.
   `rms_norm_test.lua`, and extended `saved_versions_stress.lua` for the weighted
   CPU op and unweighted `rms_norm_cpu_rows`; CPU passed, and L4 CUDA parity
   passed (`[private Modal run]`); evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-rmsnorm-weighted/`.
+  `snowmoon-stage3-cpu-rmsnorm-weighted/`.
 
 - **CPU fused affine LayerNorm (uncommitted):** Added internal
   `layer_norm_affine_cpu_rows` with fused float32 row forward, input-gradient,
@@ -3173,7 +3173,7 @@ behavior alone does not prove native mixed-precision acceleration.
   input gradients) to `layer_norm_test.lua`, and split the CPU saved-version
   stress labels for affine and bias-free LayerNorm; CPU suite passed, and L4
   CUDA LayerNorm/RMSNorm parity passed (`[private Modal run]`); evidence
-  in `/path/to/workspace/projects/snowmoon-stage3-cpu-layernorm-affine/`.
+  in `snowmoon-stage3-cpu-layernorm-affine/`.
 
 - **C3 large-matrix CPU eigh (uncommitted):** Replaced the direct eager CPU
   eigen backend's fixed-sweep-only path with Householder tridiagonalization +
@@ -3188,7 +3188,7 @@ behavior alone does not prove native mixed-precision acceleration.
   float32 direct timing was `0.341–0.380 ms` across runs vs temporary
   fixed-Jacobi baseline `1.801 ms` (~4.7–5.3x), with `n=9..64`
   float32/float64 reconstruction and orthogonality checks passing. Full CPU/Modal checks recorded in
-  `/path/to/workspace/projects/snowmoon-stage2-cpu-eigh-householder/`.
+  `snowmoon-stage2-cpu-eigh-householder/`.
 
 - **C3 large-matrix CPU SVD (uncommitted):** Added a direct CPU Gram-matrix
   path in `backend/cpu/svd.lua` for `min(M,N) > 8` well-conditioned matrices,
@@ -3204,7 +3204,7 @@ behavior alone does not prove native mixed-precision acceleration.
   fixed-Jacobi baseline `1.976 -> 0.612–0.758 ms` (~2.6–3.2x) and `n=64`
   from `13.973 -> 3.160 ms` (~4.4x), with `n=9..64` checks passing. Full
   CPU/Modal checks recorded in
-  `/path/to/workspace/projects/snowmoon-stage2-cpu-svd-gram/`.
+  `snowmoon-stage2-cpu-svd-gram/`.
 
 - **CPU fused affine GroupNorm/InstanceNorm (uncommitted):** Added internal
   `group_norm_affine_cpu_rows` and fused float32 CPU kernels in
@@ -3220,7 +3220,7 @@ behavior alone does not prove native mixed-precision acceleration.
   `2x32x8x8` groups=4 forward+backward `3.483 -> 1.539 ms` (~2.26x);
   channels-last `2x8x8x32` groups=4 `10.638 -> 1.412 ms` (~7.5x). Focused and
   full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-groupnorm-affine/`.
+  `snowmoon-stage3-cpu-groupnorm-affine/`.
 
 - **Stage 4 Llama mixed-precision option (uncommitted):** Extended
   `benchmarks/stage4/llama.lua` with an optional `bfloat16` precision argument
@@ -3231,7 +3231,7 @@ behavior alone does not prove native mixed-precision acceleration.
   passed both `float32` and `bfloat16` with parameter/logit checkpoint errors
   `0`, cached error `1.91e-6`, decode error `8.58e-6`, and mixed median step
   `9.10 ms` (single-run diagnostic; no speedup claim). Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-llama-mixed/`.
+  `snowmoon-stage4-llama-mixed/`.
 
 - **C4 vmap fallback unmapped outputs (uncommitted):** Extended the eager
   `sm.vmap` autograd/transform fallback to support `out_axes = false` for
@@ -3239,7 +3239,7 @@ behavior alone does not prove native mixed-precision acceleration.
   varying or mismatched-shape/dtype/device results; added CPU/CUDA
   `tests/jit/vmap_test.lua` coverage for a mixed mapped-gradient + constant
   unmapped output and rejection of mapped results under `out_axes = false`.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage2-vmap-fallback-out-axes/`.
+  Evidence in `snowmoon-stage2-vmap-fallback-out-axes/`.
 
 - **CPU fused BatchNorm eval (uncommitted):** Added internal
   `batch_norm_eval_cpu_rows` and fused float32 CPU evaluation kernels in
@@ -3252,7 +3252,7 @@ behavior alone does not prove native mixed-precision acceleration.
   saved-version stress checks. CPU `4x24x64` eval forward+backward median
   moved `1.396 -> 1.346 ms` (~3.6%, modest); focused/full CPU and test-rock
   gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-batchnorm-eval/`.
+  `snowmoon-stage3-cpu-batchnorm-eval/`.
 
 - **CPU fused bias-free LayerNorm (uncommitted):** Added internal
   `layer_norm_weighted_cpu_rows` and fused float32 CPU kernels in
@@ -3265,7 +3265,7 @@ behavior alone does not prove native mixed-precision acceleration.
   affine, and unweighted normalization rows. CPU bias-free `4x24x64`
   forward+backward median moved `1.445 -> 1.279 ms` (~11.5%); full CPU and
   test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-layernorm-weighted/`.
+  `snowmoon-stage3-cpu-layernorm-weighted/`.
 
 - **C4 internal add3 forward/higher-order support (uncommitted):** Added
   broadcast-aware JVP tangent summation and `higher_order = true` linear
@@ -3273,7 +3273,7 @@ behavior alone does not prove native mixed-precision acceleration.
   gap for GPT-Neo residual/bias fusion; extended `tests/ops/add3_test.lua`
   with broadcast tangent JVP and reverse-over-reverse zero-curvature checks.
   CPU/L4 validation and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-add3-jvp-higher-order/`.
+  `snowmoon-stage2-add3-jvp-higher-order/`.
 
 - **C4 internal swiglu forward/higher-order support (uncommitted):** Replaced
   the internal `swiglu` operator's `jvp=false` contract with tangent rules
@@ -3281,7 +3281,7 @@ behavior alone does not prove native mixed-precision acceleration.
   gate/up partials; added direct internal JVP and reverse-over-reverse parity
   checks against composition in `tests/nn/swiglu_test.lua`. CPU/Modal and full
   CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-swiglu-jvp-higher-order/`.
+  `snowmoon-stage2-swiglu-jvp-higher-order/`.
 
 - **Stage 4 Llama BF16-activation workload (uncommitted):** Extended
   `benchmarks/stage4/llama.lua` to accept `bfloat16_activations` on CUDA,
@@ -3292,7 +3292,7 @@ behavior alone does not prove native mixed-precision acceleration.
   cached error `3.10e-6`, decode error `4.29e-6`, median step `8.77 ms`
   (single-run diagnostic), exercising fused BF16 RMSNorm/RoPE/SwiGLU paths.
   Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-llama-bf16-activations/`.
+  `snowmoon-stage4-llama-bf16-activations/`.
 
 - **C4 transform JVP/HVP coverage (uncommitted):** Added CPU/CUDA test coverage
   for SwiGLU, GroupNorm, Resize2d bilinear/nearest, and RoPE public forward-mode
@@ -3300,7 +3300,7 @@ behavior alone does not prove native mixed-precision acceleration.
   checks plus reverse-of-JVP vs JVP-of-grad HVP parity. All four tests passed
   on CPU and Modal L4 (`[private Modal run]`, driver 620.70.10); full
   CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-transform-jvp-coverage/`.
+  `snowmoon-stage2-transform-jvp-coverage/`.
 
 - **Stage 3 BF16 LayerNorm support (uncommitted):** Added BF16 input support
   to `nn/layer_norm.lua` by promoting input to FP32 for normalization/affine
@@ -3311,7 +3311,7 @@ behavior alone does not prove native mixed-precision acceleration.
   parameter-gradient parity tests against FP32-cast references in
   `layer_norm_test.lua`; CPU/Modal focused tests and full CPU/test-rock gates
   passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-bf16-layernorm/`.
+  `snowmoon-stage4-bf16-layernorm/`.
 
 - **Stage 4 TinyGPT BF16-activation workload (uncommitted):** Added a
   `bfloat16_activations` mode to `benchmarks/stage4/workload.lua` using BF16
@@ -3321,7 +3321,7 @@ behavior alone does not prove native mixed-precision acceleration.
   620.70.10) passed loss decrease `3.257465 -> 2.901972` and fresh-process
   resume errors all `0` (16 steps, 3 workers), exercising BF16 LayerNorm/
   attention/loss paths; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-workload-bf16-activations/`.
+  `snowmoon-stage4-workload-bf16-activations/`.
 
 - **C4 internal log_softmax_cuda JVP/higher-order support (uncommitted):**
   Added probability-based tangent and higher-order reverse rules to the CUDA
@@ -3329,7 +3329,7 @@ behavior alone does not prove native mixed-precision acceleration.
   and reverse-of-JVP/JVP-of-grad parity tests in `softmax_test.lua`; Modal L4
   focused test (`[private Modal run]`) and full CPU/test-rock gates
   passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-logsoftmax-cuda-jvp/`.
+  `snowmoon-stage2-logsoftmax-cuda-jvp/`.
 
 - **Stage 3 CPU BF16 RMSNorm/GroupNorm fusion (uncommitted):** Extended CPU
   eager fused `RMSNorm` weighted/unweighted and `GroupNorm`/`InstanceNorm`
@@ -3338,7 +3338,7 @@ behavior alone does not prove native mixed-precision acceleration.
   parity and fallbacks; added BF16 input-gradient dtype/finite checks in
   `group_norm_test.lua` while existing `rms_norm_test.lua` BF16 gradient/output
   coverage exercises the new path. Full CPU/test-rock and docs gates passed;
-  evidence in `/path/to/workspace/projects/snowmoon-stage3-cpu-bf16-normalization/`.
+  evidence in `snowmoon-stage3-cpu-bf16-normalization/`.
 
 - **Stage 3 CPU cast fast path / BF16 BatchNorm eval (uncommitted):** Added a
   contiguous-source fast path to `backend/cpu/cast.lua` that indexes input
@@ -3348,7 +3348,7 @@ behavior alone does not prove native mixed-precision acceleration.
   BF16 BatchNorm eval `4x24x64` forward+backward median moved
   `14.46 -> 12.62 ms` (~12.7%); focused cast/BatchNorm, full CPU/test-rock,
   and docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-cast-fastpath/`.
+  `snowmoon-stage3-cpu-cast-fastpath/`.
 
 - **Stage 3 CPU BF16 conversion scratch reuse (uncommitted):** Replaced
   per-value `ffi.new` float32/uint32 union allocations in
@@ -3357,7 +3357,7 @@ behavior alone does not prove native mixed-precision acceleration.
   moved `12.62 -> 8.83 ms` (~30% incremental; `14.46 -> 8.83 ms` vs earlier
   cast/layout path), with BF16 storage/cast/RMSNorm/GroupNorm/BatchNorm checks
   and full CPU/test-rock gates passing; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-bf16-scratch/`.
+  `snowmoon-stage3-cpu-bf16-scratch/`.
 
 - **Stage 3 CPU BF16 cast bit-loop fast path (uncommitted):** Specialized
   contiguous CPU `float32 <-> bfloat16` casts in `backend/cpu/cast.lua` using
@@ -3367,7 +3367,7 @@ behavior alone does not prove native mixed-precision acceleration.
   moved `8.83 -> 1.35 ms` (~6.5x incremental; `14.46 -> 1.35 ms` vs original
   cast/layout path), with BF16 storage/cast/normalization tests and full
   CPU/test-rock gates passing; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-bf16-cast-fastpath/`.
+  `snowmoon-stage3-cpu-bf16-cast-fastpath/`.
 
 - **Stage 3 BF16 GELU fallback support (uncommitted):** Added an FP32
   promotion/BF16-output fallback for GELU tanh and exact forms when native
@@ -3375,7 +3375,7 @@ behavior alone does not prove native mixed-precision acceleration.
   BF16 without activation scope), preserving FP32 gradients; added BF16
   tanh/exact output and gradient parity tests in `gelu_test.lua`. CPU/Modal
   focused tests and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-bf16-gelu/`.
+  `snowmoon-stage4-bf16-gelu/`.
 
 - **Stage 3 BF16 activation fallbacks (uncommitted):** Added FP32-promotion/
   BF16-output fallbacks for `sm.nn` `relu`, `leaky_relu`, `elu`, `selu`,
@@ -3383,21 +3383,21 @@ behavior alone does not prove native mixed-precision acceleration.
   kernel, preserving FP32 gradients; added exact BF16 output/reference and
   gradient dtype/finite checks in `activation_modules_test.lua`. CPU/Modal
   focused tests and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-bf16-activations/`.
+  `snowmoon-stage3-cpu-bf16-activations/`.
 
 - **Stage 3 BF16 SwiGLU fallback (uncommitted):** Added FP32-promotion/
   BF16-output fallback for BF16 `sm.nn.swiglu(gate, up)` input pairs when the
   native fused CUDA activation-storage path is unavailable, preserving FP32
   gradients; added BF16 exact output and capacity/input-gradient parity checks
   in `swiglu_test.lua`. CPU/Modal focused tests and full CPU/test-rock gates
-  passed; evidence in `/path/to/workspace/projects/snowmoon-stage3-bf16-swiglu/`.
+  passed; evidence in `snowmoon-stage3-bf16-swiglu/`.
 
 - **Stage 3 CPU BF16 Linear fallback (uncommitted):** Added CPU `sm.nn.Linear`
   BF16-input/FP32-weight promotion to FP32 with BF16 output cast and FP32
   gradients, preserving affine bias; added exact BF16 output/reference and
   gradient dtype/finite checks in `tests/nn/linear_test.lua`. Full CPU and
   test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-bf16-linear/`.
+  `snowmoon-stage3-cpu-bf16-linear/`.
 
 - **Stage 4 CUDA BF16 fused LayerNorm kernels (uncommitted):** Added
   `sm_layer_norm_bf16` kernels (narrow/wide forward, narrow/wide affine input
@@ -3409,7 +3409,7 @@ behavior alone does not prove native mixed-precision acceleration.
   validation `3.257465 -> 2.901972`, resume errors `0`, and median step
   `6.89 ms` (vs earlier `7.57–8.70 ms` same mode, single-run diagnostic).
   Full CPU/test-rock and docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-bf16-layernorm-kernel/`.
+  `snowmoon-stage4-cuda-bf16-layernorm-kernel/`.
 
 - **C4 internal rope_apply_cuda JVP/higher-order support (uncommitted):**
   Added orthogonal tangent/adjoint rules to the internal fused CUDA RoPE
@@ -3417,7 +3417,7 @@ behavior alone does not prove native mixed-precision acceleration.
   JVP finite-difference and reverse-of-JVP/JVP-of-grad parity tests in
   `rope_test.lua`; Modal L4 focused test (`[private Modal run]`) and
   full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-rope-cuda-jvp/`.
+  `snowmoon-stage2-rope-cuda-jvp/`.
 
 - **Stage 4 CUDA BF16 bias-free LayerNorm (uncommitted):** Added
   `layer_norm_weighted_bf16_rows`/`layer_norm_weighted_bf16_cuda_rows` ops and
@@ -3425,7 +3425,7 @@ behavior alone does not prove native mixed-precision acceleration.
   weight-only backward; extended CUDA `layer_norm_test` BF16 weighted checks
   with weight-gradient parity. Modal L4 focused test
   (`[private Modal run]`) and full CPU/test-rock gates passed; evidence
-  in `/path/to/workspace/projects/snowmoon-stage4-cuda-bf16-weighted-layernorm/`.
+  in `snowmoon-stage4-cuda-bf16-weighted-layernorm/`.
 
 - **Stage 4 Llama Modal launcher precision selection (uncommitted):** Extended
   `benchmarks/stage4/llama_modal.cjs` with an optional validated precision
@@ -3433,7 +3433,7 @@ behavior alone does not prove native mixed-precision acceleration.
   through to `llama.lua cuda <precision>`; documented and verified with the
   official Modal launcher on L4 (`[private Modal run]`, driver
   620.70.10), matching the direct workload precision result. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-llama-modal-precision/`.
+  `snowmoon-stage4-llama-modal-precision/`.
 
 - **Stage 4 E2 reusable Llama HF mapping example (uncommitted):** Added
   `examples/llama/llama_model.lua` with HuggingFace Llama config validation,
@@ -3441,7 +3441,7 @@ behavior alone does not prove native mixed-precision acceleration.
   Safetensors loading), cached forward, and `from_pretrained`; added
   `tests/nn/llama_model_test.lua` and wired CPU/release checks. Focused
   CPU/Modal and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-llama-model-mapping/`.
+  `snowmoon-stage4-llama-model-mapping/`.
 
 - **E1 CSV multiline quoted records (uncommitted):** Extended
   `snowmoon/data/csv.lua` to continue reading physical lines while a quoted
@@ -3449,7 +3449,7 @@ behavior alone does not prove native mixed-precision acceleration.
   error messages, cursor/stream restore, and fingerprint behavior; added
   multiline record and unterminated multiline error tests to `csv_test.lua`.
   Full CPU/test-rock and docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-csv-multiline/`.
+  `snowmoon-stage4-csv-multiline/`.
 
 - **Stage 4 Llama benchmark shared model module (uncommitted):** Refactored
   `benchmarks/stage4/llama.lua` to build its decoder through the reusable
@@ -3457,7 +3457,7 @@ behavior alone does not prove native mixed-precision acceleration.
   `{caches=...}`), preserving exact CPU metrics (initial/final loss,
   checkpoint/logit errors, cache parity); verified with official Modal
   precision launcher and full gates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-llama-model-refactor/`.
+  `snowmoon-stage4-llama-model-refactor/`.
 
 - **Stage 4 E3 cached TinyStories generation CLI (uncommitted):** Added
   `examples/tinystories/generate.lua` supporting cached greedy/temperature/
@@ -3465,14 +3465,14 @@ behavior alone does not prove native mixed-precision acceleration.
   loading, context limits, EOS stopping, and CLI validation; added synthetic
   tokenizer/model generation test in `tests/nn/tinystories_generate_test.lua`
   and wired CPU/release checks. Full CPU/test-rock and docs gates passed;
-  evidence in `/path/to/workspace/projects/snowmoon-stage4-tinystories-generate/`.
+  evidence in `snowmoon-stage4-tinystories-generate/`.
 
 - **Stage 4 CUDA BF16 Linear promotion fallback (uncommitted):** Extended the
   BF16-input/FP32-weight Linear promotion fallback to CUDA when no autocast
   scope is active, retaining native mixed-matmul behavior under BF16 autocast.
   Verified parity on CPU and Modal L4 (`[private Modal run]`, driver
   620.70.10); full CPU/test-rock and docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-bf16-linear/`.
+  `snowmoon-stage4-cuda-bf16-linear/`.
 
 - **Stage 4 BF16 convolution fallback (uncommitted):** Added BF16-input/
   FP32-weight promotion fallback to `Conv1d`/`Conv2d`/`Conv3d` outside active
@@ -3480,47 +3480,47 @@ behavior alone does not prove native mixed-precision acceleration.
   gradients; extended `conv2d_test` with BF16 output/input/weight/bias
   gradient parity and smoke-checked Conv1d/Conv3d BF16 paths. Focused CPU/Modal
   and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-bf16-conv-fallback/`.
+  `snowmoon-stage3-bf16-conv-fallback/`.
 
 - **Stage 3 BF16 transposed convolution fallback (uncommitted):** Added the
   FP32-promotion/BF16-output fallback to `ConvTranspose1d`/`ConvTranspose2d`
   outside active autocast scopes and extended `conv_transpose_test` with BF16
   output/input/weight gradient parity. Focused CPU/Modal and full
   CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-bf16-transpose-conv/`.
+  `snowmoon-stage3-bf16-transpose-conv/`.
 
 - **Stage 3 BF16 pooling fallback (uncommitted):** Added FP32-promotion/BF16
   output fallbacks to MaxPool/AvgPool 2d/3d and adaptive pooling modules;
   added BF16 Max/AvgPool2d output/input-gradient parity and 3d/adaptive dtype
   smoke checks in `pool2d_test.lua`. Focused CPU/Modal and full CPU/test-rock
   gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-bf16-pooling/`.
+  `snowmoon-stage3-bf16-pooling/`.
 
 - **C4 JIT control-flow/multi-output coverage (uncommitted):** Added CPU/CUDA
   compile tests for loop-carried JIT accumulation with backward, shape-specialized
   early returns with gradients, and multi-output JIT functions with gradient
   composition; full CPU/Modal and test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-jit-control-flow/`.
+  `snowmoon-stage2-jit-control-flow/`.
 
 - **Stage 3 CPU float32/float64 cast fast paths (uncommitted):** Added direct
   typed FFI contiguous loops for CPU `float64 -> float32` and
   `float32 -> float64` casts; `256x256` float64->float32 cast median moved
   `24.49 -> 0.070 ms` (other contiguous casts retained converters), with
   cast/dtype reference and full CPU/test-rock gates passing; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-f64-cast-fastpath/`.
+  `snowmoon-stage3-cpu-f64-cast-fastpath/`.
 
 - **E1 CSV quote-aware cursor validation (uncommitted):** Updated
   `snowmoon/data/csv.lua` `validate_cursor` to scan records with the multiline
   quote-aware reader and reject byte offsets inside quoted multiline records;
   added boundary/inside-record validation checks to `csv_test.lua`. Full
   CPU/test-rock and docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-csv-cursor-validation/`.
+  `snowmoon-stage4-csv-cursor-validation/`.
 
 - **R3 release suite refresh (uncommitted):** Added newly introduced
   JIT control-flow/compile, BatchNorm, Conv2d/ConvTranspose/Pool2d, and
   GroupNorm coverage to `tests/release/check.sh`; cleaned script whitespace.
   Full clean-install `test-rock` and docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-release-suite-refresh/`.
+  `snowmoon-stage4-release-suite-refresh/`.
 
 - **Stage 3 BF16 recurrent fallback (uncommitted):** Added shared cached BF16
   forward wrappers for LSTM/GRU/LSTMCell/GRUCell and stacked/bidirectional
@@ -3528,27 +3528,27 @@ behavior alone does not prove native mixed-precision acceleration.
   outputs/states back to BF16 with FP32 gradients; added BF16 output/hidden/
   input-gradient parity and stacked smoke coverage in `recurrent_test.lua`.
   Focused CPU/Modal and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-bf16-recurrent/`.
+  `snowmoon-stage3-bf16-recurrent/`.
 
 - **Stage 3 BF16 Attention fallback (uncommitted):** Added BF16 input
   promotion/BF16-output fallback to `sm.nn.Attention` with FP32 gradients and
   added BF16 module output/gradient parity checks in `attention_test.lua`.
   Focused CPU/Modal and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-bf16-attention/`.
+  `snowmoon-stage3-bf16-attention/`.
 
 - **Stage 3 BF16 Transformer fallback (uncommitted):** Added BF16 input
   promotion/BF16-output fallback wrappers for transformer encoder/decoder
   layers, stacks, and `Transformer`, preserving FP32 gradients/masks; added
   BF16 encoder/Transformer output and gradient checks in
   `attention_encoder_test.lua`. Focused CPU/Modal and full CPU/test-rock gates
-  passed; evidence in `/path/to/workspace/projects/snowmoon-stage3-bf16-transformer/`.
+  passed; evidence in `snowmoon-stage3-bf16-transformer/`.
 
 - **Stage 4 CUDA BF16/FP32 weightless RMSNorm fusion (uncommitted):** Added
   `rms_norm_unweighted_cuda_rows` using the existing RMSNorm kernels with
   weight omitted, plus module dispatch for contiguous CUDA float32/BF16 rows
   width `<=512`; added BF16 unweighted parity test in `rms_norm_test.lua`.
   Focused CPU/Modal and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-unweighted-rmsnorm/`.
+  `snowmoon-stage4-cuda-unweighted-rmsnorm/`.
 
 - **Stage 4 CUDA fused BatchNorm eval (uncommitted):** Added
   `sm_batch_norm_eval` CUDA forward/input-gradient/weight-bias kernels and
@@ -3556,58 +3556,58 @@ behavior alone does not prove native mixed-precision acceleration.
   with FP32 affine/running statistics, returning FP32 gradients; existing
   BatchNorm eval f32/BF16 tests now exercise the fused path. Focused CPU/Modal
   and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-batchnorm-eval/`.
+  `snowmoon-stage4-cuda-batchnorm-eval/`.
 
 - **Stage 4 affine-free BatchNorm eval fusion (uncommitted):** Added plain
   affine-free BatchNorm eval ops/kernels for CPU and CUDA float32/BF16 inputs
   with FP32 running statistics and input gradients; extended
   `batch_norm_test.lua` with affine-free BF16 output/input-gradient parity.
   Focused CPU/Modal and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-batchnorm-eval-plain/`.
+  `snowmoon-stage4-batchnorm-eval-plain/`.
 
 - **E1 CSV CRLF multiline preservation (uncommitted):** Updated
   `snowmoon/data/csv.lua` multiline quote reader to preserve `\r\n` inside
   quoted fields while still stripping CR record terminators; added CRLF
   multiline quoted-field coverage to `csv_test.lua`. Full CPU/test-rock and
   docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-csv-crlf-multiline/`.
+  `snowmoon-stage4-csv-crlf-multiline/`.
 
 - **Stage 3 BF16 LoRA fallback (uncommitted):** Added BF16 input promotion/
   BF16-output fallback to LoRA-adapted linear layers with FP32 gradients; added
   BF16 output/input-gradient parity checks in `lora_test.lua`. Focused CPU/Modal
   and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-bf16-lora/`.
+  `snowmoon-stage3-bf16-lora/`.
 
 - **R3 release suite attention/recurrent refresh (uncommitted):** Added
   `attention_encoder_test`, `recurrent_test`, and `attention_test` to the
   clean-install release gate and normalized whitespace; `sh -n` and
   `make test-rock` passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-release-suite-attention/`.
+  `snowmoon-stage4-release-suite-attention/`.
 
 - **Stage 3 CPU int32 cast fast paths (uncommitted):** Added direct typed FFI
   contiguous loops for CPU `int32 -> float32` and `int32 -> float64` casts;
   `256x256` casts moved from `25.40 -> 0.071 ms` and `6.86 -> 0.105 ms`, with
   cast/dtype reference and full CPU/test-rock gates passing; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-int-cast-fastpath/`.
+  `snowmoon-stage3-cpu-int-cast-fastpath/`.
 
 - **Stage 4 E2 Llama HF tensor export (uncommitted):** Added
   `llama.hf_tensors(model)` exporting HuggingFace-compatible parameter names
   (omitting tied `lm_head.weight`), with round-trip reload parity and tied-head
   coverage in `llama_model_test.lua`. Full CPU/test-rock and docs gates passed;
-  evidence in `/path/to/workspace/projects/snowmoon-stage4-llama-hf-export/`.
+  evidence in `snowmoon-stage4-llama-hf-export/`.
 
 - **Stage 3 CPU float16 cast fast paths (uncommitted):** Added bit-level
   contiguous `float32 -> float16` and `float16 -> float32` FFI loops with
   fallbacks matching dtype rounding/NaN/subnormal rules; `256x256` casts moved
   `5.97 -> 1.29 ms` and `33.43 -> 0.88 ms`, exhaustive 65,536-value parity and
   float16/cast tests passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-f16-cast-fastpath/`.
+  `snowmoon-stage3-cpu-f16-cast-fastpath/`.
 
 - **Stage 4 E2 Llama save_pretrained (uncommitted):** Added
   `llama.save_pretrained(model, directory, options)` writing HF config and
   final/sharded Safetensors via `hf_tensors`, with round-trip parity tests in
   `llama_model_test.lua`. Full CPU/test-rock and docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-llama-save-pretrained/`.
+  `snowmoon-stage4-llama-save-pretrained/`.
 
 - **Stage 4 E3 Llama generation CLI (uncommitted):** Added
   `examples/llama/generate.lua` with cached greedy/temperature/top-k/seed
@@ -3615,33 +3615,33 @@ behavior alone does not prove native mixed-precision acceleration.
   EOS stopping, CLI validation); added synthetic tokenizer/model round-trip
   generation test in `llama_generate_test.lua`, wired CPU/release checks.
   Full CPU/test-rock and docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-llama-generate/`.
+  `snowmoon-stage4-llama-generate/`.
 
 - **Stage 3 BF16 softmax fallback (uncommitted):** Added BF16 input promotion/
   BF16 output fallback with FP32 gradients to `sm.nn.softmax` (leaving explicit
   float32-only `log_softmax` BF16 rejection unchanged); added BF16 output/
   input-gradient parity in `softmax_test.lua`. Focused CPU/Modal and full
   CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-bf16-softmax/`.
+  `snowmoon-stage3-bf16-softmax/`.
 
 - **Stage 4 E2 GPT-Neo HF tensor export (uncommitted):** Added
   `gpt_neo.hf_tensors(model)` exporting HuggingFace-compatible keys with
   round-trip load parity in `gpt_neo_test.lua`, and wired GPT-Neo test into CPU
   and release checks. Full CPU/test-rock and docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-gptneo-hf-export/`.
+  `snowmoon-stage4-gptneo-hf-export/`.
 
 - **Stage 3 CPU same-dtype cast copy fast path (uncommitted):** Contiguous
   same-dtype CPU casts now use direct `ffi.copy` instead of per-element offset
   packing; `256x256` int64->int64 cast moved `3.20 -> 0.076 ms`, with
   cast/dtype reference and full CPU/test-rock gates passing; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-same-dtype-cast/`.
+  `snowmoon-stage3-cpu-same-dtype-cast/`.
 
 - **Stage 4 Llama BF16 activation inference parity (uncommitted):** Wrapped
   Llama cached/decode/full inference in the `bfloat16_activations` precision
   scope with BF16 KV caches and FP32 comparison casts; L4 run
   (`[private Modal run]`, driver 620.70.10) passed with cached/decode
   errors `0` and tolerance `5e-4`, alongside unchanged FP32 defaults. Evidence
-  in `/path/to/workspace/projects/snowmoon-stage4-llama-bf16-inference/`.
+  in `snowmoon-stage4-llama-bf16-inference/`.
 
 - **Stage 3 CPU fused BatchNorm training (uncommitted):** Added
   `backend/cpu/batch_norm.lua` and `batch_norm_train_cpu_rows` for contiguous
@@ -3650,14 +3650,14 @@ behavior alone does not prove native mixed-precision acceleration.
   fallback paths. CPU `4x24x64` forward+backward median moved `3.270 -> 1.320 ms`
   (~2.48x); focused BatchNorm, remat parity, rockspec coverage (`327` modules),
   and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-batchnorm-train/`.
+  `snowmoon-stage3-cpu-batchnorm-train/`.
 
 - **Stage 3 CPU BF16 BatchNorm training (uncommitted):** Extended
   `batch_norm_train_cpu_rows` dispatch/module paths to contiguous CPU BF16
   inputs with FP32 promotion, BF16 output, FP32 gradients/statistics; added
   BF16 training output/stat/gradient checks in `batch_norm_test.lua`. Full
   CPU/test-rock and docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-batchnorm-bf16/`.
+  `snowmoon-stage3-cpu-batchnorm-bf16/`.
 
 - **Stage 4 CUDA fused BatchNorm training (uncommitted):** Added
   `sm_batch_norm_train` CUDA stats/output and backward-input/weight-bias
@@ -3665,7 +3665,7 @@ behavior alone does not prove native mixed-precision acceleration.
   float32/BF16 training with FP32 parameters/statistics/gradients; extended
   BF16 BatchNorm training parity checks to run on CUDA too. Focused CPU/Modal
   and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-batchnorm-train/`.
+  `snowmoon-stage4-cuda-batchnorm-train/`.
 
 - **Stage 4 CUDA fused GroupNorm/InstanceNorm (uncommitted):** Added
   `sm_group_norm_affine` stats/output and backward-input/weight-bias CUDA
@@ -3673,7 +3673,7 @@ behavior alone does not prove native mixed-precision acceleration.
   FP32/BF16 inputs across arbitrary contiguous channel-axis layouts; extended
   `group_norm_test.lua` to exercise channels-first CUDA parity too. Focused
   CPU/Modal and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-groupnorm/`.
+  `snowmoon-stage4-cuda-groupnorm/`.
 
 - **Stage 4 CUDA fused weighted FP32 LayerNorm (uncommitted):** Added
   `layer_norm_weighted_cuda_rows` dispatch and `forward_weighted_training`
@@ -3681,7 +3681,7 @@ behavior alone does not prove native mixed-precision acceleration.
   backward kernels for bias-less FP32 CUDA LayerNorm, matching the existing
   BF16 weighted path; verified via `layer_norm_test.lua cuda`. Focused
   CPU/Modal and full CPU/test-rock gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-layernorm-weighted/`.
+  `snowmoon-stage4-cuda-layernorm-weighted/`.
 
 - **E1 checkpointable stream record mapping (uncommitted):** Added
   `map`/`map_id` options to `sm.data.stream` with pure per-record transforms,
@@ -3689,7 +3689,7 @@ behavior alone does not prove native mixed-precision acceleration.
   and batch rollback on mapping failures; added resumable/mismatch/rollback
   coverage to `stream_test.lua` and updated guide/docs API text. Full
   CPU/rock/docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-stream-map/`.
+  `snowmoon-stage4-stream-map/`.
 
 - **E1 bounded deterministic shuffle source (uncommitted):** Added
   `sm.data.shuffle(source, { capacity, seed })` with bounded buffer, exact
@@ -3697,7 +3697,7 @@ behavior alone does not prove native mixed-precision acceleration.
   fingerprint, stream/checkpoint resume, close delegation, and error rollback;
   added `tests/data/shuffle_test.lua` to Makefile/release gates, rockspec, docs
   guide, and docs API stream page. Full CPU/rock/docs gates passed (277 pages, 536 API symbols); evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-shuffle-source/`.
+  `snowmoon-stage4-shuffle-source/`.
 
 - **Stage 4 native CUDA BF16 activations (uncommitted):** Added fused
   `sm_fused_activation` forward/backward CUDA kernels and
@@ -3707,7 +3707,7 @@ behavior alone does not prove native mixed-precision acceleration.
   FP32 input gradients and preserving generic BF16/FP32 fallbacks; extended
   `activation_modules_test.lua` with CUDA native parity/gradient checks.
   Focused CPU/Modal and full CPU/rock/docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-bf16-activations/`.
+  `snowmoon-stage4-cuda-bf16-activations/`.
 
 - **Stage 4 CUDA fused BF16 cross-entropy (uncommitted):** Extended
   `sm_cross_entropy` kernels/backend with direct BF16 score decoding and
@@ -3716,7 +3716,7 @@ behavior alone does not prove native mixed-precision acceleration.
   gradients without widening the full score tensor; preserved masked/weighted/
   smoothed/composition fallbacks and added BF16 forward/gradient parity checks
   in `cross_entropy_test.lua`. Focused CPU/Modal and full CPU/rock/docs gates
-  passed; evidence in `/path/to/workspace/projects/snowmoon-stage4-cuda-bf16-cross-entropy/`.
+  passed; evidence in `snowmoon-stage4-cuda-bf16-cross-entropy/`.
 
 - **Stage 3 CPU fused BF16 cross-entropy (uncommitted):** Extended the
   fused CPU `cross_entropy_rows` forward/backward backend to decode BF16 score
@@ -3724,7 +3724,7 @@ behavior alone does not prove native mixed-precision acceleration.
   cases with at least 16 classes, producing FP32 loss and gradients; added CPU
   BF16 forward/gradient parity coverage and retained CUDA native BF16 checks.
   Full CPU/rock/docs gates and Modal CUDA cross-entropy test passed; evidence
-  in `/path/to/workspace/projects/snowmoon-stage3-cpu-bf16-cross-entropy/`.
+  in `snowmoon-stage3-cpu-bf16-cross-entropy/`.
 
 - **Stage 4 saved-version stress coverage for new fused kernels (uncommitted):**
   Extended `tests/autograd/saved_versions_stress.lua` with CPU BF16
@@ -3732,7 +3732,7 @@ behavior alone does not prove native mixed-precision acceleration.
   BatchNorm training, and BF16 cross-entropy saved-input mutation checks,
   asserting expected op-labeled errors and nil leaf gradients on failed
   backward; CPU and Modal CUDA stress gates passed with evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-saved-stress-fused-kernels/`.
+  `snowmoon-stage4-saved-stress-fused-kernels/`.
 
 - **Stage 4 CUDA fused BF16 softmax (uncommitted):** Extended the existing
   fused CUDA softmax row/wide/causal kernels and backend with direct BF16 input
@@ -3742,7 +3742,7 @@ behavior alone does not prove native mixed-precision acceleration.
   fallbacks. Added CUDA activation-scope forward/gradient parity tests across
   narrow/wide widths in `softmax_test.lua`; full CPU/rock/docs and Modal CUDA
   softmax/cross-entropy gates passed. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-bf16-softmax/`.
+  `snowmoon-stage4-cuda-bf16-softmax/`.
 
 - **Stage 3 CPU fused BF16 softmax (uncommitted):** Added
   `softmax_bf16_cpu_rows` internal op and `backend/cpu/softmax_bf16.lua`
@@ -3751,7 +3751,7 @@ behavior alone does not prove native mixed-precision acceleration.
   smaller/transformed/strided fallbacks; added CPU forward/gradient parity
   coverage in `softmax_test.lua`, updated rockspec (331 modules) and docs.
   Full CPU/rock/docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-bf16-softmax/`.
+  `snowmoon-stage3-cpu-bf16-softmax/`.
 
 - **E1 checkpointable source slicing (uncommitted):** Added
   `sm.data.slice(source, { offset, limit })` source wrapper with lazy skip,
@@ -3759,14 +3759,14 @@ behavior alone does not prove native mixed-precision acceleration.
   validation/fingerprints, close delegation, and stream/checkpoint resume;
   added `tests/data/slice_test.lua` to Makefile/release gates, rockspec
   (332 modules), docs guide, and docs API stream page. Full CPU/rock/docs gates
-  passed; evidence in `/path/to/workspace/projects/snowmoon-stage4-slice-source/`.
+  passed; evidence in `snowmoon-stage4-slice-source/`.
 
 - **R3 release-suite cross-entropy/activation refresh (uncommitted):** Made
   `cross_entropy_test.lua` accept an explicit `cpu|cuda` device argument
   (defaulting CUDA through the same tensor wrapper used by CUDA suites) and
   added cross-entropy and activation-module suites to `tests/release/check.sh`;
   verified CPU and full rock gates; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-release-suite-cross-entropy/`.
+  `snowmoon-stage4-release-suite-cross-entropy/`.
 
 - **Stage 3 CPU fused BF16 tanh GELU (uncommitted):** Extended
   `gelu_tanh_cpu` with BF16 input decode/BF16 output encoding and FP32
@@ -3774,7 +3774,7 @@ behavior alone does not prove native mixed-precision acceleration.
   dispatch for contiguous eager inputs while retaining exact/non-contiguous/
   transformed promotion fallback; existing `gelu_test` BF16 parity/gradient
   checks passed on CPU. Full CPU/rock/docs gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage3-cpu-bf16-gelu/`.
+  `snowmoon-stage3-cpu-bf16-gelu/`.
 
 - **Stage 3 CPU fused BF16 SiLU/SwiGLU + verification automation
   (uncommitted):** Added `silu_bf16_cpu_rows` with
@@ -3784,7 +3784,7 @@ behavior alone does not prove native mixed-precision acceleration.
   (focused/layers/rockspec/remediation gates plus optional full CPU/docs
   verification) and `scripts/modal_probe.cjs` (reusable Modal L4 probe uploader)
   to avoid repeating manual probe boilerplate. Full CPU/rock/docs gates passed;
-  evidence in `/path/to/workspace/projects/snowmoon-stage3-cpu-bf16-silu-swiglu/`.
+  evidence in `snowmoon-stage3-cpu-bf16-silu-swiglu/`.
 
 - **Stage 3 CPU fused BF16 activations + automated snapshots (uncommitted):**
   Added `activation_cpu_rows` and `backend/cpu/activations_bf16.lua` with
@@ -3793,7 +3793,7 @@ behavior alone does not prove native mixed-precision acceleration.
   ReLU/LeakyReLU/ELU/SELU/Sigmoid/Tanh; extended `verify.sh` with repeatable
   `--snapshot PATH` recovery snapshots and automatic evidence checksums. Full
   CPU/rock/docs verification passed with focused activation parity coverage;
-  evidence in `/path/to/workspace/projects/snowmoon-stage3-cpu-bf16-activations-fused/`.
+  evidence in `snowmoon-stage3-cpu-bf16-activations-fused/`.
 
 - **Stage 4 Llama CLI mixed-precision generation (uncommitted):** Added
   `--precision float32|bfloat16|bfloat16_activations` to
@@ -3802,7 +3802,7 @@ behavior alone does not prove native mixed-precision acceleration.
   FP32 logits conversion for sampling; extended `llama_generate_test.lua`
   device-arg coverage including CUDA precision CLI runs and CPU rejection.
   Verified with focused CPU/Modal probes and full automation gates;
-  evidence in `/path/to/workspace/projects/snowmoon-stage4-llama-generate-precision/`.
+  evidence in `snowmoon-stage4-llama-generate-precision/`.
 
 - **Stage 4 TinyStories CLI mixed-precision generation (uncommitted):** Added
   `--precision float32|bfloat16|bfloat16_activations` to
@@ -3811,7 +3811,7 @@ behavior alone does not prove native mixed-precision acceleration.
   conversion; extended `tinystories_generate_test.lua` device-arg coverage
   including CUDA precision CLI runs and CPU rejection. Verified with focused
   CPU/Modal probes and full automation gates; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-tinystories-generate-precision/`.
+  `snowmoon-stage4-tinystories-generate-precision/`.
 
 - **Stage 4 Llama benchmark BF16 inference precision consistency
   (uncommitted):** Routed `benchmarks/stage4/llama.lua` cached/decode/full
@@ -3821,7 +3821,7 @@ behavior alone does not prove native mixed-precision acceleration.
   includes to `scripts/modal_probe.cjs` for benchmark probes. Modal L4
   `benchmarks/stage4/llama.lua cuda bfloat16` passed; full verification gates
   passed. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-llama-benchmark-bf16-inference/`.
+  `snowmoon-stage4-llama-benchmark-bf16-inference/`.
 
 - **E2 Llama optional attention/MLP biases (uncommitted):** Extended
   `examples/llama/llama_model.lua` HS config/state mapping for optional
@@ -3829,7 +3829,7 @@ behavior alone does not prove native mixed-precision acceleration.
   HF `load_hf_weights`/`hf_tensors`, config export, and from_pretrained/save
   round-trips; added CPU/CUDA test coverage in `llama_model_test.lua` and docs
   notes. Focused tests and full automation gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-llama-model-biases/`.
+  `snowmoon-stage4-llama-model-biases/`.
 
 - **E2 GPT-Neo activation-function config variants (uncommitted):**
   Extended `examples/tinystories/gpt_neo.lua` config mapping/model activation
@@ -3839,7 +3839,7 @@ behavior alone does not prove native mixed-precision acceleration.
   `scripts/verify.sh` with repeatable `--modal`, `--modal-path`,
   `--modal-timeout`, and `--release` automation. Verified focused CPU/CUDA
   and full gates; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-gptneo-activation-variants/`.
+  `snowmoon-stage4-gptneo-activation-variants/`.
 
 - **E2 GPT-Neo save_pretrained support (uncommitted):** Added
   `gpt_neo.save_pretrained(model, directory, options)` writing final or
@@ -3847,7 +3847,7 @@ behavior alone does not prove native mixed-precision acceleration.
   attention layers, window/context, norm epsilon, tied-head flag), and added
   round-trip/normal/sharded/validation coverage in `gpt_neo_test.lua` plus docs.
   Full automated CPU/Modal gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-gptneo-save-pretrained/`.
+  `snowmoon-stage4-gptneo-save-pretrained/`.
 
 - **Stage 3/4 affine-free fused BatchNorm training (uncommitted):** Added
   `batch_norm_train_plain_{cpu,cuda}_rows` ops, CPU plain stats/output/
@@ -3855,7 +3855,7 @@ behavior alone does not prove native mixed-precision acceleration.
   entry points, and module dispatch for contiguous FP32/BF16 affine-free
   training on CPU/CUDA; added plain vs unit-affine parity coverage in
   `batch_norm_test.lua` and docs. Full automated CPU/Modal gates passed;
-  evidence in `/path/to/workspace/projects/snowmoon-stage4-batchnorm-train-plain/`.
+  evidence in `snowmoon-stage4-batchnorm-train-plain/`.
 
 - **Stage 3/4 affine-free fused GroupNorm/InstanceNorm (uncommitted):** Added
   `group_norm_plain_{cpu,cuda}_rows` ops, new
@@ -3864,7 +3864,7 @@ behavior alone does not prove native mixed-precision acceleration.
   contiguous FP32/BF16 affine-free GroupNorm/InstanceNorm across channel-axis
   layouts (including default InstanceNorm). Added parity coverage in
   `group_norm_test.lua` and docs; full automated CPU/Modal gates passed.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-groupnorm-plain/`.
+  Evidence in `snowmoon-stage4-groupnorm-plain/`.
 
 - **E1 tokenized sequence data source (uncommitted):** Added
   `sm.data.tokenized(source, { tokenizer, max_length, dtype })` wrapping
@@ -3874,7 +3874,7 @@ behavior alone does not prove native mixed-precision acceleration.
   `tests/data/tokenized_test.lua` to Makefile/release gates, rockspec
   (336 modules), docs guide, and docs API stream page. Full automated CPU/
   release gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-tokenized-source/`.
+  `snowmoon-stage4-tokenized-source/`.
 
 - **E2 linear RoPE scaling support (uncommitted):** Added
   `scaling_factor` to `rope_tables`/`rope` CPU+CUDA kernels/options (phase
@@ -3882,21 +3882,21 @@ behavior alone does not prove native mixed-precision acceleration.
   `rope_scaling = { type = "linear", factor }` through config/new/
   save_pretrained/from_pretrained with validation; added rope/LLaMA model
   parity/round-trip tests and docs. Full automated CPU/Modal gates passed;
-  evidence in `/path/to/workspace/projects/snowmoon-stage4-rope-scaling/`.
+  evidence in `snowmoon-stage4-rope-scaling/`.
 
 - **E2 GPT-Neo custom intermediate_size config support (uncommitted):**
   Added optional scalar `intermediate_size` support to GPT-Neo config mapping,
   model MLP construction, `config.json` save/from_pretrained round-trips, and
   validation; added config/HF-tensor/save/from_pretrained parity coverage in
   `gpt_neo_test.lua` and docs. Full automated CPU/Modal gates passed; evidence
-  in `/path/to/workspace/projects/snowmoon-stage4-gptneo-intermediate-size/`.
+  in `snowmoon-stage4-gptneo-intermediate-size/`.
 
 - **E1 tokenized source special BOS/EOS IDs (uncommitted):** Extended
   `sm.data.tokenized` with optional non-negative `bos_id`/`eos_id` token
   insertion before max-length truncation, fingerprint participation, and
   validation; added truncation/ordering/fingerprint/error coverage in
   `tokenized_test.lua` and docs. Full automated CPU/release gates passed;
-  evidence in `/path/to/workspace/projects/snowmoon-stage4-tokenized-special-tokens/`.
+  evidence in `snowmoon-stage4-tokenized-special-tokens/`.
 
 - **S3 BF16 Embedding/EmbeddingBag weights (uncommitted):** Added
   `dtype = "float32"|"bfloat16"` weight support (including inference from
@@ -3904,14 +3904,14 @@ behavior alone does not prove native mixed-precision acceleration.
   fallback, BF16 outputs, FP32 weight gradients, and functional
   `embedding_bag` BF16 handling; added CPU embedding BF16 output/gradient tests
   and docs. Focused embedding tests passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-bf16-embedding/`.
+  `snowmoon-stage4-bf16-embedding/`.
 
 - **S3 BF16 Linear weight/bias support (uncommitted):** Added
   `dtype = "float32"|"bfloat16"` / supplied-weight inference for
   `Linear` parameters/bias, casting BF16 parameters to FP32 for matmul/bias
   paths while preserving BF16 activation output semantics and FP32 gradients;
   added focused linear BF16 output/gradient/inference tests. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-bf16-linear-params/`.
+  `snowmoon-stage4-bf16-linear-params/`.
 
 - **E1 checkpointable map source wrapper (uncommitted):** Added
   `sm.data.map(source, { map_id, map })` with pure record transforms, non-nil
@@ -3919,7 +3919,7 @@ behavior alone does not prove native mixed-precision acceleration.
   participation, and stream resume/error coverage in `tests/data/map_test.lua`;
   registered in Makefile/release gates/rockspec (337 modules) and docs. Focused
   data/layer gates passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-map-source/`.
+  `snowmoon-stage4-map-source/`.
 
 - **E1 checkpointable filter and in-memory array sources (uncommitted):**
   Added `sm.data.filter(source, { filter_id, predicate })` boolean resumable
@@ -3952,7 +3952,7 @@ behavior alone does not prove native mixed-precision acceleration.
   options)` via SVD composition with dtype-relative/rcond singular-value
   thresholding, batched/tall/wide/rank-deficient support, autograd, validation,
   tests, Makefile/API docs signatures. Full gates deferred under batching
-  policy; evidence in `/path/to/workspace/projects/snowmoon-stage4-bf16-modules-and-pinv/`.
+  policy; evidence in `snowmoon-stage4-bf16-modules-and-pinv/`.
 
 - **C3 linalg rank/condition helpers (uncommitted):** Added
   `sm.linalg.matrix_rank(input, options)` (int64 rank via SVD threshold) and
@@ -3963,7 +3963,7 @@ behavior alone does not prove native mixed-precision acceleration.
   `sm.data.lines`, `sm.data.jsonl`, and `sm.data.csv`, preserving blank lines
   inside multiline quoted CSV fields; added combined focused tests and docs.
   Full gates deferred under batching policy; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-rank-cond-skipblank/`.
+  `snowmoon-stage4-rank-cond-skipblank/`.
 
 - **S3 BF16 optimizer helper support (uncommitted):** Extended
   `clip_grad_norm_` and `accumulate_gradients` to accept BF16 leaf parameters
@@ -3973,7 +3973,7 @@ behavior alone does not prove native mixed-precision acceleration.
   path plus differentiable fallback, and `sm.data.range` numeric checkpointable
   source; added focused tests, Makefile/release wiring, and docs. Full gates
   deferred under batching policy; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-bf16-clip-lstsq-slogdet-range/`.
+  `snowmoon-stage4-bf16-clip-lstsq-slogdet-range/`.
 
 - **S3/E1/C3/E2/E3 next-five additions (uncommitted):** Added
   `sm.optim.clip_grad_value_` (CPU/CUDA in-place FP32 gradient value clipping
@@ -3981,14 +3981,14 @@ behavior alone does not prove native mixed-precision acceleration.
   `sm.linalg.matrix_power`, GPT-Neo `gelu_pytorch_tanh` alias mapping, and
   Conv2d supplied `weight`/`bias` options with format inference; focused
   tests/docs updated. Full gates deferred under batching policy; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-five-3/`.
+  `snowmoon-stage4-next-five-3/`.
 
 - **S3/E1 next-five batch (uncommitted):** Added supplied `weight`/tensor
   `bias` construction options to Conv1d/Conv3d/ConvTranspose1d/2d (matching
   Conv2d), `max_line_bytes` limits to line/JSONL/CSV sources, and functional
   `sm.optim.clip_by_global_value`; added focused tests and docs. Full gates
   deferred under batching policy; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-conv-supplied-maxline-clipvalue/`.
+  `snowmoon-stage4-conv-supplied-maxline-clipvalue/`.
 
 - **C3/E1/E2 next-five batch (uncommitted):** Added
   `sm.linalg.solve_triangular` (CPU direct triangular substitution plus
@@ -3996,14 +3996,14 @@ behavior alone does not prove native mixed-precision acceleration.
   `sm.linalg.cholesky_solve`; added `sm.data.tokenized` `truncation_side="left"`,
   GPT-Neo `silu` activation support, and `sm.data.lines` `strip_cr`; added
   focused tests/docs. Full gates deferred under batching policy; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-five-4/`.
+  `snowmoon-stage4-next-five-4/`.
 
 - **E1/S3/C3 next-ten batch (uncommitted):** Added pad_sequence
   `padding_side`/`return_lengths`, pack_sequences `return_lengths`,
   line/JSONL `comment`, CSV `max_columns`, tokenized `skip_empty`,
   LayerNorm `affine=false`, and `linalg.diag_embed`/`linalg.cross`; added
   focused tests/docs. Full gates deferred under batching policy; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-batch/`.
+  `snowmoon-stage4-next-ten-batch/`.
 
 - **S3/C3/E1 next-ten batch (uncommitted):** Added parameter-free activation
   functions/modules `Softplus`/`softplus`, `LogSigmoid`/`log_sigmoid`,
@@ -4011,7 +4011,7 @@ behavior alone does not prove native mixed-precision acceleration.
   `PReLU`/`prelu`; added CSV `trim_whitespace`/`comment`, linalg
   `diagonal`/`vector_norm`; added focused tests/docs. Full gates deferred
   under batching policy; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more/`.
+  `snowmoon-stage4-next-ten-more/`.
 
 - **S3/C3 extended activation and norm helpers (uncommitted):** Added
   `Softsign`/`softsign`, `Tanhshrink`/`tanhshrink`, `Hardsigmoid`/`hardsigmoid`,
@@ -4019,410 +4019,410 @@ behavior alone does not prove native mixed-precision acceleration.
   `CELU`/`celu`, `Softmin`/`softmin`, `linalg.matrix_norm`, and
   `linalg.cholesky_inverse`; added focused tests/docs. Full gates deferred
   under batching policy; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more2/`.
+  `snowmoon-stage4-next-ten-more2/`.
 
 - **S3/C3/E1 additional batch (uncommitted):** Added `ReLU6`/`relu6`,
   `Hardshrink`/`hardshrink`, `linalg.svdvals`, `linalg.eigvalsh`,
   `linalg.orth`, `linalg.diagflat`, and pad/pack sequence `return_mask`
   (bool valid-token masks with combined return ordering); added focused tests
   and docs. Full gates deferred under batching policy; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more3/`.
+  `snowmoon-stage4-next-ten-more3/`.
 
 - **S3/C3/E2 next-ten batch (uncommitted):** Added BF16 parameter storage/
   export/from_pretrained support to the Llama and GPT-Neo example models;
   added `sm.nn.functional` helpers (`linear`, `layer_norm`, `conv1d`, `conv2d`),
   `sm.version`, and linalg `polar`/`vander`/`matrix_exp`; added focused tests
   and docs. Full gates deferred under batching policy; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more4/`.
+  `snowmoon-stage4-next-ten-more4/`.
 
 - **E2/S3 next-ten batch:** Added functional `conv3d`, `conv_transpose1d`,
   `conv_transpose2d`, and `embedding`; `smooth_l1_loss` and `SmoothL1Loss`;
   `PixelShuffle`/`PixelUnshuffle` functions/modules; `Unflatten`; and
   checkpointable `sm.data.cycle` source with tests/docs/rockspec wiring.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more5/`.
+  Evidence in `snowmoon-stage4-next-ten-more5/`.
 
 - **C3/C4/E2 next-ten batch:** Added `MaxPool1d`, `AvgPool1d`,
   `AdaptiveMaxPool1d`, `AdaptiveAvgPool1d`, channels-last `ZeroPad2d`/
   `ConstantPad2d`, `ChannelShuffle` function/module, `margin_ranking_loss` and
   `MarginRankingLoss`, and `linalg.tensorinv` with tests/docs/rockspec wiring.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more6/`.
+  Evidence in `snowmoon-stage4-next-ten-more6/`.
 
 - **S3/E2 next-ten batch:** Added `cosine_similarity`/`CosineSimilarity`,
   `cosine_embedding_loss`/`CosineEmbeddingLoss`,
   `soft_margin_loss`/`SoftMarginLoss`, and
   `hinge_embedding_loss`/`HingeEmbeddingLoss`, plus channels-last
   `ZeroPad1d`/`ConstantPad1d`, with tests/docs/rockspec wiring. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more7/`.
+  `snowmoon-stage4-next-ten-more7/`.
 
 - **C3/R1 next-ten batch:** Added `Bilinear`/`bilinear` functional module,
   `Permute`/`Reshape` modules, `exponential_decay`/`polynomial_decay`
   schedules, `sm.optim.zero_grad`, and top-level `sm.eye`/`sm.diag`/`sm.trace`
   aliases, with tests/docs/rockspec wiring. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more8/`.
+  `snowmoon-stage4-next-ten-more8/`.
 
 - **E2/E3 next-ten batch:** Added `nll_loss`/`NLLLoss` functional and module,
   Llama/GPT-Neo token-ID config/export/from_pretrained preservation,
   `warmup_exponential`/`warmup_step` schedules, and top-level
   `outer`/`dot`/`cross`/`diag_embed` linalg aliases, with tests/docs/rockspec
-  updates. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more9/`.
+  updates. Evidence in `snowmoon-stage4-next-ten-more9/`.
 
 - **C5/E1/E2 next-ten batch:** Added strict `json.encode`, checkpoint
   `read_config`/`write_config`/`tensor_names`, tab-delimited `sm.data.tsv`,
   `poisson_nll_loss`/`PoissonNLLLoss`,
   `gaussian_nll_loss`/`GaussianNLLLoss`, and `schedules.constant`, with
   tests/docs/rockspec updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more10/`.
+  `snowmoon-stage4-next-ten-more10/`.
 
 - **C3/E2 next-ten batch:** Added `MultiLabelSoftMarginLoss` functional/module,
   `linalg.multi_dot`, top-level `movedim`/`moveaxis`/`swapaxes`/`swapdims`,
   `ZeroPad3d`/`ConstantPad3d`, and `sm.nn.Upsample`, with tests/docs/rockspec
-  updates. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more11/`.
+  updates. Evidence in `snowmoon-stage4-next-ten-more11/`.
 
 - **S3/E1 next-ten batch:** Added `Softmax2d`/`LogSoftmax2d`, optimizer
   `grad_norm`, `schedules.cosine_restarts`, `sm.data.filter_map`/`take`, and
   top-level tensor metadata helpers `sm.shape`/`numel`/`device`/`dtype`, with
   tests/docs/rockspec updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more12/`.
+  `snowmoon-stage4-next-ten-more12/`.
 
 - **E2/E3 next-ten batch:** Added Module traversal/freezing helpers
   (`children`, `named_children`, `modules`, `requires_grad_`, `get_parameter`,
   `get_buffer`, `get_submodule`), `sm.data.skip`, `schedules.warmup_constant`,
   and top-level `sm.logspace`, with tests/docs/rockspec updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more13/`.
+  `snowmoon-stage4-next-ten-more13/`.
 
 - **C5/E2 next-ten batch:** Added `SwiGLU` module, checkpoint
   `metadata`/`has_tensor`, bounded clamp aliases (`clamp_min`/`clamp_max`,
   `clip_min`/`clip_max`), and `reciprocal`/`log2`/`log10` transformations,
   with tests/docs/rockspec updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more14/`.
+  `snowmoon-stage4-next-ten-more14/`.
 
 - **C4/E2 next-ten batch:** Added `normalize`/`Normalize`, `masked_fill`,
   `fliplr`/`flipud`, and top-level `item`/`dim`/`ndim`/`contiguous`/
   `requires_grad` helpers, with tests/docs/rockspec updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more15/`.
+  `snowmoon-stage4-next-ten-more15/`.
 
 - **C5/E2 next-ten batch:** Added `triplet_margin_loss`/`TripletMarginLoss`,
   checkpoint `read_tensor`, layout/metadata helpers `strides`/`offset`/
   `is_contiguous`/`requires_grad_`, `count_nonzero`, and functional 1D pooling
   helpers (`max_pool1d`/`avg_pool1d`/adaptive), with tests/docs/rockspec
-  updates. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more16/`.
+  updates. Evidence in `snowmoon-stage4-next-ten-more16/`.
 
 - **E2 next-ten batch:** Added functional `max_pool2d`/`avg_pool2d`,
   `max_pool3d`/`avg_pool3d`, adaptive 2D/3D pooling helpers, and
   `interpolate`/`upsample` aliases, with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more17/`.
+  `snowmoon-stage4-next-ten-more17/`.
 
 - **E2/E3 next-ten batch:** Added `multi_margin_loss`/`MultiMarginLoss`,
   `ParameterList`/`ParameterDict`, `schedules.warmup_cosine_restarts`, and
   dtype/device predicates (`is_floating_point`, `is_integer`, `is_bool`,
   `is_cpu`, `is_cuda`), with tests/docs/rockspec updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more18/`.
+  `snowmoon-stage4-next-ten-more18/`.
 
 - **E2 next-ten batch:** Added dynamic `append`/`extend` to
   `Sequential`, `ModuleList`, and `ParameterList`, plus
   `ParameterDict:keys`/`values`/`items`/`get`, with tests/docs updates.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more19/`.
+  Evidence in `snowmoon-stage4-next-ten-more19/`.
 
 - **E1/E2 next-ten batch:** Added chained data source, `addcmul`/`addcdiv`/
   `lerp`, `warmup_polynomial`, `ParameterDict:update`, `swish`/`Swish`, and
   `Module:cpu`/`cuda`, with tests/docs/rockspec updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more20/`.
+  `snowmoon-stage4-next-ten-more20/`.
 
 - **E1/E4 next-ten batch:** Added `sm.data.zip`, text metrics
   `exact_match`/`word_error_rate`/`character_error_rate`, `hypot`/`logaddexp2`,
   and top-level linalg aliases `qr`/`cholesky`/`solve`/`inv`, with tests/docs/
   rockspec updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more21/`.
+  `snowmoon-stage4-next-ten-more21/`.
 
 - **C3 next-ten batch:** Added top-level linalg aliases `det`, `pinv`, `svd`,
   `eigh`, `lstsq`, `matrix_rank`, `cond`, `svdvals`, `eigvalsh`, and `orth`,
   with alias parity tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more22/`.
+  `snowmoon-stage4-next-ten-more22/`.
 
 - **C3 next-ten batch:** Added top-level aliases for `matrix_power`,
   `matrix_exp`, `matrix_norm`, `vector_norm`, `cholesky_solve`,
   `solve_triangular`, `cholesky_inverse`, `slogdet`, `vander`, and `polar`,
   with parity tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more23/`.
+  `snowmoon-stage4-next-ten-more23/`.
 
 - **C3/E2 next-ten batch:** Added rank-validated BatchNorm/InstanceNorm
   variants (`1d`/`2d`/`3d`) and top-level `tensorinv`/`multi_dot`/`diagonal`/
   `diagflat` aliases, with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more24/`.
+  `snowmoon-stage4-next-ten-more24/`.
 
 - **E2/E3 next-ten batch:** Added `Dropout1d`/`Dropout2d`,
   `schedules.inverse_sqrt`/`warmup_inverse_sqrt`, and CLI sampling flags
   `--top-p`/`--min-p`/`--repetition-penalty` for Llama and TinyStories
   generation, with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more25/`.
+  `snowmoon-stage4-next-ten-more25/`.
 
 - **E1/E2 next-ten batch:** Added `sm.diff`/`tile`/`unbind`,
   `sm.data.interleave`/`enumerate`, and Module/count helpers
   (`num_parameters`, `trainable_parameters`, `has_parameter`, `has_buffer`,
   `sm.nn.count_parameters`), with tests/docs/rockspec updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more26/`.
+  `snowmoon-stage4-next-ten-more26/`.
 
 - **E2/E4 next-ten batch:** Added Llama/GPT-Neo `architectures` and
   `initializer_range` config preservation, overwrite-aware `save_pretrained`,
   `sm.metrics.wer`/`cer` aliases, `sm.data.concat` alias, and `sm.nn.LogSumExp`
   module, with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more27/`.
+  `snowmoon-stage4-next-ten-more27/`.
 
 - **E1/E4 next-ten batch:** Added `sm.data.json`, scikit-style metric aliases,
   and `schedules.multistep_decay`, with tests/docs/rockspec updates.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more28/`.
+  Evidence in `snowmoon-stage4-next-ten-more28/`.
 
 - **E2/E4 next-ten batch:** Added `cumprod`/`cat`/`size`/`stride`
   top-level helpers, Module `freeze`/`unfreeze`/`is_training`, `--min-new-tokens`
   in both generation CLIs, and `sm.metrics.top_k_accuracy`, with tests/docs
-  updates. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more29/`.
+  updates. Evidence in `snowmoon-stage4-next-ten-more29/`.
 
 - **E2/E4 next-ten batch:** Added `binary_cross_entropy`/`BCELoss`,
   `hinge_loss`/`HingeLoss`, `top_k_accuracy_score`, `warmup_multistep`,
   `ParameterDict:has`, `sm.sign`, `checkpoint.tensor_count`, and
   `sm.data.limit`, with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more30/`.
+  `snowmoon-stage4-next-ten-more30/`.
 
 - **E2/R1 next-ten batch:** Added `sm.json` public encode/decode, `sm.multinomial`
   alias, `sm.allclose`/`sm.testing.allclose`, module member removal and list
   clearing, and `ParameterDict:remove`, with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more31/`.
+  `snowmoon-stage4-next-ten-more31/`.
 
 - **E2/R1 next-ten batch:** Added generation CLI `--frequency-penalty`/
   `--presence-penalty`/`--eos-token-id` for both models, `Sequential:clear`,
   `checkpoint.write_tensor`, and `ParameterDict:clear`/`set`, with tests/docs
-  updates. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more32/`.
+  updates. Evidence in `snowmoon-stage4-next-ten-more32/`.
 
 - **E2 next-ten batch:** Added `ModuleDict` container with lookup,
   iteration, replacement, update, removal, and clearing methods plus tests/docs.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more33/`.
+  Evidence in `snowmoon-stage4-next-ten-more33/`.
 
 - **C4/E4 next-ten batch:** Added `amax`/`amin` aliases, text metric score
   aliases, `logical_not`/`and`/`or`/`xor`, and `isclose`, with tests/docs
-  updates. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more34/`.
+  updates. Evidence in `snowmoon-stage4-next-ten-more34/`.
 
 - **S3/E2 next-ten batch:** Added `LocalResponseNorm` functional/module,
   `--no-repeat-ngram-size` in both generation CLIs, list `pop` methods,
   dict `setdefault` methods, and `Module:num_children`, with tests/docs
-  updates. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more35/`.
+  updates. Evidence in `snowmoon-stage4-next-ten-more35/`.
 
 - **S3/E2 next-ten batch:** Added `RNN`/`RNNCell`, dictionary `pop` methods,
   Module buffer/module traversal helpers, and `sm.finfo`/`sm.iinfo`, with
-  tests/docs updates. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more36/`.
+  tests/docs updates. Evidence in `snowmoon-stage4-next-ten-more36/`.
 
 - **E1/E2 next-ten batch:** Added `var_mean`/`std_mean`/`aminmax`, comparison
   aliases `greater`/`greater_equal`/`less`/`less_equal`, `sm.data.repeat_each`,
   and `--stop-token-ids` in both generation CLIs, with tests/docs/rockspec
-  updates. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more37/`.
+  updates. Evidence in `snowmoon-stage4-next-ten-more37/`.
 
 - **S3/E2 next-ten batch:** Added `ReflectionPad2d`/`ReplicationPad2d`,
   `view`/`ravel` aliases, `nn.Parameter`, container `remove(index)` methods,
   and dictionary `rename` methods, with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more38/`.
+  `snowmoon-stage4-next-ten-more38/`.
 
 - **S3/E2 next-ten batch:** Added 1D/3D reflection/replication padding,
   container insert methods, `logcumsumexp`, `nan_to_num`, and `isposinf`,
   with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more39/`.
+  `snowmoon-stage4-next-ten-more39/`.
 
 - **C4/E2 next-ten batch:** Added `isneginf`/`nansum`/`nanmean`,
   container `replace` methods, Module trainable parameter helpers,
   `metrics.sensitivity`, and `checkpoint.tensor_info`, with tests/docs updates.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more40/`.
+  Evidence in `snowmoon-stage4-next-ten-more40/`.
 
 - **S3/E1 next-ten batch:** Added NaN var/std/max/min reductions,
   `sm.data.window`, `Dropout3d`, `rcp` alias, `has_module` alias, and
   `matthews_corrcoef_score`/`calibration_error_score` metric aliases, with
-  tests/docs updates. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more41/`.
+  tests/docs updates. Evidence in `snowmoon-stage4-next-ten-more41/`.
 
 - **E4/E2 next-ten batch:** Added classification metrics `specificity`,
   `negative_predictive_value`, `false_positive_rate` with score aliases, plus
   container `swap` methods, with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more42/`.
+  `snowmoon-stage4-next-ten-more42/`.
 
 - **E4/E2 next-ten batch:** Added `false_negative_rate` plus metric aliases
   `fnr`/`ppv`/`positive_predictive_value`/`tnr`/`true_negative_rate`,
   `broadcast_to`, Tensor view/ravel methods, and `ParameterDict:swap`, with
-  tests/docs updates. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more43/`.
+  tests/docs updates. Evidence in `snowmoon-stage4-next-ten-more43/`.
 
 - **C4/E2 next-ten batch:** Added Tensor method bindings for `masked_fill`,
   `isclose`, `sign`, `nan_to_num`, logical operations, and signed-infinity
   predicates, with docs/test updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more44/`.
+  `snowmoon-stage4-next-ten-more44/`.
 
 - **C4/E2 next-ten batch:** Added Tensor method bindings for numeric helpers
   `addcmul`/`addcdiv`/`lerp`/`hypot`/`logaddexp2` and NaN reductions
   `nansum`/`nanmean`/`nanvar`/`nanstd`/`nanmax`, with docs/test updates.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more45/`.
+  Evidence in `snowmoon-stage4-next-ten-more45/`.
 
 - **C3/C4 next-ten batch:** Added Tensor method bindings for `diag`, `trace`,
   `outer`, `dot`, `cross`, `diag_embed`, `diagonal`, `diagflat`,
   `matrix_norm`, and `vector_norm`, with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more46/`.
+  `snowmoon-stage4-next-ten-more46/`.
 
 - **C3/C4 next-ten batch:** Added Tensor method bindings for `det`, `inv`,
   `solve`, `cholesky`, `qr`, `pinv`, `lstsq`, `matrix_rank`, `cond`, and
   `slogdet`, with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more47/`.
+  `snowmoon-stage4-next-ten-more47/`.
 
 - **C4/E1 next-ten batch:** Added Tensor method bindings for movement/diff/nanmin
   helpers, `sm.data.flat_map`, and `schedules.one_cycle`, with tests/docs
-  updates. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more48/`.
+  updates. Evidence in `snowmoon-stage4-next-ten-more48/`.
 
 - **C4/E2 next-ten batch:** Added Tensor method bindings for clamp variants,
   reciprocal/log2/log10, count_nonzero, and normalize, plus `sm.normalize`
   top-level alias, with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more49/`.
+  `snowmoon-stage4-next-ten-more49/`.
 
 - **C3/C4 next-ten batch:** Added Tensor method bindings for `tensorinv`,
   `matrix_power`, `matrix_exp`, `polar`, `vander`, `solve_triangular`,
   `cholesky_solve`, `cholesky_inverse`, `svd`, and `eigh`, with tests/docs
-  updates. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more50/`.
+  updates. Evidence in `snowmoon-stage4-next-ten-more50/`.
 
 - **C3/C4 next-ten batch:** Added Tensor methods `svdvals`/`eigvalsh`/`orth`/
   `aminmax`/`var_mean`/`std_mean` and aliases `equal`/`not_equal`/`multiply`/
   `subtract`, with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more51/`.
+  `snowmoon-stage4-next-ten-more51/`.
 
 - **C4/E2 next-ten batch:** Added numeric functional aliases, `Tensor:allclose`,
   `ModuleDict:swap`, and checkpoint `save_config`/`load_config`/`tensor_shape`
   aliases, with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more52/`.
+  `snowmoon-stage4-next-ten-more52/`.
 
 - **E2/E4 next-ten batch:** Added `argwhere`/`Tensor:argwhere`,
   `concatenate`, and TPR/TNR/sensitivity/FPR/FNR/NPV score aliases, with
   tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more53/`.
+  `snowmoon-stage4-next-ten-more53/`.
 
 - **E4/E1 next-ten batch:** Added F-beta/FDR/FOM metrics and aliases,
   `pad_sequence` `pad_to_multiple_of`, and `vstack`/`hstack` concatenation
   helpers, with tests/docs updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more54/`.
+  `snowmoon-stage4-next-ten-more54/`.
 
 - **E2 next-ten batch:** Added `cummax`/`cummin` and Tensor methods,
   `ConvTranspose3d` module/functional support, and `Unfold2d`/`Fold2d`
   modules with `unfold2d`/`fold2d` functional helpers, with tests/docs.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more55/`.
+  Evidence in `snowmoon-stage4-next-ten-more55/`.
 
 - **E2 next-ten batch:** Added `addmm`, `addmv`, `addbmm`, `cdist`, and
   `tensordot` plus Tensor methods, BF16 fallback, gradients, and validation.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more56/`.
+  Evidence in `snowmoon-stage4-next-ten-more56/`.
 
 - **E2 next-ten batch:** Added `masked_scatter`, `bucketize`, `addr`,
   `kron`, and `logit` plus Tensor methods, BF16 fallback, gradients, and
-  validation. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more57/`.
+  validation. Evidence in `snowmoon-stage4-next-ten-more57/`.
 
 - **E2 next-ten batch:** Added `floor`, `ceil`, `trunc`, `round`, and
   `remainder` plus Tensor methods, BF16 fallback, gradients, and validation.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more58/`.
+  Evidence in `snowmoon-stage4-next-ten-more58/`.
 
 - **E2 next-ten batch:** Added `fmod`, `frac`, `rot90`,
   `tril_indices`, `triu_indices`, `cartesian_prod`, and `block_diag`;
   moved `finfo`/`iinfo` to `core.inspect`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more59/`.
+  `snowmoon-stage4-next-ten-more59/`.
 
 - **E2 next-ten batch:** Added `deg2rad`, `rad2deg`, `xlogy`,
   `heaviside`, and `copysign` with Tensor methods, BF16 fallback,
   gradients, and validation. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more60/`.
+  `snowmoon-stage4-next-ten-more60/`.
 
 - **E2 next-ten batch:** Added `prod`, circular padding modules and
   functional helpers, `CTCLoss`, and `randperm`, with tests/docs.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more61/`.
+  Evidence in `snowmoon-stage4-next-ten-more61/`.
 
 - **E2 next-ten batch:** Added `floor_divide`, `trunc_divide`, `norm`,
   `nanprod`, and `nanargmax` plus Tensor methods, BF16 fallback,
   gradients where applicable, and validation. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more62/`.
+  `snowmoon-stage4-next-ten-more62/`.
 
 - **E2 next-ten batch:** Added `nanargmin`, `narrow`, `view_as`,
   `reshape_as`, and `expand_as` plus Tensor methods, gradients, and
-  validation. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more63/`.
+  validation. Evidence in `snowmoon-stage4-next-ten-more63/`.
 
 - **E2 next-ten batch:** Added `element_size`, `storage_offset`, `nbytes`,
   `fill_`, and `zero_` plus Tensor methods, views, BF16, and validation.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more64/`.
+  Evidence in `snowmoon-stage4-next-ten-more64/`.
 
 - **E2 next-ten batch:** Added in-place `nan_to_num_`, `clamp_`,
   `remainder_`, and `fmod_` plus Tensor methods, and `cohen_kappa` /
   `cohen_kappa_score` streaming metric. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more65/`.
+  `snowmoon-stage4-next-ten-more65/`.
 
 - **E2 next-ten batch:** Added `data.take_while`/`data.drop_while`,
   `isin`, `row_stack`/`column_stack`, `nn.pad`, and `atleast_1d`/
   `atleast_2d` Tensor methods, with tests/docs. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more66/`.
+  `snowmoon-stage4-next-ten-more66/`.
 
 - **E2 next-ten batch:** Added Tensor method aliases for `isin`, `amin`,
   `amax`, `absolute`, `multiply`, `subtract`, `divide`, `true_divide`,
   `negative`, and `power`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more67/`.
+  `snowmoon-stage4-next-ten-more67/`.
 
 - **E2 next-ten batch:** Added Tensor methods `equal`, `not_equal`,
   `greater`, `greater_equal`, `less`, `less_equal`, `rcp`, `broadcast_to`,
   `cat`, and `concatenate`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more68/`.
+  `snowmoon-stage4-next-ten-more68/`.
 
 - **E3 next-ten batch:** Added `typical_p` typical sampling to
   `sm.sample_token`, generation config/search, and Llama/TinyStories CLIs,
   plus metadata Tensor predicate methods. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more69/`.
+  `snowmoon-stage4-next-ten-more69/`.
 
 - **E2 next-ten batch:** Added Tensor `size`, `dim`, `ndim`, `stride`,
   `offset`, and `bernoulli` methods plus `clamp_min_`/`clamp_max_`
   operations and BF16 clamp fallback. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more70/`.
+  `snowmoon-stage4-next-ten-more70/`.
 
 - **E2 next-ten batch:** Added in-place `masked_fill_`, `masked_scatter_`,
   `logical_not_`, `square_`, and `rsqrt_` plus Tensor methods and BF16
   fallback for `square`/`rsqrt`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more71/`.
+  `snowmoon-stage4-next-ten-more71/`.
 
 - **C2 next-ten batch:** Added `sin`, `cos`, `tan`, `asin`, and `acos`
   plus Tensor methods and CPU/CUDA elementwise dispatch. CPU tests passed;
   CUDA L4 probe blocked by expired Modal auth token. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more72/`.
+  `snowmoon-stage4-next-ten-more72/`.
 
 - **C2 next-ten batch:** Added `atan`, `sinh`, `cosh`, `asinh`, and
   `acosh` plus Tensor methods and in-place variants, with CPU/CUDA
   elementwise dispatch; CUDA probe remains blocked by expired Modal auth.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more73/`.
+  Evidence in `snowmoon-stage4-next-ten-more73/`.
 
 - **C2 next-ten batch:** Added `atan2`, `erfc`, `cbrt`, `exp2`, and
   `sinc` plus Tensor methods and in-place variants, with CPU/CUDA
   elementwise dispatch; CUDA probe remains blocked by expired Modal auth.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more74/`.
+  Evidence in `snowmoon-stage4-next-ten-more74/`.
 
 - **E2 next-ten batch:** Added `median`, `kthvalue`, `trapezoid`,
   `cumulative_trapezoid` and Tensor methods plus `data.collect`/`data.count`
-  sinks. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more75/`.
+  sinks. Evidence in `snowmoon-stage4-next-ten-more75/`.
 
 - **E2 next-ten batch:** Added `unflatten`, `take`, `atanh`, and
   `nn.Unfold`/`Fold` + `nn.unfold`/`fold` aliases with Tensor methods and
   CPU/CUDA dispatch. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more76/`.
+  `snowmoon-stage4-next-ten-more76/`.
 
 - **E2 next-ten batch:** Added in-place `floor_`, `ceil_`, `trunc_`,
   `round_`, and `frac_` operations plus Tensor methods. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more77/`.
+  `snowmoon-stage4-next-ten-more77/`.
 
 - **E2 next-ten batch:** Added in-place `log2_`, `log10_`, `reciprocal_`,
   `deg2rad_`, and `rad2deg_` operations plus Tensor methods. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more78/`.
+  `snowmoon-stage4-next-ten-more78/`.
 
 - **E2 next-ten batch:** Added in-place `copysign_`, `heaviside_`,
   `xlogy_`, `logical_and_`, and `logical_or_` operations plus Tensor
-  methods. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more79/`.
+  methods. Evidence in `snowmoon-stage4-next-ten-more79/`.
 
 - **E2 next-ten batch:** Added in-place `logical_xor_`, `hypot_`, `lerp_`,
   `addcmul_`, and `addcdiv_` operations plus Tensor methods and BF16
   `hypot` fallback. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more80/`.
+  `snowmoon-stage4-next-ten-more80/`.
 
 - **R2 CUDA verification:** After Modal auth renewal, verified all new
   trigonometric and math elementwise ops (`sin`..`sinc`, including `atanh`)
   on NVIDIA L4 / driver 620.70.10. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-math-ops/`.
+  `snowmoon-stage4-cuda-math-ops/`.
 
 - **Full verification checkpoint:** Fixed stale tests and sync issues
   discovered by full gates (new primitive tests for trig/math ops, sinc
@@ -4430,220 +4430,220 @@ behavior alone does not prove native mixed-precision acceleration.
   expectation, JSONL `skip_blank` expectation). Passed full CPU `make
   test-ml`, `make test-rock`, docs checks, release suite, and L4 CUDA math
   probes. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-full-checkpoint/` and
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-math-ops/`.
+  `snowmoon-stage4-full-checkpoint/` and
+  `snowmoon-stage4-cuda-math-ops/`.
 
 - **E2 next-ten batch:** Added `index_add`/`index_add_`, `index_copy`/
   `index_copy_`, and `index_fill` operations plus Tensor methods, gradients,
   and validation. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more81/`.
+  `snowmoon-stage4-next-ten-more81/`.
 
 - **E2 next-ten batch:** Added in-place `index_fill_`, `sign_`, `normalize_`,
   `tril_`, and `triu_` operations plus Tensor methods. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more82/`.
+  `snowmoon-stage4-next-ten-more82/`.
 
 - **E3 next batch:** Added `min_p` sampling to `sm.sample_token`,
   `sm.generation.generate`, and beam sampling warpers, with validation tests.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more83/`.
+  Evidence in `snowmoon-stage4-next-ten-more83/`.
 
 - **E3 next batch:** Added `typical_p` filtering to stochastic beam sampling
   warpers and removed the unsupported-option restriction, with tests/docs.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more84/`.
+  Evidence in `snowmoon-stage4-next-ten-more84/`.
 
 - **E4 next batch:** Added streaming probabilistic metrics `brier_score`,
   `brier_score_loss`, `log_loss`, and `log_loss_score` with masking, sample
   weights, logits/probability modes, and arbitrary class axes. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more85/`.
+  `snowmoon-stage4-next-ten-more85/`.
 
 - **E2 next batch:** Added `atleast_3d`, `itemsize`, `is_same_size`, and
   `fmax`/`fmin` with Tensor methods, in-place variants, and CPU/CUDA
   elementwise dispatch. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more86/`.
+  `snowmoon-stage4-next-ten-more86/`.
 
 - **E4 next batch:** Added streaming regression metrics `mean_absolute_error`,
   `mean_squared_error`, `root_mean_squared_error`, `r2_score`, and
   `mean_absolute_percentage_error` with aliases, masking, weights, and
   validation. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more87/`.
+  `snowmoon-stage4-next-ten-more87/`.
 
 - **E4 next batch:** Added `explained_variance_score`/`evs`,
   `median_absolute_error`/`medae`, `mean_squared_log_error`/`msle`,
   `root_mean_squared_log_error`/`rmsle`, and `max_error`/`maxerr` streaming
-  metrics. Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more88/`.
+  metrics. Evidence in `snowmoon-stage4-next-ten-more88/`.
 
 - **E2 next batch:** Added `inner`, `ger`, `mm`, `mv`, and `bmm` matrix
   product shortcuts plus Tensor methods, BF16 handling, and validation.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more89/`.
+  Evidence in `snowmoon-stage4-next-ten-more89/`.
 
 - **Full verification checkpoint 2:** After batches 81–89, passed full CPU
   `make test-ml`, `make test-rock`, docs checks, and release suite.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-full-checkpoint2/`.
+  Evidence in `snowmoon-stage4-full-checkpoint2/`.
 
 - **C4 next batch:** Added transform composability coverage for trig/math
   and fmax/fmin ops (JVP, higher-order gradients, JIT replay, vmap, saved-input
   version checks). Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more90/`.
+  `snowmoon-stage4-next-ten-more90/`.
 
 - **E2 next batch:** Added top-level activation exports and Tensor methods
   for `relu`, `leaky_relu`, `elu`, `selu`, `gelu`, `silu`, `swish`, `mish`,
   `hardswish`, and `softsign`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more91/`.
+  `snowmoon-stage4-next-ten-more91/`.
 
 - **E2 next batch:** Added top-level activation exports and Tensor methods
   for `hardsigmoid`, `hardtanh`, `tanhshrink`, `log_sigmoid`, `threshold`,
   `softshrink`, `hardshrink`, `relu6`, `celu`, and `softmin`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more92/`.
+  `snowmoon-stage4-next-ten-more92/`.
 
 - **E2 next batch:** Added top-level `softmax`, `log_softmax`, `glu`,
   `swiglu`, and `prelu` exports and Tensor methods, plus BF16 `log_softmax`
   fallback. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more93/`.
+  `snowmoon-stage4-next-ten-more93/`.
 
 - **E2 next batch:** Added top-level `layer_norm`, `group_norm`,
   `instance_norm`, `rms_norm`, and `local_response_norm` exports plus
   Tensor methods. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more94/`.
+  `snowmoon-stage4-next-ten-more94/`.
 
 - **E2 next batch:** Exposed the `sm.nn.functional` namespace table with all
   33 functional helpers, forwarding to the flattened `sm.nn.*` implementations.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more95/`.
+  Evidence in `snowmoon-stage4-next-ten-more95/`.
 
 - **E2 next batch:** Completed the `sm.nn.functional` namespace with loss
   functions, dropout, softmax/log_softmax, and activation helpers. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more96/`.
+  `snowmoon-stage4-next-ten-more96/`.
 
 - **E2 next batch:** Added `sm.nn.pairwise_distance` and Tensor method plus
   functional `embedding_bag`, `cosine_similarity`, `cosine_embedding_loss`,
   `triplet_margin_loss`, `multi_margin_loss`, `scaled_dot_product_attention`,
   `pixel_shuffle`, `pixel_unshuffle`, and `pairwise_distance`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more97/`.
+  `snowmoon-stage4-next-ten-more97/`.
 
 - **E2 next batch:** Added top-level neural helpers and Tensor methods for
   `dropout`, `channel_shuffle`, `pixel_shuffle`, `pixel_unshuffle`,
   `cosine_similarity`, `cosine_embedding_loss`, `triplet_margin_loss`,
   `multi_margin_loss`, `scaled_dot_product_attention`, and `embedding_bag`.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more98/`.
+  Evidence in `snowmoon-stage4-next-ten-more98/`.
 
 - **Full verification checkpoint 3:** After batches 90–98, passed full CPU
   `make test-ml`, `make test-rock`, docs checks, and release suite; updated
   stale log_softmax BF16 expectation. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-full-checkpoint3/`.
+  `snowmoon-stage4-full-checkpoint3/`.
 
 - **E4 next batch:** Added classification error-rate aliases
   `hamming_loss`, `hamming_error`, `error_rate`, `misclassification_rate`, and
   `zero_one_loss`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more99/`.
+  `snowmoon-stage4-next-ten-more99/`.
 
 - **E4 next batch:** Added multi-label Hamming loss support to
   `hamming_loss`/aliases and exported `multilabel_hamming`, with
   micro/macro/weighted/samples averaging and sample weights. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more100/`.
+  `snowmoon-stage4-next-ten-more100/`.
 
 - **E2/E4 next batch:** Added `sm.nn.one_hot`, `sm.nn.cdist`,
   `sm.nn.functional.one_hot`, `sm.nn.functional.cdist`, plus `dice`/`jaccard`
   metric aliases. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more101/`.
+  `snowmoon-stage4-next-ten-more101/`.
 
 - **E2 next batch:** Added functional `group_norm`, `instance_norm`,
   `rms_norm`, `channel_shuffle`, `dropout1d`, `dropout2d`, and `dropout3d`.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more102/`.
+  Evidence in `snowmoon-stage4-next-ten-more102/`.
 
 - **E2 next batch:** Added `sm.nn.RReLU`, `sm.nn.rrelu`,
   `sm.nn.functional.rrelu`, `sm.rrelu`, and `Tensor:rrelu` with seeded
   training slopes and eval averaging. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more103/`.
+  `snowmoon-stage4-next-ten-more103/`.
 
 - **Full verification checkpoint 4:** After batches 99–103, passed full CPU
   `make test-ml`, `make test-rock`, docs checks, and release suite.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-full-checkpoint4/`.
+  Evidence in `snowmoon-stage4-full-checkpoint4/`.
 
 - **E2 next batch:** Added top-level and flattened `dropout1d`/`dropout2d`/
   `dropout3d` exports plus Tensor methods. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more104/`.
+  `snowmoon-stage4-next-ten-more104/`.
 
 - **E2 next batch:** Added `sm.nn.functional` wrappers for `resize2d`,
   `rope`, `rope_tables`, `gelu_linear`, `relu_linear`, `silu_linear`,
   `ctc_decode`, `quantize_linear`, and `count_parameters`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more105/`.
+  `snowmoon-stage4-next-ten-more105/`.
 
 - **E3 next batch:** Added `warmup_stable_decay` scheduler with linear,
   cosine, and sqrt decay phases. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more106/`.
+  `snowmoon-stage4-next-ten-more106/`.
 
 - **Full verification checkpoint 5:** After batches 99–106, passed full CPU
   `make test-ml`, `make test-rock`, docs checks, and release suite.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-full-checkpoint5/`.
+  Evidence in `snowmoon-stage4-full-checkpoint5/`.
 
 - **E2 next batch:** Added top-level `gelu_linear`, `relu_linear`,
   `silu_linear`, `resize2d`, `rope`, `rope_tables`, `ctc_decode`,
   `quantize_linear`, `count_parameters`, and `Tensor:resize2d`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more107/`.
+  `snowmoon-stage4-next-ten-more107/`.
 
 - **E4 next batch:** Added `precision_recall_fscore_support` streaming
   classifier metric with per-class/micro/macro/weighted output and support
   arrays. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more108/`.
+  `snowmoon-stage4-next-ten-more108/`.
 
 - **C3 next batch:** Added conjugate-gradient `linalg.cg` iterative SPD solver
   with tolerance/max-iteration controls, residual reporting, and autograd
   through unrolled iterations. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more109/`.
+  `snowmoon-stage4-next-ten-more109/`.
 
 - **O1 next batch:** Added optimizer `register_step_pre_hook` and
   `register_step_post_hook` with removable handles and step context.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more110/`.
+  Evidence in `snowmoon-stage4-next-ten-more110/`.
 
 - **Full verification checkpoint 6:** After batches 107–110, passed full CPU
   `make test-ml`, `make test-rock`, docs checks, and release suite.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-full-checkpoint6/`.
+  Evidence in `snowmoon-stage4-full-checkpoint6/`.
 
 - **O1 next batch:** Added optimizer state_dict/load_state_dict pre/post
   hooks with removable handles and state dictionary context. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more111/`.
+  `snowmoon-stage4-next-ten-more111/`.
 
 - **E1 next batch:** Added `data.first`, `data.each`, and `data.reduce`
   streaming sinks with validation. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more112/`.
+  `snowmoon-stage4-next-ten-more112/`.
 
 - **E2 next batch:** Added functional `batch_norm` (`sm.nn.functional.batch_norm`,
   `sm.nn.batch_norm`, `sm.batch_norm`) with eval/training parity and
   running-stat updates. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more113/`.
+  `snowmoon-stage4-next-ten-more113/`.
 
 - **Full verification checkpoint 7:** After batches 111–113, passed full CPU
   `make test-ml`, `make test-rock`, docs checks, and release suite.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-full-checkpoint7/`.
+  Evidence in `snowmoon-stage4-full-checkpoint7/`.
 
 - **R2 CUDA probe:** Verified `linalg.cg`, functional `batch_norm`, `RReLU`,
   and functional `dropout2d` on NVIDIA L4 / driver 620.70.10. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-cuda-extra-probe/`.
+  `snowmoon-stage4-cuda-extra-probe/`.
 
 - **C5 next batch:** Extended ONNX export lowering for trig/inverse/hyperbolic
   unary ops, `erfc` composite, and `exp2` Pow, with deterministic export tests.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more114/`.
+  Evidence in `snowmoon-stage4-next-ten-more114/`.
 
 - **C5 next batch:** Added NaN-aware ONNX lowering for `fmax`/`fmin`
   (`IsNaN` + `Max`/`Min` + `Where`). Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more115/`.
+  `snowmoon-stage4-next-ten-more115/`.
 
 - **Full verification checkpoint 8:** After batches 111–115, passed full CPU
   `make test-ml`, `make test-rock`, docs checks, and release suite.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-full-checkpoint8/`.
+  Evidence in `snowmoon-stage4-full-checkpoint8/`.
 
 - **O1/E2 next batch:** Added optimizer `add_param_group(group)` and
   `Tensor:batch_norm(options)` method. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-next-ten-more116/`.
+  `snowmoon-stage4-next-ten-more116/`.
 
 - **E3 next batch:** Added repeatable `--stop-string TEXT` CLI stopping with
   decoded-text truncation to Llama and TinyStories generation examples.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-next-ten-more117/`.
+  Evidence in `snowmoon-stage4-next-ten-more117/`.
 
 - **Long-context L1 batch:** Added `pack_sequences` document-ID output,
   `sm.data.document_mask` intra-document causal/block mask builder with CPU/CUDA
   fill (`attention_document_mask` internal op), `Attention`/SDPA/Llama
   `attention_mask` integration coverage, independent NumPy fixture, packed
   attention/cache/BF16/isolation tests, and small packed-LM workload.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-long-context-l1/`.
+  Evidence in `snowmoon-stage4-long-context-l1/`.
 
 - **Long-context L2 batch:** Added validated `scaling` support (`default`,
   `linear`, `yarn` including attention_factor/mscale/beta/truncate semantics)
@@ -4654,8 +4654,8 @@ behavior alone does not prove native mixed-precision acceleration.
   v4.57 formula fixture (`tests/fixtures/rope_scaling.lua`), staged
   short→ABF→YaRN/partial/NoPE context-extension prototype with fresh
   optimizer/schedule and resume parity (`benchmarks/stage4/context_extension.lua`),
-  and CPU/CUDA evidence in `/path/to/workspace/projects/snowmoon-stage4-long-context-l2/`.
-  Full checkpoint 10 passed in `/path/to/workspace/projects/snowmoon-stage4-full-checkpoint10/`.
+  and CPU/CUDA evidence in `snowmoon-stage4-long-context-l2/`.
+  Full checkpoint 10 passed in `snowmoon-stage4-full-checkpoint10/`.
 
 #### Transformer scaling follow-up on batch 28
 
@@ -4878,7 +4878,7 @@ layer first, preserving documented unsupported/divergent behavior):
   CPU/L4 timing did not show a consistent latency speedup and L4 timings were
   noisy. Block-sparse/local kernel optimization and chunked/DCA evaluation
   remain future work only if a workload demonstrates need. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-long-context-l3/`.
+  `snowmoon-stage4-long-context-l3/`.
 - [x] **L4 Long-context verification workload and regression baseline.**
   Completed: added NumPy 2.5.4 independent tiny-Llama fixture
   `tests/fixtures/long_context_lm.lua` (hidden 8, heads 2/kv 1, depth 4,
@@ -4893,11 +4893,11 @@ layer first, preserving documented unsupported/divergent behavior):
   `benchmarks/stage4/context_extension.lua` covers staged short→long training
   and resume. Limits documented: tiny synthetic model and noisy L4 timings;
   no external RULER/HELMET integration, MLA, or DCA breadth claimed. Evidence
-  in `/path/to/workspace/projects/snowmoon-stage4-long-context-l4/`.
+  in `snowmoon-stage4-long-context-l4/`.
 
 #### Full-playbook cross-cutting track (proposed from PDF analysis)
 
-Reference: local PDF `/path/to/workspace/Downloads/the-smol-training-playbook-the-secrets-to-building-world-class-llms.pdf`
+Reference: local PDF `the-smol-training-playbook-the-secrets-to-building-world-class-llms.pdf`
 (Hugging Face, *The Smol Training Playbook*, published Oct. 30, 2025;
 209 pages, ~432k extracted characters; content matches the web playbook
 reviewed for the long-context track). Second-pass verification cross-checked
@@ -5067,7 +5067,7 @@ the user prioritizes them):
   reference error `7.1054273576e-15` (`tolerance=1e-9`), all criteria/controls
   passed. Scope limits documented: no remote dataset loaders/few-shot engine/
   judge/bootstrap/pass@k, and the tiny fixture is not an external RULER/HELMET
-  benchmark. Evidence in `/path/to/workspace/projects/snowmoon-stage4-pb1-eval/`.
+  benchmark. Evidence in `snowmoon-stage4-pb1-eval/`.
   References: HF LightEval `src/lighteval/metrics/metrics_sample.py`
   (`LoglikelihoodAcc`/normalization), OLMES
   `oe_eval/metrics/metric.py` (`MCAccuracy`/`ExactMatch` per-token/per-char
@@ -5118,7 +5118,7 @@ the user prioritizes them):
   `tests/diagnostics_test.lua` (CPU/CUDA) cover hashes, seed splitting,
   provenance JSON validation, FLOP/MFU formulas and missing-denominator
   behavior, preflight positive/negative cases, hardware/memory reporting.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-pb2-diagnostics/`.
+  Evidence in `snowmoon-stage4-pb2-diagnostics/`.
   Also updated `scripts/modal_probe.cjs` to propagate the host engine revision
   (`SNOWMOON_ENGINE_REVISION`) into Modal probes for pinned provenance.
 - [x] **PB3 Narrow data/recipe contract coverage.** Completed three narrow
@@ -5171,7 +5171,7 @@ the user prioritizes them):
   for `sm.data.chat` and the stateful schedule behavior; no automated mixture
   search/annealing orchestration was added (still deferred). Fixture generator
   retained externally; evidence in
-  `/path/to/workspace/projects/snowmoon-stage4-pb3-contracts/`. References: HF
+  `snowmoon-stage4-pb3-contracts/`. References: HF
   Transformers v4.57.0 `tokenization_utils_base.py` `apply_chat_template` /
   `return_assistant_tokens_mask` and TRL SFT trainer collator `assistant_only_loss`;
   Smol Training Playbook system-prompt bug, `{% generation %}` masking, and
@@ -5231,7 +5231,7 @@ the user prioritizes them):
   multi-GPU ring and all-gather attention with separate small-model evidence.
   The storage and transfer probes cover temporary files and pageable host
   buffers. Production 32k/64k+ long-context training needs its own evidence.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage4-pb6-infrastructure/`.
+  Evidence in `snowmoon-stage4-pb6-infrastructure/`.
 
 Guardrails: these are proposed, not auto-prioritized. The playbook's exact
 SmolLM3 hyperparameters, data ratios, optimizer choices, SWA conclusion, and
@@ -5316,7 +5316,7 @@ above and wait for user selection before implementing an item.
   bundled pretrained checkpoint (SmolLM2 requires external download/LibTorch
   reference), TinyGPT example lacks cache-aware forward (benchmark uses existing
   Attention/KVCache), other GPUs/Metal/ROCm unverified. Artifacts in
-  `build/baseline/0B/` and `/path/to/workspace/projects/snowmoon-baseline-0B/`.
+  `build/baseline/0B/` and `snowmoon-baseline-0B/`.
 - [x] **0C — Establish continuous verification.** Completed with
   `benchmarks/phase0b/regression.lua` + measured-noise `regression_policy.lua`
   (separate accepted/candidate records, explicit accept-new-path guard,
@@ -5325,7 +5325,7 @@ above and wait for user selection before implementing an item.
   unverified; ROCm infrastructure unavailable), `install --check-build`, and
   `make test-rock` clean-install pass after adding 75 missing modules to
   `snowmoon-0.1.0-1.rockspec`; artifacts in `build/baseline/0C/` and
-  `/path/to/workspace/projects/snowmoon-baseline-0C/`.
+  `snowmoon-baseline-0C/`.
 
 ### Phase 1 — Close documented, moderate-scope gaps
 
@@ -6238,7 +6238,7 @@ above and wait for user selection before implementing an item.
   orthogonality early stopping, explicit JIT capture/replay rejection) with
   fixture/reconstruction/invalid-option/JIT-rejection tests in
   `tests/ops/decompositions_test.lua`; evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-linalg-tol/`. Added
+  `snowmoon-stage2-linalg-tol/`. Added
   `benchmarks/stage2/linalg.lua` condition-number/accuracy checks and timing
   evidence: Hilbert 4/8 solve/inv residuals, ill-conditioned (condition 1e6)
   eigh/svd reconstruction/orthogonality/eigenvalue checks, repeated-eigenvalue
@@ -6247,7 +6247,7 @@ above and wait for user selection before implementing an item.
   CPU eigh `86.13 ms` / svd `70.25 ms` / qr `1.32 ms`, CUDA `275.00 ms` /
   `272.59 ms` / `4.83 ms` (tiny 8x8 CUDA runs are dispatch/synchronization
   dominated; CPU faster). Evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-linalg-condition/`. Added a direct
+  `snowmoon-stage2-linalg-condition/`. Added a direct
   eager CPU batched cyclic-Jacobi `eigh` backend (`backend/cpu/eigh.lua`) for
   contiguous `float32`/`float64` untracked values, retaining the differentiable
   tensor composition for autograd/forward/higher-order/JIT/replay/non-contiguous/
@@ -6255,7 +6255,7 @@ above and wait for user selection before implementing an item.
   `benchmarks/stage2/linalg.lua` moved `eigh 73.9070 -> 0.1150 ms` (~643x)
   while Hilbert/ill-conditioned/repeated-eigenvalue, reconstruction,
   orthogonality, gradient, JIT, batched, non-contiguous, and `no_grad` tests
-  passed; evidence in `/path/to/workspace/projects/snowmoon-stage2-cpu-eigh/`.
+  passed; evidence in `snowmoon-stage2-cpu-eigh/`.
   Added analogous direct eager CPU one-sided Jacobi `svd` backend
   (`backend/cpu/svd.lua`) for contiguous `float32`/`float64` untracked values,
   including tall/wide shape swaps, rank-deficient/zero singular-value
@@ -6264,13 +6264,13 @@ above and wait for user selection before implementing an item.
   inputs. CPU 8x8 float32 timing moved `svd 66.4570 -> 0.3070 ms` (~216x); all
   SVD reconstruction/orthogonality, rank-deficient, zero, wide/tall, batched,
   gradient, JIT, non-contiguous, and `no_grad` tests passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-cpu-svd/`. Added a direct eager CPU
+  `snowmoon-stage2-cpu-svd/`. Added a direct eager CPU
   Householder `qr` backend (`backend/cpu/qr.lua`) supporting reduced/complete
   modes, batched/tall/wide shapes, and the same eager/fallback contract;
   benchmark 8x8 float32 timing moved `qr 1.8640 -> 0.1930 ms` (~9.7x), with
   reconstruction, orthogonality, triangularity, complete mode,
   non-contiguous/no_grad, gradient, JIT, and CPU/CUDA tests passing; evidence
-  in `/path/to/workspace/projects/snowmoon-stage2-cpu-qr/`.
+  in `snowmoon-stage2-cpu-qr/`.
   Added a direct eager CPU partial-pivoting Gaussian-elimination backend
   (`backend/cpu/solve.lua`) for contiguous untracked `solve` (vector/matrix RHS),
   `inv`, and `det`, preserving batched shapes, singularity errors, fallback for
@@ -6278,14 +6278,14 @@ above and wait for user selection before implementing an item.
   fixtures. CPU 8x8 float64 timing moved `solve 1.3280 -> 0.0440 ms`,
   `inv 1.4750 -> 0.0680 ms`, `det 1.2160 -> 0.0460 ms`, and matrix-RHS solve
   `1.1100 -> 0.0110 ms`; evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-cpu-solve/`. Added a direct eager
+  `snowmoon-stage2-cpu-solve/`. Added a direct eager
   CPU batched Cholesky backend (`backend/cpu/cholesky.lua`) with
   float32-aligned intermediate rounding so eager float32 matches composed/JIT
   parity, positive-definite errors, and tracked/transform/JIT/non-contiguous/
   non-finite/CUDA fallbacks; CPU 8x8 float64 benchmark moved `cholesky 1.3238
   -> 0.0308 ms` (~43x), with `expect("chol2")`, rank-4 Cholesky, JIT/gradient,
   non-contiguous, `no_grad`, and positive-definite validation tests passing;
-  evidence in `/path/to/workspace/projects/snowmoon-stage2-cpu-cholesky/`.
+  evidence in `snowmoon-stage2-cpu-cholesky/`.
   Added preconditioned CG (`preconditioner = "jacobi"` or callable `M^{-1}`
   with shape/device/dtype/SPD validation), `linalg.lu_solve` `{ transpose =
   true }` for `A^T x = b`, and made `linalg.cov`/`corrcoef` traceable through
@@ -6430,13 +6430,13 @@ above and wait for user selection before implementing an item.
   `custom_gradient` callbacks (including outer `sm.grad` coverage),
   precompiled `sm.jit` callables, and non-mutating registered custom operators
   (mutating operators remain rejected); evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-vmap-autograd-fallback/`. Extended
+  `snowmoon-stage2-vmap-autograd-fallback/`. Extended
   `tests/autograd/saved_versions_stress.lua` CUDA coverage for new fused
   kernels: `gelu_tanh` input, `rms_norm_cuda_rows` input/weight,
   `layer_norm_affine_cuda_rows` input/weight, and `log_softmax_cuda` saved
   output mutations all raise and leave leaf gradients atomic (CPU/CUDA gates
   pass); evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-cuda-fused-saved-stress/`.
+  `snowmoon-stage2-cuda-fused-saved-stress/`.
   Added `tests/autograd/saved_versions_stress.lua`
   (CPU/CUDA Makefile gates) covering failed-backward leaf-gradient atomicity and
   stale saved values through base views, sibling aliases, JIT replay, custom
@@ -6446,7 +6446,7 @@ above and wait for user selection before implementing an item.
   CPU fused `LayerNorm`, `RMSNorm`, `GELU`, `softmax`, `log_softmax`, and
   `cross_entropy` saved-input mutation checks (all reject with no partial
   gradients). Full CPU `make test-ml` passed. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-saved-stress/`.
+  `snowmoon-stage2-saved-stress/`.
   Enabled differentiable higher-order reverse/forward-over-reverse through
   `custom_gradient`/`register_op` backward callbacks by preserving active tape
   recording under `tape.protected_callback` and marking custom rules
@@ -6476,7 +6476,7 @@ above and wait for user selection before implementing an item.
   non-differentiable in-place running-stat updates, preserving single forward
   statistics updates and output derivatives; added CPU/CUDA JVP finite-difference
   and HVP parity tests in `tests/nn/batch_norm_test.lua`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-spatial-higher/`. Fixed an observed
+  `snowmoon-stage2-spatial-higher/`. Fixed an observed
   custom-JVP mutation bug: both `sm.custom_gradient` and `sm.register_op` JVP
   callbacks could modify input tangent tensors in place because tangent buffers
   were omitted from callback write-protection; tangent buffers are now
@@ -6493,7 +6493,7 @@ above and wait for user selection before implementing an item.
   per-example loops and compose with outer `sm.grad`; updated
   `tests/autograd/remat_test.lua` and remat/remat_scope docs. Focused
   `remat_test.lua cpu` passed; evidence in
-  `/path/to/workspace/projects/snowmoon-stage2-vmap-remat/`.
+  `snowmoon-stage2-vmap-remat/`.
 - **C4 GPT-2 compiled module coverage (uncommitted):** Verified
   `sm.jit(gpt2_model)` captures module parameters/buffers and matches eager
   logits on CPU/CUDA, extending GPT-2 JIT/docs coverage.
@@ -6599,7 +6599,7 @@ above and wait for user selection before implementing an item.
   `tests/jit/onnx_export_test.lua cpu`, `tests/data/select_test.lua`,
   `tests/ops/linalg_batch_ops_test.lua`, layers (399 files), rockspec coverage
   (398 modules), and docs API check passed. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-pb-batch/`.
+  `snowmoon-stage-next-ten-pb-batch/`.
 
 - **Next-ten C5/C3/E4 batch 2 (uncommitted):** Added ONNX lowerings for
   `argmax`/`argmin` (`ArgMax`/`ArgMin`, flattening without axis and optional
@@ -6615,7 +6615,7 @@ above and wait for user selection before implementing an item.
   `tests/ops/triangular_solve_test.lua`, `tests/metrics/aliases_test.lua`,
   layers (399 files), rockspec coverage (398 modules), and docs API check
   (1,665 symbols); evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch2/`.
+  `snowmoon-stage-next-ten-c5-c3-batch2/`.
 
 - **Next-ten C5/C3/E4 batch 3 (uncommitted):** Added ONNX `Unsqueeze`/
   `Squeeze` lowerings (negative axes, explicit singleton/no-op squeezes, all-
@@ -6629,7 +6629,7 @@ above and wait for user selection before implementing an item.
   `tests/jit/onnx_export_test.lua cpu`, `tests/ops/diagonal_norm_test.lua`,
   `tests/metrics/aliases_test.lua`, layers (399 files), rockspec coverage
   (398 modules), and docs API check (1,668 symbols); evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch3/`.
+  `snowmoon-stage-next-ten-c5-c3-batch3/`.
 
 - **Next-ten C5/C3/E1/E4 batch 4 (uncommitted):** Added `sm.geomspace`;
   atomic strict data writers `sm.data.{json_write,jsonl_write,csv_write,tsv_write}`
@@ -6643,7 +6643,7 @@ above and wait for user selection before implementing an item.
   `tests/jit/onnx_export_test.lua cpu`, `tests/ops/diagonal_norm_test.lua`,
   `tests/ops/triangular_solve_test.lua`, layers (400 files), rockspec coverage
   (399 modules), and docs API check; evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch4/`.
+  `snowmoon-stage-next-ten-c5-c3-batch4/`.
 
 - **Next-ten C5/C3/C4/E1/E2 batch 5 (uncommitted):** Added ONNX
   `adaptive_pool3d` (exact-divisible/global grids) and `unfold2d` (`Pad` +
@@ -6657,7 +6657,7 @@ above and wait for user selection before implementing an item.
   `tests/nn/pairwise_distance_module_test.lua`, `tests/autograd/vmap_jvp_test.lua`,
   `tests/data/writers_test.lua`, `tests/jit/onnx_export_test.lua cpu`, layers,
   rockspec coverage, and docs API check; evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch5/`.
+  `snowmoon-stage-next-ten-c5-c3-batch5/`.
 
 - **Next-ten C5/C3/C4/E1/E2/E4 batch 6 (uncommitted):** Added ONNX
   `scatter`/`scatter_add` via `ScatterElements` (one-based conversion, proto
@@ -6671,7 +6671,7 @@ above and wait for user selection before implementing an item.
   `tests/autograd/grad_argnums_test.lua`, `tests/metrics/chrf_test.lua`,
   `tests/nn/alpha_dropout_test.lua`, layers (402 files), rockspec coverage
   (401 modules), and docs API check; evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch6/`.
+  `snowmoon-stage-next-ten-c5-c3-batch6/`.
 
 - **Next-ten C5/C3/E2/E4 batch 7 (uncommitted):** Added ONNX
   `order_indices`/`TopK` lowering (multi-output ONNX nodes) enabling
@@ -6687,7 +6687,7 @@ above and wait for user selection before implementing an item.
   `tests/metrics/report_zero_division_test.lua`, `tests/nn/lp_pool_test.lua`,
   `tests/ops/decompositions_test.lua cpu`, layers (403 files), rockspec
   coverage (402 modules), and docs API check; evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch7/`.
+  `snowmoon-stage-next-ten-c5-c3-batch7/`.
 
 - **Next-ten C5/C3/E2/E4 batch 8 (uncommitted):** Extended `pool2d`
   primitive/modules with `ceil_mode` (PyTorch-compatible clipped-pad
@@ -6705,7 +6705,7 @@ above and wait for user selection before implementing an item.
   `tests/nn/pool2d_ceil_device_test.lua` CPU/Modal CUDA (NVIDIA L4, driver
   620.70.10, sandbox `[private Modal run]`), layers (403 files),
   rockspec coverage (402 modules), and docs API check (1,705 symbols);
-  evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch8/`.
+  evidence in `snowmoon-stage-next-ten-c5-c3-batch8/`.
 
 - **Next-ten C5/C3/C4/E1/E2 batch 9 (uncommitted):** Added ONNX
   `embedding_bag`/`weighted_embedding_bag` lowering (bag-membership matrix,
@@ -6726,7 +6726,7 @@ above and wait for user selection before implementing an item.
   `tests/nn/lora_test.lua cpu`, layers (403 Lua files; `snowmoon.lua` 1,000
   lines, `onnx.lua` 999 lines), and docs API check (1,709 symbols). No CUDA
   code changed; ONNX lowerings are deterministic-serialization tested only.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch9/`.
+  Evidence in `snowmoon-stage-next-ten-c5-c3-batch9/`.
 
 - **Next-ten C5/C3/C4/E1/E2/E3 batch 10 (uncommitted):** Added ONNX
   `resize_axis_lookup` constant-table lowering (enabling nearest/bilinear
@@ -6749,7 +6749,7 @@ above and wait for user selection before implementing an item.
   `snowmoon.lua` 1,000 lines, `linalg.lua` 1,000 lines, `onnx.lua` 955
   lines), and docs API check (1,721 symbols). No CUDA code changed; new ONNX
   lowerings are deterministic-serialization tested only. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch10/`.
+  `snowmoon-stage-next-ten-c5-c3-batch10/`.
 
 - **Next-ten C5/C3/C4/E1/E2/E4 batch 11 (uncommitted):** Added ONNX
   `depthwise2d` lowering (NCHW/grouped `Conv`) and constant-buffer
@@ -6770,7 +6770,7 @@ above and wait for user selection before implementing an item.
   lines, `linalg.lua` 1,000 lines, `onnx.lua` 983 lines), and docs API check
   (1,722 symbols). No CUDA code changed; new ONNX lowerings are
   deterministic-serialization tested only. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch11/`.
+  `snowmoon-stage-next-ten-c5-c3-batch11/`.
 
 - **Next-ten C5/C3/C4/E1/E2/E3/E4 batch 12 (uncommitted):** Added ONNX
   `atan2` (`Atan2`) lowering; `linalg.matrix_rank` and `linalg.pinv`/`lstsq`
@@ -6790,7 +6790,7 @@ above and wait for user selection before implementing an item.
   `snowmoon.lua` 1,000 lines, `linalg.lua` 880 lines,
   `onnx.lua` 983 lines), and docs API check (1,722 symbols). No CUDA code
   changed; new ONNX graphs are deterministic-serialization tested only.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch12/`.
+  Evidence in `snowmoon-stage-next-ten-c5-c3-batch12/`.
 
 - **Next-ten C5/C3/C4/E1/E2/E3/E4 batch 13 (uncommitted):** Made geometric
   padding traceable/eager-only graph ops (replace backward scalar loops and
@@ -6822,7 +6822,7 @@ above and wait for user selection before implementing an item.
   `snowmoon.lua` 1,000 lines, `linalg.lua` 898 lines, `onnx.lua` 983 lines),
   rockspec coverage (402 modules), and docs API check (1,728 symbols). No CUDA
   code changed; new ONNX graphs are deterministic-serialization tested only.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch13/`.
+  Evidence in `snowmoon-stage-next-ten-c5-c3-batch13/`.
 
 - **Next-ten C5/C3/C4/E1/E2 batch 14 (uncommitted):** Added ONNX lowering for
   recurrent default zero states and deterministic export coverage for
@@ -6851,7 +6851,7 @@ above and wait for user selection before implementing an item.
   `onnx.lua` 986 lines), rockspec coverage (403 modules), and docs API check
   (1,730 symbols). No CUDA code changed; new ONNX graphs are
   deterministic-serialization tested only. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch14/`.
+  `snowmoon-stage-next-ten-c5-c3-batch14/`.
 
 - **Next-ten C5/C3/C4/E1/E2 batch 15 (uncommitted):** Added
   `linalg.trace` `dim1`/`dim2` axis selection; made `linalg.qr` `mode = "r"`
@@ -6876,7 +6876,7 @@ above and wait for user selection before implementing an item.
   lines), rockspec coverage (404 modules), and docs API check (1,734 symbols).
   No CUDA code changed; new ONNX graphs are deterministic-serialization tested
   only. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch15/`.
+  `snowmoon-stage-next-ten-c5-c3-batch15/`.
 
 - **Next-ten C5/C3/C4/E1/E2 batch 16 (uncommitted):** Added
   `linalg.lu_solve(P, L, U, right_hand_side)` / `sm.lu_solve` for square
@@ -6901,7 +6901,7 @@ above and wait for user selection before implementing an item.
   lines, `onnx.lua` 986 lines), rockspec coverage (404 modules), and docs API
   check (1,736 symbols). No CUDA code changed; new ONNX graphs are
   deterministic-serialization tested only. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch16/`.
+  `snowmoon-stage-next-ten-c5-c3-batch16/`.
 
 - **Next-ten C5/C3/C4/E1/M batch 17 (uncommitted):** Added broadcastable
   right-hand-side batches to `linalg.solve`, `solve_triangular`,
@@ -6928,7 +6928,7 @@ above and wait for user selection before implementing an item.
   lines), rockspec coverage (404 modules), and docs API check (1,738 symbols).
   No CUDA code changed; new ONNX graphs are deterministic-serialization tested
   only. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch17/`.
+  `snowmoon-stage-next-ten-c5-c3-batch17/`.
 
 - **Next-ten C5/C3/M/E1 batch 18 (uncommitted):** Refactored
   `sm.block_diag` to use traceable zero expansion/sum/concat operations
@@ -6949,7 +6949,7 @@ above and wait for user selection before implementing an item.
   lines), rockspec coverage (404 modules), and docs API check (1,740 symbols).
   No CUDA code changed; new ONNX paths are deterministic-serialization tested
   only. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch18/`.
+  `snowmoon-stage-next-ten-c5-c3-batch18/`.
 
 - **Remaining-risk closure (uncommitted): context parallelism/ring attention,
   local ONNX checker/runtime validation, and broader GPU evidence.**
@@ -7012,7 +7012,7 @@ above and wait for user selection before implementing an item.
     and fixed CUDA-device omissions in `tests/jit/onnx_export_test.lua`,
     `tests/autograd/forward_test.lua`, and `tests/autograd/higher_order_test.lua`.
     Two/4-rank CP evidence and GPU matrix saved under
-    `/path/to/workspace/projects/snowmoon-stage-next-ten-risk-closure/`.
+    `snowmoon-stage-next-ten-risk-closure/`.
 
 - **Next-ten C5/C3/C4/E1/E2/E4/S3 batch 19 (uncommitted):**
   1. **C3 preconditioned CG:** `linalg.cg` accepts `preconditioner = "jacobi"`
@@ -7065,7 +7065,7 @@ above and wait for user selection before implementing an item.
   (1,741 symbols), and ONNX external validation 80/80 graphs
   (max_float_abs_error=3.81469727e-06). No CUDA kernel/source changed; no new
   module files were added. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch19/`.
+  `snowmoon-stage-next-ten-c5-c3-batch19/`.
 
 - **Next-ten C5/C3/C4/S2/S3/E1/E2 batch 20 (uncommitted):**
   1. **C3 direct CPU LU backend:** added partial-pivoting direct CPU
@@ -7116,7 +7116,7 @@ above and wait for user selection before implementing an item.
   CPU args. Modal A10G 2-rank (`[private Modal run]`), A10G 4-rank
   (`[private Modal run]`), and L4 DLPack (`[private Modal run]`)
   passed; no CUDA kernel source changed. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-c5-c3-batch20/`.
+  `snowmoon-stage-next-ten-c5-c3-batch20/`.
 
 - **Next-ten C2/C3/C4/C5/E2/S3/S4 batch 21 (uncommitted):**
   1. **C5 extended Safetensors import:** `safetensors.lua`/`tensor_bytes.lua`
@@ -7162,7 +7162,7 @@ above and wait for user selection before implementing an item.
   ONNX external checker/ReferenceEvaluator (88/88 graphs,
   max_float_abs_error=3.81469727e-06), layers (408 Lua files), rockspec coverage
   (407 modules), and docs API check (1,748 symbols). Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch21/`.
+  `snowmoon-stage-next-ten-batch21/`.
 
 - **Next-ten C5/C4/S3/E1 batch 22 (uncommitted):**
   1. **C5/C4 traceable `index_fill`:** removed eager `tensor.full` update
@@ -7212,7 +7212,7 @@ above and wait for user selection before implementing an item.
   max_float_abs_error=3.81469727e-06), layers (409 Lua files), rockspec coverage
   (408 modules), docs API check (1,749 symbols), and Modal L4 CUDA checks
   (precision, transposed convolutions, index ops, GroupNorm/InstanceNorm, and
-  memmap). Evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch22/`.
+  memmap). Evidence in `snowmoon-stage-next-ten-batch22/`.
 
 - **Next-ten C3/C4/C5/E2/E4/S2/S3 batch 23 (uncommitted):**
   1. **S2 context-parallel document masks:** `ContextParallel:attention` accepts
@@ -7261,7 +7261,7 @@ above and wait for user selection before implementing an item.
   (1,749 symbols), Modal L4 precision+GPT-2 (`[private Modal run]`),
   Modal A10 2-rank CP (`[private Modal run]`), and Modal A10 4-rank CP
   (`[private Modal run]`). Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch23/`.
+  `snowmoon-stage-next-ten-batch23/`.
 
 - **Next-ten C3/C4/E1/E2/S3/S4 batch 24 (uncommitted):**
   1. **S3 pooling activation storage:** Max/Avg/adaptive 1D/2D/3D pooling and
@@ -7305,7 +7305,7 @@ above and wait for user selection before implementing an item.
   (412 modules), docs API check (1,751 symbols), and Modal L4 CUDA checks
   (`[private Modal run]`: precision activation storage, RMSNorm float64,
   GPT-2 JIT/generation). Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch24/`.
+  `snowmoon-stage-next-ten-batch24/`.
 
 - **Next-ten C3/C4/C5/E1/E4/S2/S3 batch 25 (uncommitted):**
   1. **S3 LayerNorm float64 and CUDA recompute fix:** `sm.nn.LayerNorm`
@@ -7354,7 +7354,7 @@ above and wait for user selection before implementing an item.
   max_float_abs_error=3.81469727e-06), Modal L4 CUDA (`[private Modal run]`:
   precision activations, LayerNorm, GroupNorm/InstanceNorm, remat, DLPack), and
   Modal A10 2-rank CP (`[private Modal run]`). Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch25/`.
+  `snowmoon-stage-next-ten-batch25/`.
 
 - **Next-ten S2/S3/C3/C4/C5/E1/E2 batch 26 (uncommitted):**
   1. **S3 bilinear `resize2d` float64:** accepts float64 HWC/NHWC inputs on
@@ -7408,7 +7408,7 @@ above and wait for user selection before implementing an item.
   checker/ReferenceEvaluator (98/98 graphs, max_float_abs_error=3.81469727e-6),
   and Modal A10 2-rank (`[private Modal run]`) CUDA BatchNorm/resize2d/
   vmap plus 2-rank ring/all_gather user-mask/document/Llama CP parity. Evidence
-  in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch26/`.
+  in `snowmoon-stage-next-ten-batch26/`.
 
 - **Next-ten S3/C5/S2/R1 batch 27 (uncommitted):**
   1. **S3 Linear and Bilinear float64:** parameter helper accepts dtype; modules
@@ -7439,7 +7439,7 @@ above and wait for user selection before implementing an item.
      head dimension `1` or query-head count, reshape to GQA groups in ring mode,
      pass through SDPA in all-gather, with 2-rank A10 float32/float64 parity.
  10. **R1 version consistency:** `sm.version` now matches
-     `require("snowmoon.version")`/rockspec `0.1.0-1`; metadata test and docs
+     `require("snowmoon.version")`/release `0.1.0`; metadata test and docs
      updated.
   Focused verification passed: dedicated `tests/nn/float64_modules_test.lua`
   CPU/CUDA, existing linear/bilinear/embedding/embedding_bag/conv1d/conv2d/
@@ -7448,7 +7448,7 @@ above and wait for user selection before implementing an item.
   with external ONNX checker/ReferenceEvaluator (104/104 graphs), and Modal L4
   CUDA regression suite plus Modal A10 2-rank CP. Modal sandboxes:
   L4 `[private Modal run]`, A10 2-rank `[private Modal run]`.
-  Evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch27/`.
+  Evidence in `snowmoon-stage-next-ten-batch27/`.
 
 - **Next-ten S3/C4/C5 batch 28 (uncommitted):**
   1. **S3 float64 dropout:** `dropout`/`philox_dropout` CPU/CUDA kernels with
@@ -7490,7 +7490,7 @@ above and wait for user selection before implementing an item.
   DLPack CPU test with native bridge, and Modal L4 CUDA regression suite plus
   Modal A10 2-rank CP. Modal sandboxes: L4 `[private Modal run]`,
   A10 2-rank `[private Modal run]`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch28/`.
+  `snowmoon-stage-next-ten-batch28/`.
 
 - **Next-ten C3/C5/E2/E3/S2/S3 batch 29 (uncommitted):**
   1. **S3 float64 CTC loss and decode:** `ctc_shape`/`ctc_loss`/`ctc_logit_gradient`
@@ -7531,7 +7531,7 @@ above and wait for user selection before implementing an item.
   external checker/ReferenceEvaluator (112/112 graphs), and Modal L4 CUDA suite
   plus Modal A10 2-rank CP. Modal sandboxes: L4 `[private Modal run]`,
   A10 2-rank `[private Modal run]`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch29/`.
+  `snowmoon-stage-next-ten-batch29/`.
 
 - **Next-ten C3/C5/S2/E1/E3/E4 batch 30 (uncommitted):**
   1. **C3 direct CPU `linalg.solve` refinement:** contiguous untracked CPU
@@ -7586,7 +7586,7 @@ above and wait for user selection before implementing an item.
   document_mask/saved_versions/higher_order CPU tests, Modal L4 (`[private Modal run]`)
   CUDA suite, and Modal A10 2-rank `tests/distributed/data_parallel.sh`
   (`[private Modal run]`). Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch30/`.
+  `snowmoon-stage-next-ten-batch30/`.
 
 - **Next-ten R2/E2/E3/S3/E4/C5 batch 31 (uncommitted):**
   1. **Public `sm.arange` restoration:** missing `dtype` now defaults to
@@ -7643,7 +7643,7 @@ above and wait for user selection before implementing an item.
   CPU/CUDA, Stage 4 packed-LM/attention-scope/context-extension smoke runs,
   layers (413 Lua files), and docs check (1,751 symbols, 369 pages). Modal L4
   (`[private Modal run]`) passed the named CUDA suite. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch31/`.
+  `snowmoon-stage-next-ten-batch31/`.
 
 - **Next-ten R3/E3/E4/S2/C5 batch 32 (uncommitted):**
   1. **R3 clean CUDA bundle closure:** added Llama/GPT-2/TinyStories/BERT
@@ -7705,7 +7705,7 @@ above and wait for user selection before implementing an item.
   coverage (413 modules), docs check (1,751 symbols, 369 pages), Modal L4
   (`[private Modal run]`) and Modal A10 2-rank distributed suite
   (`[private Modal run]`). Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch32/`.
+  `snowmoon-stage-next-ten-batch32/`.
 
 - **Next-ten C3/C4/C5/E1/E2/E3/E4/S2/S3 batch 33 (uncommitted):**
   1. **E4 ROUGE sentence splitting and bootstrap CIs:** `split_summaries=true`
@@ -7780,7 +7780,7 @@ above and wait for user selection before implementing an item.
   symbols. Modal L4 (`[private Modal run]`) passed the named CUDA suite;
   Modal A10 2-rank (`[private Modal run]`) passed CP ring/all-gather and
   differentiable bias gradients. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch33/`.
+  `snowmoon-stage-next-ten-batch33/`.
 
 - **Next-ten C3/E1/E2/E3/S2/S3/S4 batch 34 (uncommitted):**
   1. **S2 context-parallel attention dropout:** added `dropout`/`seed` options
@@ -7847,7 +7847,7 @@ above and wait for user selection before implementing an item.
   training, BERT, GradScaler, profiling, and remat tests; Modal A10 2-rank
   (`[private Modal run]`) passed CP dropout and sharded global
   model/optimizer resharding + data-parallel suites. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch34/`.
+  `snowmoon-stage-next-ten-batch34/`.
 
 - **Next-ten C3/C4/C5/E2/E3/S2/S3/S4 batch 35 (uncommitted):**
   1. **S3 MasterWeights float64 masters:** added `options.dtype = "float32"|"float64"`
@@ -7906,7 +7906,7 @@ above and wait for user selection before implementing an item.
   QA/MLM/vmap/values/Llama/GPT-Neo/cross-entropy suites; Modal A10 2-rank
   (`[private Modal run]`) passed sharded global checkpoint
   publication/load and data-parallel suites. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch35/`.
+  `snowmoon-stage-next-ten-batch35/`.
 
 - **Next-ten C3/C4/C5/E1/E2/E3/S4 batch 36 (uncommitted):**
   1. **C3 linalg values-only routing:** `linalg.matrix_rank`, `linalg.cond`, and
@@ -7964,7 +7964,7 @@ above and wait for user selection before implementing an item.
   `2e7fb298fbc049b27833bcb7cc29bae6f58bb1fdf2e9c68e4b0ab663425b02ed`).
   Modal L4 (`[private Modal run]`) passed CUDA Safetensors, DistilBERT,
   GPT-Neo training, JIT trace serialization, and linalg values tests. Evidence
-  in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch36/`.
+  in `snowmoon-stage-next-ten-batch36/`.
 
 - **Next-ten C3/C4/C5/E2/E3 batch 37 (uncommitted):**
   1. **C5 sharded Safetensors mmap:** `read_tensors(index, { mmap = true })`
@@ -8026,7 +8026,7 @@ above and wait for user selection before implementing an item.
   Modal L4 (`[private Modal run]`, driver `620.70.10`) passed CUDA
   Safetensors, JIT trace serialization, Qwen2/Mistral, Llama model/training,
   and BERT classifier training tests. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch37/`.
+  `snowmoon-stage-next-ten-batch37/`.
 
 - **Next-ten C3/C4/C5/E2/E3/S3/S4 batch 38 (uncommitted):**
   1. **C3 direct CPU right triangular solve:** `linalg.solve_triangular(...,
@@ -8078,7 +8078,7 @@ above and wait for user selection before implementing an item.
   CUDA graph pooling, Qwen2/Mistral, vmap) and trainer suite
   (`[private Modal run]`: BERT and DistilBERT classifier trainers),
   driver `620.70.10`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch38/`.
+  `snowmoon-stage-next-ten-batch38/`.
 
 - **Next-ten C3/C4/C5/E1/E2/E3/S4 batch 39 (uncommitted):**
   1. **C5 ONNX deterministic dropout:** seeded primitive and keyed dropout now
@@ -8122,7 +8122,7 @@ above and wait for user selection before implementing an item.
   Modal L4 passed the core suite (`[private Modal run]`: CUDA graph
   unfold/fold, GPT-J model/generation) and trainer suite
   (`[private Modal run]`: GPT-J training), driver `620.70.10`. Evidence
-  in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch39/`.
+  in `snowmoon-stage-next-ten-batch39/`.
 
 - **Next-ten C3/C4/C5/E1/E2/E3/S4 batch 40 (uncommitted):**
   1. **E2 OPT adapter:** added `examples/opt/opt_model.lua` with HuggingFace
@@ -8172,7 +8172,7 @@ above and wait for user selection before implementing an item.
   Modal L4 passed the core suite (`[private Modal run]`: OPT
   model/generation, DLPack CUDA offsets) and trainer suite
   (`[private Modal run]`: OPT training), driver `620.70.10`. Evidence in
-  `/path/to/workspace/projects/snowmoon-stage-next-ten-batch40/`.
+  `snowmoon-stage-next-ten-batch40/`.
 
 ### Phase 3 — Scale, performance, and distributed training
 
@@ -8383,7 +8383,7 @@ above and wait for user selection before implementing an item.
   breaking changes, compatibility tests for checkpoints/Safetensors/ONNX.
   Baseline revision/manifest capture starts in Stage 1; full policy work waits
   for release milestones. Batch 27 aligned `sm.version` with the package/rockspec
-  version (`0.1.0-1`) and added a metadata assertion.
+  version (`0.1.0`) and added a metadata assertion.
 - [~] **R2 Backend support matrix (continuous from Stage 1).** Explicitly verify
   CPU/CUDA/Metal/ROCm support per op and document limits; add skip/error tests
   rather than silent assumptions.
@@ -8467,7 +8467,7 @@ quality result remains the separate L4 run in the table above.
 | --- | --- | --- |
 | Training resume | The public KWS `--checkpoint` writes a weights-only file and the CLI rejected `--resume`. A temporary recipe using named components and persisted sampler state matched eight uninterrupted updates against a 4+4 fresh-process restart. Logged losses, sampler state, and final checkpoint bytes matched. A different supplied dataset identity was rejected. | Adopt the existing named checkpoint API for recoverable training state. Include the model, optimizer moments, sampler state, completed update, and exact dataset identity. Keep a compatible read path for the published legacy KWS weights. Qualify the public command through batch order, losses, optimizer state, and final bytes. |
 | Feature and evaluation identity | Replacing one WAV without changing the class count left the cached feature record byte-identical after preparation. A clean build produced different features. The stale cached logits differed from raw WAV inference by up to `1.48879` on the changed clip. Rebuilt cache and raw WAV logits matched exactly. | Pin the ordered relative source paths, source content, split, label order, and feature recipe in the cache manifest. Reuse only a complete cache generation that matches this identity. Add same-count replacement and reorder cases. Require exact model and split IDs before comparing GPU logits with CPU replay. |
-| Build provenance | The batch 26 and 27 rocks contained different engine source files and both displayed `0.1.0-1`. Batch 27 emitted `unrecorded` for the engine revision when the caller omitted it from provenance. | Bind the installed artifact to a build ID and source identity. Include its checksum, LuaJIT revision, platform, and the paired docs revision in release evidence. Expose the installed build identity through `doctor` or an accompanying manifest. Keep the API version stable across development builds as appropriate. |
+| Build provenance | The batch 26 and 27 rocks contained different engine source files and both displayed `0.1.0`. Batch 27 emitted `unrecorded` for the engine revision when the caller omitted it from provenance. | Bind the installed artifact to a build ID and source identity. Include its checksum, LuaJIT revision, platform, and the paired docs revision in release evidence. Expose the installed build identity through `doctor` or an accompanying manifest. Keep the API version stable across development builds as appropriate. |
 | Clean CUDA preparation | The Modal image preparation runs `test-ml` from the `cuda-bundle` extraction. The archive omits the Llama, GPT-2, and GPT-Neo adapters and `benchmarks/stage4/regression.lua`. Their four CPU checks failed after a clean extraction and passed after supplying those files in the temporary extraction. | Validate the archive's test dependency closure in a clean directory before image preparation. The full CPU suite must pass from that bundle after the `arange` blocker is repaired. Keep bundled recipe sources, runtime binaries, and upstream datasets identifiable by artifact. |
 
 Give new users a short offline inference path from a pinned model and a small

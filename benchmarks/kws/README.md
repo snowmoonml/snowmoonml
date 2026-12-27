@@ -73,7 +73,7 @@ error of `2.95e-7`. All eight raw WAVs reproduced their cached predictions.
 
 The L4 run used driver `620.70.10` and prepared image
 `im-01MAST4G6Z0WBAB2CDK30EVK9K`. The archive and logs are in
-`/path/to/workspace/projects/snowmoon-stage-next-ten-batch41/`.
+`snowmoon-stage-next-ten-batch41/`.
 
 ## Earlier L4 project result
 

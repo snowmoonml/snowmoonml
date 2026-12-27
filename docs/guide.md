@@ -162,7 +162,7 @@ it with the pinned LuaJIT. To try the same script on a GPU, run it with that
 LuaJIT and pass `cuda`.
 
 With LuaRocks installed, `make rock` builds the local package at
-`build/rocks/snowmoon-0.1.0-1.<platform>.rock`. The package contains Snowmoon's
+`build/rocks/snowmoon-<platform>.rock`. The package contains Snowmoon's
 Lua modules and its native DLPack deleters and uses the pinned LuaJIT already
 built by this repository.
 `make test-rock` installs it into an empty LuaRocks tree and runs the
@@ -426,7 +426,7 @@ local det = linalg.det(a)                      -- 36
 - `linalg.polar(x)`, `linalg.vander(x, options)`, and eager `linalg.matrix_exp(x)`
   provide polar decomposition, Vandermonde matrices, and matrix exponential;
   `sm.version` exposes the package version string.
-- `sm.version` matches the package/rockspec version (`0.1.0-1`) and `snowmoon --version`.
+- `sm.version` matches the release version (`0.1.0`) and `snowmoon --version`.
 `linalg.outer(a, b)` and `linalg.dot(a, b)` operate on 1D tensors and inherit
   autograd/JIT support from `einsum`. `linalg.diag_embed(x, { offset })` embeds
   batched vectors into matrices, `linalg.diagonal(x, { offset })` extracts
@@ -3555,7 +3555,7 @@ caches); non-float64 non-float32 CPU precision is rejected.
 Coverage/provenance build manifests are generated into the rock at package
 time (`snowmoon/build_identity.lua`), checked by `make test-rock`, and exposed
 by `snowmoon doctor --json` and diagnostics provenance so installed artifacts
-are distinguishable even when the API version remains `0.1.0-1`.
+are distinguishable even when the API version remains `0.1.0`.
 
 `examples/opt/opt_model.lua` provides an OPT adapter (`config_from_hf`, `new`,
 `load_hf_weights`, `hf_tensors`, `save_pretrained`, `from_pretrained`) with
