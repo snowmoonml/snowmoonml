@@ -60,7 +60,8 @@ sh snowmoon-install.sh --version v0.1.0
 
 Both prebuilt bundles were installed into clean prefixes and passed
 `snowmoon doctor` and the bundled CPU quickstart. The Linux bundle was also
-checked in an offline Ubuntu 24.04 container.
+checked in an offline Ubuntu 24.04 container. To run the bundled example,
+copy the `CPU example` command printed by the installer.
 
 | Asset | SHA-256 |
 | --- | --- |
@@ -82,8 +83,7 @@ Source builds require Git, GNU Make, a C compiler, and LuaRocks. Add
 ```sh
 snowmoon --version
 snowmoon doctor
-# Run the bundled quickstart using the path printed by the installer:
-# snowmoon run "<prefix>/libexec/snowmoon-releases/.../share/snowmoon/quickstart.lua"
+snowmoon run examples/quickstart.lua
 ```
 
 ## Supported platforms and precision

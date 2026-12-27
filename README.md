@@ -45,7 +45,7 @@ snowmoon run examples/quickstart.lua
 cpu | loss 0.693147 -> 0.021478 | 2/2 correct
 ```
 
-Use the same API from a Lua script or notebook cell.
+Use the same API from a Lua script.
 
 ```lua
 local sm = require("snowmoon")
@@ -75,9 +75,8 @@ profiling.
 
 ## Notebook
 
-Install [Snowmoon Notebook](https://github.com/snowmoonml/notebook) to use
-the browser editor or the LuaJIT kernel in Jupyter. Launch the browser
-editor with `snowmoon notebook`.
+Snowmoon Notebook is a separate browser editor and LuaJIT kernel for Jupyter.
+Its public installation instructions will accompany the Notebook release.
 
 ## Development installation
 

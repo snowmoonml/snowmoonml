@@ -47,7 +47,7 @@ Modules can also use helpers in their own layer. `jit` sits above the eager
 layers. External callers use `require("snowmoon")`. Internal dependencies use
 literal, dotted `require` calls on one line so `tests/layers.lua` can scan them.
 
-The [notebook repository](https://github.com/snowmoonml/notebook) owns the
+The separate Snowmoon Notebook project owns the
 browser UI, the local bridge, and the standalone LuaJIT Jupyter kernel.
 The kernel loads the ML library through the Lua module path.
 
