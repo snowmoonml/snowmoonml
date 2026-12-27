@@ -90,7 +90,7 @@ reference, training guides, and installation instructions. The
 
 ## Notebook
 
-[Snowmoon Notebook](https://snowmoon-notebook.pages.dev/) is a separate browser
+[Snowmoon Notebook](https://notebook.snowmoonml.com/) is a separate browser
 editor and LuaJIT kernel for Jupyter. See its
 [installation instructions](https://github.com/snowmoonml/notebook#install).
 
