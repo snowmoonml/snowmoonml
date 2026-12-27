@@ -27,10 +27,24 @@ make install
 ```
 
 The source build checks for Git, GNU Make, a C compiler, and LuaRocks.
-Both methods install `snowmoon` under `~/.local/bin` by default.
+The prebuilt installer and `make install` put `snowmoon` under `~/.local/bin` by default.
 Add that directory to `PATH` if needed and run `snowmoon doctor`.
 See the [CUDA](docs/guide.md#cuda-verification) and
 [Apple Metal](docs/guide.md#apple-metal) guides for GPU use.
+
+### Install with LuaRocks
+
+The [LuaRocks package](https://luarocks.org/modules/snowmoon/snowmoon) builds
+from source with a C compiler and an existing LuaJIT 2.1 build with GC64.
+Set `LUAJIT_PREFIX` to the directory containing `bin/luajit` and the LuaJIT headers.
+
+```sh
+luarocks --lua-dir="$LUAJIT_PREFIX" --lua-version=5.1 --tree="$HOME/.luarocks" \
+  --only-server=https://luarocks.org/manifests/snowmoon install snowmoon 0.1.0-1
+export PATH="$HOME/.luarocks/bin:$PATH"
+export SNOWMOON_LUAJIT="$LUAJIT_PREFIX/bin/luajit"
+snowmoon doctor
+```
 
 ## Usage
 
