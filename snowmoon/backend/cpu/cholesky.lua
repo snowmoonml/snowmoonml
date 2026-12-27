@@ -2,11 +2,13 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local ffi = require("ffi")
+local lapack = require("snowmoon.backend.cpu.lapack")
 
 local cpu = {}
 local scalar_type = ffi.typeof("float[1]")
 
 function cpu.run(input, output, batches, n, name)
+    if lapack.cholesky(input, output, batches, n, name) then return true end
     local source = input.buffer.data
     local source_offset = input.offset
     for batch = 0, batches - 1 do
@@ -57,6 +59,9 @@ end
 -- Direct inverse of a triangular Cholesky factor on CPU. Returns false for
 -- non-finite or zero diagonals so the composition path handles fallback/errors.
 function cpu.inverse(input, output, batches, n, upper)
+    local accelerated = lapack.cholesky_inverse(input, output, batches, n, upper)
+    if accelerated == true then return true end
+    if accelerated == false then return false end
     local source = input.buffer.data
     local source_offset = input.offset
     local destination = output.buffer.data
@@ -123,6 +128,9 @@ end
 -- batch x n x width layout (width 1 for vectors). Returns false for non-finite
 -- inputs or a non-positive pivot so the composition path can fall back.
 function cpu.solve(matrix, rhs, solution, batches, n, width, refine, batch_map)
+    local accelerated = lapack.cholesky_solve(matrix, rhs, solution, batches, n, width, batch_map, refine)
+    if accelerated == true then return true end
+    if accelerated == false then return false end
     local source = matrix.buffer.data
     local source_offset = matrix.offset
     local right = rhs.buffer.data

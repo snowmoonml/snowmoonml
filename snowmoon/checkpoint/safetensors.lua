@@ -204,7 +204,13 @@ function safetensors.reader(file, widen_half)
         if target ~= "cpu" then value = value:to(target) end
         return value
     end
-    return read, names, metadata
+    local function inspect(name, options)
+        local entry, target, format = tensor_request(indexed, name, options)
+        local shape = {}
+        for axis, extent in ipairs(entry.shape) do shape[axis] = extent end
+        return { shape = shape, dtype = format, device = target }
+    end
+    return read, names, metadata, inspect
 end
 
 mapped_tensor = function(mapping, start, entry, target, format)

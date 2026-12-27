@@ -7,7 +7,7 @@ local position_mask = require("snowmoon.ops.composites.attention_position_mask")
 local causal_mask = require("snowmoon.ops.composites.causal_mask")
 local causal_softmax = require("snowmoon.ops.composites.causal_softmax")
 local apply_dropout = require("snowmoon.ops.composites.dropout")
-local softmax = require("snowmoon.ops.composites.softmax").softmax
+local softmax = require("snowmoon.nn.softmax").softmax
 local tiled_attention = require("snowmoon.ops.composites.tiled_attention")
 local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
@@ -264,10 +264,22 @@ local function storage_cast(input, output)
     return storage and output:cast(storage) or output
 end
 
+local function wide(query, compute)
+    local input = tensor.state(query)
+    if input and input.buffer.device == "cuda" and input.buffer.dtype == "float32"
+        and precision.get("activations") ~= "float32" then
+        local modes = precision.modes()
+        modes.autocast, modes.activations = "float32", "float32"
+        return precision.restore_modes(modes, compute)
+    end
+    return compute()
+end
+
 local function execute(query, key, value, config)
-    local output
-    if config.cache ~= nil then output = run_cached(query, key, value, config)
-    else output = run(query, key, value, config) end
+    local output = wide(query, function()
+        if config.cache ~= nil then return run_cached(query, key, value, config) end
+        return run(query, key, value, config)
+    end)
     return storage_cast(query, output)
 end
 
@@ -292,7 +304,9 @@ function attention.run(query, key, value, options)
                 for name, value_option in pairs(plain) do inner[name] = value_option end
                 if has_mask then inner.attention_mask = mask_value end
                 if has_bias then inner.bias = bias_value end
-                return storage_cast(query_value, run(query_value, key_value, value_value, inner))
+                return storage_cast(query_value, wide(query_value, function()
+                    return run(query_value, key_value, value_value, inner)
+                end))
             end)
             return wrapped(query, key, value, mask_argument, bias_argument)
         end
@@ -301,7 +315,9 @@ function attention.run(query, key, value, options)
 end
 
 function attention.cached(query, key, value, cache, project)
-    return storage_cast(query, run_cached(query, key, value, { cache = cache }, project))
+    return storage_cast(query, wide(query, function()
+        return run_cached(query, key, value, { cache = cache }, project)
+    end))
 end
 
 return attention

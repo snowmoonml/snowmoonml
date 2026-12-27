@@ -110,14 +110,17 @@ local function forward(self, input, options)
     local batch, time = shape[1], shape[2]
     assert(#shape == 2 and batch > 0 and time > 0,
         "GPT-Neo expects one-based token IDs shaped [batch, time]")
-    local caches, padding_mask, position_ids
+    local caches, padding_mask, position_ids, last_logits_only
     if options ~= nil then
         assert(type(options) == "table", "GPT-Neo forward options must be a table")
         for key in pairs(options) do
-            assert(key == "caches" or key == "padding_mask" or key == "position_ids",
+            assert(key == "caches" or key == "padding_mask" or key == "position_ids" or key == "last_logits_only",
                 "unknown GPT-Neo forward option: " .. tostring(key))
         end
         caches, padding_mask, position_ids = options.caches, options.padding_mask, options.position_ids
+        last_logits_only = options.last_logits_only
+        assert(last_logits_only == nil or type(last_logits_only) == "boolean",
+            "GPT-Neo last_logits_only must be a boolean")
         if caches ~= nil then
             assert(type(caches) == "table" and #caches == #self._blocks,
                 "GPT-Neo caches must provide one KVCache per layer")
@@ -193,6 +196,7 @@ local function forward(self, input, options)
         local mask = block.is_local and local_blocked or padding_blocked
         hidden = block(hidden, caches and caches[index] or nil, mask)
     end
+    if last_logits_only and time > 1 then hidden = hidden:slice(2, time, time) end
     return self.lm_head(self.ln_f(hidden))
 end
 
@@ -538,7 +542,7 @@ function gpt_neo.save_pretrained(model, directory, options)
     model_directory.publish(directory, options.overwrite == true,
         function(staging)
             local staged_config = staging .. "/config.json"
-            local staged_weight = model_directory.output(staging, weights)
+            local staged_weight = model_directory.weight_output(staging, weights, options.overwrite == true)
             files.atomic_write(staged_config, function(file)
                 assert(file:write(content))
                 assert(file:flush())

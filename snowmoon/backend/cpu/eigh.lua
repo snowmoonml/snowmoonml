@@ -1,6 +1,8 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local lapack = require("snowmoon.backend.cpu.lapack")
+
 local cpu = {}
 
 local function hypot(a, b)
@@ -379,6 +381,7 @@ function cpu.symmetric_values(matrix, n, sweeps, tolerance)
 end
 
 function cpu.values(input, values, batches, n, sweeps, tolerance)
+    if lapack.eigvalsh(input, values, batches, n, sweeps, tolerance) then return true end
     local source = input.buffer.data
     local source_offset = input.offset
     local symmetry_tolerance = input.buffer.dtype == "float32" and 1e-5 or 1e-11
@@ -437,6 +440,7 @@ end
 -- batched CPU matrices. Returns false for non-finite inputs so the caller can
 -- use the generic differentiable composition instead.
 function cpu.run(input, values, vectors, batches, n, sweeps, tolerance)
+    if lapack.eigh(input, values, vectors, batches, n, sweeps, tolerance) then return true end
     local source = input.buffer.data
     local source_offset = input.offset
     local symmetry_tolerance = input.buffer.dtype == "float32" and 1e-5 or 1e-11

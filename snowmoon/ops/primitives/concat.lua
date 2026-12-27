@@ -11,6 +11,9 @@ local tensor = require("snowmoon.core.tensor")
 local function shape(inputs, axis, requested_dtype, allow_loss)
     local result_shape = layout.copy(inputs[1].shape)
     local rank = #result_shape
+    if type(axis) == "number" and axis < 0 and math.abs(axis) < 2^53 and axis % 1 == 0 then
+        axis = rank + axis + 1
+    end
     layout.index(axis, rank, "concat axis")
     result_shape[axis] = 0
     local result_dtype = requested_dtype or inputs[1].buffer.dtype
@@ -123,6 +126,9 @@ local function stack(tensors, axis, options)
         options, axis = axis, nil
     end
     axis = axis == nil and 1 or axis
+    if type(axis) == "number" and axis < 0 and math.abs(axis) < 2^53 and axis % 1 == 0 then
+        axis = #first.shape + 1 + axis + 1
+    end
     layout.index(axis, #first.shape + 1, "stack axis")
     local arguments = {}
     for index, value in ipairs(tensors) do

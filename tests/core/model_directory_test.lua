@@ -5,6 +5,7 @@ local sm = require("snowmoon")
 local model_directory = require("snowmoon.core.model_directory")
 local publish = model_directory.publish
 local files = require("snowmoon.core.checkpoint_file")
+local json = require("snowmoon.checkpoint.header_json")
 local check = require("tests.check")
 
 local root = os.tmpname()
@@ -65,6 +66,54 @@ assert(read(directory .. "/weights.bin") == "weights")
 assert(read(directory .. "/keep.txt") == "keep")
 assert(temp_entries() == "")
 
+local layout = root .. "/layout"
+assert(os.execute("mkdir '" .. layout .. "' '" .. layout .. "/nested'"))
+local mono_name, index_name = "model.safetensors", "model.safetensors.index.json"
+local mono_path, index_path = layout .. "/" .. mono_name, layout .. "/" .. index_name
+write(mono_path, "old-weights")
+write(layout .. "/engine.safetensors", "fallback")
+write(layout .. "/nested/" .. index_name, "custom-index")
+write(layout .. "/.settings", "hidden settings")
+check.fails("already exists", function()
+    publish(layout, false, function(staging)
+        model_directory.weight_output(staging, index_name, false)
+    end)
+end)
+assert(read(mono_path) == "old-weights" and not files.exists(index_path))
+
+local external = root .. "/external"
+write(external, "outside model")
+assert(os.remove(mono_path))
+assert(os.execute("ln -s '" .. external .. "' '" .. mono_path .. "'"))
+publish(layout, true, function(staging)
+    write(model_directory.weight_output(staging, "nested/" .. mono_name, true), "custom-weights")
+    assert(files.exists(staging .. "/" .. mono_name))
+    write(model_directory.weight_output(staging, "./" .. index_name, true), "new-index")
+end)
+assert(not files.exists(mono_path) and read(index_path) == "new-index")
+assert(read(external) == "outside model")
+assert(read(layout .. "/engine.safetensors") == "fallback")
+assert(read(layout .. "/nested/" .. mono_name) == "custom-weights")
+assert(read(layout .. "/nested/" .. index_name) == "custom-index")
+assert(read(layout .. "/.settings") == "hidden settings")
+check.fails("already exists", function()
+    publish(layout, false, function(staging)
+        model_directory.weight_output(staging, mono_name, false)
+    end)
+end)
+assert(read(index_path) == "new-index" and not files.exists(mono_path))
+
+assert(os.remove(index_path))
+assert(os.execute("mkdir '" .. index_path .. "'"))
+write(index_path .. "/keep.txt", "directory contents")
+check.fails("cannot retire previous model weights", function()
+    publish(layout, true, function(staging)
+        model_directory.weight_output(staging, mono_name, true)
+    end)
+end)
+assert(read(index_path .. "/keep.txt") == "directory contents")
+assert(not files.exists(mono_path) and temp_entries() == "")
+
 local created = root .. "/created"
 publish(created, true, function(staging) write(staging .. "/config.json", "created") end)
 assert(read(created .. "/config.json") == "created")
@@ -74,6 +123,19 @@ check.fails("is not a directory", function()
     publish(blocker, true, function() end)
 end)
 check.fails("expected a model directory path", function() publish("", true, function() end) end)
+
+local replaced, held = root .. "/replaced", root .. "/held"
+publish(replaced, false, function(stage) write(stage .. "/data", "before") end)
+check.fails("model directory changed during publication", function()
+    publish(replaced, true, function(stage)
+        write(stage .. "/data", "staged")
+        assert(os.rename(replaced, held))
+        assert(os.execute("mkdir '" .. replaced .. "'"))
+        write(replaced .. "/data", "external")
+    end)
+end)
+assert(read(held .. "/data") == "before" and read(replaced .. "/data") == "external")
+assert(temp_entries() == "")
 
 local directory_model = root .. "/t5"
 assert(os.execute("mkdir -p '" .. directory_model .. "'"))
@@ -104,7 +166,38 @@ assert(read(directory_model .. "/extra.txt") == "extra")
 assert(temp_entries() == "")
 t5.save_pretrained(model, directory_model, { overwrite = true })
 assert(read(directory_model .. "/extra.txt") == "extra")
-assert(sm and #read(directory_model .. "/model.safetensors") > 0)
+local t5_mono, t5_index = directory_model .. "/" .. mono_name, directory_model .. "/" .. index_name
+local write_tensors = sm.checkpoint.write_tensors
+local function failed_transition(options)
+    sm.checkpoint.write_tensors = function(path, ...)
+        write_tensors(path, ...)
+        error("injected failure after writing replacement weights")
+    end
+    local success, message = pcall(t5.save_pretrained, model, directory_model, options)
+    sm.checkpoint.write_tensors = write_tensors
+    assert(not success and tostring(message):find("injected failure after writing replacement weights", 1, true))
+    assert(read(directory_model .. "/config.json") == before_config)
+    assert(read(directory_model .. "/extra.txt") == "extra")
+    assert(temp_entries() == "")
+end
+local sharded = { overwrite = true, max_shard_size = 64 }
+failed_transition(sharded)
+assert(read(t5_mono) == before_weights and not files.exists(t5_index))
+t5.save_pretrained(model, directory_model, sharded)
+assert(not files.exists(t5_mono))
+local index_contents = read(t5_index)
+local shard_bytes = {}
+for _, name in pairs(json.decode(index_contents, true).weight_map) do
+    if shard_bytes[name] == nil then shard_bytes[name] = read(directory_model .. "/" .. name) end
+end
+assert(next(shard_bytes))
+failed_transition({ overwrite = true })
+assert(read(t5_index) == index_contents and not files.exists(t5_mono))
+for name, bytes in pairs(shard_bytes) do assert(read(directory_model .. "/" .. name) == bytes) end
+t5.save_pretrained(model, directory_model, { overwrite = true })
+assert(read(t5_mono) == before_weights and not files.exists(t5_index))
+t5.from_pretrained(directory_model, { device = "cpu" })
+for name, bytes in pairs(shard_bytes) do assert(read(directory_model .. "/" .. name) == bytes) end
 
 assert(os.execute("rm -rf '" .. root .. "'"))
 print("PASS atomic model directory staging, directory swap, nested outputs, failure preservation, and adapter integration")

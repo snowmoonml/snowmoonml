@@ -58,7 +58,7 @@ local function write(path, content)
 end
 
 local shard1, shard2, relocated1, relocated2 = os.tmpname(), os.tmpname(), os.tmpname(), os.tmpname()
-local extra = os.tmpname()
+local extra, pair_shard = os.tmpname(), os.tmpname()
 local ok, failure = pcall(function()
     write_tar(shard1, {
         { name = "000001.txt", content = "hello" },
@@ -68,6 +68,12 @@ local ok, failure = pcall(function()
     write_tar(shard2, {
         { name = "000002.json", content = '{"b":2}' },
         { name = "000003.txt", content = "third" },
+    })
+    write_tar(pair_shard, {
+        { name = "000001.txt", content = "hello" },
+        { name = "000001.json", content = '{"a":1}' },
+        { name = "000002.txt", content = "world" },
+        { name = "000002.json", content = '{"b":2}' },
     })
     write_tar(relocated1, {
         { name = "000001.txt", content = "hello" },
@@ -96,6 +102,27 @@ local ok, failure = pcall(function()
     check.fails("WebDataset source is closed", function() source:read(0) end)
     source:close()
 
+    local gz = os.tmpname()
+    assert(os.execute("gzip -c '" .. shard1 .. "' > '" .. gz .. "'") == 0)
+    local compressed = sm.data.webdataset(gz)
+    local compressed_sample = compressed:read(0)
+    assert(compressed_sample.__key__ == "000001" and compressed_sample.txt == "hello"
+        and compressed_sample.json == '{"a":1}')
+    assert(compressed:read(1).txt == "world" and compressed:read(2) == nil)
+    local compressed_fields = sm.data.webdataset(gz, { fields = { "txt" } })
+    assert(compressed_fields:read(0).txt == "hello" and compressed_fields:read(1).txt == "world"
+        and compressed_fields:read(0).json == nil)
+    compressed_fields:close()
+    compressed:close()
+    local truncated_gz = os.tmpname()
+    local content_gz = assert(require("snowmoon.core.checkpoint_file").with_file(gz, "rb",
+        function(file) return file:read("*a") end))
+    write(truncated_gz, content_gz:sub(1, math.max(1, math.floor(#content_gz / 2))))
+    check.fails("truncated WebDataset tar", function() sm.data.webdataset(truncated_gz) end)
+    write(truncated_gz, content_gz:sub(1, -5))
+    check.fails("truncated WebDataset tar", function() sm.data.webdataset(truncated_gz) end)
+    os.remove(gz); os.remove(truncated_gz)
+
     local relocated = sm.data.webdataset({ relocated1, relocated2 })
     assert(relocated:fingerprint() == fingerprint)
     assert(relocated:read(2).txt == "third")
@@ -123,6 +150,49 @@ local ok, failure = pcall(function()
     local mismatch = sm.data.stream(renamed, { batch_size = 2 })
     check.fails("fingerprint mismatch", function() mismatch:load_state_dict(saved) end)
     renamed:close()
+
+    local projected = sm.data.webdataset({ shard1, shard2 }, { fields = { "txt" } })
+    local projected_fingerprint = projected:fingerprint()
+    assert(projected_fingerprint ~= fingerprint
+        and projected_fingerprint:find(":fields=1:3:txt:", 1, true) ~= nil)
+    local projected_sample = projected:read(0)
+    assert(projected_sample.__key__ == "000001" and projected_sample.txt == "hello"
+        and projected_sample.json == nil and projected_sample.data == nil)
+    projected:close()
+    local projected_pair = sm.data.webdataset(pair_shard, { fields = { "json", "txt" } })
+    local pair_sample = projected_pair:read(0)
+    assert(pair_sample.__key__ == "000001" and pair_sample.json == '{"a":1}' and pair_sample.txt == "hello")
+    projected_pair:close()
+    local projected_stream = sm.data.webdataset({ shard1, shard2 }, { fields = { "txt" } })
+    local projected_loader = sm.data.stream(projected_stream, { batch_size = 2 })
+    local projected_saved = projected_loader:state_dict()
+    local projected_resumed_source = sm.data.webdataset({ shard1, shard2 }, { fields = { "txt" } })
+    local projected_resumed = sm.data.stream(projected_resumed_source, { batch_size = 2 })
+    projected_resumed:load_state_dict(projected_saved)
+    assert(projected_loader() ~= nil and projected_resumed() ~= nil)
+    projected_stream:close(); projected_resumed_source:close()
+    local different_fields = sm.data.webdataset(pair_shard, { fields = { "json", "txt" } })
+    local different_loader = sm.data.stream(different_fields, { batch_size = 2 })
+    check.fails("fingerprint mismatch", function() different_loader:load_state_dict(projected_saved) end)
+    different_fields:close()
+    local differently_ordered = sm.data.webdataset({ shard1, shard2 }, { fields = { "txt" } })
+    assert(differently_ordered:fingerprint() == projected_fingerprint)
+    differently_ordered:close()
+    check.fails("missing requested field: json", function()
+        sm.data.webdataset({ shard1, shard2 }, { fields = { "txt", "json" } })
+    end)
+    check.fails("WebDataset fields must select at least one field", function()
+        sm.data.webdataset(shard1, { fields = {} })
+    end)
+    check.fails("duplicate WebDataset field selection: txt", function()
+        sm.data.webdataset(shard1, { fields = { "txt", "txt" } })
+    end)
+    check.fails("WebDataset fields entries must be nonempty strings", function()
+        sm.data.webdataset(shard1, { fields = { "txt", "" } })
+    end)
+    check.fails("WebDataset fields entries must be nonempty strings", function()
+        sm.data.webdataset(shard1, { fields = { "txt", 1 } })
+    end)
 
     write_tar(extra, {
         { name = "dir/000010.bin", content = "abc" },
@@ -212,5 +282,6 @@ local ok, failure = pcall(function()
     source = nil
 end)
 os.remove(shard1); os.remove(shard2); os.remove(relocated1); os.remove(relocated2); os.remove(extra)
+os.remove(pair_shard)
 if not ok then error(failure, 0) end
 print("PASS CPU WebDataset tar shards, grouping, PAX paths, fingerprints, and stream resume")

@@ -691,26 +691,9 @@ function linalg.solve_triangular(matrix, right_hand_side, options)
     local matrix_state, n, batch_shape, rhs_state, vector, width, rhs_value = linalg_vectors._square_arguments(
         matrix, right_hand_side, "linalg.solve_triangular")
     local format = matrix_state.buffer.dtype
-    if matrix_state.buffer.device == "cpu" and layout.is_contiguous(matrix_state)
-        and layout.is_contiguous(rhs_state)
-        and not capture.current() and not replay.current()
-        and not registry.tracked(matrix) and not registry.tracked(rhs_value)
-        and not registry.forward_active() and not registry.higher_order() then
-        local batches = 1
-        for index = 1, #batch_shape do batches = batches * batch_shape[index] end
-        local shape = {}
-        for index = 1, #batch_shape do shape[index] = batch_shape[index] end
-        if vector then
-            shape[#shape + 1] = n
-        else
-            shape[#shape + 1], shape[#shape + 2] = n, width
-        end
-        local solution = tensor.empty(shape, "cpu", format)
-        if cpu_solve.triangular(matrix_state, rhs_state, tensor.state(solution), batches, n, width,
-            "linalg.solve_triangular", upper, unit) then
-            return solution
-        end
-    end
+    local direct_left = linalg_direct.solve_triangular_left(matrix, right_hand_side, matrix_state,
+        n, batch_shape, vector, width, upper, unit)
+    if direct_left ~= nil then return direct_left end
     local adjusted = upper and movement.triu(matrix) or movement.tril(matrix)
     if unit then
         local batch_rank = #batch_shape; local iota = axis_iota(matrix, #matrix_state.shape, format)
@@ -818,27 +801,19 @@ function linalg.lstsq(input, right_hand_side, options)
         end
         options = filtered
     end
-    local state, rows, columns, batch_shape = validate_rectangular(input, "linalg.lstsq"); local rhs_state = require_float_tensor(right_hand_side, "linalg.lstsq right_hand_side")
-    assert(rhs_state.buffer.device == state.buffer.device and rhs_state.buffer.dtype == state.buffer.dtype,
-        "linalg.lstsq matrix and right-hand side must share device and dtype")
+    local state, rows, columns, batch_shape = validate_rectangular(input, "linalg.lstsq")
+    local expanded_rhs, rhs_state, vector, width = linalg_vectors._broadcast_rhs(
+        state, batch_shape, rows, right_hand_side, "linalg.lstsq")
     local batch_rank = #batch_shape
-    for axis = 1, batch_rank do
-        assert(rhs_state.shape[axis] == batch_shape[axis],
-            "linalg.lstsq right-hand side batch dimensions must match the matrix")
-    end
-    local vector = #rhs_state.shape == batch_rank + 1; local matrix_rhs = #rhs_state.shape == batch_rank + 2
-    assert(vector or matrix_rhs, "linalg.lstsq right_hand_side must have shape {..., m} or {..., m, k}")
-    assert(rhs_state.shape[batch_rank + 1] == rows,
-        "linalg.lstsq right-hand side leading matrix dimension must match matrix rows")
-    local direct_solution = linalg_direct.lstsq(input, right_hand_side, state, rhs_state,
+    local direct_solution = linalg_direct.lstsq(input, right_hand_side, state,
         rows, columns, batch_shape, vector, refine, options)
     if direct_solution ~= nil then return direct_solution end
-    local inverse = linalg.pinv(input, options); local rhs = right_hand_side
+    local inverse = linalg.pinv(input, options); local rhs = expanded_rhs
     if vector then
         local shape = {}
         for axis = 1, batch_rank do shape[#shape + 1] = batch_shape[axis] end
         shape[#shape + 1], shape[#shape + 2] = rows, 1
-        rhs = right_hand_side:reshape(shape)
+        rhs = expanded_rhs:contiguous():reshape(shape)
     end
     local solution = inverse:matmul(rhs)
     for _ = 1, refine do

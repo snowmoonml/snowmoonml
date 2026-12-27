@@ -59,6 +59,13 @@ local function roll_axis(input, shift, axis)
     }, axis)
 end
 
+local function normalize_axis(axis, rank)
+    if type(axis) == "number" and axis < 0 and math.abs(axis) < 2^53 and axis % 1 == 0 then
+        return rank + axis + 1
+    end
+    return axis
+end
+
 function movement.roll(input, shift, axis)
     local state = check_tensor(input, "roll")
     local function scalar_shift(value)
@@ -87,11 +94,13 @@ function movement.roll(input, shift, axis)
         end
         local result = input
         for index = 1, #axes do
+            axes[index] = normalize_axis(axes[index], rank)
             check_axis(axes[index], rank, "roll")
             result = roll_axis(result, shifts[index], axes[index])
         end
         return result
     end
+    axis = normalize_axis(axis, rank)
     check_axis(axis, rank, "roll")
     return roll_axis(input, scalar_shift(shift), axis)
 end
@@ -111,6 +120,7 @@ function movement.flip(input, axes)
     end
     local result = input
     for _, axis in ipairs(axis_list) do
+        axis = normalize_axis(axis, rank)
         check_axis(axis, rank, "flip")
         local extent = result:shape()[axis]
         if extent == 0 then
@@ -411,6 +421,7 @@ function movement.index_select(input, axis, indices)
     local state = check_tensor(input, "index_select")
     local index_state = check_tensor(indices, "index_select")
     local rank = #state.shape
+    axis = normalize_axis(axis, rank)
     check_axis(axis, rank, "index_select")
     assert(#index_state.shape == 1, "index_select expects a 1D index tensor")
     assert(index_state.buffer.dtype == "int32" or index_state.buffer.dtype == "int64",
@@ -441,6 +452,7 @@ function movement.repeat_interleave(input, repeats, axis)
         axis = 1
         rank = 1
     else
+        axis = normalize_axis(axis, rank)
         check_axis(axis, rank, "repeat_interleave")
         source = input:contiguous()
     end
@@ -763,6 +775,10 @@ function movement.one_hot(indices, num_classes, options)
     local classes = cumsum(seed, rank + 1)
     local mask = registry.call("eq", target, classes)
     return registry.call("cast", mask, output_dtype)
+end
+
+function movement.argwhere(input, options)
+    return nonzero(input, options)
 end
 
 function movement.bincount(input, options)

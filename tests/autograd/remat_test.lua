@@ -162,6 +162,120 @@ if device == "cuda" then
     explicit:sum():backward()
     close(rows.grad, dn, 2e-6)
 
+    local rms = sm.nn.RMSNorm(192, { device = device })
+    local rms_rows = sample({ 4, 192 }, 6):requires_grad_()
+    local rms_norm = rms(rms_rows)
+    rms_norm:sum():backward()
+    local rms_dn, rms_dw = rms_rows.grad:clone(), rms.weight.grad:clone()
+    rms_rows:zero_grad()
+    rms.weight:zero_grad()
+    local rms_report = {}
+    local rms_automatic = sm.remat_scope({ mode = "auto", min_bytes = 0, report = rms_report },
+        rms.forward, rms, rms_rows)
+    close(rms_automatic, rms_norm, 2e-6)
+    rms_automatic:sum():backward()
+    close(rms_rows.grad, rms_dn, 2e-6)
+    close(rms.weight.grad, rms_dw, 2e-6)
+    assert(rms_report.rms_norm == 1)
+    rms_rows:zero_grad()
+    rms.weight:zero_grad()
+    local rms_explicit = sm.remat_scope("rms_norm", rms.forward, rms, rms_rows)
+    close(rms_explicit, rms_norm, 2e-6)
+    rms_explicit:sum():backward()
+    close(rms_rows.grad, rms_dn, 2e-6)
+    close(rms.weight.grad, rms_dw, 2e-6)
+    rms_rows:zero_grad()
+    rms.weight:zero_grad()
+    local rms_off_report = {}
+    local rms_off = sm.remat_scope({ mode = "off", report = rms_off_report }, rms.forward, rms, rms_rows)
+    close(rms_off, rms_norm, 2e-6)
+    assert(rms_off_report.rms_norm == nil)
+
+    local softmax_input = sample({ 4, 192 }, 9):requires_grad_()
+    local softmax_value = sm.nn.softmax(softmax_input, 2)
+    softmax_value:sum():backward()
+    local softmax_gradient = softmax_input.grad:clone()
+    softmax_input:zero_grad()
+    local softmax_report = {}
+    local softmax_auto = sm.remat_scope({ mode = "auto", min_bytes = 0, report = softmax_report },
+        sm.nn.softmax, softmax_input, 2)
+    close(softmax_auto, softmax_value, 0)
+    softmax_auto:sum():backward()
+    close(softmax_input.grad, softmax_gradient, 2e-6)
+    assert(softmax_report.softmax == 1)
+    softmax_input:zero_grad()
+    local softmax_explicit = sm.remat_scope("softmax", sm.nn.log_softmax, softmax_input, 2)
+    close(softmax_explicit, sm.nn.log_softmax(softmax_input, 2), 0)
+    softmax_explicit:sum():backward()
+    softmax_input:zero_grad()
+    local softmax_off_report = {}
+    local softmax_off = sm.remat_scope({ mode = "off", report = softmax_off_report },
+        sm.nn.softmax, softmax_input, 2)
+    close(softmax_off, softmax_value, 0)
+    assert(softmax_off_report.softmax == nil)
+
+    local group = sm.nn.GroupNorm(4, { groups = 2, device = device })
+    local group_input = sample({ 2, 8, 4 }, 15):requires_grad_()
+    local group_value = group(group_input)
+    group_value:sum():backward()
+    local group_gradient = group_input.grad:clone()
+    local group_weight_gradient = group.weight.grad:clone()
+    group_input:zero_grad()
+    group.weight:zero_grad()
+    group.bias:zero_grad()
+    local group_report = {}
+    local group_replay = sm.remat_scope({ mode = "auto", min_bytes = 0, report = group_report },
+        group.forward, group, group_input)
+    close(group_replay, group_value, 2e-6)
+    group_replay:sum():backward()
+    close(group_input.grad, group_gradient, 2e-6)
+    close(group.weight.grad, group_weight_gradient, 2e-6)
+    assert(group_report.group_norm == 1)
+    group_input:zero_grad()
+    group.weight:zero_grad()
+    group.bias:zero_grad()
+    local group_off_report = {}
+    local group_off = sm.remat_scope({ mode = "off", report = group_off_report },
+        group.forward, group, group_input)
+    close(group_off, group_value, 2e-6)
+    assert(group_off_report.group_norm == nil)
+
+    local norm_input = sample({ 2, 8 }, 18):requires_grad_()
+    local norm_options = { axis = 2, p = 2, epsilon = 1e-6 }
+    local norm_value = sm.nn.functional.normalize(norm_input, norm_options)
+    norm_value:sum():backward()
+    local norm_gradient = norm_input.grad:clone()
+    norm_input:zero_grad()
+    local norm_report = {}
+    local norm_replay = sm.remat_scope({ mode = "auto", min_bytes = 0, report = norm_report },
+        sm.nn.functional.normalize, norm_input, norm_options)
+    close(norm_replay, norm_value, 0)
+    norm_replay:sum():backward()
+    close(norm_input.grad, norm_gradient, 2e-6)
+    assert(norm_report.normalize == 1)
+    norm_input:zero_grad()
+    local norm_off_report = {}
+    local norm_off = sm.remat_scope({ mode = "off", report = norm_off_report },
+        sm.nn.functional.normalize, norm_input, norm_options)
+    close(norm_off, norm_value, 0)
+    assert(norm_off_report.normalize == nil)
+
+    local q_sm = sample({ 1, 2, 4, 4 }, 11):requires_grad_()
+    local k_sm = sample({ 1, 1, 4, 4 }, 12)
+    local v_sm = sample({ 1, 1, 4, 4 }, 13)
+    local mask_sm = sample({ 1, 1, 4, 4 }, 14)
+    local attention_value = sm.nn.scaled_dot_product_attention(q_sm, k_sm, v_sm, { attention_mask = mask_sm })
+    attention_value:sum():backward()
+    local attention_grad = q_sm.grad:clone()
+    q_sm:zero_grad()
+    local attention_report = {}
+    local attention_replay = sm.remat_scope({ mode = "softmax", report = attention_report },
+        sm.nn.scaled_dot_product_attention, q_sm, k_sm, v_sm, { attention_mask = mask_sm })
+    close(attention_replay, attention_value, 2e-6)
+    attention_replay:sum():backward()
+    close(q_sm.grad, attention_grad, 2e-6)
+    assert(attention_report.softmax == 1)
+
     if require("snowmoon.backend.cuda.matmul").supports_fast_bfloat16() then
         local replay_gelu = sm.remat(function(v)
             local value = sm.nn.gelu(v, "none")

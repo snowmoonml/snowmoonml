@@ -597,6 +597,26 @@ local ok, err = pcall(function()
     assert_export("sdpa_float64_onnx", function(value)
         return sm.nn.scaled_dot_product_attention(value, value, value, { causal = true })
     end, { sdpa_input:cast("float64") }, { "MatMul", "Exp", "ReduceSum" })
+    ;(function()
+    local sdpa_q = sm.tensor({ 0.2, -0.1, 0.4, 0.3, 0.5, -0.2, 0.1, 0.6,
+        0.7, 0.2, -0.3, 0.4, -0.5, 0.3, 0.2, -0.1, 0.6, 0.1, -0.4, 0.2, 0.3, 0.5, 0.1, -0.2 },
+        { 1, 2, 4, 3 }, { device = device })
+    local sdpa_k = sm.tensor({ 0.1, 0.3, -0.2, 0.4, 0.2, 0.5, -0.1, 0.6,
+        0.3, -0.4, 0.2, 0.1 }, { 1, 1, 4, 3 }, { device = device })
+    local sdpa_v = sm.tensor({ 0.5, -0.2, 0.1, 0.3, 0.4, 0.2, -0.3, 0.6,
+        -0.1, 0.2, 0.5, 0.1 }, { 1, 1, 4, 3 }, { device = device })
+    local sdpa_mask = sm.tensor({ 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0 },
+        { 1, 1, 4, 4 }, { device = device })
+    local sdpa_bias = sm.tensor({ 0.1, 0, -0.2, 0, 0, 0.2, 0, -0.1,
+        0, -0.1, 0.3, 0, 0.1, 0, 0, 0.2, -0.1, 0, 0.2, 0, 0.1, -0.2, 0, 0.3,
+        0, 0.1, -0.1, 0.2, 0.3, 0, -0.2, 0 }, { 1, 2, 4, 4 }, { device = device })
+    assert_export("sdpa_masked_gqa_window_onnx", function(query, key, value, mask, bias)
+        return sm.nn.scaled_dot_product_attention(query, key, value, {
+            causal = true, scale = 0.75, window_size = 2, sink_tokens = 1,
+            attention_mask = mask, bias = bias,
+        })
+    end, { sdpa_q, sdpa_k, sdpa_v, sdpa_mask, sdpa_bias }, { "MatMul", "Softmax" })
+    end)()
     local cosine_a = sm.tensor({ 1, 2, 3, -1, 0.5, 2 }, { 2, 3 }, { device = device })
     local cosine_b = sm.tensor({ 0.5, -1, 2, 2, 1, -0.5 }, { 2, 3 }, { device = device })
     local cosine_target = sm.tensor({ 1, -1 }, { 2 }, { device = device })
@@ -743,9 +763,16 @@ local ok, err = pcall(function()
         assert_export("ctc_loss_onnx", function(logits)
             return sm.nn.ctc_loss(logits, { { 2 } })
         end, { ctc_logits }, { "Exp", "Add" })
+        local ctc_length_logits = sm.tensor({
+            0.5, -0.5, 1, 0.2, 0.1, -0.3, 0.7, 0.4, -0.1,
+            0.3, 0.2, -0.4, -0.2, 0.9, 0.1, 0.6, -0.5, 0.2,
+        }, { 1, 3, 6 }, { device = device })
+        assert_export("ctc_loss_lengths_blank_onnx", function(logits)
+            return sm.nn.ctc_loss(logits, { { 2 } }, { 2 }, 1)
+        end, { ctc_length_logits }, {})
         local cdist_input = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 2, 2, 2 }, { device = device })
         local cdist_second = sm.tensor({ 2, 1, 4, 3, 6, 5, 8, 7 }, { 2, 2, 2 }, { device = device })
-        assert_export("cdist_onnx", function(first, second)
+        assert_export("cdist_p_modes_onnx", function(first, second)
             return sm.nn.cdist(first, second)
         end, { cdist_input, cdist_second }, { "Sub", "ReduceSum" })
         local gather_like = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }, { device = device })
@@ -926,6 +953,270 @@ local ok, err = pcall(function()
         assert_export("tensorinv_normalize_onnx", function(inverse_input, normalize_value)
             return sm.linalg.tensorinv(inverse_input), sm.nn.normalize(normalize_value, { axis = 2, p = 2 })
         end, { tensorinv_input, normalize_input }, {})
+        assert_export("normalize_modes_onnx", function(normalize_value)
+            return sm.nn.normalize(normalize_value, { axis = 2, p = 1 }),
+                sm.nn.normalize(normalize_value, { axis = 2, p = math.huge }),
+                sm.nn.functional.normalize(normalize_value, { axis = -1, p = 2, epsilon = 1e-6 })
+        end, { normalize_input }, {})
+        local softmax_axis_input = sm.tensor({ 1, 2, 3, 4, -1, 0, 2, -2, 1 }, { 1, 3, 3 },
+            { device = device, dtype = "float64" })
+        assert_export("softmax_axes_onnx", function(value)
+            return sm.nn.softmax(value, 1), sm.nn.log_softmax(value, 2),
+                sm.nn.functional.softmax(value, 3)
+        end, { softmax_axis_input }, {})
+        local channels_last = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, { 1, 3, 3, 1 },
+            { device = device })
+        assert_export("pad_constant_flat_onnx", function(value)
+            local pad = sm.nn.functional.pad
+            return pad(value, { 1, 1, 1, 1 }, { mode = "constant", value = 2 }),
+                pad(value, { 0, 1, 1, 0 }, { mode = "constant", value = 0 })
+        end, { channels_last }, {})
+        local fused_features = sm.tensor({ 0.5, -1, 2, 0.25, 1.5 }, { 1, 5 }, { device = device })
+        local fused_weight = sm.tensor({
+            0.1, 0.2, 0.3, 0.4, 0.5, -0.5, 0.25, 0.75, -0.1, 0.2,
+            0.3, -0.2, 0.1, 0.4, 0.6,
+        }, { 3, 5 }, { device = device })
+        local fused_bias = sm.tensor({ 0.5, -0.25, 0.75 }, { 3 }, { device = device })
+        assert_export("gelu_linear_onnx", function(value, weight, bias)
+            return sm.nn.functional.gelu_linear(value, weight, bias)
+        end, { fused_features, fused_weight, fused_bias }, {})
+        ;(function()
+            local act_input = sm.tensor({ -2, -0.5, 0.25, 1.5 }, { 4 }, { device = device })
+            assert_export("activation_options_onnx", function(value)
+                local f = sm.nn.functional
+                return f.leaky_relu(value, 0.2), f.elu(value, 0.7), f.celu(value, 0.7),
+                    f.threshold(value, 0.3, -0.4), f.hardtanh(value, -1, 1),
+                    f.softshrink(value, 0.2), f.hardshrink(value, 0.2), f.softplus(value)
+            end, { act_input }, {})
+        end)()
+        ;(function()
+            local left = sm.tensor({ 0.5, -0.5, 0.25, 0.75 }, { 2, 2 }, { device = device })
+            local right = sm.tensor({ -0.25, 0.5, 1.0, -0.75 }, { 2, 2 }, { device = device })
+            local target_vec = sm.tensor({ 1, -1 }, { 2 }, { device = device })
+            local target_matrix = sm.tensor({ 1, -1, 1, -1 }, { 2, 2 }, { device = device })
+            local count = sm.tensor({ 1, 2, 3, 4 }, { 4 }, { device = device })
+            local target_v = sm.tensor({ 1, -1, 1, -1 }, { 4 }, { device = device })
+            assert_export("ranking_extra_losses_onnx", function(a, b, tv, tm, v, tvfull)
+                local f = sm.nn.functional
+                return f.margin_ranking_loss(a, b, tm, { margin = 0.2 }),
+                    f.hinge_embedding_loss(v, tvfull, { margin = 0.5 }),
+                    f.poisson_nll_loss(v, v * 0 + 2, { log_input = false }),
+                    f.cosine_embedding_loss(a, b, tv)
+            end, { left, right, target_vec, target_matrix, count, target_v }, {})
+        end)()
+        ;(function()
+            local source = sm.tensor({ 10, 20, 30, 40, 50, 60 }, { 2, 3 }, { device = device })
+            local ids = sm.indices({ 1, 3, 2, 1 }, { 2, 2 }, { device = device, dtype = "int64" })
+            local scatter_source = sm.tensor({ 1, 2 }, { 2, 1 }, { device = device })
+            local select_ids = sm.indices({ 1, 2 }, { 2, 1 }, { device = device, dtype = "int64" })
+            assert_export("negative_index_ops_onnx", function(value, indices, update, take_ids)
+                return sm.index_select(value, -1, indices:select(1, 1)),
+                    sm.gather(value, -1, take_ids),
+                    sm.scatter(value, -1, select_ids, update),
+                    sm.take_along_axis(value, -1, take_ids)
+            end, { source, ids, scatter_source, select_ids }, {})
+        end)()
+        ;(function()
+            local scan = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 2, 3 }, { device = device })
+            assert_export("negative_order_ops_onnx", function(value)
+                local sorted, order = sm.sort(value, -1, { descending = true })
+                local top = sm.topk(value, 2, -1)
+                return sm.cumsum(value, -1), sorted, order, top
+            end, { scan }, {})
+        end)()
+        ;(function()
+            local left = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device })
+            local vector = sm.tensor({ 1, 2, 3 }, { 3 }, { device = device })
+            assert_export("kron_tensordot_onnx", function(a)
+                return sm.kron(a, a), sm.tensordot(a, a, { { 1 }, { 1 } })
+            end, { left }, {})
+            assert_export("cross_onnx", function(v)
+                return sm.linalg.cross(v, v)
+            end, { vector }, {})
+        end)()
+        ;(function()
+            local input = sm.tensor({ 0.2, 0.8, 0.4, 0.6 }, { 2, 2 }, { device = device })
+            local multi_target = sm.indices({ 1, 2 }, { 2 }, { device = device, dtype = "int64" })
+            local hinge_target = sm.tensor({ 1, -1, 1, -1 }, { 2, 2 }, { device = device })
+            assert_export("multi_margin_loss_onnx", function(value, multi)
+                return sm.nn.functional.multi_margin_loss(value, multi)
+            end, { input, multi_target }, {})
+            assert_export("hinge_loss_onnx", function(value, hinge)
+                return sm.nn.functional.hinge_loss(value, hinge)
+            end, { input, hinge_target }, {})
+        end)()
+        ;(function()
+            local input = sm.tensor({ 1, 3, 2, 4, 0, 2 }, { 2, 3 }, { device = device })
+            assert_export("logsumexp_scan_onnx", function(value)
+                local f = sm.nn.functional
+                return f.logsumexp(value, -1), f.logcumsumexp(value, -1)
+            end, { input }, {})
+        end)()
+        ;(function()
+            local input = sm.tensor({ -1, 0.5, 2 }, { 3 }, { device = device })
+            assert_export("rrelu_eval_onnx", function(value)
+                return sm.nn.functional.rrelu(value, { training = false, lower = 0.1, upper = 0.3 })
+            end, { input }, {})
+        end)()
+        ;(function()
+            local input = sm.tensor({ 1, 2, 3 }, { 3 }, { device = device })
+            assert_export("diagflat_onnx", function(value)
+                return sm.linalg.diagflat(value)
+            end, { input }, {})
+        end)()
+        ;(function()
+            local values = sm.tensor({ 0.25, 0.5, -0.25, 0.75 }, { 4 }, { device = device })
+            assert_export("functional_trig_aliases_onnx", function(value)
+                local f = sm.nn.functional
+                return f.sin(value), f.cos(value), f.tan(value), f.asin(value), f.acos(value),
+                    f.atan(value), f.atan2(value, value)
+            end, { values }, {})
+        end)()
+        ;(function()
+            local left = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device })
+            local vector = sm.tensor({ 1, 2, 3 }, { 3 }, { device = device })
+            assert_export("kron_tensordot_onnx", function(a)
+                return sm.kron(a, a), sm.tensordot(a, a, { { 1 }, { 1 } })
+            end, { left }, {})
+            assert_export("cross_onnx", function(v)
+                return sm.linalg.cross(v, v)
+            end, { vector }, {})
+        end)()
+        ;(function()
+            local input = sm.tensor({ 0.2, 0.8, 0.4, 0.6 }, { 2, 2 }, { device = device })
+            local multi_target = sm.indices({ 1, 2 }, { 2 }, { device = device, dtype = "int64" })
+            local hinge_target = sm.tensor({ 1, -1, 1, -1 }, { 2, 2 }, { device = device })
+            assert_export("multi_margin_loss_onnx", function(value, multi)
+                return sm.nn.functional.multi_margin_loss(value, multi)
+            end, { input, multi_target }, {})
+            assert_export("hinge_loss_onnx", function(value, hinge)
+                return sm.nn.functional.hinge_loss(value, hinge)
+            end, { input, hinge_target }, {})
+        end)()
+        ;(function()
+            local input = sm.tensor({ 1, 3, 2, 4, 0, 2 }, { 2, 3 }, { device = device })
+            assert_export("logsumexp_scan_onnx", function(value)
+                local f = sm.nn.functional
+                return f.logsumexp(value, -1), f.logcumsumexp(value, -1)
+            end, { input }, {})
+        end)()
+        ;(function()
+            local input = sm.tensor({ -1, 0.5, 2 }, { 3 }, { device = device })
+            assert_export("rrelu_eval_onnx", function(value)
+                return sm.nn.functional.rrelu(value, { training = false, lower = 0.1, upper = 0.3 })
+            end, { input }, {})
+        end)()
+        ;(function()
+            local input = sm.tensor({ 1, 2, 3 }, { 3 }, { device = device })
+            assert_export("diagflat_onnx", function(value)
+                return sm.linalg.diagflat(value)
+            end, { input }, {})
+        end)()
+        ;(function()
+            local values = sm.tensor({ 0.25, 0.5, -0.25, 0.75 }, { 4 }, { device = device })
+            assert_export("functional_hyperbolic_aliases_onnx", function(value)
+                local f = sm.nn.functional
+                return f.sinh(value), f.cosh(value), f.asinh(value),
+                    f.acosh(value + 2), f.atanh(value * 0.5)
+            end, { values }, {})
+        end)()
+        ;(function()
+            local values = sm.tensor({ 2, 8, 10, 100 }, { 4 }, { device = device })
+            assert_export("functional_log_aliases_onnx", function(value)
+                local f = sm.nn.functional
+                return f.reciprocal(value), f.log2(value), f.log10(value)
+            end, { values }, {})
+        end)()
+        ;(function()
+            local left = sm.tensor({ 0.5, -0.25, 0.75, 1.25 }, { 4 }, { device = device })
+            local right = sm.tensor({ 1.5, 0.25, 0.5, 2 }, { 4 }, { device = device })
+            assert_export("functional_more_math_onnx", function(a, b)
+                local f = sm.nn.functional
+                return f.logaddexp(a, b), f.logaddexp2(a, b), f.hypot(a, b),
+                    f.copysign(a, b), f.heaviside(a, 0.5), f.xlogy(a, b),
+                    f.lerp(a, b, 0.25), f.logit(a)
+            end, { left, right }, {})
+        end)()
+        ;(function()
+            local predictions = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device })
+            local targets = sm.tensor({ 2, 1, 1, 5 }, { 2, 2 }, { device = device })
+            assert_export("regression_losses_onnx", function(prediction, target)
+                local f = sm.nn.functional
+                return f.mse_loss(prediction, target), f.l1_loss(prediction, target),
+                    f.huber_loss(prediction, target), f.smooth_l1_loss(prediction, target),
+                    f.soft_margin_loss(prediction, target)
+            end, { predictions, targets }, {})
+        end)()
+        ;(function()
+            local values = sm.tensor({ 0.5, -0.25, 0.75, 1.25 }, { 4 }, { device = device })
+            assert_export("functional_math_aliases_onnx", function(value)
+                local f = sm.nn.functional
+                return f.expm1(value), f.log1p(value), f.exp2(value),
+                    f.sinc(value), f.cbrt(value), f.erf(value), f.erfc(value)
+            end, { values }, {})
+        end)()
+        ;(function()
+            local negative_input = sm.tensor({ 1, 2, 3, 4, 0, -1, 3, 1, 2 }, { 1, 3, 3 },
+                { device = device, dtype = "float64" })
+            assert_export("softmax_negative_axis_onnx", function(value)
+                return sm.nn.softmax(value, -1), sm.nn.log_softmax(value, -2)
+            end, { negative_input }, {})
+        end)()
+        ;(function()
+            local norm_input = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device })
+            assert_export("matrix_norm_modes_onnx", function(value)
+                local norm = sm.linalg.matrix_norm
+                return norm(value, { ord = "fro" }), norm(value, { ord = 1 }),
+                    norm(value, { ord = math.huge }), norm(value, { ord = 2 })
+            end, { norm_input }, {})
+        end)()
+        ;(function()
+            local sort_input = sm.tensor({ 1, 3, 2, 5, 4, 0 }, { 2, 3 }, { device = device })
+            assert_export("sort_argsort_onnx", function(value)
+                local sorted = sm.sort(value, 2, { descending = true })
+                return sorted, sm.argsort(value, 2, { descending = true })
+            end, { sort_input }, {})
+        end)()
+        ;(function()
+            local axis_input = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, { 3, 3 }, { device = device })
+            assert_export("negative_axis_reductions_onnx", function(value)
+                return sm.nn.functional.softmin(value, -1), sm.logsumexp(value, -1, true)
+            end, { axis_input }, {})
+        end)()
+        ;(function()
+            local matrix = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device })
+            local vector = sm.tensor({ 1, -1 }, { 2 }, { device = device })
+            local batched = sm.stack({ matrix, matrix }, 1)
+            local container = sm.ones({ 2, 2, 2 }, { device = device })
+            assert_export("functional_linear_aliases_onnx", function(m, v, b, c)
+                local f = sm.nn.functional
+                return f.mm(m, m), f.mv(m, v), f.bmm(b, b),
+                    f.addmm(m, m, m), f.addmv(v, m, v), f.addbmm(c, b, b),
+                    f.inner(m, m), f.ger(v, v), f.addr(m, v, v)
+            end, { matrix, vector, batched, container }, {})
+        end)()
+        ;(function()
+            local first = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device })
+            local second = sm.tensor({ 5, 6, 7, 8 }, { 2, 2 }, { device = device })
+            assert_export("vecdot_inner_ger_onnx", function(a, b)
+                local f = sm.nn.functional
+                return sm.linalg.vecdot(a, b), sm.linalg.vecdot(a, b, { axis = 1 }),
+                    f.inner(a, b), f.ger(a:select(1, 1), b:select(1, 1)),
+                    f.mm(a, b)
+            end, { first, second }, {})
+        end)()
+        ;(function()
+            local distance_points = sm.tensor({ 0, 0, 3, 4, 0, 0 }, { 3, 2 }, { device = device })
+            local batch_container = sm.tensor({ 1, 2, 3, 4, 5, 6, 7, 8 }, { 2, 2, 2 }, { device = device })
+            local batch_left = sm.ones({ 2, 2, 3 }, { device = device })
+            local batch_right = sm.ones({ 2, 3, 2 }, { device = device })
+            assert_export("functional_extra_linear_onnx", function(points, container, left, right)
+                local f = sm.nn.functional
+                return f.pdist(points), f.pdist(points, { p = 1 }),
+                    f.pdist(points, { p = math.huge }),
+                    f.baddbmm(container, left, right, { beta = 2, alpha = 0.5 })
+            end, { distance_points, batch_container, batch_left, batch_right }, {})
+        end)()
         local sequence = sm.tensor({ 1, 2, 3 }, { 1, 3, 1 }, { device = device })
         assert_export("padding_1d_onnx", function(value)
             return sm.nn.ReflectionPad1d(1)(value), sm.nn.ReplicationPad1d(1)(value),
@@ -948,6 +1239,139 @@ local ok, err = pcall(function()
             return neox_model(input_ids, { attention_mask = attention_mask })
         end, { ids, mask }, { "MatMul", "Gather" }, nil)
     end
+
+    do
+        local values = sm.tensor({ 1, 2, 3, 4 }, { 2, 2 }, { device = device })
+        assert_export("split_unbind_outputs_onnx", function(value)
+            local chunks = value:chunk(2, 2)
+            local split = value:split({ 1, 1 }, 2)
+            local rows = value:unbind(1)
+            return chunks[1], chunks[2], split[1], split[2], rows[1], rows[2]
+        end, { values }, {})
+    end
+
+    (function()
+        local misc = sm.tensor({ -2, -0.5, 0.5, 2, 1.25, -1.75, 3, 0.25 }, { 2, 4 }, { device = device })
+        local misc2 = sm.tensor({ 3, 1.5, 2, 0.75, -1, 2.5, 0.5, 4 }, { 2, 4 }, { device = device })
+        assert_export("arithmetic_misc_onnx", function(value)
+            return sm.remainder(value, 1.5), sm.fmod(value, 1.5), sm.floor_divide(value, 1.5)
+        end, { misc }, {})
+        assert_export("inf_nan_transforms_onnx", function(value)
+            return sm.isposinf(value), sm.isneginf(value),
+                sm.nan_to_num(value, { nan = 0, posinf = 1, neginf = -1 })
+        end, { misc }, {})
+        assert_export("cumprod_diff_onnx", function(value)
+            return sm.cumprod(value, 2), sm.diff(value)
+        end, { misc }, {})
+        assert_export("hypot_onnx", function(left, right)
+            return sm.hypot(left, right)
+        end, { misc, misc2 }, {})
+        assert_export("median_quantile_onnx", function(value)
+            return sm.median(value, 2), sm.quantile(value, 0.25, { axis = 2 }), sm.median(value)
+        end, { misc }, { "TopK", "Gather" })
+        assert_export("tile_onnx", function(value)
+            return sm.tile(value, { 2, 2 })
+        end, { misc }, {})
+        assert_export("nan_reduction_onnx", function(value)
+            return sm.nanprod(value, 2), sm.nanmean(value, 2), sm.nansum(value, 2)
+        end, { misc }, {})
+        assert_export("softmin_softshrink_onnx", function(value)
+            return sm.nn.functional.softmin(value, 2), sm.nn.functional.softshrink(value)
+        end, { misc }, {})
+        local lrn_input = sm.ones({ 1, 2, 2, 2 }, { device = device })
+        local square = sm.tensor({ 2, 1, 1, 3 }, { 2, 2 }, { device = device })
+        assert_export("lrn_rank_onnx", function(value, matrix_value)
+            return sm.nn.local_response_norm(value, { size = 2 }), sm.linalg.matrix_rank(matrix_value)
+        end, { lrn_input, square }, {})
+        assert_export("qr_onnx", function(matrix_value)
+            local q = sm.linalg.qr(matrix_value)
+            return q
+        end, { square }, {})
+        local activation_input = sm.tensor({ -1.2, -0.4, 0, 0.4, 1.2 }, { 5 }, { device = device })
+        assert_export("activation_extras_onnx", function(value)
+            local f = sm.nn.functional
+            return f.celu(value), f.selu(value), f.softsign(value), f.hardsigmoid(value),
+                f.hardswish(value), f.mish(value), f.tanhshrink(value), f.softplus(value),
+                f.softshrink(value), f.hardshrink(value), f.relu6(value)
+        end, { activation_input }, {})
+        local image = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 1, 1, 2, 3 }, { device = device })
+        assert_export("resize_interpolate_onnx", function(value)
+            return sm.nn.functional.interpolate(value, { 3, 4 }, { mode = "nearest" }),
+                sm.nn.functional.interpolate(value, { 3, 4 }, { mode = "bilinear", align_corners = false })
+        end, { image }, {})
+        local upper = sm.tensor({ 2, 1, 0, 3 }, { 2, 2 }, { device = device })
+        local positive = sm.tensor({ 4, 1, 1, 3 }, { 2, 2 }, { device = device })
+        local rhs_vector = sm.tensor({ 1, 2 }, { 2 }, { device = device })
+        assert_export("solve_variants_onnx", function(matrix_value, positive_value, rhs)
+            local p, l, u = sm.linalg.lu(matrix_value)
+            return sm.linalg.solve_triangular(matrix_value, rhs, { upper = true }),
+                sm.linalg.cholesky_solve(positive_value, rhs),
+                sm.linalg.lu_solve(p, l, u, rhs)
+        end, { upper, positive, rhs_vector }, {})
+    end)()
+
+    ;(function()
+        local vit = require("examples.vit.vit_model")
+        local vit_fixture = require("tests.fixtures.vit_reference")
+        local vit_config = {}
+        for key, value in pairs(vit_fixture.config) do vit_config[key] = value end
+        vit_config.dtype = "float32"
+        local vit_base = vit.new(vit.config_from_hf(vit_config), device)
+        local base_tensors = {}
+        for key, entry in pairs(vit_fixture.base_tensors) do
+            base_tensors[key] = sm.tensor(entry.values, entry.shape, { device = device, dtype = "float32" })
+        end
+        vit.load_hf_weights(vit_base, base_tensors)
+        local vit_pixels = sm.tensor(vit_fixture.inputs.pixel_values.values,
+            vit_fixture.inputs.pixel_values.shape, { device = device, dtype = "float32" })
+        assert_export("vit_base_onnx", function(pixels) return vit_base(pixels) end, { vit_pixels }, {})
+        local vit_classifier = vit.new_for_image_classification(vit.config_from_hf(vit_config), device)
+        local classifier_tensors = {}
+        for key, entry in pairs(vit_fixture.classifier_tensors) do
+            classifier_tensors[key] = sm.tensor(entry.values, entry.shape, { device = device, dtype = "float32" })
+        end
+        vit.load_hf_weights(vit_classifier, classifier_tensors)
+        assert_export("vit_classifier_onnx", function(pixels) return vit_classifier(pixels) end, { vit_pixels }, {})
+
+        local bloom = require("examples.bloom.bloom_model")
+        local bloom_fixture = require("tests.fixtures.bloom_reference")
+        local bloom_config = {}
+        for key, value in pairs(bloom_fixture.config) do bloom_config[key] = value end
+        bloom_config.dtype = "float32"
+        local bloom_model = bloom.new(bloom.config_from_hf(bloom_config), device)
+        local bloom_tensors = {}
+        for key, entry in pairs(bloom_fixture.tensors) do
+            bloom_tensors[key] = sm.tensor(entry.values, entry.shape, { device = device, dtype = "float32" })
+        end
+        bloom.load_hf_weights(bloom_model, bloom_tensors)
+        local bloom_ids = sm.indices(bloom_fixture.inputs.ids, { 1, 4 }, { device = device, dtype = "int64" })
+        local bloom_mask = sm.tensor(bloom_fixture.inputs.attention_mask, { 1, 4 },
+            { device = device, dtype = "float32" })
+        assert_export("bloom_forward_onnx", function(ids, mask)
+            return bloom_model(ids, { attention_mask = mask })
+        end, { bloom_ids, bloom_mask }, {})
+
+        local falcon = require("examples.falcon.falcon_model")
+        local falcon_fixtures = require("tests.fixtures.falcon_reference")
+        for _, name in ipairs({ "rotary", "alibi" }) do
+            local fixture = falcon_fixtures[name]
+            local config = {}
+            for key, value in pairs(fixture.config) do config[key] = value end
+            config.dtype = "float32"
+            local model = falcon.new(falcon.config_from_hf(config), device)
+            local tensors = {}
+            for key, entry in pairs(fixture.tensors) do
+                tensors[key] = sm.tensor(entry.values, entry.shape, { device = device, dtype = "float32" })
+            end
+            falcon.load_hf_weights(model, tensors)
+            local ids = sm.indices(fixture.inputs.ids, { 1, 4 }, { device = device, dtype = "int64" })
+            local mask = sm.tensor(fixture.inputs.attention_mask, { 1, 4 },
+                { device = device, dtype = "float32" })
+            assert_export("falcon_" .. name .. "_onnx", function(input_ids, attention_mask)
+                return model(input_ids, { attention_mask = attention_mask })
+            end, { ids, mask }, {})
+        end
+    end)()
 
     local gpt2 = require("examples.gpt2.gpt2_model")
     local gpt2_model = gpt2.new(gpt2.config_from_hf({

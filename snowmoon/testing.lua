@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local ffi = require("ffi")
+local json = require("snowmoon.core.json")
 local backward = require("snowmoon.autograd.backward")
 local capture = require("snowmoon.core.capture")
 local custom = require("snowmoon.autograd.custom_gradient")
@@ -274,10 +275,11 @@ function testing.profile(fn, ...)
     assert(not profiling_active, "nested profiling is unavailable")
     local function pack(...) return { n = select("#", ...), ... } end
     local args = pack(...)
-    local records, stack = {}, {}
+    local records, stack, events, profile_started = {}, {}, {}, 0
     local hook = {}
     function hook.enter(name)
-        local entry = { name = name, started = os.clock(), children = 0, allocations = 0, allocated_bytes = 0 }
+        local entry = { name = name, started = os.clock(), depth = #stack + 1,
+            children = 0, allocations = 0, allocated_bytes = 0 }
         stack[#stack + 1] = entry
         return entry
     end
@@ -286,19 +288,31 @@ function testing.profile(fn, ...)
         assert(stack[#stack] == entry, "profiling stack mismatch")
         stack[#stack] = nil
         local elapsed = (finished - entry.started) * 1000
+        events[#events + 1] = { name = entry.name,
+            start_ms = math.max(0, (entry.started - profile_started) * 1000),
+            duration_ms = elapsed, depth = entry.depth, allocations = entry.allocations,
+            allocated_bytes = entry.allocated_bytes }
         local parent = stack[#stack]
         if parent then parent.children = parent.children + elapsed end
+        local exclusive = math.max(0, elapsed - entry.children)
         local record = records[entry.name]
         if not record then
             record = { name = entry.name, calls = 0, inclusive_ms = 0, exclusive_ms = 0,
-                allocations = 0, allocated_bytes = 0 }
+                max_inclusive_ms = 0, max_exclusive_ms = 0,
+                allocations = 0, max_allocations = 0, allocated_bytes = 0, max_allocated_bytes = 0 }
             records[entry.name] = record
         end
         record.calls = record.calls + 1
         record.inclusive_ms = record.inclusive_ms + elapsed
-        record.exclusive_ms = record.exclusive_ms + math.max(0, elapsed - entry.children)
+        record.exclusive_ms = record.exclusive_ms + exclusive
+        if elapsed > record.max_inclusive_ms then record.max_inclusive_ms = elapsed end
+        if exclusive > record.max_exclusive_ms then record.max_exclusive_ms = exclusive end
         record.allocations = record.allocations + entry.allocations
+        if entry.allocations > record.max_allocations then record.max_allocations = entry.allocations end
         record.allocated_bytes = record.allocated_bytes + entry.allocated_bytes
+        if entry.allocated_bytes > record.max_allocated_bytes then
+            record.max_allocated_bytes = entry.allocated_bytes
+        end
     end
     profiling_active = true
     registry.observe_profile(hook)
@@ -306,6 +320,7 @@ function testing.profile(fn, ...)
     local lua_before = collectgarbage("count")
     local tensor_before = storage.cpu_stats()
     local started = os.clock()
+    profile_started = started
     local ok, results = pcall(function() return pack(fn(unpack(args, 1, args.n))) end)
     local elapsed = (os.clock() - started) * 1000
     local lua_after = collectgarbage("count")
@@ -316,6 +331,10 @@ function testing.profile(fn, ...)
     if not ok then error(results, 0) end
     local operations, total_calls = {}, 0
     for _, record in pairs(records) do
+        record.mean_inclusive_ms = record.calls > 0 and record.inclusive_ms / record.calls or 0
+        record.mean_exclusive_ms = record.calls > 0 and record.exclusive_ms / record.calls or 0
+        record.mean_allocations = record.calls > 0 and record.allocations / record.calls or 0
+        record.mean_allocated_bytes = record.calls > 0 and record.allocated_bytes / record.calls or 0
         operations[#operations + 1] = record
         total_calls = total_calls + record.calls
     end
@@ -323,7 +342,12 @@ function testing.profile(fn, ...)
         if left.exclusive_ms == right.exclusive_ms then return left.name < right.name end
         return left.exclusive_ms > right.exclusive_ms
     end)
-    local report = { total_cpu_ms = elapsed, total_calls = total_calls,
+    table.sort(events, function(left, right)
+        if left.start_ms ~= right.start_ms then return left.start_ms < right.start_ms end
+        if left.duration_ms ~= right.duration_ms then return left.duration_ms > right.duration_ms end
+        return left.name < right.name
+    end)
+    local report = { total_cpu_ms = elapsed, total_calls = total_calls, events = events,
         total_allocations = total_allocations, total_allocated_bytes = total_allocated_bytes,
         lua_heap_kb_before = lua_before, lua_heap_kb_after = lua_after,
         lua_heap_kb_delta = lua_after - lua_before,
@@ -366,7 +390,7 @@ function testing.profile_cuda(fn, ...)
         started:record()
         events[#events + 1] = started
         local entry = { name = name, start_event = started, parent = parent,
-            allocations = 0, allocated_bytes = 0 }
+            depth = #stack + 1, allocations = 0, allocated_bytes = 0 }
         stack[#stack + 1] = entry
         entries[#entries + 1] = entry
         return entry
@@ -425,42 +449,72 @@ function testing.profile_cuda(fn, ...)
             if entry.parent then entry.parent.children = (entry.parent.children or 0) + entry.elapsed end
         end
     end
-    local records, total_calls = {}, 0
+    local records, total_calls, trace_events = {}, 0, {}
     for _, entry in ipairs(entries) do
         if entry.elapsed then
+            trace_events[#trace_events + 1] = { name = entry.name,
+                start_ms = math.max(0, top_start:elapsed_time(entry.start_event)),
+                duration_ms = math.max(0, entry.elapsed), depth = entry.depth,
+                allocations = entry.allocations, allocated_bytes = entry.allocated_bytes }
+            local exclusive = math.max(0, entry.elapsed - (entry.children or 0))
             local record = records[entry.name]
             if not record then
                 record = { name = entry.name, calls = 0, gpu_inclusive_ms = 0, gpu_exclusive_ms = 0,
-                    allocations = 0, allocated_bytes = 0 }
+                    gpu_max_inclusive_ms = 0, gpu_max_exclusive_ms = 0,
+                    allocations = 0, max_allocations = 0, allocated_bytes = 0, max_allocated_bytes = 0 }
                 records[entry.name] = record
             end
             record.calls = record.calls + 1
             record.gpu_inclusive_ms = record.gpu_inclusive_ms + entry.elapsed
-            record.gpu_exclusive_ms = record.gpu_exclusive_ms + math.max(0, entry.elapsed - (entry.children or 0))
+            record.gpu_exclusive_ms = record.gpu_exclusive_ms + exclusive
+            if entry.elapsed > record.gpu_max_inclusive_ms then
+                record.gpu_max_inclusive_ms = entry.elapsed
+            end
+            if exclusive > record.gpu_max_exclusive_ms then record.gpu_max_exclusive_ms = exclusive end
             record.allocations = record.allocations + entry.allocations
+            if entry.allocations > record.max_allocations then record.max_allocations = entry.allocations end
             record.allocated_bytes = record.allocated_bytes + entry.allocated_bytes
+            if entry.allocated_bytes > record.max_allocated_bytes then
+                record.max_allocated_bytes = entry.allocated_bytes
+            end
             total_calls = total_calls + 1
         end
     end
     for name, view in pairs(view_calls) do
         if not records[name] then
             records[name] = { name = name, calls = 0, gpu_inclusive_ms = 0, gpu_exclusive_ms = 0,
-                allocations = 0, allocated_bytes = 0 }
+                gpu_max_inclusive_ms = 0, gpu_max_exclusive_ms = 0,
+                allocations = 0, max_allocations = 0, allocated_bytes = 0, max_allocated_bytes = 0 }
         end
         local record = records[name]
         record.calls = record.calls + view.calls
         record.allocations = record.allocations + view.allocations
         record.allocated_bytes = record.allocated_bytes + view.allocated_bytes
+        if view.allocations > record.max_allocations then record.max_allocations = view.allocations end
+        if view.allocated_bytes > record.max_allocated_bytes then
+            record.max_allocated_bytes = view.allocated_bytes
+        end
         total_calls = total_calls + view.calls
     end
     close_events()
     local operations = {}
-    for _, record in pairs(records) do operations[#operations + 1] = record end
+    for _, record in pairs(records) do
+        record.gpu_mean_inclusive_ms = record.calls > 0 and record.gpu_inclusive_ms / record.calls or 0
+        record.gpu_mean_exclusive_ms = record.calls > 0 and record.gpu_exclusive_ms / record.calls or 0
+        record.mean_allocations = record.calls > 0 and record.allocations / record.calls or 0
+        record.mean_allocated_bytes = record.calls > 0 and record.allocated_bytes / record.calls or 0
+        operations[#operations + 1] = record
+    end
     table.sort(operations, function(left, right)
         if left.gpu_exclusive_ms == right.gpu_exclusive_ms then return left.name < right.name end
         return left.gpu_exclusive_ms > right.gpu_exclusive_ms
     end)
-    local report = { total_cpu_ms = cpu_elapsed, total_gpu_ms = total_gpu_ms,
+    table.sort(trace_events, function(left, right)
+        if left.start_ms ~= right.start_ms then return left.start_ms < right.start_ms end
+        if left.duration_ms ~= right.duration_ms then return left.duration_ms > right.duration_ms end
+        return left.name < right.name
+    end)
+    local report = { total_cpu_ms = cpu_elapsed, total_gpu_ms = total_gpu_ms, events = trace_events,
         total_calls = total_calls, total_allocations = total_allocations,
         total_allocated_bytes = total_allocated_bytes,
         lua_heap_kb_before = lua_before, lua_heap_kb_after = lua_after,
@@ -474,6 +528,83 @@ function testing.profile_cuda(fn, ...)
         tensor_allocations_after = tensor_after.allocations,
         memory_before = memory_before, memory_after = memory_after, operations = operations }
     return report, unpack(results, 1, results.n)
+end
+
+function testing.profile_trace(report, options)
+    assert(type(report) == "table" and type(report.events) == "table",
+        "profile_trace expects a profile report with events")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "profile_trace options must be a table")
+    for key in pairs(options) do
+        assert(key == "memory", "unknown profile_trace option: " .. tostring(key))
+    end
+    local include_memory = options.memory
+    if include_memory == nil then include_memory = true end
+    assert(type(include_memory) == "boolean", "profile_trace memory must be a boolean")
+    local trace_events = setmetatable({}, json.array)
+    local latest_end = 0
+    for index, event in ipairs(report.events) do
+        assert(type(event) == "table" and type(event.name) == "string" and event.name ~= "",
+            "profile_trace event " .. index .. " must have a nonempty name")
+        local start_ms, duration_ms = event.start_ms, event.duration_ms
+        assert(type(start_ms) == "number" and start_ms == start_ms and start_ms >= 0 and start_ms < math.huge,
+            "profile_trace event " .. index .. " start_ms must be finite and non-negative")
+        assert(type(duration_ms) == "number" and duration_ms == duration_ms
+            and duration_ms >= 0 and duration_ms < math.huge,
+            "profile_trace event " .. index .. " duration_ms must be finite and non-negative")
+        local depth = event.depth == nil and 1 or event.depth
+        assert(type(depth) == "number" and depth >= 1 and depth < 2^53 and depth % 1 == 0,
+            "profile_trace event " .. index .. " depth must be a positive exact integer")
+        local allocations = event.allocations == nil and 0 or event.allocations
+        local allocated_bytes = event.allocated_bytes == nil and 0 or event.allocated_bytes
+        assert(type(allocations) == "number" and allocations >= 0 and allocations < 2^53
+            and allocations % 1 == 0,
+            "profile_trace event " .. index .. " allocations must be a non-negative exact integer")
+        assert(type(allocated_bytes) == "number" and allocated_bytes >= 0 and allocated_bytes < 2^53
+            and allocated_bytes % 1 == 0,
+            "profile_trace event " .. index .. " allocated_bytes must be a non-negative exact integer")
+        local ts = start_ms * 1000
+        local dur = duration_ms * 1000
+        if ts + dur > latest_end then latest_end = ts + dur end
+        trace_events[#trace_events + 1] = {
+            name = event.name, cat = "snowmoon", ph = "X",
+            ts = ts, dur = dur, pid = 1, tid = 1,
+            args = { depth = depth, allocations = allocations, allocated_bytes = allocated_bytes },
+        }
+    end
+    if include_memory then
+        local function snapshot(suffix)
+            local values = {}
+            local lua_heap = report["lua_heap_kb_" .. suffix]
+            if type(lua_heap) == "number" then values.lua_heap_kb = lua_heap end
+            local allocated = report["tensor_allocated_bytes_" .. suffix]
+            if type(allocated) == "number" then values.tensor_allocated_bytes = allocated end
+            local peak = report["tensor_peak_allocated_bytes_" .. suffix]
+            if type(peak) == "number" then values.tensor_peak_allocated_bytes = peak end
+            local allocations = report["tensor_allocations_" .. suffix]
+            if type(allocations) == "number" then values.tensor_allocations = allocations end
+            local memory = report["memory_" .. suffix]
+            if type(memory) == "table" then
+                for _, field in ipairs({ "allocated_bytes", "reserved_bytes", "peak_allocated_bytes", "peak_reserved_bytes" }) do
+                    if type(memory[field]) == "number" then values["cuda_" .. field] = memory[field] end
+                end
+            end
+            return values
+        end
+        local before, after = snapshot("before"), snapshot("after")
+        if next(before) ~= nil or next(after) ~= nil then
+            trace_events[#trace_events + 1] = {
+                name = "snowmoon.memory", cat = "snowmoon", ph = "C",
+                ts = 0, pid = 1, tid = 1, args = before,
+            }
+            trace_events[#trace_events + 1] = {
+                name = "snowmoon.memory", cat = "snowmoon", ph = "C",
+                ts = math.max(latest_end, type(report.total_cpu_ms) == "number" and report.total_cpu_ms * 1000 or 0),
+                pid = 1, tid = 1, args = after,
+            }
+        end
+    end
+    return json.encode({ displayTimeUnit = "ms", traceEvents = trace_events })
 end
 
 function testing.opcheck(operation, inputs, options)

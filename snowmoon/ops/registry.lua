@@ -220,7 +220,7 @@ function registry.define(definition)
             local record = capture.current()
             if not inplace and not record then
                 if definition.autocast_matmul and select("#", ...) == 2 and not registry.higher_order()
-                    and (precision.get("autocast") == "float16" or precision.get("matmul") == "float16") then
+                    and precision.get("matmul") == "float16" then
                     return apply(nil, half_matmul_arguments(...))
                 end
                 if precision.get("autocast") ~= "float32" then

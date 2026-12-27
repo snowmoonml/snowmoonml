@@ -2,12 +2,13 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local capture = require("snowmoon.core.capture")
+local gzip = require("snowmoon.data.gzip")
 local identify = require("snowmoon.data.fingerprint")
 local layout = require("snowmoon.core.layout")
 local replay = require("snowmoon.core.replay")
 
 local methods = {}
-local fields = { fingerprint = true }
+local fields = { fingerprint = true, fields = true }
 local metatable = { __index = methods }
 
 local function parse_octal(raw, label, path)
@@ -54,16 +55,64 @@ local function parse_pax(content, path)
     return values
 end
 
-local function scan_shard(path, samples, records, seen)
+local function plain_reader(path)
     local file = assert(io.open(path, "rb"), "cannot open WebDataset shard: " .. path)
+    local size = assert(file:seek("end"))
+    assert(file:seek("set", 0) == 0)
+    local reader = { gzip = false, offset = 0 }
+    function reader.read(count)
+        if reader.offset + count > size then
+            local available = math.max(0, size - reader.offset)
+            local value = available > 0 and assert(file:read(available)) or ""
+            reader.offset = reader.offset + #value
+            return value
+        end
+        local value = count > 0 and assert(file:read(count)) or ""
+        reader.offset = reader.offset + #value
+        return value
+    end
+    function reader.skip(count)
+        if reader.offset + count > size then return false end
+        reader.offset = reader.offset + count
+        assert(file:seek("set", reader.offset) == reader.offset)
+        return true
+    end
+    function reader.close()
+        if file ~= nil then file:close() file = nil end
+    end
+    return reader
+end
+
+local function stream_reader(path)
+    local probe = assert(io.open(path, "rb"), "cannot open WebDataset shard: " .. path)
+    local magic = probe:read(2)
+    probe:close()
+    if magic == gzip.magic then
+        local stream = gzip.open(path)
+        local reader = { gzip = true, offset = 0 }
+        function reader.read(count) return stream:read(count) end
+        function reader.skip(count) return stream:skip(count) end
+        function reader.close() stream:close() end
+        return reader
+    end
+    return plain_reader(path)
+end
+
+local function scan_shard(path, samples, records, seen)
+    local reader = stream_reader(path)
     local ok, issue = pcall(function()
-        local size = assert(file:seek("end"))
-        assert(file:seek("set", 0) == 0)
         local position, pending_pax, pending_name, global_pax = 0, nil, nil, {}
-        while position + 512 <= size do
-            assert(file:seek("set", position) == position)
-            local block = assert(file:read(512), "truncated WebDataset tar header in " .. path)
-            if block == string.rep("\0", 512) then break end
+        while true do
+            local block = reader.read(512)
+            if #block == 0 then break end
+            assert(#block == 512, "truncated WebDataset tar header in " .. path)
+            if block == string.rep("\0", 512) then
+                -- Read through the gzip trailer so zlib checks the checksum and decoded size.
+                if reader.gzip then
+                    while reader.skip(65536) do end
+                end
+                break
+            end
             valid_header(block, path)
             local header_size = parse_octal(block:sub(125, 136), "size", path)
             local name = header_text(block:sub(1, 100))
@@ -72,11 +121,11 @@ local function scan_shard(path, samples, records, seen)
             local typeflag = block:sub(157, 157)
             local data_position = position + 512
             local padded = math.ceil(header_size / 512) * 512
-            assert(data_position + padded <= size, "truncated WebDataset tar entry in " .. path)
-            local advance = padded
+            local advance, consumed = padded, 0
             if typeflag == "x" or typeflag == "g" or typeflag == "L" then
-                assert(file:seek("set", data_position) == data_position)
-                local content = header_size > 0 and assert(file:read(header_size)) or ""
+                local content = header_size > 0 and reader.read(header_size) or ""
+                assert(#content == header_size, "truncated WebDataset tar entry in " .. path)
+                consumed = header_size
                 if typeflag == "L" then
                     pending_name = header_text(content)
                 else
@@ -97,9 +146,8 @@ local function scan_shard(path, samples, records, seen)
                 local entry_size = header_size
                 if overrides.size ~= nil then
                     entry_size = assert(tonumber(overrides.size), "invalid WebDataset PAX size in " .. path)
-                    assert(entry_size >= 0 and entry_size % 1 == 0
-                        and data_position + math.ceil(entry_size / 512) * 512 <= size,
-                        "truncated WebDataset tar entry in " .. path)
+                    assert(entry_size >= 0 and entry_size % 1 == 0,
+                        "invalid WebDataset PAX size in " .. path)
                     advance = math.ceil(entry_size / 512) * 512
                 end
                 local basename = name:match("([^/]+)$")
@@ -115,7 +163,7 @@ local function scan_shard(path, samples, records, seen)
                     records[#records + 1] = record
                 end
                 assert(record.fields[extension] == nil, "duplicate WebDataset field: " .. key .. "." .. extension)
-                local entry = { shard = path, offset = data_position, size = entry_size }
+                local entry = { shard = path, offset = data_position, size = entry_size, gzip = reader.gzip }
                 record.fields[extension] = entry
                 samples[#samples + 1] = { key = key, extension = extension, entry = entry }
                 pending_pax, pending_name = nil, nil
@@ -124,10 +172,13 @@ local function scan_shard(path, samples, records, seen)
                     "unsupported WebDataset tar entry type in " .. path)
                 pending_pax, pending_name = nil, nil
             end
+            if not reader.skip(advance - consumed) then
+                error("truncated WebDataset tar entry in " .. path, 0)
+            end
             position = data_position + advance
         end
     end)
-    file:close()
+    reader.close()
     if not ok then error(issue, 0) end
 end
 
@@ -224,7 +275,22 @@ local function content_options(shards, options)
         assert(type(options.fingerprint) == "string" and options.fingerprint ~= "",
             "WebDataset fingerprint must be a nonempty string")
     end
-    return paths, options
+    local selected_fields
+    if options.fields ~= nil then
+        local count_fields = layout.dense_length(options.fields, "WebDataset fields",
+            function(value) return type(value) == "string" end)
+        assert(count_fields > 0, "WebDataset fields must select at least one field")
+        local seen_fields = {}
+        selected_fields = {}
+        for index = 1, count_fields do
+            local name = options.fields[index]
+            assert(type(name) == "string" and name ~= "", "WebDataset fields entries must be nonempty strings")
+            assert(not seen_fields[name], "duplicate WebDataset field selection: " .. name)
+            seen_fields[name] = true
+            selected_fields[index] = name
+        end
+    end
+    return paths, options, selected_fields
 end
 
 local function scan(paths)
@@ -242,9 +308,9 @@ local function scan(paths)
     return grouped
 end
 
-local function content_fingerprint(paths, external)
+local function content_fingerprint(paths, external, fields_prefix)
     if external ~= nil then
-        return ("webdataset-v1:shards=%d:external:%s"):format(#paths, external)
+        return ("webdataset-v1:shards=%d:%sexternal:%s"):format(#paths, fields_prefix or "", external)
     end
     local index, handle = 1, nil
     local reader = function()
@@ -260,7 +326,7 @@ local function content_fingerprint(paths, external)
             index = index + 1
         end
     end
-    return ("webdataset-v1:shards=%d:"):format(#paths) .. identify(reader)
+    return ("webdataset-v1:shards=%d:"):format(#paths) .. (fields_prefix or "") .. identify(reader)
 end
 
 local function assert_open(self)
@@ -293,11 +359,21 @@ function methods:read(cursor)
     for _, file in ipairs(record.files) do
         local handle = self._handles[file.entry.shard]
         if handle == nil then
-            handle = assert(io.open(file.entry.shard, "rb"), "cannot open WebDataset shard: " .. file.entry.shard)
+            if file.entry.gzip then
+                handle = gzip.open(file.entry.shard)
+            else
+                handle = assert(io.open(file.entry.shard, "rb"), "cannot open WebDataset shard: " .. file.entry.shard)
+            end
             self._handles[file.entry.shard] = handle
         end
-        assert(handle:seek("set", file.entry.offset) == file.entry.offset, "cannot seek WebDataset shard")
-        local value = file.entry.size > 0 and assert(handle:read(file.entry.size)) or ""
+        local value
+        if file.entry.gzip then
+            assert(handle:seek(file.entry.offset) == file.entry.offset, "cannot seek WebDataset shard")
+            value = file.entry.size > 0 and handle:read(file.entry.size) or ""
+        else
+            assert(handle:seek("set", file.entry.offset) == file.entry.offset, "cannot seek WebDataset shard")
+            value = file.entry.size > 0 and assert(handle:read(file.entry.size)) or ""
+        end
         assert(#value == file.entry.size, "truncated WebDataset sample data")
         result[file.extension] = value
     end
@@ -313,14 +389,40 @@ function methods:close()
     end
 end
 
+local function project_fields(samples, selected)
+    if selected == nil then return end
+    local allowed = {}
+    for _, name in ipairs(selected) do allowed[name] = true end
+    for _, record in ipairs(samples) do
+        local by_extension = {}
+        for _, file in ipairs(record.files) do by_extension[file.extension] = file end
+        local files = {}
+        for _, name in ipairs(selected) do
+            assert(by_extension[name] ~= nil,
+                "WebDataset sample " .. record.key .. " is missing requested field: " .. name)
+        end
+        for _, name in ipairs(selected) do files[#files + 1] = by_extension[name] end
+        record.files = files
+    end
+end
+
 return function(shards, options)
     capture.require_eager("creating a WebDataset source")
     replay.reject("creating a WebDataset source")
-    local paths, normalized = content_options(shards, options)
+    local paths, normalized, selected_fields = content_options(shards, options)
     local samples = scan(paths)
+    project_fields(samples, selected_fields)
+    local fields_prefix = ""
+    if selected_fields ~= nil then
+        local parts = { ("fields=%.0f:"):format(#selected_fields) }
+        for _, name in ipairs(selected_fields) do
+            parts[#parts + 1] = ("%d:%s:"):format(#name, name)
+        end
+        fields_prefix = table.concat(parts)
+    end
     local source = setmetatable({
         _samples = samples, _handles = {}, _closed = false,
-        _identity = content_fingerprint(paths, normalized.fingerprint),
+        _identity = content_fingerprint(paths, normalized.fingerprint, fields_prefix),
     }, metatable)
     return source
 end

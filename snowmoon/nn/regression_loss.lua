@@ -1,7 +1,9 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
+local replay = require("snowmoon.core.replay")
 local layout = require("snowmoon.core.layout")
 local loss = require("snowmoon.nn.loss")
 local op = require("snowmoon.ops.registry").call
@@ -131,8 +133,10 @@ local function hinge_embedding_loss(predictions, targets, options)
     assert(margin >= 0 and margin < math.huge,
         "HingeEmbeddingLoss margin must be a non-negative finite FP32 value")
     predictions, targets = loss.inputs(predictions, targets, "hinge embedding loss")
-    local valid = op("where", targets:eq(1), 1, op("where", targets:eq(-1), 1, 0))
-    assert(valid:sum():get() == predictions:numel(), "hinge embedding loss target must contain only 1 or -1")
+    if not capture.current() and not replay.current() then
+        local valid = op("where", targets:eq(1), 1, op("where", targets:eq(-1), 1, 0))
+        assert(valid:sum():get() == predictions:numel(), "hinge embedding loss target must contain only 1 or -1")
+    end
     local raw = margin - predictions
     local negative = op("where", raw:gt(0), raw, 0)
     local values = op("where", targets:eq(1), predictions, negative)
@@ -157,8 +161,10 @@ local function poisson_nll_loss(predictions, targets, options)
     eps = dtype.scalar(eps)
     assert(eps > 0 and eps < math.huge, "PoissonNLLLoss eps must be a positive finite FP32 value")
     predictions, targets = loss.inputs(predictions, targets, "Poisson NLL loss")
-    local negative = op("where", targets:lt(0), 1, 0)
-    assert(negative:sum():get() == 0, "PoissonNLLLoss target must be non-negative")
+    if not capture.current() and not replay.current() then
+        local negative = op("where", targets:lt(0), 1, 0)
+        assert(negative:sum():get() == 0, "PoissonNLLLoss target must be non-negative")
+    end
     local values
     if log_input then
         values = op("exp", predictions) - targets * predictions

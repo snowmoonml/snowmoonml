@@ -113,6 +113,61 @@ local function test_activation_policy()
     assert(replayed:dtype() == "bfloat16")
     replayed:backward(gradient)
     assert(w.grad:dtype() == "float32")
+
+    do
+        local sequence = sm.full({ 2, 3, 4 }, 0.25, sample_options):requires_grad_()
+        local rnn = sm.nn.RNN(4, 5, { device = device, seed = 31 })
+        local expected_rnn = rnn(sequence:detach())
+        local rnn_output = sm.autocast(activations, function() return rnn(sequence) end)
+        assert(rnn_output:dtype() == "bfloat16" and rnn_output:shape()[1] == 2
+            and rnn_output:shape()[2] == 3 and rnn_output:shape()[3] == 5)
+        check.tensor(rnn_output, { 2, 3, 5 }, expected_rnn:cast("bfloat16"):to_table({ flat = true }), 0.01)
+        rnn_output:cast("float32"):sum():backward()
+        assert(sequence.grad and sequence.grad:dtype() == "float32" and sequence.grad:isfinite():all():get())
+        assert(rnn.weight_ih.grad and rnn.weight_ih.grad:dtype() == "float32")
+
+        local lstm_input = sm.full({ 2, 3, 4 }, 0.3, sample_options):requires_grad_()
+        local lstm = sm.nn.LSTM(4, 5, { device = device, seed = 32 })
+        local expected_output, expected_hidden, expected_cell = lstm(lstm_input:detach())
+        local output, hidden_state, cell_state = sm.autocast(activations, function()
+            return lstm(lstm_input)
+        end)
+        assert(output:dtype() == "bfloat16" and hidden_state:dtype() == "bfloat16"
+            and cell_state:dtype() == "bfloat16")
+        check.tensor(output, { 2, 3, 5 }, expected_output:cast("bfloat16"):to_table({ flat = true }), 0.01)
+        check.tensor(hidden_state, { 2, 5 }, expected_hidden:cast("bfloat16"):to_table({ flat = true }), 0.01)
+        check.tensor(cell_state, { 2, 5 }, expected_cell:cast("bfloat16"):to_table({ flat = true }), 0.01)
+        output:cast("float32"):sum():backward()
+        assert(lstm_input.grad and lstm_input.grad:dtype() == "float32"
+            and lstm.weight_hh.grad and lstm.weight_hh.grad:dtype() == "float32")
+
+        local cell_input = sm.full({ 2, 4 }, 0.4, sample_options):requires_grad_()
+        local cell_layer = sm.nn.LSTMCell(4, 5, { device = device, seed = 33 })
+        local cell_hidden, cell_value = sm.autocast(activations, function() return cell_layer(cell_input) end)
+        assert(cell_hidden:dtype() == "bfloat16" and cell_value:dtype() == "bfloat16")
+        cell_hidden:cast("float32"):sum():backward()
+        assert(cell_input.grad and cell_input.grad:dtype() == "float32")
+        assert(cell_layer.bias_ih.grad and cell_layer.bias_ih.grad:dtype() == "float32")
+
+        local bilinear_left = sm.full({ 2, 3 }, 0.2, sample_options):requires_grad_()
+        local bilinear_right = sm.full({ 2, 4 }, -0.15, sample_options):requires_grad_()
+        local bilinear_layer = sm.nn.Bilinear(3, 4, 5, { device = device, seed = 34 })
+        local bilinear_expected = bilinear_layer(bilinear_left:detach(), bilinear_right:detach())
+        local bilinear_output = sm.autocast(activations, function()
+            return bilinear_layer(bilinear_left, bilinear_right)
+        end)
+        assert(bilinear_output:dtype() == "bfloat16")
+        check.tensor(bilinear_output, { 2, 5 }, bilinear_expected:cast("bfloat16"):to_table({ flat = true }), 0)
+        bilinear_output:cast("float32"):sum():backward()
+        assert(bilinear_left.grad and bilinear_left.grad:dtype() == "float32"
+            and bilinear_right.grad and bilinear_right.grad:dtype() == "float32"
+            and bilinear_layer.weight.grad and bilinear_layer.weight.grad:dtype() == "float32")
+        local functional_bilinear = sm.autocast(activations, function()
+            return sm.nn.bilinear(bilinear_left:detach(), bilinear_right:detach(),
+                bilinear_layer.weight:detach(), bilinear_layer.bias:detach())
+        end)
+        assert(functional_bilinear:dtype() == "bfloat16")
+    end
 end
 
 test_activation_policy()
@@ -379,6 +434,86 @@ do
         assert(precision.get("activations") == "bfloat16" and precision.get("matmul") == "bfloat16")
     end)
     assert(precision.get("activations") == "float32" and precision.get("matmul") == "float32")
+end
+
+-- FP16 activation storage uses the same cast-out/FP32-internals contract.
+do
+    local half = { activations = "float16" }
+    local function half_sample(shape, phase)
+        local count = 1
+        for _, size in ipairs(shape) do count = count * size end
+        local values = {}
+        for index = 1, count do values[index] = math.sin(index * 1.19 + phase) * 0.6 end
+        return sm.tensor(values, shape, { device = "cuda" })
+    end
+    local function check_half(label, fn, shape, tolerance)
+        local input = half_sample(shape, 23):requires_grad_()
+        local reference = fn(input):cast("float16")
+        local output = sm.autocast(half, function() return fn(input) end)
+        assert(output:dtype() == "float16", label .. " did not use FP16 activation storage")
+        assert((output:cast("float32") - reference:cast("float32")):abs():max():get() <= (tolerance or 0),
+            label .. " FP16 storage differs from explicit cast")
+        output:cast("float32"):sum():backward()
+        assert(input.grad and input.grad:dtype() == "float32" and input.grad:isfinite():all():get(),
+            label .. " backward did not preserve FP32 gradients")
+    end
+    check_half("linear", sm.nn.Linear(4, 4, { device = "cuda", seed = 251 }), { 2, 4 })
+    check_half("layer_norm", sm.nn.LayerNorm(4, { device = "cuda" }), { 2, 2, 4 })
+    check_half("rms_norm", sm.nn.RMSNorm(4, { device = "cuda" }), { 2, 2, 4 })
+    check_half("group_norm", sm.nn.GroupNorm(4, { groups = 2, device = "cuda" }), { 2, 2, 4 })
+    check_half("gelu", function(x) return sm.nn.gelu(x) end, { 2, 3 })
+    check_half("silu", function(x) return sm.nn.silu(x) end, { 2, 3 })
+    check_half("softmax", function(x) return sm.nn.softmax(x, 2) end, { 2, 3 })
+    check_half("sigmoid", function(x) return x:sigmoid() end, { 2, 3 })
+    check_half("normalize", function(x) return sm.nn.functional.normalize(x, { axis = 2 }) end, { 2, 3 })
+
+    local embedding = sm.nn.Embedding(7, 4, { device = "cuda", seed = 252 })
+    embedding.weight:requires_grad_()
+    local ids = sm.indices({ 1, 3, 2, 3 }, { 2, 2 }, { device = "cuda", dtype = "int64" })
+    local embedded = sm.autocast(half, function() return embedding(ids) end)
+    assert(embedded:dtype() == "float16" and embedded:shape()[1] == 2 and embedded:shape()[3] == 4)
+    embedded:cast("float32"):sum():backward()
+    assert(embedding.weight.grad and embedding.weight.grad:dtype() == "float32")
+    assert(embedding.weight.grad:isfinite():all():get())
+
+    local bag = sm.nn.EmbeddingBag(7, 4, { device = "cuda", seed = 253 })
+    bag.weight:requires_grad_()
+    local bag_ids = sm.indices({ 1, 3, 2, 3 }, { 4 }, { device = "cuda", dtype = "int64" })
+    local bag_offsets = sm.indices({ 0, 2, 4 }, { 3 }, { device = "cuda", dtype = "int64" })
+    local bag_output = sm.autocast(half, function() return bag(bag_ids, bag_offsets) end)
+    assert(bag_output:dtype() == "float16" and bag_output:shape()[1] == 2 and bag_output:shape()[2] == 4)
+    bag_output:cast("float32"):sum():backward()
+    assert(bag.weight.grad and bag.weight.grad:dtype() == "float32"
+        and bag.weight.grad:isfinite():all():get())
+
+    local query = half_sample({ 1, 1, 4, 4 }, 31):requires_grad_()
+    local key = half_sample({ 1, 1, 4, 4 }, 32):requires_grad_()
+    local value = half_sample({ 1, 1, 4, 4 }, 33):requires_grad_()
+    local attended = sm.autocast(half, function()
+        return sm.nn.scaled_dot_product_attention(query, key, value)
+    end)
+    assert(attended:dtype() == "float16")
+    attended:cast("float32"):sum():backward()
+    assert(query.grad:dtype() == "float32" and key.grad:dtype() == "float32"
+        and value.grad:dtype() == "float32" and query.grad:isfinite():all():get())
+
+    local bilinear = sm.nn.Bilinear(4, 4, 3, { device = "cuda", seed = 254 })
+    local left = half_sample({ 2, 4 }, 41):requires_grad_()
+    local right = half_sample({ 2, 4 }, 42):requires_grad_()
+    local bilinear_output = sm.autocast(half, function() return bilinear(left, right) end)
+    assert(bilinear_output:dtype() == "float16" and bilinear_output:shape()[2] == 3)
+    bilinear_output:cast("float32"):sum():backward()
+    assert(left.grad:dtype() == "float32" and right.grad:dtype() == "float32"
+        and bilinear.weight.grad:dtype() == "float32" and bilinear.bias.grad:dtype() == "float32")
+
+    local sequence = half_sample({ 2, 3, 4 }, 51):requires_grad_()
+    local rnn = sm.nn.RNN(4, 5, { device = "cuda", seed = 255 })
+    local rnn_output = sm.autocast(half, function() return rnn(sequence) end)
+    assert(rnn_output:dtype() == "float16" and rnn_output:shape()[1] == 2)
+    rnn_output:cast("float32"):sum():backward()
+    assert(sequence.grad:dtype() == "float32" and sequence.grad:isfinite():all():get())
+    assert(rnn.weight_ih.grad:dtype() == "float32" and rnn.weight_hh.grad:dtype() == "float32")
+    assert(precision.get("activations") == "float32")
 end
 
 print("PASS CUDA precision scopes, activation storage, FP32 gradients, combined autocast, and backward inside and outside autocast")

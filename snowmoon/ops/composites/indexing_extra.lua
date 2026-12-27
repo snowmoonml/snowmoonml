@@ -17,6 +17,9 @@ local function validate_source(input, axis, indices, source, name)
     local source_state = source ~= nil and assert(tensor.state(source), name .. " expects a source tensor") or nil
     local rank = #input_state.shape
     assert(rank >= 1, name .. " expects a tensor with at least one dimension")
+    if type(axis) == "number" and axis < 0 and math.abs(axis) < 2^53 and axis % 1 == 0 then
+        axis = rank + axis + 1
+    end
     layout.index(axis, rank, name .. " axis")
     assert(#index_state.shape == 1, name .. " indices must be a 1D tensor")
     assert(index_state.buffer.dtype == "int32" or index_state.buffer.dtype == "int64",
@@ -33,7 +36,7 @@ local function validate_source(input, axis, indices, source, name)
             assert(source_state.shape[dimension] == expected, name .. " source shape does not match input")
         end
     end
-    return input_state, index_state, source_state, rank
+    return input_state, index_state, source_state, rank, axis
 end
 
 local function expanded_indices(indices, index_state, axis, rank, target_shape)
@@ -48,7 +51,7 @@ local function copy_back(input, result, name)
 end
 
 function indexing.index_add(input, axis, indices, source, options)
-    local input_state, index_state = validate_source(input, axis, indices, source, "index_add")
+    local input_state, index_state, _, _, axis = validate_source(input, axis, indices, source, "index_add")
     assert(options == nil or type(options) == "table", "index_add options must be a table")
     options = options or {}
     for key in pairs(options) do
@@ -69,7 +72,7 @@ function indexing.index_add_(input, axis, indices, source, options)
 end
 
 function indexing.index_copy(input, axis, indices, source)
-    local input_state, index_state, source_state, rank = validate_source(input, axis, indices, source, "index_copy")
+    local input_state, index_state, source_state, rank, axis = validate_source(input, axis, indices, source, "index_copy")
     local expanded = expanded_indices(indices, index_state, axis, rank, source_state.shape)
     return indexed.scatter(input, axis, expanded, source)
 end
@@ -108,7 +111,7 @@ local function fill_updates(input, input_state, index_state, axis, value)
 end
 
 function indexing.index_fill(input, axis, indices, value)
-    local input_state, index_state = validate_source(input, axis, indices, nil, "index_fill")
+    local input_state, index_state, _, _, axis = validate_source(input, axis, indices, nil, "index_fill")
     local rank = #input_state.shape
     local updates = fill_updates(input, input_state, index_state, axis, value)
     local expanded = expanded_indices(indices, index_state, axis, rank, updates:shape())

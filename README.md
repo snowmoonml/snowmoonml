@@ -6,14 +6,29 @@ NVIDIA CUDA, and Apple Metal with a subset of FP32 training operations.
 
 ## Install
 
-Run this from the checkout.
+### Prebuilt release
+
+When prebuilt assets are available on [GitHub Releases](https://github.com/snowmoonml/snowmoonml/releases),
+install Snowmoon on macOS ARM64 or Linux x86-64 without a compiler or LuaRocks.
 
 ```sh
-./install
+curl -fsSL https://github.com/snowmoonml/snowmoonml/releases/latest/download/install.sh -o snowmoon-install.sh &&
+  sh snowmoon-install.sh
 ```
 
-Works on 64-bit macOS and Linux. The installer checks build tools and shows
-how to install anything missing. Add `~/.local/bin` to `PATH` if needed.
+Release notes, checksums, and known limits are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
+
+### Build from source
+
+```sh
+git clone https://github.com/snowmoonml/snowmoonml.git
+cd snowmoonml
+make install
+```
+
+The source build checks for Git, GNU Make, a C compiler, and LuaRocks.
+Both methods install `snowmoon` under `~/.local/bin` by default.
+Add that directory to `PATH` if needed and run `snowmoon doctor`.
 See the [CUDA](docs/guide.md#cuda-verification) and
 [Apple Metal](docs/guide.md#apple-metal) guides for GPU use.
 

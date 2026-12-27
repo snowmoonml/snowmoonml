@@ -28,6 +28,7 @@ local function usage()
         "  --resume PATH         resume model+optimizer+step state from checkpoint",
         "  --output DIR          save trained HuggingFace GPT-2 files to DIR",
         "  --overwrite           replace checkpoint/output files created by this run",
+        "  --trace-updates       print batch starts and loss after each optimizer update",
         "  --help                show this help",
     }, "\n")
 end
@@ -54,6 +55,9 @@ local function parse_args(argv)
             index = index + 1
         elseif key == "--overwrite" then
             options.overwrite = true
+            index = index + 1
+        elseif key == "--trace-updates" then
+            options.trace_updates = true
             index = index + 1
         elseif key == "--model" or key == "--data" or key == "--tokenizer-dir" or key == "--device"
             or key == "--precision" or key == "--context" or key == "--batch-size" or key == "--steps" or key == "--lr"
@@ -166,23 +170,46 @@ local function feed_value(hash, value, depth)
     end
 end
 
-local function batch_at(tokens, context, batch_size, seed, step, device)
-    local limit = #tokens - context - 1
+local function batch_starts(token_count, context, batch_size, seed, step, starts)
+    local limit = token_count - context - 1
     assert(limit >= 0, "training data is shorter than --context plus one token")
     local state = tonumber((uint64(seed % 2147483648) * 48271ULL
         + uint64(step % 2147483648) * 69621ULL + 17ULL) % 2147483648ULL)
     if state == 0 then state = 1 end
-    local inputs, targets = {}, {}
-    for item = 0, batch_size - 1 do
+    starts = starts or {}
+    for item = 1, batch_size do
         state = next_random(state)
-        local start = state % (limit + 1)
-        for offset = 1, context do
+        starts[item] = state % (limit + 1) + 1
+    end
+    return starts
+end
+
+local function batch_at(tokens, context, batch_size, seed, step, device, starts)
+    local inputs, targets = {}, {}
+    for _, start in ipairs(batch_starts(#tokens, context, batch_size, seed, step, starts)) do
+        for offset = 0, context - 1 do
             inputs[#inputs + 1] = tokens[start + offset]
             targets[#targets + 1] = tokens[start + offset + 1]
         end
     end
     return sm.indices(inputs, { batch_size, context }, { device = device, dtype = "int64" }),
         sm.indices(targets, { batch_size, context }, { device = device, dtype = "int64" })
+end
+
+local function fingerprints(config, tokenizer, text, tokens)
+    local model_hash = new_hash()
+    model_hash.field("gpt2-model-v1")
+    feed_value(model_hash, config, 0)
+    local tokenizer_hash = new_hash()
+    tokenizer_hash.field("gpt2-tokenizer-v1")
+    feed_value(tokenizer_hash, tokenizer:state_dict(), 0)
+    local data_hash = new_hash()
+    data_hash.field("gpt2-data-v1")
+    data_hash.field(#text)
+    data_hash.feed(text)
+    data_hash.field(#tokens)
+    for _, token in ipairs(tokens) do data_hash.field(token) end
+    return model_hash.finish(), tokenizer_hash.finish(), data_hash.finish()
 end
 
 local function run(options)
@@ -225,21 +252,7 @@ local function run(options)
         assert(type(token) == "number" and token >= 1 and token <= config.vocab_size,
             "training token ID is outside the model vocabulary")
     end
-    local model_hash = new_hash()
-    model_hash.field("gpt2-model-v1")
-    feed_value(model_hash, config, 0)
-    local model_identity = model_hash.finish()
-    local tokenizer_hash = new_hash()
-    tokenizer_hash.field("gpt2-tokenizer-v1")
-    feed_value(tokenizer_hash, tokenizer:state_dict(), 0)
-    local tokenizer_identity = tokenizer_hash.finish()
-    local data_hash = new_hash()
-    data_hash.field("gpt2-data-v1")
-    data_hash.field(#text)
-    data_hash.feed(text)
-    data_hash.field(#tokens)
-    for _, token in ipairs(tokens) do data_hash.field(token) end
-    local data_identity = data_hash.finish()
+    local model_identity, tokenizer_identity, data_identity = fingerprints(config, tokenizer, text, tokens)
     local parameters = model:parameters()
     local optimizer = sm.optim.AdamW(parameters, { lr = options.lr })
     local training = record({
@@ -266,11 +279,12 @@ local function run(options)
     end
     local step = training.get().step
     local final_loss
+    local starts = options.trace_updates and {} or nil
     while step < options.steps do
         step = step + 1
         optimizer:zero_grad()
         local inputs, targets = batch_at(tokens, context, options.batch_size, options.seed, step,
-            options.device)
+            options.device, starts)
         local logits = model(inputs)
         local loss = sm.nn.cross_entropy(logits:reshape({ options.batch_size * context, config.vocab_size }),
             targets:reshape({ options.batch_size * context }))
@@ -281,6 +295,9 @@ local function run(options)
         optimizer:step()
         training.get().step = step
         training.get().last_loss = final_loss
+        if starts then
+            print(("update=%d batch_starts=%s loss=%.17g"):format(step, table.concat(starts, ","), final_loss))
+        end
     end
     if final_loss == nil then final_loss = training.get().last_loss end
     if options.checkpoint ~= nil then
@@ -310,4 +327,7 @@ if arg ~= nil and arg[0] ~= nil and tostring(arg[0]):find("train.lua", 1, true) 
     end
 end
 
-return { run = run, parse_args = parse_args, _next_random = next_random }
+return {
+    run = run, parse_args = parse_args, _next_random = next_random,
+    batch_starts = batch_starts, fingerprints = fingerprints,
+}

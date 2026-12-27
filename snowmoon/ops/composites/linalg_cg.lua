@@ -79,9 +79,9 @@ local function dot(left, right)
     return (left * right):sum():get()
 end
 
-local function solve_vector(matrix, right_hand_side, x0, preconditioner, max_iterations, tolerance)
+local function solve_vector(apply_matrix, right_hand_side, x0, preconditioner, max_iterations, tolerance,
+    device, format)
     local n = tensor.state(right_hand_side).shape[1]
-    local format, device = tensor.state(matrix).buffer.dtype, tensor.state(matrix).buffer.device
     local function apply_preconditioner(residual)
         if preconditioner == nil then return residual end
         local result = preconditioner(residual)
@@ -99,7 +99,7 @@ local function solve_vector(matrix, right_hand_side, x0, preconditioner, max_ite
         x = x0
     end
     local residual = x0 == nil and right_hand_side
-        or (right_hand_side - registry.call("matmul", matrix, x))
+        or (right_hand_side - apply_matrix(x))
     local residual_squared = dot(residual, residual)
     local rhs_norm = math.sqrt(dot(right_hand_side, right_hand_side))
     local initial_norm = math.sqrt(residual_squared)
@@ -113,7 +113,7 @@ local function solve_vector(matrix, right_hand_side, x0, preconditioner, max_ite
     local iterations, final_residual = 0, initial_norm
     for iteration = 1, max_iterations do
         iterations = iteration
-        local product = registry.call("matmul", matrix, direction)
+        local product = apply_matrix(direction)
         local denominator = dot(direction, product)
         assert(denominator == denominator and denominator > 0 and denominator < math.huge,
             "linalg.cg matrix must be symmetric positive definite")
@@ -141,21 +141,34 @@ end
 return function(matrix, right_hand_side, options)
     capture.require_eager("linalg.cg")
     replay.reject("linalg.cg")
-    local matrix_state = require_float_tensor(matrix, "linalg.cg")
-    local rank = #matrix_state.shape
-    assert(rank >= 2 and matrix_state.shape[rank - 1] == matrix_state.shape[rank]
-        and matrix_state.shape[rank] > 0,
-        "linalg.cg matrix must be a nonempty square 2D tensor or batched square matrix on the trailing two dimensions")
-    local n = matrix_state.shape[rank]
-    local batch_shape = {}
-    for axis = 1, rank - 2 do
-        assert(matrix_state.shape[axis] > 0, "linalg.cg batch dimensions must be positive")
-        batch_shape[axis] = matrix_state.shape[axis]
-    end
-    local batched = #batch_shape > 0
-    local batches = 1
-    for axis = 1, #batch_shape do batches = batches * batch_shape[axis] end
+    local matrix_operator
+    local matrix_state
+    local batch_shape, batched, batches, batches_count
+    local n
     local rhs = require_float_tensor(right_hand_side, "linalg.cg")
+    if type(matrix) == "function" then
+        assert(#rhs.shape == 1 or (#rhs.shape == 2 and rhs.shape[2] >= 1),
+            "linalg.cg matrix-free solver requires a vector or 2D matrix right_hand_side")
+        assert(rhs.shape[1] > 0, "linalg.cg matrix-free right_hand_side must be nonempty")
+        matrix_operator = matrix
+        matrix_state = { buffer = rhs.buffer }
+        n, batch_shape, batched, batches = rhs.shape[1], {}, false, 1
+    else
+        matrix_state = require_float_tensor(matrix, "linalg.cg")
+        local rank = #matrix_state.shape
+        assert(rank >= 2 and matrix_state.shape[rank - 1] == matrix_state.shape[rank]
+            and matrix_state.shape[rank] > 0,
+            "linalg.cg matrix must be a nonempty square 2D tensor or batched square matrix on the trailing two dimensions")
+        n = matrix_state.shape[rank]
+        batch_shape = {}
+        for axis = 1, rank - 2 do
+            assert(matrix_state.shape[axis] > 0, "linalg.cg batch dimensions must be positive")
+            batch_shape[axis] = matrix_state.shape[axis]
+        end
+        batched = #batch_shape > 0
+        batches = 1
+        for axis = 1, #batch_shape do batches = batches * batch_shape[axis] end
+    end
     local expanded, vector, width = normalize_rhs(right_hand_side, matrix_state, batch_shape, n, "linalg.cg", "right_hand_side")
     if options == nil then options = {} end
     assert(type(options) == "table", "linalg.cg options must be a table")
@@ -171,7 +184,9 @@ return function(matrix, right_hand_side, options)
         "linalg.cg tolerance must be positive and finite")
     local preconditioner = options.preconditioner
     local diagonal
-    if preconditioner == "jacobi" then
+    if preconditioner == "jacobi" and matrix_operator ~= nil then
+        error("linalg.cg jacobi preconditioner requires a tensor matrix", 2)
+    elseif preconditioner == "jacobi" then
         diagonal = linalg_vectors.diagonal(matrix)
         assert(diagonal:isfinite():all():get() and diagonal:min():get() > 0,
             "linalg.cg jacobi preconditioner requires positive finite diagonal")
@@ -201,10 +216,22 @@ return function(matrix, right_hand_side, options)
                 or "linalg.cg x0 must be a matrix matching the matrix")
     end
     local flat_matrix = matrix
-    if batched then
+    if matrix_operator ~= nil then
+        flat_matrix = nil
+    elseif batched then
         local state = matrix_state
         if not require("snowmoon.core.layout").is_contiguous(state) then flat_matrix = matrix:contiguous() end
         flat_matrix = flat_matrix:reshape({ batches, n, n })
+    end
+    local function apply_operator(x)
+        local result = matrix_operator(x)
+        local state = assert(tensor.state(result), "linalg.cg matrix operator must return a tensor")
+        assert(state.buffer.device == matrix_state.buffer.device
+            and state.buffer.dtype == matrix_state.buffer.dtype,
+            "linalg.cg matrix operator must return a tensor sharing right-hand side dtype and device")
+        assert(require("snowmoon.core.layout").same_shape(state.shape, x:shape()),
+            "linalg.cg matrix operator must return a tensor matching the input shape")
+        return result
     end
     local flat_rhs = flatten_batches(expanded, batched, batches, vector, n, width)
     local flat_x0 = expanded_x0 and flatten_batches(expanded_x0, batched, batches, vector, n, width) or nil
@@ -227,8 +254,9 @@ return function(matrix, right_hand_side, options)
         return function(residual) return residual / row end
     end
     local matrix_at = function(batch)
-        if batched then return flat_matrix:select(1, batch) end
-        return flat_matrix
+        if matrix_operator ~= nil then return apply_operator end
+        local value = batched and flat_matrix:select(1, batch) or flat_matrix
+        return function(x) return registry.call("matmul", value, x) end
     end
     if vector then
         local rhs_at = function(batch)
@@ -243,7 +271,7 @@ return function(matrix, right_hand_side, options)
         local solutions = {}
         for batch = 1, batches do
             local solution, iterations, residual = solve_vector(matrix_at(batch), rhs_at(batch), x0_at(batch),
-                apply_for(batch), max_iterations, tolerance)
+                apply_for(batch), max_iterations, tolerance, matrix_state.buffer.device, matrix_state.buffer.dtype)
             record(iterations, residual)
             solutions[batch] = solution
         end
@@ -266,7 +294,7 @@ return function(matrix, right_hand_side, options)
                 x0_column = x0_batch:select(2, column)
             end
             local solution, iterations, residual = solve_vector(matrix_batch, rhs_column, x0_column,
-                apply_for(batch), max_iterations, tolerance)
+                apply_for(batch), max_iterations, tolerance, matrix_state.buffer.device, matrix_state.buffer.dtype)
             record(iterations, residual)
             columns[column] = solution
         end

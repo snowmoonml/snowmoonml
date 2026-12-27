@@ -1,6 +1,8 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local lapack = require("snowmoon.backend.cpu.lapack")
+
 local cpu = {}
 
 local function finite(data, offset, count)
@@ -118,7 +120,9 @@ local function eliminate(matrix, rhs, output, batches, n, width, name, inverse, 
     return true
 end
 
-function cpu.triangular(matrix, rhs, output, batches, n, width, name, upper, unit)
+function cpu.triangular(matrix, rhs, output, batches, n, width, name, upper, unit, batch_map)
+    local accelerated = lapack.triangular(matrix, rhs, output, batches, n, width, name, upper, unit, batch_map)
+    if accelerated then return true end
     local source = matrix.buffer.data
     local source_offset = matrix.offset
     local rhs_data = rhs.buffer.data
@@ -127,7 +131,8 @@ function cpu.triangular(matrix, rhs, output, batches, n, width, name, upper, uni
     local output_offset = output.offset
     for batch = 0, batches - 1 do
         local matrix_base = source_offset + batch * n * n
-        local rhs_base = rhs_offset + batch * n * width
+        local rhs_batch = batch_map and batch_map[batch + 1] or batch
+        local rhs_base = rhs_offset + rhs_batch * n * width
         if not finite(source, matrix_base, n * n) then return false end
         if not finite(rhs_data, rhs_base, n * width) then return false end
         local a, b = {}, {}
@@ -166,6 +171,8 @@ end
 -- Solve X * T = B (row-wise forward/back substitution) for contiguous CPU
 -- matrices. The right-hand side has batch-major layout [..., rows, n].
 function cpu.triangular_right(matrix, rhs, output, batches, n, rows, name, upper, unit, batch_map)
+    local accelerated = lapack.triangular_right(matrix, rhs, output, batches, n, rows, name, upper, unit, batch_map)
+    if accelerated then return true end
     local source, source_offset = matrix.buffer.data, matrix.offset
     local rhs_data, rhs_offset = rhs.buffer.data, rhs.offset
     local destination, output_offset = output.buffer.data, output.offset
@@ -212,6 +219,8 @@ function cpu.triangular_right(matrix, rhs, output, batches, n, rows, name, upper
 end
 
 function cpu.slogdet(matrix, sign_output, log_output, batches, n)
+    local accelerated = lapack.slogdet(matrix, sign_output, log_output, batches, n)
+    if accelerated then return true end
     local source = matrix.buffer.data
     local source_offset = matrix.offset
     local signs, logs = sign_output.buffer.data, log_output.buffer.data
@@ -263,18 +272,27 @@ function cpu.slogdet(matrix, sign_output, log_output, batches, n)
 end
 
 function cpu.solve(matrix, rhs, output, batches, n, width, name)
+    local accelerated = lapack.solve(matrix, rhs, output, batches, n, width, nil, name)
+    if accelerated then return true end
     return eliminate(matrix, rhs, output, batches, n, width, name, false, false)
 end
 
 function cpu.inverse(matrix, output, batches, n, name)
+    local accelerated = lapack.inverse(matrix, output, batches, n, name)
+    if accelerated then return true end
     return eliminate(matrix, nil, output, batches, n, n, name, true, false)
 end
 
 function cpu.det(matrix, output, batches, n)
+    local accelerated = lapack.det(matrix, output, batches, n)
+    if accelerated then return true end
     return eliminate(matrix, nil, output, batches, n, 1, nil, false, true)
 end
 
 function cpu.lu(matrix, permutation, lower, upper, batches, rows, columns)
+    local accelerated = lapack.lu(matrix, permutation, lower, upper, batches, rows, columns)
+    if accelerated == true then return true end
+    if accelerated == false then error("linalg.lu matrix is singular", 0) end
     local source = matrix.buffer.data
     local source_offset = matrix.offset
     local p_data, l_data, u_data = permutation.buffer.data, lower.buffer.data, upper.buffer.data
@@ -395,6 +413,9 @@ end
 
 -- Direct LU solve with optional iterative refinement reusing one factorization.
 function cpu.solve_refined(matrix, rhs, output, batches, n, width, name, refine, batch_map)
+    if (refine == nil or refine == 0) and lapack.solve(matrix, rhs, output, batches, n, width, batch_map, name) then
+        return true
+    end
     local source, source_offset = matrix.buffer.data, matrix.offset
     local right, right_offset = rhs.buffer.data, rhs.offset
     local destination, output_offset = output.buffer.data, output.offset
@@ -432,6 +453,9 @@ function cpu.solve_refined(matrix, rhs, output, batches, n, width, name, refine,
 end
 
 function cpu.lu_solve(permutation, lower, upper, rhs, output, batches, n, width, transpose, batch_map)
+    local accelerated = lapack.lu_solve(permutation, lower, upper, rhs, output, batches, n, width, transpose, batch_map)
+    if accelerated == true then return true end
+    if accelerated == false then return false end
     local p_data, p_offset = permutation.buffer.data, permutation.offset
     local l_data, l_offset = lower.buffer.data, lower.offset
     local u_data, u_offset = upper.buffer.data, upper.offset

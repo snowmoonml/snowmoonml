@@ -40,26 +40,49 @@ local function broadcast_batch_map(batch_shape, rhs_batch_shape, batches)
     return map
 end
 
-function direct.lstsq(input, right_hand_side, state, rhs_state, rows, columns, batch_shape, vector, refine, options)
+function direct.lstsq(input, right_hand_side, state, rows, columns, batch_shape, vector, refine, options)
+    local rhs_state = tensor.state(right_hand_side)
     if (options ~= nil and (type(options) ~= "table" or next(options) ~= nil))
-        or rows < columns or state.buffer.device ~= "cpu"
+        or rows < columns or state.buffer.device ~= "cpu" or not rhs_state
+        or rhs_state.buffer.device ~= "cpu"
         or not layout.is_contiguous(state) or not layout.is_contiguous(rhs_state)
+        or state.buffer.dtype ~= rhs_state.buffer.dtype
         or capture.current() or replay.current()
         or registry.tracked(input) or registry.tracked(right_hand_side)
         or registry.forward_active() or registry.higher_order() then
         return nil
     end
-    local batch_rank = #batch_shape
-    local shape, width = {}, 1
-    for index = 1, batch_rank do shape[index] = batch_shape[index] end
-    shape[#shape + 1] = columns
-    if not vector then
-        width = rhs_state.shape[batch_rank + 2]
-        shape[#shape + 1] = width
+    local shape = rhs_state.shape
+    local core = vector and 1 or 2
+    if #shape < core then return nil end
+    local rhs_batch_rank = #shape - core
+    if rhs_batch_rank > #batch_shape then return nil end
+    local width = 1
+    if vector then
+        if shape[#shape] ~= rows then return nil end
+    else
+        if shape[#shape - 1] ~= rows then return nil end
+        width = shape[#shape]
     end
-    local solution = tensor.empty(shape, "cpu", state.buffer.dtype)
-    if cpu_lstsq.run(state, rhs_state, tensor.state(solution), batches_of(batch_shape),
-        rows, columns, width, refine) then
+    local rhs_batch_shape = {}
+    for axis = 1, rhs_batch_rank do rhs_batch_shape[axis] = shape[axis] end
+    for axis = 1, #batch_shape do
+        local rhs_dimension = axis <= #batch_shape - rhs_batch_rank and 1
+            or rhs_batch_shape[axis - (#batch_shape - rhs_batch_rank)]
+        if rhs_dimension ~= batch_shape[axis] and rhs_dimension ~= 1 then return nil end
+    end
+    local batches = batches_of(batch_shape)
+    local batch_map = broadcast_batch_map(batch_shape, rhs_batch_shape, batches)
+    local output_shape, output_width = {}, 1
+    for index = 1, #batch_shape do output_shape[index] = batch_shape[index] end
+    output_shape[#output_shape + 1] = columns
+    if not vector then
+        output_width = width
+        output_shape[#output_shape + 1] = width
+    end
+    local solution = tensor.empty(output_shape, "cpu", state.buffer.dtype)
+    if cpu_lstsq.run(state, rhs_state, tensor.state(solution), batches,
+        rows, columns, output_width, refine, batch_map) then
         return solution
     end
 end
@@ -135,6 +158,44 @@ function direct.solve(matrix, right_hand_side, state, rhs_state, n, batch_shape,
     local result = tensor.empty(shape_out, "cpu", state.buffer.dtype)
     if cpu_solve.solve_refined(state, right_state, tensor.state(result), batches,
         n, width_out, name, refine, batch_map) then
+        return result
+    end
+end
+
+function direct.solve_triangular_left(matrix, right_hand_side, matrix_state, n, batch_shape,
+    vector, width, upper, unit)
+    local rhs_state = tensor.state(right_hand_side)
+    if not rhs_state or matrix_state.buffer.device ~= "cpu" or rhs_state.buffer.device ~= "cpu"
+        or not layout.is_contiguous(matrix_state) or not layout.is_contiguous(rhs_state)
+        or matrix_state.buffer.dtype ~= rhs_state.buffer.dtype
+        or capture.current() or replay.current()
+        or registry.tracked(matrix) or registry.tracked(right_hand_side)
+        or registry.forward_active() or registry.higher_order() then
+        return nil
+    end
+    local rhs_batch_rank = #rhs_state.shape - (vector and 1 or 2)
+    if rhs_batch_rank < 0 or rhs_batch_rank > #batch_shape then return nil end
+    if vector then
+        if rhs_state.shape[#rhs_state.shape] ~= n then return nil end
+    else
+        if rhs_state.shape[#rhs_state.shape - 1] ~= n then return nil end
+    end
+    local rhs_batch_shape = {}
+    for axis = 1, rhs_batch_rank do rhs_batch_shape[axis] = rhs_state.shape[axis] end
+    for axis = 1, #batch_shape do
+        local rhs_dimension = axis <= #batch_shape - rhs_batch_rank and 1
+            or rhs_batch_shape[axis - (#batch_shape - rhs_batch_rank)]
+        if rhs_dimension ~= batch_shape[axis] and rhs_dimension ~= 1 then return nil end
+    end
+    local batches = batches_of(batch_shape)
+    local batch_map = broadcast_batch_map(batch_shape, rhs_batch_shape, batches)
+    local shape = {}
+    for index = 1, #batch_shape do shape[index] = batch_shape[index] end
+    shape[#shape + 1] = n
+    if not vector then shape[#shape + 1] = width end
+    local result = tensor.empty(shape, "cpu", matrix_state.buffer.dtype)
+    if cpu_solve.triangular(matrix_state, rhs_state, tensor.state(result), batches, n, width,
+        "linalg.solve_triangular", upper, unit, batch_map) then
         return result
     end
 end

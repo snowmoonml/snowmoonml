@@ -765,6 +765,1365 @@ model/generation, batched BiCGSTAB/GMRES, remat), trainer suite
 (`[private Modal run]`: ONNX export and DLPack CUDA), driver
 `620.70.10`.
 
+### Batch 47 BLOOM, zigzag context parallelism, and runtime coverage
+
+This batch continues on the working trees containing batches 41–46; the
+committed bases remain engine `6463798` and docs `0c61516`. Logs and the
+manifest are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch47/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. `sm.vmap` randomness fallback | Random sampling and keyed dropout now fall back per example when the mapped rule reports randomness unavailable, with exact explicit-key, seeded-generator, keyed-dropout, and outer-gradient tests. |
+| 2. Direct CPU left triangular broadcast solves | Contiguous untracked CPU `solve_triangular` left solves accept shared/broadcast vector and matrix RHS in one result allocation, including unit/upper variants, with allocation and residual parity tests. |
+| 3. Multi-output ONNX fixtures | Added externally validated `chunk`/`split`/`unbind` multi-output fixtures; ONNX external validation passes 144/144 graphs (`max_float_abs_error=3.81469727e-6`). |
+| 4. BLOOM causal adapter | Added `examples/bloom/bloom_model.lua` with HF config aliases, ALiBi slopes, interleaved fused QKV projections, GELU-tanh MLP, pre-LayerNorm residual blocks, tied/untied heads, dropout modules, padding masks, local KV cache, compiled forwards, bare/prefixed HF state mapping, atomic persistence, and an independent NumPy fixture. |
+| 5. BLOOM cached generation CLI | Added `examples/bloom/generate.lua` with cached greedy/sampling generation, penalties/stops, context/precision validation, and CPU/CUDA CLI tests. |
+| 6. BLOOM training CLI | Added `examples/bloom/train.lua` with deterministic exact sampler v2, model/tokenizer/data/precision identity pinning, fresh-process resume parity, relocation, and context-preserving export. |
+| 7. Embedding activation storage | `Embedding`, `EmbeddingBag`, and functional embedding cast float32 CUDA autocast activation storage while preserving FP32 weights/gradients; CPU BF16 tests and CUDA autocast coverage added. |
+| 8. Profiling trace export | `profile`/`profile_cuda` reports now include per-call `events` with start/duration/depth/allocation fields, and new `sm.testing.profile_trace(report)` / `sm.profile_trace(report)` export validated Chrome Trace JSON. |
+| 9. Zigzag context-parallel ring balance | Added `partition = "zigzag"` (ring-only, even local time) in a focused `context_parallel_zigzag.lua` helper module, with `ContextParallel:partition()`, causal/scope/user-mask/document/bias-gradient/dropout parity, Llama automatic local RoPE positions, and 2/4-rank parity tests. |
+| 10. WebDataset field projection | `sm.data.webdataset(..., { fields = { ... } })` projects extension fields with strict missing-field/duplicate/empty validation and includes the projection in stream fingerprints. |
+
+Focused CPU verification passed: `vmap`, triangular solves, BLOOM
+model/generation/training, WebDataset, embedding/EmbeddingBag, profiling,
+Llama model/context, layers (425 Lua files), and rockspec (424 modules).
+ONNX external validation passed 144/144 graphs (`max_float_abs_error=3.81469727e-6`).
+Docs engine check passed for 1,763 API symbols and the docs build rendered
+370 pages with internal links and anchors passing. `make test-cuda-bundle`
+and `make test-rock` passed (installed build identity
+`a69fe5cf3a7137eb7ee4083a59ff5db18e89a26093fe05d76cc6f19efc883046`).
+Modal L4 passed BLOOM model/generation/training
+(`[private Modal run]`), embedding/EmbeddingBag activation storage and
+CUDA profiling (`[private Modal run]`), two-rank L4 context-parallel
+parity (`[private Modal run]`), and four-rank A10G context-parallel
+parity (`[private Modal run]`), driver `620.70.10`. Evidence is in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch47/`.
+
+### Batch 48 Falcon, zigzag all-gather, offload, and data breadth
+
+This batch continues on the working trees containing batch 47. Logs and the
+manifest are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch48/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. All-gather zigzag CP | `partition = "zigzag"` now works in `all_gather` mode as well as `ring`: local zigzag Q/K/V shards gather into global time order, full SDPA runs with global masks/biases/window/dropout, local zigzag query rows are selected, and backward reorders gradients into zigzag rank blocks before reduce-scatter. Two/four-rank parity covers causal/non-causal, scope, documents, masks, bias gradients, dropout, and Llama. |
+| 2. MasterWeights CPU offload | Added `options.device = "source" | "cpu" | "cuda"` to `sm.optim.MasterWeights`; CUDA model parameters can keep FP32 master weights and optimizer state on CPU with cross-device load/sync/copy, atomic validation, state restore, and GradScaler parity. |
+| 3. RMSNorm remat policy | Added the `rms_norm` mode to `sm.remat_scope`, wrapping eligible eager tracked CUDA RMSNorm calls with explicit replay and report counts plus no-grad/higher-order/JIT fallbacks. |
+| 4. Recurrent activation storage | RNN/GRU/LSTM and cell modules run FP32 internals under CUDA activation-storage autocast while casting output sequences and hidden/cell states to the selected storage dtype; narrow inputs promote to FP32; gradients remain FP32. |
+| 5. Bilinear activation storage | `sm.nn.Bilinear` and functional bilinear outputs honor CUDA activation-storage autocast while weights and backward gradients remain FP32. |
+| 6. Falcon adapter | Added `examples/falcon/falcon_model.lua` with HF config/weight mapping for rotary and ALiBi modes, multi-query/GQA/new-decoder fused QKV layouts, parallel/sequential residual blocks, optional biases, exact GELU, tied/untied heads, padding masks, local KV cache, compiled forwards, persistence, and independent NumPy fixtures for rotary multi-query and ALiBi biased non-parallel paths plus a GQA construction check. Dynamic rope scaling is explicitly rejected. |
+| 7. Falcon cached generation CLI | Added `examples/falcon/generate.lua` with cached greedy/sampling generation, penalties/stops, context/precision validation, and CPU/CUDA CLI tests using `num_kv_heads` caches. |
+| 8. Falcon training CLI | Added `examples/falcon/train.lua` with deterministic exact sampler v2, model/tokenizer/data/precision identity pinning, fresh-process resume parity, relocation, and context-preserving export. |
+| 9. ONNX composite fixtures | Added externally validated fixtures for `remainder`, `fmod`, `floor_divide`, `isposinf`, `isneginf`, custom `nan_to_num`, `cumprod`, `diff`, and `hypot`; ONNX external validation passes 148/148 graphs (`max_float_abs_error=3.81469727e-6`). |
+| 10. WebDataset gzip shards | Added streaming gzip reading through system zlib (`snowmoon/data/gzip.lua`) detected by magic bytes for WebDataset `.tar.gz` shards, with uncompressed-offset sample seeking, truncation errors, field projection/fingerprint composability, and explicit missing-zlib/closed errors. |
+
+Focused CPU verification passed: Falcon model/generation/training, WebDataset
+gzip/plain shards, MasterWeights, RMSNorm remat, precision/recurrent/bilinear,
+comparison CP validation, layers (426 Lua files), and rockspec (425 modules).
+ONNX external validation passes 148/148 graphs
+(`max_float_abs_error=3.81469727e-6`). Docs engine check passes 1,763 API
+symbols; docs build renders 370 pages with links/anchors passing. `make
+test-cuda-bundle` and `make test-rock` passed (installed build identity
+`2c997b8f262fc243238927f80ca7838f0f586141fb28d2a86ce77d38faf33da0`). Modal L4 passed the core runtime suite
+(`[private Modal run]`: Falcon model/generation/training, MasterWeights
+CPU offload, RMSNorm remat, precision/recurrent/bilinear activation storage,
+and BF16 parameter modules), two-rank L4 context-parallel parity
+(`[private Modal run]`), and four-rank A10G context-parallel parity
+(`[private Modal run]`), driver `620.70.10`. Evidence is in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch48/`.
+
+### Batch 49 ViT, tokenizer JSON, CSV types, and runtime breadth
+
+This batch continues on the working trees containing batch 48. Logs and the
+manifest are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch49/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. MasterWeights optimizer step | Added `MasterWeights:step(optimizer, options)` combining gradient sync, optional GradScaler step, overflow-safe applied reporting, and optional model copy, with optimizer ownership validation and CPU/CUDA parity tests. |
+| 2. CSV typed columns | Added `types` mapping (`string`, `int32`, `int64`, `float32`, `float64`, `bool`) with strict parsing, exact-integer/range checks, byte-offset errors, header/column validation, and fingerprint identity; tested with projections and stream resume mismatch. |
+| 3. ViT adapter | Added `examples/vit/vit_model.lua` with HF config/state mapping for base `ViTModel` and `ViTForImageClassification`, NCHW-to-channels-last patch convolution mapping, class/position embeddings, pre-LN blocks, activation variants, pooler/classifier heads, dropout, compiled forwards, persistence, and independent NumPy fixtures. |
+| 4. Direct CPU lstsq broadcasts | Extended `sm.linalg.lstsq` to right-aligned broadcast/shared vector and matrix right-hand sides using `_broadcast_rhs`, with direct CPU one-allocation QR solves, refinement, residual/normal-equation parity, and allocations tests. |
+| 5. Profile trace memory counters | `profile_trace`/`sm.profile_trace` now accept options and emit Chrome counter (`C`) events for Lua heap, CPU tensor storage, and CUDA allocator before/after snapshots by default (`{ memory = false }` disables them), with CPU/CUDA assertions. |
+| 6. Tokenizer JSON BPE loader | Added `snowmoon/data/tokenizer/tokenizer_json.lua` and `from_pretrained` detection for byte-level BPE `tokenizer.json` files (vocab/merges, added tokens, Lowercase/null normalizers, ByteLevel pretokenizer/decoder, no-special-token TemplateProcessing) with fixture parity and explicit unsupported-component errors. |
+| 7. ASR identity checkpoints | Added LibriSpeech cache fingerprints and identity-pinned binary ASR training checkpoints (`save_identity`/`load_identity`) validating model/cache/settings on resume, preserving legacy weights checkpoint reading for evaluation/diagnosis, and rejecting identity mismatches atomically. |
+| 8. Stage4 zigzag CP benchmark | `benchmarks/stage4/context_parallel.lua` accepts `SNOWMOON_CP_PARTITION=zigzag`, builds zigzag local shards/positions for Llama, and reports `partition`; verified on 2-rank L4 and 4-rank A10G with balanced step times. |
+| 9. Backend capability matrix refresh | Added a validated 15-entry `feature_matrix` to `benchmarks/phase0b/backend_matrix.json` and `check_backend_matrix.lua` covering ONNX/DLPack/NCCL context-parallel ring/all-gather zigzag, CUDA autocast storage, MasterWeights CPU offload, RMSNorm remat, WebDataset gzip, multi-node, Metal/ROCm, and deferred complex tensors. |
+| 10. ONNX model forward fixtures | Added externally validated ONNX fixtures for ViT base/classifier forward, BLOOM masked forward, and Falcon rotary/ALiBi masked forwards; ONNX external validation passes 153/153 graphs (`max_float_abs_error=3.81469727e-6`). |
+
+Focused CPU verification passed: MasterWeights, CSV types, lstsq broadcasts,
+profiling trace counters, tokenizer JSON, ASR checkpoint identity,
+checkpoint suite, ViT model, backend matrix checker, layers (427 Lua files),
+and rockspec (426 modules). ONNX external validation passes 153/153 graphs.
+Docs engine check passes 1,763 API symbols; docs build renders 370 pages with
+links/anchors passing. `make test-cuda-bundle` and `make test-rock` passed
+(installed build identity
+`cb6839f761718601235961c519c381e8215119a0b01387d41a36960fe561dc40`).
+Modal L4 passed the core runtime suite (`[private Modal run]`: ViT CUDA,
+MasterWeights CUDA, profiling CUDA, and checkpoint CUDA), two-rank L4 zigzag
+CP benchmark (`[private Modal run]`), and four-rank A10G zigzag CP
+benchmark (`[private Modal run]`), driver `620.70.10`. ASR identity CLI
+fresh/resume/mismatch/diagnose logs are in the same evidence directory.
+
+### Batch 50 matrix-free solvers, NumPy arrays, WordPiece JSON, and runtime breadth
+
+This batch continues on the working trees containing batches 47–49; the
+committed bases remain engine `6463798` and docs `0c61516`. Logs and the
+manifest are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch50/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Matrix-free iterative solvers | `linalg.cg`/`bicgstab`/`gmres` accept a callable vector operator with result validation (tensor/shape/dtype/device), 2D-RHS column application, callable preconditioners, Jacobi rejection, and differentiated operator/RHS tests. |
+| 2. NumPy `.npy` reader and writer | Added `snowmoon/data/npy.lua` (`sm.data.npy.read`/`write`): little-endian `.npy` v1/v2/v3 reads with integer/half widening, scalar/empty shapes, Fortran/big-endian rejection, dtype/device options, contiguous CPU output, and atomic v1 writes with overwrite protection; NumPy interop verified both directions. |
+| 3. WordPiece `tokenizer.json` pipeline | Extended `tokenizer_json.lua` with BERT WordPiece models, dense vocab, added-token/config files, BertNormalizer/BertPreTokenizer/WordPiece decoder validation, standard CLS/SEP TemplateProcessing, `kind="wordpiece"` explicit loading, fixture parity with classic WordPiece, and explicit unsupported-component errors. |
+| 4. Real Pythia-14M checkpoint parity | Added the optional external `SNOWMOON_PYTHIA14M_DIR` real-checkpoint GPT-NeoX test and independent NumPy logit fixture for `EleutherAI/pythia-14m` `config.json` + `model.safetensors` (selected vocabulary logits and top score match within 1e-3). |
+| 5. Per-op profiling max/mean stats | CPU and CUDA `profile` operation records now include mean/max inclusive/exclusive timing and mean/max allocation counters, with CPU/CUDA tests including zero-time view records. |
+| 6. All-gather context-parallel benchmark | `benchmarks/stage4/context_parallel.lua` accepts `SNOWMOON_CP_MODE=ring|all_gather`, reports `mode=`/`partition=`, and verified 2-rank L4 all-gather contiguous and 4-rank A10G all-gather zigzag step parity. |
+| 7. ASR CLI identity regression test | Extended `tests/asr.lua` with a synthetic LibriSpeech cache CLI integration test covering deterministic fresh/resumed checkpoint bytes, cache-mismatch atomic rejection, diagnose step reporting, and beyond-step rejection. |
+| 8. FP16 activation-storage support | Fixed activation-only `float16` scopes so matmul operands remain FP32 (only `matmul="float16"` casts operands), added FP16 storage cast for SiLU, and kept SDPA internals wide under activation storage; expanded CUDA FP16/BF16 tests for Linear, norms, activations, embeddings, SDPA, Bilinear, and RNN gradients. |
+| 9. ONNX statistics fixtures | Added externally validated ONNX fixtures for `median` and `quantile`; ONNX external validation passes 154/154 graphs (`max_float_abs_error=3.81469727e-6`). |
+| 10. Packaging and docs alignment | Registered `snowmoon.data.npy` in the rockspec, added the NumPy data test to Makefile/release/CUDA-bundle suites, documented matrix-free solvers, WordPiece JSON, profiling stats, autocast FP16 semantics, CP benchmark modes, Pythia evidence, and the new `sm.data.npy` API page. |
+
+Focused CPU verification passed: cg/bicgstab/gmres matrix-free tests, NPY
+read/write plus NumPy external interop, tokenizer JSON WordPiece, GPT-NeoX
+model/real Pythia, profiling stats, ASR CLI identity, precision CPU, float16
+CPU, ONNX export, layers (428 Lua files), and rockspec (427 modules). ONNX
+external validation passes 154/154 graphs (`max_float_abs_error=3.81469727e-6`).
+Docs engine check passes 1,765 API symbols; docs build renders 371 pages with
+links/anchors passing. `make test-cuda-bundle` and `make test-rock` passed
+(installed build identity
+`4d930a19e108730dd8f523f86720418f41a6b88d190187584f68ef0611876ad2`).
+Modal L4 passed the core runtime suite (`[private Modal run]`:
+precision/FP16 activation storage, float16, profiling CUDA, SDPA, and
+embedding), two-rank L4 all-gather contiguous context-parallel benchmark
+(`[private Modal run]`), and four-rank A10G all-gather zigzag
+context-parallel benchmark (`[private Modal run]`), driver `620.70.10`.
+
+### Batch 51 release integration and architecture review
+
+This review covers the engine and docs working trees over `6463798` and
+`0c61516`. The frozen source pair and its SHA-256 checksums are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch51/qualification/`.
+The first integration run caught a stale JIT expectation for the newly
+supported keyed `vmap` path. The final candidate pairs that test correction
+with the input and resume fixes below.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Keyed `vmap` | The integrated random test now compares mapped draws with explicit per-key draws. Existing JIT rejection of a mutable generator remains covered. |
+| 2. NumPy files | Shape parsing rejects malformed tuples. Read and write require a little-endian host. NumPy 2.5.5 independently checked v1/v3 inputs and transposed, scalar, and empty Snowmoon outputs. |
+| 3. WebDataset | Field selection uses local validation state. The gzip shard scan consumes the trailer and rejects footer-only truncation. Tar/PAX grouping, projected fields, and stream resume passed. |
+| 4. Tokenizer JSON | The model unknown token must exist in its base vocabulary. An explicit null BPE unknown token disables fallback when there is no sidecar role. Configured JSON truncation and padding raise errors. Numeric zero dropout is accepted, and active dropout is rejected. CPU tokenizer tests passed. |
+| 5. ASR cache identity | Resume fingerprints the file already opened for batching. A replacement test verifies the old reader retains the original digest. The path-based fingerprint entry point remains available. |
+| 6. ASR cache publication | Preparation stages the cache and reads its own staged FFmpeg manifest. An FFmpeg process that emitted all expected PCM and then failed left the previous cache and manifest byte-identical. Synthetic CLI resume reproduced the uninterrupted checkpoint. |
+| 7. Model publication | macOS tests exercise atomic replacement, concurrent first creation, and an interrupted process. They also verify that a cooperating reader sees a consistent config and weights. |
+| 8. Independent numerical checks | Pythia-14M logits matched the independent NumPy fixture at the existing `1e-3` tolerance. ONNX passed 154/154 external evaluations and CPU fuzz passed 768 cases. |
+| 9. Installed workflow | The full macOS CPU suite, installed rock and release suites, CPU smoke test of the extracted CUDA bundle, paired docs, and three pinned TinyStories workloads passed. The archived step-11 checkpoint resumed byte-for-byte through step 24. The newly installed rock reproduced both checkpoint files independently. |
+| 10. Same-candidate Linux and CUDA | Open. Automatic review requires explicit authorization for uploading the source archive to private Modal. The local Docker fallback was blocked by the automatic review usage limit. Batch 50 CUDA results apply to that earlier source. |
+
+Nine increments are verified. The docs build checked 371 rendered pages
+and 1,765 engine API symbols. The separate CPU stability run completed
+1,000 training updates. The candidate gates and archived release artifacts
+are indexed by `/path/to/workspace/projects/snowmoon-stage-next-ten-batch51/manifest.json`.
+
+The CPU-first tensor, autograd, JIT, and backend boundaries support an
+installed single-GPU release. Keep Speech Commands and TinyStories as the
+consumer workflows and use Shakespeare for exact restart and time to
+validation target. The paired ASR probe used 96 updates, 740 examples and
+145,001 active characters per arm on speaker-disjoint caches. Both rates
+reached a best WER of 99.80%. The final CER was 84.98% at LR 0.001 and
+88.94% at LR 0.003. The measured quality does not justify changing the
+example's learning rate or using it as the flagship speech-quality result.
+
+For context parallelism, the zigzag all-gather path evaluates full-sequence
+Q/K/V on every rank before selecting local output rows. The benchmark's
+`local_score_bytes` uses local query length in that mode. At context 1,024
+with four ranks and two heads, it reports 2 MiB, while a full dense FP32
+score tensor would be 8 MiB. Both figures describe shapes. Measure allocator
+peaks before making a memory claim. The ring currently waits after each
+exchange. Use a same-GPU matched-context comparison with per-rank step
+time, peak memory, and collective wait time before pursuing overlap.
+[The Ultra-Scale Playbook](https://nanotron-ultrascale-playbook.static.hf.space/index.html#context_parallelism)
+
+Use a held-out task at early checkpoints and match both active targets
+and optimizer updates when comparing packing. A synthetic signal is
+appropriate for runtime parity. Recipe decisions need downstream quality
+on the target workload. See the Smol Training Playbook PDF pp. 17–18,
+95–98, and 124–125. [The Smol Training Playbook](https://huggingface.co/spaces/HuggingFaceTB/smol-training-playbook)
+
+### Batch 52 Lua release tooling and context-parallel measurements
+
+The incoming engine and docs sources matched the Batch 51 qualification.
+Only this plan differed. The release freezer now runs through
+`make freeze-candidate CANDIDATE_DIR=/path/to/new-candidate`. It captures
+tracked and nonignored source with Git, writes reproducible tar.gz archives
+using libarchive, and records the same revision and SHA-256 manifest fields.
+Local tests checked repeatability, working-tree bytes, ignored entries,
+symlinks, executable modes, long and newline-containing paths, and rejection
+of an existing output directory.
+
+`scripts/modal_benchmark.lua` replaces six benchmark-specific Node launchers
+for Phase 0B, Stage 4, Llama, and the three TinyStories workloads. The Lua
+launcher supplies each workload's original source and model path list to the
+shared Modal SDK transport. The local `--dry-run` builds the archive and
+prints the command and digest. Frozen runs verify the archive against the
+paired manifest and use its recorded engine revision, including when the
+launcher runs from an extracted tree under another Git checkout.
+The Python ONNX evaluator and TinyStories
+reference generator continue to use their independent libraries. Notebook
+browser automation uses Playwright, and the docs site builds with Astro.
+
+The context-parallel benchmark now computes the logical dense score size
+using the executed query and key lengths. Zigzag all-gather uses both full
+sequence lengths. Each rank records the allocator baseline and peaks across
+timed updates alongside the score estimate. Compare the two modes at the
+same contexts and GPU count once fresh CUDA execution is available.
+
+The full macOS CPU, installed release, extracted CUDA-bundle CPU smoke,
+paired docs, and pinned TinyStories suites passed. The final source archive
+differs from that test snapshot only in the Lua launcher, which passed
+local dry runs for all six presets. The three TinyStories presets also
+worked with the native tokenizer files alone. A mocked test exercised all
+four context-parallel reporting combinations. See the source and test
+checksums in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch52/SHA256SUMS`.
+
+### Batch 53 installed qualification and matched workload evidence
+
+The candidate and result logs are under
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch53/`. The corrected
+engine archive is `candidate-fixed/engine.tar.gz` with SHA-256
+`5a0e5c40285e58b7ff7b8499be1b55437a9cb52b78c39343d53d8a3fd6b024bd`.
+The initial archive differs only in the GPT-2 replay script and the
+TinyStories generation test. Engine runtime code and the docs archive
+match across the two snapshots.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Paired candidate qualification | `make qualify-candidate` verifies both archived digests before running tests and carries the archived engine and docs revisions into the gates. A modified docs archive was rejected before test execution. |
+| 2. Durable gate evidence | Verification writes checksums on failure and protects earlier gate records from accidental reuse. A deliberately failing focused command and a repeat into its evidence directory confirmed both behaviors. |
+| 3. TinyStories result contracts | The validator requires the requested workload, backend and pinned model revision, the applicable parity flags, timing metrics, and an error tolerance within the workload's limit. Mismatched backend, revision and missing timing tests passed. |
+| 4. Matched timing comparison | The three macOS TinyStories workloads passed an isolated comparison against Batch 52's logs at a 15% allowance. A run concurrent with the release suite failed the prefill timing gate. The largest relative movement measured between the preceding macOS logs was about 11%. The gate copies the baseline to the evidence directory and rejects self-comparison. |
+| 5. Archived checkpoint compatibility | The installed release runner checks the expected fixture digest, rejects a mismatched digest before install, and compares the resumed batch stream, dropout, weights and both AdamW moments. |
+| 6. Speech Commands consumer demo | The installed macOS launcher replayed eight official test WAVs at checkpoint 3,072. All labels matched and the maximum confidence difference from the archive was `9.68e-8`. The bundle digest check rejected a mismatched digest. |
+| 7. GPT-2 corpus replay | Using the installed launcher and the corpus that encodes to 338,025 tokens, the eight-update run matched the 3→8 restart at every batch start and loss. The final checkpoint and Safetensors export matched byte for byte. |
+| 8. Matched packing with held-out evaluation | Both arms ran four updates and 20 active targets on disjoint Tiny Shakespeare byte slices. The held-out loss moved from 6.46549 to 5.91742 in both arms, with maximum initial gradient difference `2.98e-8`. This is a small parity probe. |
+| 9. Notebook installed workflow | Headless Chrome opened an `.ipynb` in a temporary local workspace. The cell reported the installed build identity and calculated the gradient `[2, 4, 6]`. |
+| 10. Same-source platform matrix | The corrected archive passed the full Linux x86_64 CPU suite, fuzz, installed-package and extracted-bundle tests, all 145 L4 CUDA test commands across eight runs, T4 FP32 and unsupported-BF16 checks, installed CUDA smoke on both GPU types, and two-A10 NCCL topology and context-parallel tests. The CUDA driver was 620.70.10. The macOS installed release and docs gates passed on this archive. |
+
+At context 1,024 on two A10 GPUs, the two matched runs measured a slower-rank
+median of about 34 ms for contiguous ring, 32–33.5 ms for contiguous
+all-gather, 35.6–45.5 ms for zigzag ring, and 44.6–45.2 ms for zigzag
+all-gather. Their maximum rank reservations were 792, 676, 1,046, and
+1,335 MiB, respectively. The rank-mean losses agreed within `1e-5`.
+Allocation baselines varied across ranks and these timings cover a small
+two-layer workload. Use longer matched measurements with collective timing
+to choose a default.
+
+The verified macOS arm64 and Linux x86_64 rocks are in the batch's
+`artifacts/` directory. The source archives, packages and checksummed logs
+are indexed by the batch's `SHA256SUMS`.
+
+The saved macOS rock also passed the Notebook browser check and reached
+97.20% on the full 10,000-image MNIST test set after ten AdamW epochs.
+The installed CPU run took 36.5 seconds with one OpenBLAS thread. The
+fixture digests, installed build identity, and epoch losses are in
+`logs/mnist-release-rock.log`.
+
+On L4, the 102-update Shakespeare fixture reproduced batches, losses,
+learning rates, parameters, and both AdamW moments after an update-98
+restart across the warmup-to-cosine boundary. The allocator passed 50
+model replacements and a 10,000-update automatic-GC soak. Reservation did
+not grow after update 7,500, and both live and reserved bytes were zero
+after teardown and trim.
+
+### Batch 54 real workload and independent reference qualification
+
+The GPU workload evidence uses the Batch 53 frozen engine archive
+`5a0e5c40285e58b7ff7b8499be1b55437a9cb52b78c39343d53d8a3fd6b024bd`.
+The batch's benchmark and docs changes have a separate local candidate.
+Logs and artifacts are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch54/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Shakespeare single-GPU scaling | The 11.04M-parameter A10 BF16 recipe swept contexts 256, 512, and 1,024 at effective batch 64. Measured training throughput was 81,977, 93,275, and 89,066 tokens/s, respectively. The 1,024-context sweep peak was 2,530 MiB allocated and 2,607 MiB reserved. |
+| 2. Shakespeare full-size restart | The 1,024-context run used 102 distinct batches and restarted at update 98. The checkpoint and recorded replay trace were byte-identical. Final held-out loss was 2.50816557 with one validation batch. |
+| 3. Shakespeare learning milestone | The A10 BF16 run reached `1.45820731` nats at update 1,750, the first evaluation below 1.47. Wall time was 571 s, with 377.129 s of timed training and 189.180 s of validation. The verified best checkpoint, also the final checkpoint for this run, is retained. |
+| 4. Training quality report | The Lua report validates timestamps, cadence, validation budget, training tokens, and the saved best checkpoint's update and loss. Tests cover a missed target, skipped evaluation, and mismatched checkpoint loss. |
+| 5. Speech Commands training and restart | L4 reached 89.00% (4,352/4,890) on the official test split. The update-1,536 restart reproduced the update-3,072 checkpoint and logits byte for byte. A fresh CPU process reproduced all labels with maximum absolute logit difference `1.14e-5`. |
+| 6. Speech Commands consumer bundle | The new eight-WAV archive passed inference from the saved macOS rock, including all selected model errors. Maximum confidence difference against the fresh replay table was `3.91e-11`. |
+| 7. Pinned TinyStories CUDA | The L4 passed pretrained generation, fine-tuning parity, and the 260-token local-window case. The digest checks and reports are archived. Batch-one prefill and decode medians were 7.16 ms and 6.27 ms/token on this run. |
+| 8. Installed GPT-2 CUDA restart | The packaged L4 launcher replayed all eight updates on the 338,025-token corpus, including batch starts and losses. The fresh-process restart matched the final checkpoint and model export byte for byte. |
+| 9. Independent LibTorch references | The matched six-layer GPT update on A10 passed with maximum logit difference `1.61e-6`. Two DLRM CPU updates matched, including the unused rows and both AdamW moments. The 32-update speaker-disjoint CTC comparison passed with a maximum training loss difference of `0.00475`. ASR quality remains open. |
+| 10. Context-parallel timing | Configurable warmup and timed steps, fresh state per context, host timing for NCCL waits, and a report that checks the four configurations and every rank. Mock tests passed. Automatic approval review blocked the new benchmark archive upload because the digest differs from the previously authorized archive. Fresh GPU timing remains open. |
+
+The context-parallel timer includes host waits for earlier work on the
+same stream. The report verifies loss parity before using the measured
+rank timings or allocator peaks to compare modes.
+
+Nine increments passed. The local candidate passed macOS CPU, installed
+release, docs, fuzz, and pretrained checks. The GPU runtime bytes are the
+same as the frozen Batch 53 engine, and the changed benchmark code still
+needs its own two-GPU qualification. The batch's `SHA256SUMS` links the
+separate test snapshots and archived artifacts.
+
+### Batch 55 release provenance, cache branching, and matched packing
+
+The frozen engine and paired docs archives are
+`97bfd2472ed1668d5e2fcb482e147577cfa1fb1d8d6c01d09df2e85cbd97f0e7`
+and `0d7d96c41a96424a3b084ded6bd7b21d2bd799074b110b9212f04da980f48921`.
+The recorded manifest and evidence are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch55/`. This evidence
+entry was written after freezing the engine.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Paired archive validation | Both archive checks finish before either tree is extracted. A replaced docs archive failed before either extraction directory existed. |
+| 2. Candidate provenance | The qualification logs retain the exact frozen manifest and its SHA-256 in `candidate.tsv`. The recorded digest and file matched the frozen manifest. |
+| 3. Stable release fixtures | The installer uses staged, checked copies of the rock, corpus, archived checkpoint, and Speech Commands demo. An incorrect rock SHA-256 failed before installation. Replacing the original rock, checkpoint, and demo after staging did not change the installed run, checkpoint continuation, or replay. |
+| 4. Installed source identity | The release checks compare the launcher bytes, package source digest, LuaJIT revision, platform, and recorded engine and docs revisions with the frozen candidate. The source digest covers the Lua runtime, launcher, and native sources shipped in the rock. |
+| 5. Installed Speech Commands startup | Seven macOS processes predicted the same WAV and matched the archived confidence at step 3,072. First process 363.4 ms, median 175.4 ms. The rock is 1,331,197 bytes, the demo archive 434,017 bytes, and the checkpoint 268,346 bytes. The host filesystem cache was uncontrolled. |
+| 6. Matched packing budget | On the pinned Shakespeare corpus, the small Llama packing probe used seeds 37 and 73. Both arms started from the same seeded weights, with 32 updates and 160 active targets per arm and seed. The first-update gradient error was at most `2.98e-8`. |
+| 7. Packing held-out parity | Each seed evaluated 32 distinct held-out pairs from the final tenth of the corpus. Exact document bytes were screened against the entire consumed training prefix. The largest per-pair loss difference was `3.82e-6` across both seeds. |
+| 8. Live KV cache reorder | The implementation gathers only populated slots and publishes the key and value buffers together. The test checks duplicate source rows, unequal key and value depths, and unchanged cache contents after an injected value-gather error. CPU BF16 passed reorder, truncate, and append with both full and partially populated caches. |
+| 9. Pinned pretrained cache branching | TinyStories-1M produced identical CPU logits after duplicate and swapped cache rows for 16-, 64-, and 256-token prefixes versus full forward passes. The frozen pretrained gate now includes this check. |
+| 10. Context-parallel report integrity | The Lua report preserves each rank's step, collective wait and allocator peaks. It rejects mixed model/rank/update settings across contexts and emits a report only when all configurations and ranks pass. A two-rank mock covered four configurations at two lengths, with separate negative tests. |
+
+The packing result establishes objective and update parity on a small probe.
+Recipe selection still needs packing throughput and quality at the target
+model scale. The TinyStories benchmark records timings, and the cache still
+allocates full-capacity backing buffers. CUDA cache and collective timing
+qualification of this candidate and a long-context retrieval quality
+comparison remain open.
+
+The frozen macOS ARM64 candidate passed CPU ML, the installed release suite,
+clean CUDA bundle extraction, paired docs, 768 fuzz cases, and the pinned
+pretrained workloads. The installed GPT-2 run used 338,025 tokens and
+reproduced the checkpoint and model export after restarting at update 3.
+The installed Speech Commands gate reproduced all eight predictions. The
+batch checksum manifest covers the source archives, qualification logs,
+targeted checks, and both macOS rocks used for qualification.
+
+### Batch 56 installed release contract and retrieval baseline
+
+Two local freezes produced identical engine and docs archives and an identical
+manifest. The engine digest is
+`5725a833aad9ebc6573fd92889fa1d04083cf2f7148a5f200399bf8a465fcb1f`.
+The docs digest is
+`0d7d96c41a96424a3b084ded6bd7b21d2bd799074b110b9212f04da980f48921`.
+Evidence is in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch56/`.
+This evidence entry was added after freezing the engine.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Repeatable paired freeze | Both archives and the paired manifest matched byte for byte across two independent freezes. |
+| 2. Single tested binary | The installed smoke and full release gates used the same macOS rock with SHA-256 `563e59958a069158b08f358c6bf19419ac5d1e70631ce0475284925d3bc07731`. The release gate used the archived package directly. |
+| 3. Installed identity contract | The release checker recomputes the build ID from package version, source and docs revisions, runtime source checksum, LuaJIT revision, and platform. |
+| 4. Inconsistent identity rejection | A valid test copy of the rock with a changed build ID failed before the launcher ran. |
+| 5. Public diagnostics contract | Installed tests decode format-1 JSON and check the reported build, runtime and path, CUDA requirement, exit statuses, and argument and runtime failures. |
+| 6. Retained checkpoint replay | The release gates retain the update-11 and update-24 checkpoints, full update trace, and installed diagnostics alongside the tested rock. |
+| 7. Replay of the archived artifact | A separately installed process outside the source checkout reproduced the loaded update-11 checkpoint, every continuation update, and the final checkpoint byte for byte. |
+| 8. Installed Notebook workflow | Headless Chrome opened a notebook in an empty local project. The cell reported the tested package's build ID and the gradient `[2, 4, 6]`. |
+| 9. Compatibility and release notes | The roadmap now states the 1.x policy for additive changes, deprecations, compatible checkpoint reads, diagnostic JSON, and exit codes, and includes a draft release note. |
+| 10. Length-swept retrieval and short control | Pinned TinyStories-1M recalled 8/8, 7/8, 4/8, and 2/8 at contexts 24, 64, 128, and 320 tokens. Replacing the fact with neutral text yielded 2/8 at every length. The 320-token result is at the erased-fact baseline. |
+
+The retrieval measure uses synthetic four-choice prompts with balanced answers.
+It records a quality baseline for the existing checkpoint. Extending the
+training context and comparing the new checkpoint at both lengths remain open.
+
+The frozen macOS ARM64 candidate passed CPU ML, 768 fuzz cases, package and
+installed release checks, clean CUDA bundle extraction, paired docs, and the
+pinned TinyStories workloads. The installed release replayed all eight
+Speech Commands clips and reproduced the GPT-2 restart and export on the
+338,025-token corpus. The retained replay fixture comes from the current
+`0.1.0-1` package. Archive a new fixture when the final 1.0 package is built.
+Same-candidate Linux x86_64, CUDA, and NCCL qualification remain open.
+
+### Batch 57 matched TinyStories context training and prefill
+
+Evidence is in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch57/`.
+The frozen engine digest is
+`71ae06699940fb220966a9c413464f4ae1868bbca08f728b93f5ece92ec2a5de`
+and the paired docs digest is
+`0d7d96c41a96424a3b084ded6bd7b21d2bd799074b110b9212f04da980f48921`.
+This evidence entry was added after the engine freeze.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Final-position projection | GPT-Neo can return just the final logit row, selecting its hidden state before final normalization and vocabulary projection. At 320 tokens on the pinned checkpoint, the selected logits matched the dense projection exactly on CPU. |
+| 2. Cached generation integration | The TinyStories CLI uses the projection during prompt prefill. Cached chunking, cache population, and the first decode matched the corresponding dense forward. |
+| 3. Training and precision correctness | A loss using just the final position matched the dense graph's parameter gradients. Focused CPU checks also passed with FP64 and BF16, and for a compiled FP32 forward. |
+| 4. Pinned baseline and data split | The pinned checkpoint and tokenizer passed digest checks. The benchmark rejects matching tokenized training and held-out facts or queries and checks that the query and filler contain no answer token. The four Batch 56 recall and erased-control counts reproduced exactly. |
+| 5. Matched short and long arms | Both arms used the same checkpoint, fixed learning rate, and exactly the same ordered examples across eight updates and 16 supervised targets for each of seeds 37 and 73. The 24-token and 320-token arms processed 384 and 5,120 input tokens per seed respectively. |
+| 6. Exact training restart | The 320-token arm restarted at update 4 and matched the uninterrupted update trace and final checkpoint byte for byte, including both AdamW moments. The loader rejected that checkpoint when requested for the 24-token arm. |
+| 7. Independent weights reload | A fresh evaluation loaded only the resumed model weights and reproduced the short and long held-out statistics exactly. |
+| 8. Prefill allocation | For 320 tokens the returned CPU logits used 64,328,960 bytes with dense projection and 201,028 bytes with final-position projection. Peak live CPU tensor storage in these runs was 394,148,864 and 329,939,268 bytes. |
+| 9. Comparison report | The Lua report requires complete update budgets, matching seed, model, backend and dataset identities, and both held-out lengths. It rejected an interrupted run, a duplicate seed, and a mixed-seed pair with no result rows. |
+| 10. Release qualification | The frozen macOS ARM64 source passed CPU ML, 768 fuzz cases, clean CUDA bundle extraction, the paired docs and pretrained gates, and the complete installed release suite using the same checked rock. |
+
+At the 320-token evaluation, both arms answered 4 of 16 cases correctly,
+equal to the erased-fact control. Training at 320 tokens lowered the
+restricted answer loss, and the gain from showing the fact was within
+0.001 nats of zero for each seed. At the 24-token evaluation the short
+arm scored 14/16 and the long arm scored 7/16. These eight-update synthetic
+runs give no evidence for adopting this fine-tuning recipe. Use more
+varied held-out examples and a larger supervised budget before making a
+long-context training decision. Training timing varied substantially
+across the shared host runs. Use isolated repeats for throughput claims.
+Fresh Linux x86_64, CUDA, and two-GPU NCCL qualification remain open.
+
+### Batch 58 TinyStories training memory and exact replay
+
+Evidence is in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch58/`.
+The frozen engine digest is
+`36b087e4281edd174e283c1232316875c35828b4a7f2f431cff65a26008d731e`
+and the paired docs digest is
+`f4b91355413587d074bb511399f37ea502239d50ee5c510a58a48bf60eeb1b13`.
+This evidence entry was added after freezing the engine.
+
+The Ultra-Scale Playbook motivates matching the effective batch before
+comparing microbatches and measuring the compute and storage effects of
+recomputation independently. The Smol Training Playbook evaluates staged
+context growth alongside short-task results and shows that changing token
+counts per update can confound packing comparisons. This batch holds
+the checkpoint, ordered examples, active targets, and update count fixed.
+[Ultra-Scale Playbook](https://nanotron-ultrascale-playbook.static.hf.space/index.html#gradient_accumulation)
+· [Smol Training Playbook, PDF pp. 100–102 and 124–126](https://huggingface.co/spaces/HuggingFaceTB/smol-training-playbook)
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. CPU allocation accounting | A 64 MiB tensor added 67,108,864 tracked tensor bytes and 2,501 LuaJIT heap bytes. The code uses native `malloc` with an FFI finalizer. A scope returned tracked storage to its starting value. |
+| 2. Multi-update attribution | The 320-token automatic-collection run grew from 1.72 GB after update 1 to 5.26 GB after update 3. Explicit collection returned tracked bytes to 60.4 MB. The probe recorded separate forward, backward and optimizer boundaries. |
+| 3. Scoped collection in the recipe | The TinyStories benchmark now defaults to scoped collection on CPU and reports post-update live and peak tensor bytes. The matched three-update run peaked at 1.83 GB and returned to 60.4 MB after each update. |
+| 4. Collection parity | Automatic and scoped collection produced identical update traces and complete checkpoints, including weights and AdamW moments. Both produced the same 24- and 320-token held-out statistics. |
+| 5. Fixed-budget microbatching | A one-example microbatch retained two supervised targets per AdamW update and used the same ordered examples. Peak tracked storage fell to 0.86 GB. The FP64 dense and split loss matched exactly and the largest gradient difference was `4.26e-14`. Over three FP32 updates the weight difference was at most `1.05e-7`; two AdamW moment values exceeded the paired tolerance. This remains an opt-in measurement. |
+| 6. Attention recomputation | The run selected 24 attention replay regions and matched the scoped full-batch checkpoint tensors exactly. Its peak of 2.36 GB exceeded the non-recomputed scoped run on this CPU workload. |
+| 7. Resume compatibility | The automatic-collection checkpoint from Batch 57 resumed with scoped collection and reproduced its update trace and final checkpoint byte for byte. One-example microbatching also replayed byte for byte when its settings were preserved. The loader rejected changing the split or remat policy. |
+| 8. Comparison provenance | Reports now require identical ordered supervised example IDs and the same microbatch, collection and remat policy. Modified trace and policy logs failed without printing results. The Batch 57 reports still load. |
+| 9. Reproduction and operator guidance | The benchmark guide records the selectable policies, effective-batch contract and meaning of the memory counters. The paired performance guide now explains the CPU collection-boundary check. |
+| 10. Frozen release verification | The frozen macOS ARM64 candidate passed CPU ML, 768 fuzz cases, clean CUDA bundle extraction, paired docs and pretrained workloads, and the installed release suite with Speech Commands and exact GPT-2 resume. |
+
+Keep scoped collection for these CPU benchmark runs. Treat the microbatch
+and attention replay results as workload-specific evidence. The evidence
+counts tracked live tensor storage; measure host resident memory and CUDA
+allocated and reserved bytes independently for platform-level decisions.
+Fresh Linux x86_64, live CUDA, and two-GPU NCCL qualification remain open.
+
+### Batch 59 release matrix, same-size recovery, and packing throughput
+
+Evidence is in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch59/`.
+The engine archive digest is
+`2a61c68734e92021bd2a2029a6c2750842b211f80c6d489834d9e26701e33c99`
+and the paired docs digest is
+`5537de90baa55ccad9a1af8d1bedde2811a96d4c0bc22fdc6b167f7553ce2fe1`.
+This entry was written after the freeze.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Named host profiles | The verifier defines macOS ARM64, Linux x86_64 CPU, T4, BF16 accelerator, and two-device NCCL profiles. Wrong-host and missing-candidate requests were rejected before starting qualification. |
+| 2. Archive-only pairing | A focused run extracted the paired docs and exercised the candidate with the live docs checkout path deliberately missing. |
+| 3. GPU identity records | The CUDA profiles record CUDA toolkit, driver API and driver release versions, model, compute capability, and PCI device ID. Fixture tests rejected a T4 in the BF16 profile, an L4 in the T4 profile, and two aliases of a single physical device. |
+| 4. Evidence aggregation | The Lua matrix checks archive digests, exact manifest bytes and revisions, LuaJIT pin, required gate records, and log digests. Synthetic coverage exercised all five profiles and failures caused by stale, mismatched, or modified evidence. |
+| 5. Final run status | The verifier seals the profile and exit status with the logs. The matrix rejected a deliberate recorded gate failure and fixtures with absent or nonzero final status. The Pi review and follow-up covered this distinction between evidence of completion and trusted execution. |
+| 6. Same-size restart | The NCCL launcher retains the 2→1→2 chain and adds a separate fresh 2→2 continuation from the first two-rank checkpoint. A CPU test double verified process and rank ordering, separate rendezvous paths, and publication of the separate checkpoint. |
+| 7. Pre-update checkpoint comparison | Before each continuation, the topology check now compares recovered weights, both AdamW moments, update number, optimizer groups and learning rates with dense execution. The CPU test double rejected an injected first-moment discrepancy before the next update. |
+| 8. Larger matched packing experiment | The 128-token comparison used six variable-length Shakespeare documents per update, 32 updates per arm, and 7,440 or 7,686 matched active targets per seed. The 3,710 held-out targets came from disjoint fragments. The worst per-batch held-out loss difference was `2.39e-7`. |
+| 9. Explain the observed packing cost | Dynamic padding processed 1,408 and 701 active targets/s on CPU, versus 871 and 406 with packing. Packed rows executed more than twice the nominal dense attention cells in both seeds. Prefer dynamic padding for this workload. |
+| 10. Reference instructions and frozen qualification | The release and performance docs describe host profiles, evidence aggregation, same-size recovery, and the packing comparison. The frozen macOS profile passed CPU ML, 768 fuzz cases, clean CUDA archive extraction, paired docs, pinned TinyStories, and the installed suite with 154 external ONNX graphs, exact GPT-2 resume, and all eight Speech Commands predictions. |
+
+The matrix describes which targets supplied qualifying evidence for this
+archive. Its integrity checks assume a trusted runner. Linux x86_64 and the
+three CUDA/NCCL profiles require hardware runs. The topology fixture
+exercised the test protocol on CPU. The packing results are for a small
+two-layer Llama with dense attention and do not establish GPU throughput.
+
+### Batch 60 installed milestones and independent CPU references
+
+The engine archive digest is
+`c81bdcc8979911d5ccc8a16399d5790f4083471ab9233000061927c0f9ee6af4`
+and the paired docs digest is
+`65b67a2cfec867d548e10817e25bb392a9ccd6d34334f2785d1bb8b664281654`.
+Logs and retained evidence are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch60/`. This entry was
+written after freezing the source.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Pinned MNIST inputs | The installed suite stages and checks the four IDX files before using them. A changed training image file was rejected before installation. |
+| 2. Installed MNIST milestone | Ten AdamW epochs from the checked rock reached 97.29% accuracy (9,729/10,000) and 0.0891 test loss. The gate requires at least 9,700 correct. |
+| 3. Installed LibTorch interop | The optional gate builds the external C++ bridge from the frozen candidate, records its checksum, and runs it with the installed package. A bad bridge digest was rejected before installation. |
+| 4. Strided ownership and alias semantics | The LibTorch producer releases storage once after the last Snowmoon view. The LibTorch child retains 48 bytes of Snowmoon storage until release. Both ABIs preserve FP64 values, writable zero-copy aliases, and independent copies. |
+| 5. Concurrent copied release | LibTorch retains 1,024 child views after their Snowmoon sources leave scope and releases them from four joined threads. The zero-copy releases occur on the LuaJIT owner thread. |
+| 6. Document the LibTorch offset limit | LibTorch 2.9.1 ignored the nonzero DLPack byte offset in both ABIs. The copied export returned the intended slice, and the paired docs now describe the offset and thread contracts. [LibTorch conversion source](https://github.com/pytorch/pytorch/blob/v2.9.1/aten/src/ATen/DLConvertor.cpp#L355-L383) |
+| 7. Frozen DLRM reference | The standard two-update case and the hot-ID case with batches of 1, 257, and 17 both passed against a fresh LibTorch reference. The gate retains captured inputs and reference outputs. |
+| 8. Fresh DLRM restart | Restarting after update 13 reproduced the restored snapshot, post-restart sparse IDs and losses, and the update-32 model, sampler, and optimizer checkpoint byte for byte. |
+| 9. Speaker-disjoint CTC | Changed features and overlapping speakers were rejected. The 32-update LibTorch comparison passed with a largest training CTC difference of `0.00474548`. Both engines ended at 86.306% held-out character error rate. |
+| 10. Candidate verification | The frozen macOS ARM64 profile passed the extended installed suite, paired docs, pinned pretrained cases, CPU reference checks, and 768 fuzz cases. The matrix counts one passed profile and four pending profiles for this exact archive. |
+
+The LibTorch bridge qualifies copied exports on foreign threads and
+zero-copy exports on the Snowmoon thread. It leaves cross-thread zero-copy
+lifetime support open. The CTC check is framework parity. Its current
+recognition quality remains a separate milestone.
+
+### Batch 61 combined verification and GPU release gates
+
+The engine archive digest is
+`29006bb82bc8be04318194b3a099fc99acc3966d3b56d2a32883da5539a3d53a`
+and the paired docs digest is
+`2ab96ce63289cff4920a6288a84a809dc42fb85941bd7271dd7eb52702fb0f1c`.
+Logs and retained evidence are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch61/`. This entry was
+written after freezing the source.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Concurrent CPU and docs checks | `SNOWMOON_VERIFY_PARALLEL_DOCS=1` overlaps the paired docs build and schema check with CPU, rock, and bundle gates. A two-way fixture confirmed that both branches started. |
+| 2. Failure handling and timing isolation | Fixtures covered a docs failure, a CPU failure, serial operation, and absent docs. The verifier recorded one docs outcome, checksummed the run logs, and held pretrained measurements until the docs check completed. |
+| 3. Pinned BF16 GPU workload | The `cuda-bf16` profile requires the TinyStories checkpoint inputs, inference, fine-tuning, long-context, and cache gates on CUDA. The invocation fixture confirmed CUDA selection and the matrix rejected missing cache evidence. |
+| 4. Two-rank context-parallel sweep | The launcher checks ring and all-gather with contiguous and zigzag partitions. The worker fixture exercised all four combinations and confirmed a worker failure prevented report publication. |
+| 5. Required contexts and ranks | The strict reporter requires 1,024 and 2,048 tokens for the release sweep. It rejected a missing context and a missing rank in the fixture. |
+| 6. Aligned update latency | The reporter preserves each rank's samples and computes the median of the maximum across ranks for each update. A staggered fixture reported 8 ms for this metric and 3 ms for the maximum of rank medians. |
+| 7. Timing and memory consistency | The reporter rejected a collective wait sample longer than its update even with an unchanged median, and rejected a recorded allocation peak below the initial allocation. |
+| 8. Evidence and compatibility | The matrix requires checksummed raw rank logs and a complete eight-row timing report. Fixtures rejected missing and incomplete reports. The one-argument reporter still accepts historical summary-only logs. |
+| 9. Source binding | The frozen sweep and matrix files matched the exercised source. The matrix rejected a valid macOS evidence directory from Batch 60 when supplied with the Batch 61 archives. |
+| 10. Frozen macOS qualification | The named profile passed with parallel docs enabled, including 768 fuzz cases, pinned TinyStories results, 154 ONNX reference graphs, installed MNIST at 97.29%, LibTorch DLPack, DLRM restart, and the CTC reference. The evidence checksums passed and the matrix accepted the macOS profile. |
+
+The GPU orchestration and report checks used local fixtures. Keep Linux
+x86_64, T4, A10/A10G/L4, and the two-GPU NCCL profile pending until this
+candidate completes on those hosts.
+
+### Batch 62 pinned release inputs and focused verification
+
+Focused evidence is in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch62/`.
+The full macOS qualification was stopped after input and docs preflight.
+Its completion record is 130. Batch 61 remains the latest qualified
+macOS candidate. The matrix rejected the interrupted run.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. One corpus pin | The downloader, release verifier, installed package check, and candidate matrix use the same Tiny Shakespeare digest. |
+| 2. Early corpus rejection | A changed corpus failed before packaging. The verifier saved and checksummed the diagnostic. |
+| 3. Private model snapshot | The verifier copies and checks only the inputs required by the workload. Fixtures covered competing filenames, changed content, missing files, and a source mutation after staging. |
+| 4. Tokenizer-only staging | Linux x86_64 and T4 can run the installed restart with the four pinned tokenizer files. The fixture staged them successfully with model weights and configuration absent. |
+| 5. Shared benchmark inputs | Inference, fine-tuning, long-context, and cache checks receive the same verified input directory. The macOS preflight staged and validated those files. |
+| 6. Required installed GPT-2 restart | The four installed release profiles run the restart with the pinned tokenizer. The matrix requires the completion record for the expected CPU or CUDA backend. |
+| 7. Retained replay | Qualification saves both checkpoints and exports, the partial and resumed traces, and the uninterrupted trace under `checkpoint-replay/gpt2/`. |
+| 8. Candidate evidence checks | The matrix verifies staged inputs against the frozen archive and compares the replay artifacts. Fixtures rejected resealed input changes, a wrong backend marker, altered checkpoints, mismatched traces, and incomplete update coverage. |
+| 9. Focused development checks | `make test-candidate-contracts` groups the matrix, context-parallel, and local TinyStories fixtures. Save the full suites for the end of the release milestone. |
+| 10. Focused installed CPU replay | The checked Batch 61 rock ran the GPT-2 recipe from a fresh consumer directory against this batch's staged inputs. The 338,025-token corpus run matched every update and reproduced the checkpoint and export byte for byte after restart at update 3. |
+
+### Batch 63 Shakespeare quality and resume evidence
+
+Focused evidence is in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch63/`.
+This batch used a small CPU model, the pinned Tiny Shakespeare corpus, and
+synthetic failure fixtures. The full training and release qualification
+suites remain scheduled for the end of the release milestone.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Independent validation cadence | The CLI persists `--validation-every` separately from checkpoint frequency. A restart at update 3 with a cadence of two validated at updates 3, 4, 6, and 7. |
+| 2. Checkpoint validation metadata | Latest checkpoints written at evaluated updates retain the exact loss and evaluation batch count. The interrupted and uninterrupted CPU runs recorded the same final validation metadata. |
+| 3. Recoverable validation errors | A scheduled checkpoint at update 2 retained the training state when a Lua validation error interrupted the run. A fresh process loaded it and reached update 5. |
+| 4. Exact best and target selection | A fixture with three losses that round to the same eight decimal places selected update 4 as best and detected a missed threshold below all exact losses. |
+| 5. Bound best and final checkpoints | The report checks both checkpoints against the logged recipe and validation records. It rejected a substituted checkpoint at the wrong update and a checkpoint with a changed recipe. |
+| 6. Resume accounting | The seven-update pinned-corpus run recorded 3,584 targets. Its segment resumed at update 3 recorded 2,048 and reached the same held-out loss of `4.17037213`. The checkpoints matched byte for byte after excluding the embedded run settings. |
+| 7. Complete measurement records | The reporter rejected missing or inconsistent exact losses, incorrect token totals, and peak reservation smaller than peak allocation. |
+| 8. Portable timestamp capture | A Lua stream filter captured start and end markers and timestamped the live CPU run. Both reports separated training, validation, and observed wall time. |
+| 9. Historical report compatibility | The four-argument reporter still accepted the Batch 54 1,750-update GPU artifact and reproduced the reported best and final loss of `1.45820731`. |
+| 10. Focused regression coverage | The quality fixture, CLI settings and publication checks, and CPU 98–102 warmup-to-cosine replay all passed. The new fixture is included in `make test-ml` for the milestone run. |
+
+### Batch 64 packing comparisons, gzip sources, softmax remat, and lazy caches
+
+This batch continues on the working trees containing batches 47–63; the
+committed bases remain engine `6463798` and docs `0c61516`. Logs, the manifest,
+and checksums are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch64b/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Packing comparison benchmark/report | Completed cropped/padded/packed variable-length Shakespeare comparison with matched documents, active targets, reset positions, document masks, counterbalanced arm order, held-out evaluation, and `packing_scale_report.lua`; added `tests/release/packing_scale_test.sh` covering parity, layout counters, repeated-seed/design rejection, tampering, and legacy-log rejection. |
+| 2. Softmax remat policy | Added `softmax` built-in remat mode in layer-compliant `snowmoon/nn/softmax.lua`, wrapping eligible eager tracked CUDA `sm.nn.softmax`/`sm.nn.log_softmax` and tensor/module wrappers with byte-size selection, report counts, and transparent no-grad/higher-order/capture/replay fallbacks; CPU/CUDA remat tests and docs updated. |
+| 3. Gzip line sources | `sm.data.lines` auto-detects gzip magic through system zlib with decompressed cursors, boundary validation, options, fingerprint identity, and plain-safe lazy zlib loading; JSONL and CSV inherit gzip support; added compression, cursor, truncation, JSONL/CSV composition tests and docs. |
+| 4. NPY memory-mapped reads | Added `sm.data.npy.read(path, { mmap = true })` zero-copy read-only CPU tensor mappings for aligned native `<f4`/`<f8`/`<i4`/`<i8`/`|b1` payloads, with copied fallbacks for widened/misaligned/option-converted cases; allocation/read-only tests and API docs added. |
+| 5. Lazy KV cache backing | Dense inference KV caches now start with zero physical slots and grow backing storage as needed up to logical `capacity()` while retaining existing entries across growth/truncation/reset; added `KVCache:allocated_capacity()` plus CPU/CUDA parity and allocation tests. |
+| 6. Extended retrieval suite | Added `suite = "extended"` with four additional training cases and four additional held-out cases (24 trials per context), separate dataset identity, `SNOWMOON_RETRIEVAL_SUITE` selection in retrieval/context-extension scripts, report cohort validation, and contract test; pinned TinyStories baseline recorded 23/24 at context 24 and 18/24 at context 64. |
+| 7. ONNX masked/GQA/window SDPA | Added externally validated fixture covering causal GQA, explicit scale, sliding window/sink, user attention mask, and additive bias; ONNX external validation passes 155/155 graphs (`max_float_abs_error=3.81469727e-6`). |
+| 8. ASR schedule and clipping | Added environment-pinned ASR `lr`, `clip`, and `warmup_cosine` schedule controls (`SNOWMOON_ASR_LR`, `SNOWMOON_ASR_CLIP`, `SNOWMOON_ASR_SCHEDULE`, `SNOWMOON_ASR_WARMUP`, `SNOWMOON_ASR_DECAY_STEPS`, `SNOWMOON_ASR_MIN_LR`) with identity validation and deterministic CLI tests preserving legacy default checkpoints. |
+| 9. ASR best validation checkpoint | Added `SNOWMOON_ASR_BEST` atomic saving of the best validation WER/CER checkpoint with step/summary logging, identity pinning, deterministic CLI test coverage, and diagnose reload verification. |
+| 10. Fresh CP release sweep evidence | Ran the two-rank L4 `context_parallel_sweep.sh` release sweep at contexts 1,024 and 2,048 with 15 measured updates each for ring/all-gather × contiguous/zigzag, preserving per-rank update samples, collective wait timing, allocator peaks, and report validation. |
+
+Focused CPU verification passed NPY (including mmap), gzip lines/JSONL/CSV,
+JSONL, CSV, tokenizer JSON, KV cache, remat, softmax, GPT-Neo, ASR CLI,
+ONNX export, packing comparison/report, extended retrieval, layers (429 Lua
+files), and rockspec (428 modules). `make test-candidate-contracts` passed
+(candidate matrix, CP report, packing scale, extended retrieval, TinyStories
+inputs). ONNX external validation passes 155/155 graphs
+(`max_float_abs_error=3.81469727e-6`). Docs engine check passes 1,765 API
+symbols; docs build renders 371 pages with links/anchors passing. Modal L4
+passed the core suite (`[private Modal run]`: remat softmax,
+lazy KV cache, precision/float16, profiling, ONNX CUDA) and the two-rank L4
+context-parallel release sweep (`[private Modal run]`). The sweep
+reported slowest-update medians of 66.0/77.3/54.0/66.1 ms at context 1,024
+and 93.3/85.4/70.1/113.8 ms at context 2,048 for ring-contiguous,
+ring-zigzag, all-gather-contiguous, and all-gather-zigzag, with loss parity
+within `1e-7`. `make test-cuda-bundle` and `make test-rock` passed (installed
+build identity `4dd01affbea63ffd59d32c7be29c89f674e915aae4fbf0667bf3b78411bde763`).
+The extended pinned TinyStories suite recorded 23/24 at context 24 and 18/24
+at context 64 (erased-fact control 6/24 at both lengths).
+
+### Batch 65 OpenBLAS LAPACK, bytes gzip, collectives, and ASR augmentation
+
+This batch continues on the working trees containing batches 47–64; the
+committed bases remain engine `6463798` and docs `0c61516`. Logs, the manifest,
+and checksums are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch65/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. OpenBLAS LAPACK solve family | Added optional CPU LAPACK acceleration (`snowmoon/backend/cpu/lapack.lua`) for `linalg.solve`/`inv`/`det`/`slogdet` in float32/float64, preserving nonfinite/singular fallback and existing error contracts; tested default Lua fallback and `SNOWMOON_OPENBLAS` accelerated parity. |
+| 2. OpenBLAS LAPACK Cholesky family | Accelerated CPU `cholesky` factorization and zero-refinement `cholesky_solve` through `potrf`/`potrs` with positive-definite error and Lua fallback parity; included in the OpenBLAS LAPACK test. |
+| 3. OpenBLAS LAPACK QR | Accelerated CPU QR reduced/complete modes for float32/float64 using `geqrf`/`orgqr` with column-major conversion and R-before-Q extraction; verified reconstruction and fallback parity. |
+| 4. Softmax remat inside attention | Routed `scaled_dot_product_attention` internal softmax calls through `snowmoon.nn.softmax`, so `softmax` remat policy applies within masked CUDA SDPA unless already inside attention replay; added CUDA parity/report assertion. |
+| 5. Gzip byte sources | Added transparent gzip support to `sm.data.bytes` with fixed decompressed chunks, cursor boundaries, `drop_last`, external fingerprints, truncation errors, and raw compressed-byte hashing; tests and stream docs updated. |
+| 6. ONNX tile fixture | Added externally validated `sm.tile` ONNX fixture; ONNX external validation passes 156/156 graphs (`max_float_abs_error=3.81469727e-6`). |
+| 7. Context-extension multi-seed summary | Added `benchmarks/stage4/context_extension_summary_lib.lua` and CLI report aggregator validating matched designs, unique seed/context pairs, complete context cohorts, paired recall wins/losses, and mean/min/max/sample stdev for accuracy, losses, deltas, timing, and peak storage; added contract test and candidate-contract wiring. |
+| 8. Sentence splitter extraction | Extracted ROUGE sentence splitting to `snowmoon/metrics/text/sentence_split.lua`, adding single-letter initials and dotted-acronym boundary suppression while retaining abbreviation/decimal/ellipsis/line behavior; added focused and existing ROUGE fixture tests. |
+| 9. ASR SpecAugment controls | Added deterministic `examples/asr/spec_augment.lua` time/frequency masking within valid utterance lengths, environment-pinned settings (`SNOWMOON_ASR_TIME_MASKS`/`FREQ_MASKS`/widths/seed), checkpoint identity validation, CLI test coverage, unit test, and docs. |
+| 10. Public ProcessGroup collectives | Added `ProcessGroup:all_reduce(value, {op=sum|average|max|min})` and `ProcessGroup:broadcast(value, {root=...})` CUDA in-place collectives with contiguous/writable/no-grad/dtype validation and version bumps; verified two-rank L4 Modal parity and error contracts. |
+
+Focused CPU verification passed OpenBLAS LAPACK fallback/accelerated parity,
+gzip bytes/lines, NPY, context-extension summary, sentence splitting and text
+metrics, ASR SpecAugment/CLI, remat, KV cache, GPT-Neo, softmax, ONNX export,
+retrieval/packing checks, layers (431 Lua files), and rockspec (430 modules).
+`make test-candidate-contracts` passed. ONNX external validation passes 156/156
+graphs (`max_float_abs_error=3.81469727e-6`). Docs engine check passes 1,765
+API symbols; docs build renders 371 pages with links/anchors passing. Modal
+L4 passed the remat/precision core suite (`[private Modal run]`) and the
+two-rank L4 collectives suite (`[private Modal run]`). `make
+test-cuda-bundle` and `make test-rock` passed (installed build identity
+`064dece6e3bd3ac49136f85a1088fe5b97e444208dc8a74c0cec0980d88b4469`).
+
+### Batch 66 OpenBLAS decompositions, CTC beam decoding, and collective breadth
+
+This batch continues on the working trees containing batches 47–65; the
+committed bases remain engine `6463798` and docs `0c61516`. Logs, the manifest,
+and checksums are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch66/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. OpenBLAS LAPACK SVD | Added optional CPU LAPACK `gesdd`/`gesvd` acceleration for `linalg.svd`/`svdvals` (float32/float64) with scale/orthogonality fallback gates and QR/SVD sign compatibility; default and accelerated reconstruction/value/gradient tests pass. |
+| 2. OpenBLAS LAPACK eigh | Added optional CPU `syevd` acceleration for `linalg.eigh`/`eigvalsh` with symmetry/scale fallback gates and deterministic eigenvector orientation; default and accelerated tests pass. |
+| 3. OpenBLAS LAPACK least squares | Added optional `gelsd` acceleration for full-rank zero-refinement CPU `linalg.lstsq`; rank-deficient and option-bearing cases retain fallback/pinv semantics; default and accelerated tests pass. |
+| 4. OpenBLAS LAPACK LU | Added optional `getrf` acceleration for CPU `linalg.lu` factorization with pivot/L/U reconstruction and singular/fallback parity. |
+| 5. GroupNorm remat policy | Added `group_norm` remat mode wrapping eligible eager tracked CUDA GroupNorm/InstanceNorm calls with input+parameter byte estimates, report counts, and transparent fallback gates; CUDA parity/gradient test passes. |
+| 6. ProcessGroup all-gather collective | Added `ProcessGroup:all_gather(value)` returning a new rank-major tensor `{size, ...shape}` for contiguous CUDA tensors inside `sm.no_grad`, with dtype/device/read-only validation; verified in two-rank L4 collectives test. |
+| 7. ONNX NaN reductions | Added externally validated `nanprod`/`nanmean`/`nansum` fixture; ONNX external validation passes 157/157 graphs (`max_float_abs_error=3.81469727e-6`). |
+| 8. NPY v2 header writer | `sm.data.npy.write` now emits v2.0 headers automatically when a shape header exceeds the v1 length limit; tested with a rank-22000 empty-shape round trip and NumPy v1/v2 readers. |
+| 9. CTC prefix beam decoder | Added CPU prefix beam search (`sm.nn.ctc_beam_decode`, `sm.ctc_beam_decode`, `sm.nn.functional.ctc_beam_decode`) with stable log-softmax, blank/nonblank prefix states, `beam_size`, deterministic tie-breaking, and brute-force exact-prefix tests. |
+| 10. Backend feature matrix refresh | Expanded `benchmarks/phase0b/backend_matrix.json` feature matrix to 20 entries, adding OpenBLAS LAPACK, gzip data sources, ProcessGroup collectives, softmax/group-norm remat, and lazy KV-cache growth; checker validates schema and explicit errors. |
+
+Focused CPU verification passed OpenBLAS LAPACK fallback/accelerated parity
+(solve family, Cholesky, QR, SVD/SVDvals, eigh/eigvalsh, lstsq, LU), NPY v2
+round trip, CTC beam brute-force parity, GroupNorm/remat, ONNX export, backend
+matrix, layers (432 Lua files), and rockspec (431 modules). ONNX external
+validation passes 157/157 graphs (`max_float_abs_error=3.81469727e-6`). Docs
+engine check passes 1,768 API symbols; docs build renders 372 pages with
+links/anchors passing. Modal L4 passed the remat/precision core suite
+(`[private Modal run]`) and two-rank L4 collectives including
+`all_gather` (`[private Modal run]`). `make test-candidate-contracts`,
+`make test-cuda-bundle`, and `make test-rock` passed (installed build identity
+`59151fa6161fc44f0c9167b79fb9aa909177516c41b4559fea5316bc92777d99`).
+
+### Batch 67 triangular solves, collective breadth, normalize remat, and JSON gzip
+
+This batch continues on the working trees containing batches 47–66; the
+committed bases remain engine `6463798` and docs `0c61516`. Logs, the manifest,
+and checksums are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch67/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. OpenBLAS LAPACK triangular solve | Added optional CPU `trsm` acceleration for `linalg.solve_triangular` left/right, unit and batched/broadcast paths with singular/scale fallback parity; default and accelerated float32/float64 residual tests pass. |
+| 2. Normalize remat policy | Added `normalize` remat mode wrapping eligible eager tracked CUDA Lp-normalization calls with input-byte estimates, report counts, and transparent fallback gates; CUDA parity/gradient tests pass. |
+| 3. ProcessGroup reduce-scatter | Added `ProcessGroup:reduce_scatter(value, { op = "sum" | "average" })` returning a fresh local tensor with rank-specific reduced chunk; validated in two-rank L4 collectives test. |
+| 4. ProcessGroup all-reduce product | Added NCCL `product` reduction operation to public `ProcessGroup:all_reduce` and updated validation; two-rank L4 product parity passes. |
+| 5. ProcessGroup barrier | Added `ProcessGroup:barrier()` control-collective synchronization inside `sm.no_grad`, returning the group and rejecting recording/closed groups; two-rank L4 test passes. |
+| 6. ONNX softmin/softshrink fixture | Added externally validated `softmin` and `softshrink` export fixture. |
+| 7. ONNX LRN/rank fixture | Added externally validated `local_response_norm` and `matrix_rank` export fixture. |
+| 8. ONNX QR fixture | Added externally validated QR decomposition export fixture; ONNX external validation passes 160/160 graphs (`max_float_abs_error=3.81469727e-6`). |
+| 9. ASR beam decoding evaluation | Added optional beam decoder selection to ASR metrics and CLI (`SNOWMOON_ASR_DECODER=greedy|beam`, `SNOWMOON_ASR_BEAM_SIZE`, default 5) with validation and synthetic/CLI tests. |
+| 10. JSON source gzip support | `sm.data.json` auto-detects gzip magic bytes, streams decompression through system zlib, preserves decode options/validation, and fingerprints with `json-gzip-v1:`; gzip/truncation tests pass. |
+
+Focused CPU verification passed JSON gzip, OpenBLAS LAPACK fallback/accelerated
+triangular parity, ASR beam metrics/CLI and identity tests, remat CPU,
+normalize, ONNX CPU export, layers (432 Lua files), and rockspec (431 modules).
+`make test-candidate-contracts`, `make test-cuda-bundle`, and `make test-rock`
+passed (installed build identity
+`2633d317e3e12dcf8aa882622f5d7d07509ebca26885c75c2a3edfaa6d93ff14`). ONNX
+external validation passes 160/160 graphs
+(`max_float_abs_error=3.81469727e-6`). Docs engine check passes 1,768 API
+symbols; docs build renders 372 pages with links/anchors passing. Modal L4
+passed the remat/precision core suite (`[private Modal run]`) and the
+two-rank L4 collectives suite including `reduce_scatter`, `product`, and
+`barrier` (`[private Modal run]`).
+
+### Batch 68 gzip data I/O, all-to-all, ONNX breadth, and ASR selection
+
+This batch continues on the working trees containing batches 47–67; the
+committed bases remain engine `6463798` and docs `0c61516`. Logs, the manifest,
+and checksums are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch68/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. NPY gzip reading | `sm.data.npy.read` auto-detects gzip magic, streams decompression through system zlib, preserves dtype/shape/options and rejects truncated streams; `mmap=true` falls back to copied tensors; tests and gzip CLI validation pass. |
+| 2. NPY gzip writing | `sm.data.npy.write(path, value, { gzip = true })` writes atomic gzip-compressed NPY output with overwrite protection and boolean validation; roundtrip/truncation tests pass. |
+| 3. Gzip writer outputs | `json_write`, `jsonl_write`, `lines_write`, `bytes_write`, `csv_write`, and `tsv_write` accept `gzip = true` with atomic publication, overwrite protection, and explicit append rejection; all corresponding readers roundtrip compressed files. |
+| 4. ProcessGroup all-to-all | Added `ProcessGroup:all_to_all(value)` returning rank-major exchanged chunks inside `sm.no_grad`, using grouped NCCL send/recv and device-side self-chunk copy; two-rank L4 test passes including empty chunks and validation. |
+| 5. vmap dynamic CTC fallback | Added `sm.vmap` per-example fallback for dynamic-target `sm.nn.ctc_loss`; mapped output matches per-example eager loss on CPU and CUDA. |
+| 6. ONNX activation extras | Added externally validated fixtures for CELU, SELU, softsign, hardsigmoid, hardswish, mish, tanhshrink, softplus, softshrink, hardshrink, and ReLU6. |
+| 7. ONNX resize/interpolate | Added externally validated nearest and bilinear `interpolate` fixtures. |
+| 8. ONNX solve variants | Added externally validated `solve_triangular`, `cholesky_solve`, and `lu_solve` fixtures; ONNX external validation passes 163/163 graphs (`max_float_abs_error=3.81469727e-6`). |
+| 9. OpenBLAS LAPACK LU solve | Added optional `trsm`-based `lu_solve` acceleration for normal/transpose and vector/matrix RHS with fallback parity; default and OpenBLAS float32/float64 tests pass. |
+| 10. ASR best metric selection | Added `SNOWMOON_ASR_BEST_METRIC=wer|cer|loss` (default `wer`) for validation checkpoint selection with validation and CLI tests. |
+
+Focused CPU verification passed NPY gzip, writer gzip roundtrips, vmap dynamic
+CTC fallback, ONNX CPU export, ASR metric selection/beam/CLI, OpenBLAS LAPACK
+fallback/accelerated parity including LU solve, layers (432 Lua files), and
+rockspec (431 modules). `make test-candidate-contracts`, `make test-cuda-bundle`,
+and `make test-rock` passed (installed build identity
+`691b80ba3c8d90785ab39aae04d905811ee4618e7f98b58435abcea0e1e8326e`). ONNX
+external validation passes 163/163 graphs
+(`max_float_abs_error=3.81469727e-6`). Docs engine check passes 1,768 API
+symbols; docs build renders 372 pages with links/anchors passing. Modal L4 passed
+vmap CPU/CUDA fallback checks (`[private Modal run]`) and two-rank L4
+collectives including `all_to_all` (`[private Modal run]`).
+
+### Batch 69 NPZ archives, endian/order interop, inverse acceleration, and accumulation
+
+This batch continues on the working trees containing batches 47–68; the
+committed bases remain engine `6463798` and docs `0c61516`. Logs, the manifest,
+and checksums are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch69/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. OpenBLAS inverse acceleration | Added optional `getrf`/`getri` CPU inverse path with workspace querying and singular/fallback parity in float32/float64; default and accelerated tests pass. |
+| 2. OpenBLAS Cholesky inverse | Added optional `potri` acceleration for CPU `linalg.cholesky_inverse` including upper/lower triangle mirroring and fallback gates; default and accelerated tests pass. |
+| 3. Reduce-scatter product | Added `product` reduction operation to `ProcessGroup:reduce_scatter` and NCCL helper; two-rank L4 product parity passes. |
+| 4. ProcessGroup gather | Added `ProcessGroup:gather(value, { root = 0 })` returning rank-major gathered tensors on root and `nil` elsewhere inside `sm.no_grad`; two-rank root selection and validation pass on L4. |
+| 5. Big-endian NPY reading | `sm.data.npy.read` now byte-swaps `>` descriptors for all supported scalar widths and mixed big-endian/Fortran payloads, disabling mmap for conversion paths; tests pass. |
+| 6. Fortran-order NPY reading | `sm.data.npy.read` reorders `fortran_order = True` payloads into C-order tensors for scalar/empty/rank-N shapes; tests pass. |
+| 7. NPZ archive reader | Added `sm.data.npy.read_npz` for stored ZIP method-0 `.npz` archives with CRC32, central-directory, duplicate-entry, truncation, ZIP64/encryption/compression rejection and `device`/`dtype` options; NumPy interop tested both directions. |
+| 8. NPZ archive writer | Added `sm.data.npy.write_npz` deterministic atomic stored-`.npz` writer with ZIP32 headers, CRC32, overwrite protection, plain-table/name validation, and bfloat16 rejection; Python NumPy loads Snowmoon archives. |
+| 9. ONNX normalize modes | Added externally validated `normalize` p=1/infinity and negative-axis fixture; ONNX external validation passes 164/164 graphs (`max_float_abs_error=3.81469727e-6`). |
+| 10. ASR gradient accumulation | Added `SNOWMOON_ASR_ACCUM` micro-batch accumulation with averaged micro-loss, step/checkpoint cadence, resume skip calculation, epoch rollover, and identity pinning; CLI validation/resume tests pass. |
+
+Focused CPU verification passed NPY/NPZ/big-endian/Fortran, OpenBLAS LAPACK
+fallback/accelerated parity including `getri` and `potri`, ASR accumulation
+and beam/CLI tests, ONNX CPU export, layers (432 Lua files), and rockspec (431
+modules). Python NumPy interoperability passed in both directions. `make
+test-candidate-contracts`, `make test-cuda-bundle`, and `make test-rock` passed
+(installed build identity
+`035094ca55629bb7f2bcb342676a95de89b0f468b61b286f2fd95b9acfaf98a1`). ONNX
+external validation passes 164/164 graphs
+(`max_float_abs_error=3.81469727e-6`). Docs engine check passes 1,770 API
+symbols; docs build renders 372 pages with links/anchors passing. Modal L4
+two-rank collectives including `reduce_scatter` product and `gather` passed
+(`[private Modal run]`).
+
+### Batch 70 compressed NPZ, point-to-point collectives, extensible audio, and ONNX breadth
+
+This batch continues on the working trees containing batches 47–69; the
+committed bases remain engine `6463798` and docs `0c61516`. Logs, the manifest,
+and checksums are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch70/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Compressed NPZ reader | `sm.data.npy.read_npz` now accepts raw-deflate method-8 entries via system zlib `inflateInit2`/`inflate`, validating CRC32, sizes, and decompressed output; tested against Python `np.savez_compressed`. |
+| 2. Compressed NPZ writer | `sm.data.npy.write_npz(..., { compressed = true })` writes deterministic raw-deflate method-8 ZIP entries through system zlib with CRC32 and overwrite protection; Python NumPy loads Snowmoon compressed archives. |
+| 3. ProcessGroup send/recv | Added `ProcessGroup:send(value, peer)` and `ProcessGroup:recv(peer, shape, options)` point-to-point CUDA transfers inside `sm.no_grad` with peer/shape/dtype validation; two-rank L4 exchange and validation pass. |
+| 4. WAVE_FORMAT_EXTENSIBLE | WAV parser resolves format `0xFFFE` extensible PCM/float subformats and rejects malformed size/GUID; decode/info tests pass. |
+| 5. 64-bit float WAV | WAV encode/decode/info support little-endian IEEE float64 (bits=64) including default float selection and PCM-only bit validation; tests pass. |
+| 6. ONNX CTC lengths/blank | Added externally validated `ctc_loss` fixture with explicit input lengths and blank ID. |
+| 7. ONNX flat constant padding | Added externally validated flat-padding constant/value fixture with unique `pad_constant_flat_onnx` label. |
+| 8. ONNX GELU-linear | Added externally validated fused `gelu_linear` projection fixture. |
+| 9. ONNX softmax axes | Added externally validated softmax/log-softmax axis fixture; ONNX external validation passes 168/168 graphs (`max_float_abs_error=3.81469727e-6`). |
+| 10. ASR validation cadence | Added `SNOWMOON_ASR_VALIDATE_EVERY` (default 128) validation/checkpoint cadence pinned in training identity with CLI/resume tests. |
+
+Focused CPU verification passed NPY/NPZ compressed, WAV extensible/64-bit float,
+ASR validation cadence/accumulation/beam, ONNX CPU export, layers (432 Lua
+files), and rockspec (431 modules). Python NumPy compressed NPZ interoperability
+passed both directions. `make test-candidate-contracts`, `make test-cuda-bundle`,
+and `make test-rock` passed (installed build identity
+`1a8677559fed6afc8e6d53dae15e28b5e2d68926195af34c022dc677f9d735ba`). ONNX
+external validation passes 168/168 graphs
+(`max_float_abs_error=3.81469727e-6`). Docs engine check passes 1,770 API
+symbols; docs build renders 372 pages with links/anchors passing. Modal L4
+two-rank collectives including `send`/`recv` passed (`[private Modal run]`).
+
+### Batch 71 ASR accumulation and best-checkpoint continuity
+
+Focused logs and replay artifacts are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch71/`. The combined
+release qualification stays scheduled for the end of the milestone.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Shuffled utterance counts | The data iterator records the number of utterances consumed in its actual shuffled batch order. The optimizer uses this budget when an update spans the smaller batch or crosses an epoch boundary. |
+| 2. Unequal microbatch normalization | New accumulated updates weight each CTC loss by its utterance count. An eight-plus-one fixture matched the full batch's loss, weights, and both AdamW moments within tolerance. |
+| 3. Legacy accumulation compatibility | Checkpoints from the equal-microbatch policy continue with their original training math. The fixture reproduced the old average and saved a checkpoint with the same policy. |
+| 4. Augmentation position | New accumulated runs derive mask draws from the absolute microbatch position. A three-update augmented replay crossing shuffled epochs matched its uninterrupted checkpoint byte for byte. |
+| 5. Latest checkpoint durability | The trainer publishes its latest requested checkpoint before validation. Validation rejects non-finite CTC loss before selecting a best model. |
+| 6. Best score persistence | Best checkpoints retain the exact selected score. A resumed fixture preserved a better earlier checkpoint and reported its saved update. |
+| 7. Validation identity | Best selection records the validation-cache fingerprint, metric, and decoder settings. The CLI rejected a changed validation cache before writing its next checkpoint. |
+| 8. Feature-cache protection | Output paths are checked against the training and validation caches and against each other. The CLI rejected a cache path supplied as the checkpoint destination and preserved the cache bytes. |
+| 9. Packing evidence consistency | The report checks timing-order rotations and matching per-batch held-out counts across seeds. Fixtures rejected altered budgets, short traces, impossible layouts, losses outside the parity bound, and a leakage-only holdout. The pinned two-seed CPU comparison measured 9.4–10.2% fewer dense attention cells for cropped packing than for fixed-width packing. Dynamic padding used the fewest cells. |
+| 10. Real ASR CPU replay | On 225 training utterances and 61 speaker-disjoint development utterances, an augmented three-update run and a restart after update 1 produced byte-identical latest and best checkpoints. Both selected update 3 at development CTC `6.24371672`. This run checks replay. Long-run recognition quality remains open. |
+
+### Batch 72 selective NPZ I/O and NumPy interoperability
+
+Focused evidence is in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch72/`.
+The full release suites remain scheduled for the end of the milestone.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Seek-based NPZ reads | The reader inspects the footer and entry metadata by offset and loads each requested payload separately. On the two-array fixture, it requested 346 bytes for the small array and 1,049,050 bytes for both arrays. |
+| 2. Named array selection | `names` selects the arrays to return. Tests cover missing, duplicate, sparse, and empty selections, as well as dtype conversion on a selected array. |
+| 3. Decoded-byte budget | `max_bytes` checks the aggregate uncompressed size of the selected member files before reading their payloads. A fixture accepted one array within the budget and rejected the complete archive. |
+| 4. Consistent archive metadata | The reader checks central directory bounds, local file names, flags, sizes, offsets, and non-overlapping entry ranges. Tests cover changed metadata and a ZIP comment containing a second footer signature. |
+| 5. NumPy stream compatibility | Stored and compressed NumPy archives, signed and unsigned ZIP32 descriptors, and NumPy-style local ZIP64 descriptors passed. A changed descriptor checksum was rejected. |
+| 6. Bounded decompression buffers | Raw inflation uses chunks of up to 64 KiB and checks the declared decoded length and consumed input. Focused tests covered exact completion, too little or too much output, and trailing stream data. |
+| 7. Selected payload integrity | CRC32 uses a lookup table and is checked for each loaded member. The fixture loaded a healthy selected array from an archive with a changed unselected payload. Loading both detected the CRC mismatch. |
+| 8. Per-member archive writing | The writer emits one payload at a time into a temporary archive. A failure on a later member preserved the existing output. Repeated compressed writes produced identical bytes. |
+| 9. Unicode array names | The writer marks valid Unicode names as UTF-8 in both ZIP headers. NumPy recovered the names and data from stored and deflated archives. |
+| 10. Independent format verification | NumPy 2.5.5 and Python `zipfile` verified arrays and CRCs in both Snowmoon output modes. Snowmoon read the independent NumPy fixtures. The focused NPY suite, layer dependencies, and rockspec module coverage passed. A fresh installation wrote a compressed archive and loaded a selected array. |
+
+### Batch 73 pinned context-extension replay and reporting
+
+Focused evidence and checkpoints are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch73/`. The real CPU
+comparison used one seed and two optimizer updates per arm. Full training
+and release qualification remain scheduled for the end of the milestone.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Pinned starting model | `SNOWMOON_CONTEXT_PINNED=1` verifies the local TinyStories weights, config, and tokenizer before loading. A changed config was rejected before producing a checkpoint. |
+| 2. Held-out length settings | `SNOWMOON_CONTEXT_EVAL_LENGTHS` records the evaluation design with the checkpoint and requires both training-context endpoints. A resumed run with changed lengths was rejected. |
+| 3. Checkpoint receipts | Each segment records the input and output checkpoint digests after saving. The report requires the next segment's input digest to match the preceding output. A substituted digest was rejected. |
+| 4. Contiguous resume coverage | The report reconstructs each arm from its segments, validates absolute updates and per-segment token budgets, and rejects missing, overlapping, or out-of-order segments. |
+| 5. Ordered supervision | The comparison checks the same example IDs at every update. Fixtures rejected mismatched IDs, different starting weights, and missing held-out results without publishing summary rows. |
+| 6. Segment cost accounting | The report sums training time and input tokens across segments and reports the largest allocator peak. Both real arms had four supervised targets. The short and long arms processed 96 and 1,280 input tokens, respectively. |
+| 7. Complete multi-seed summaries | The summary requires declared evaluation lengths, common model identity, and consistent per-seed training evidence. The historical Batch 57 two-seed logs still produced paired summaries. |
+| 8. Report and summary integration | Both the synthetic and real comparison rows passed through the summary CLI with the erased-fact gain retained. The focused contract suite covers both paths. |
+| 9. Exact pinned CPU restart | The two-update 320-token run matched its update-1 restart trace and final checkpoint byte for byte. The repeated held-out pass for the uninterrupted checkpoint was stopped after verifying parity. Its incomplete log was rejected by the report. |
+| 10. Four-length held-out comparison | On the 24-trial extended suite, short versus long recall was `20/24` versus `15/24` at 24 tokens, `19/24` versus `13/24` at 64, `20/24` versus `10/24` at 128, and `8/24` versus `6/24` at 320. The erased-fact control scored `6/24` throughout. The 320-token long arm had lower held-out loss in this probe and requires a larger run before choosing a training recipe. |
+
+### Batch 74 KV-cache rollback, CPU reorder, and prefill evidence
+
+Focused logs are in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch74/`.
+Full release and accelerator qualification remain scheduled for the end of
+the milestone.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. CPU cache row copies | CPU reorder copies contiguous rows or live head spans into replacement buffers. A ten-sample alternating comparison at prefix 256 measured median reorder latency of 32.29 ms before and 1.09 ms after, with identical key and value elements. |
+| 2. Identity order fast path | A validated identity row mapping reuses the current backing buffers. The focused test observed zero tensor allocations. |
+| 3. Index and compact-cache parity | The test covered noncontiguous int32 indices, duplicate rows, invalid indices, and compact sink/window decode against reordered full attention. |
+| 4. Transactional dense growth | The cache publishes replacement backing only after the append succeeds. Injected value allocation and attention callback failures preserved the previous length, capacity, and subsequent decode. |
+| 5. Matched full and last-logit prefill | Both paths use the same prompt and start with empty backing. TinyStories last-row logits matched full prefill to within `1.91e-6` across the three tested lengths. |
+| 6. Prefill output and backing budgets | At prefix 256, the output decreased from 38,597,376 elements to 150,771. The benchmark checks each layer's allocation after prefill, reorder, and decode. |
+| 7. Four-token continuation parity | Distinct suffixes after duplicated rows matched full-forward logits at prefixes 16, 64, and 256. The longest case crossed the local attention window and filled the 260-slot cache. |
+| 8. Pretrained cache evidence contract | The validator checks the pinned model revision, device, prefix coverage, output and backing budgets, timing fields, and parity thresholds. The actual CPU log passed. |
+| 9. Candidate matrix enforcement | The matrix requires the cache contract and validates the checksummed raw results against the archived fixture. It rejected altered output budgets, decode counts, parity, and missing prefix evidence. |
+| 10. Focused integration | KV-cache, GPT-Neo, GPT-2, generation, and layer checks passed. The cache report also validated from an extracted CUDA source bundle on CPU. |
+
+### Batch 75 Atomic pretrained weight layout changes
+
+Focused logs and the TinyStories probe are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch75/`.
+Full release and accelerator qualification remain scheduled for the end of
+the milestone.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Shared canonical staging | All 12 pretrained exporters resolve the requested weight path in the private stage and retire the other canonical entry during overwrite. The pre-fix GPT-Neo probe reproduced stale default logits. |
+| 2. Two-way layout changes | GPT-Neo changed weights and context during a single-file to indexed export, then restored the original weights and context. GPT-2 loads each layout without an explicit weights path. |
+| 3. No-clobber and path safety | Either canonical layout blocks a competing save without overwrite. A canonical directory collision preserves its contents, and retiring a canonical symlink preserves its external destination. |
+| 4. Custom exports and sidecars | Nested weights, an engine fallback, a hidden sidecar, and prior shard payloads survived canonical replacement. The local TinyStories probe loaded an explicit alternate alongside the default weights. |
+| 5. GPT-2 shard collision checks | The Safetensors writer checks the actual shard output names. A fixture rejected a real no-clobber collision and accepted a fresh overwrite generation beside the obsolete name. |
+| 6. Post-write rollback | Injected T5 failures after the replacement weights had been written preserved the old config and canonical layout in both directions. |
+| 7. Process interruption and readers | The multiprocess fixture killed a writer after it retired the prior entry in staging. It verified the old published contents, a successful retry, and coherent reads across five alternating swaps. |
+| 8. Pinned pretrained round trip | The local TinyStories checkpoint exported four shards. A weight update changed logits by up to `0.166574001`. Both canonical reloads and the named alternate had zero max logit error against their expected weights. The source config and weight digests still matched. |
+| 9. Adapter and training integration | All 12 focused CPU adapter suites, Safetensors checks, and GPT-2 CLI training, export, and resume passed. |
+| 10. Extracted bundle and docs | Atomic publication, process races, GPT-2, and GPT-Neo passed from the extracted CUDA source bundle on CPU. The bundle's test script now includes both directory publication fixtures. The paired docs built with Node 24.24.0 and passed links and anchors across 372 pages. |
+
+Retired shard payloads remain available to readers holding older indexes.
+Shard reclamation and abandoned stages left by a killed writer remain
+follow-ups.
+
+### Batch 76 Interrupted pretrained export recovery
+
+Focused logs and the TinyStories recovery probe are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch76/`.
+Verification used macOS CPU. Linux and accelerator qualification remain
+scheduled for the end of the milestone.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Durable intent | The publisher records the target name and both directory identities before copying weights. Successful saves remove the transaction record and wrapper. |
+| 2. Same-target retry | A pre-swap process kill left the active config and weights intact. The pre-fix fixture reproduced a leaked staging directory. The revised retry reclaimed it before staging the next export. |
+| 3. Interrupted creation | An unpublished first save left the target absent. The same target could be created on retry. A kill after exclusive publication left the new target visible and the retry removed the empty transaction wrapper. |
+| 4. Interrupted replacement | A kill after the exchange left the new weights visible and the previous model in the transaction. The retry flushed both directory namespaces before reclaiming the retired copy. |
+| 5. Sync and cleanup failures | An injected sync failure retained the record and retired copy. A separate cleanup failure preserved its already-published checkpoint and allowed the next save to finish reclaiming it. |
+| 6. Ownership and target checks | The process fixtures covered a different target in the same parent, legacy and copied records, symlinks, a missing or replaced target, and a substituted staging directory. A target that changed during publication blocked the exchange. |
+| 7. Directory and reader compatibility | Recovery worked with an apostrophe and newline in the model name. The directory test and exclusive creation fixture passed, along with 400 reads across five alternating weight layouts. |
+| 8. Pinned pretrained recovery | Interrupting a sharded TinyStories export left a 14,676 KiB transaction. The old config and weights still matched their digests and logits. The retry reclaimed the transaction and loaded the changed weights with zero max logit error. |
+| 9. Adapter and recipe checks | All 12 CPU adapter fixtures and the GPT-2 training, export, and restart fixture passed. |
+| 10. Bundle and user documentation | Publication and process recovery passed from the extracted CUDA source bundle on CPU. The paired docs describe retry behavior and passed links and anchors across 372 rendered pages on the pinned Node version. |
+
+Unmarked stages from older versions and transactions with unverified identities
+remain available for inspection. Tiny wrappers created before the intent is
+durable and retired shard files in the active model directory are outside
+automatic reclamation.
+
+### Batch 77 Standalone Safetensors shard publication and rollback
+
+Focused logs and the pinned TinyStories fault probe are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch77/`.
+Verification used macOS CPU. Full release and accelerator qualification
+remain scheduled for the end of the milestone.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Late index collision | The pre-fix fixture reproduced orphaned shards after a no-clobber index link failed. The revised writer removed all three shards created by that attempt and preserved the winning index. |
+| 2. Publication boundary | The atomic file helper records visibility after link or rename and before temporary cleanup or directory sync. An injected failure removing the linked index temporary left a complete readable checkpoint. |
+| 3. Shard ownership and rollback sync | An injected shard directory sync failure followed a successful shard link. The writer removed that shard and synced the parent during rollback without publishing an index. |
+| 4. Published generation retention | An injected index sync failure after rename occurred while a subsequent writer published another generation. Saved indexes could still load the initial and intermediate shards, and the final index loaded the latest tensors. |
+| 5. Valid shard filenames | Index stems that would generate invalid shard paths are rejected before publishing any output. Fixtures covered a colon, backslash, and newline. |
+| 6. Index size and staging | The writer applies the reader's index size limit and flushes index contents to its temporary file before writing shards. A reduced-limit fixture verified rejection without published output. |
+| 7. Two-process no-clobber race | Both writers reached the index publication barrier with all shards ready. The winner retained its index and three shards. The loser removed its own shard and temporary index. |
+| 8. Pinned pretrained recovery | A final-shard sync failure removed five TinyStories shards and preserved the old logits exactly. A later index sync failure left both visible generations readable. The update changed logits by up to `0.166574001`, and both generations matched their expected logits exactly. |
+| 9. Shared writer integration | Native checkpoints, selective tensor reads, dataset writers, NPY/NPZ, model directory publication, and all 12 CPU adapter suites passed. |
+| 10. Bundle and docs | Safetensors and the process race passed from the extracted CUDA source bundle on CPU. The race is also wired into the installed release and CPU suites. The paired docs passed links and anchors across 372 rendered pages. |
+
+An abrupt stop during a standalone write can leave unreferenced shards.
+Previously published generations remain readable through retained indexes.
+Reclamation of these files is a separate follow-up.
+
+### Batch 78 Selective Safetensors reads and header-only inspection
+
+Focused logs and the TinyStories before-and-after probe are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch78/`.
+Verification used macOS CPU. Full release and accelerator qualification
+remain scheduled for the end of the milestone.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Direct buffered tensor reads | The pre-fix fixture failed on a missing unrelated shard. The named read now opens one shard and returns exactly the requested tensor, including FP32 to FP64 conversion. |
+| 2. Direct mapped tensor reads | The named mmap path maps only the owning shard. A returned read-only tensor remained readable after its shard was unlinked. |
+| 3. Full index and owning header checks | Named reads reject invalid paths anywhere in the index, missing tensor names, and a name mismatch in the selected shard. A failed mapped read closed its mapping. |
+| 4. Header-only metadata | `tensor_info` and `tensor_shape` validate the header and return copied shape data. The fixture recorded zero CPU tensor allocations and disabled payload mapping during inspection. |
+| 5. Request semantics | Metadata checks match named reads for shape, source dtype, floating conversion, and F16 widening. A requested CUDA device is reported without a device transfer. |
+| 6. Buffered full-read passes | The full buffered reader validates and consumes each shard with one open. Full buffered and mapped reads reject a missing shard. |
+| 7. Callback compatibility | The single-file callback still receives three arguments. Full callback readers reject missing shards before invoking the callback in buffered and mapped modes. |
+| 8. Pinned TinyStories comparison | The five-shard artifact reduced buffered named opens from 6 to 1, named mappings from 5 to 1, and full buffered opens from 10 to 5. Named bias values matched exactly. Embedding metadata needed zero tensor allocations and measured 6.43 ms before and 1.17 ms after in this local probe. |
+| 9. Checkpoint and adapter integration | Safetensors, checkpoint metadata, native checkpoint and Tiny GPT resume, model directory publication, and all 12 CPU adapter suites passed. |
+| 10. Bundle and docs | The selective-read fixture is included in the extracted CUDA source bundle checks. The paired docs distinguish named and whole-checkpoint validation and passed links and anchors across 372 pages. |
+
+Shard reclamation remains open. Full callback readers retain their complete
+checkpoint validation contract.
+
+### Batch 79 Standalone sharded checkpoint crash recovery
+
+Focused logs and the pinned TinyStories recovery probe are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch79/`.
+Verification used macOS CPU. Full release and accelerator qualification
+remain scheduled for the end of the milestone.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Recoverable writer intent | Standalone writes record the intended index, transaction identity, naming mode, and shard count before creating output shards. |
+| 2. Proven shard ownership | Private hard links record the actual shard inodes before public links are installed. Recovery preserved a file that replaced an interrupted writer's original shard at the same path. |
+| 3. Unpublished first-save retries | The pre-fix process fixture reproduced a no-clobber retry blocked by a leftover shard. The new retry reclaimed its shard and wrote a complete loadable checkpoint under the original names. |
+| 4. Private temporary cleanup | Killing a writer after its ownership link was durable and before the public shard link left no public shard. The retry removed the temporary shard and index files. |
+| 5. Publication boundary | Killing a writer just before or after the index operation preserved the possible published generation's shards. A saved older index remained readable after an overwrite. |
+| 6. Concurrent writers | An existing writer was paused with all shards ready before a second writer started. Recovery skipped its locked transaction, and the later no-clobber loser removed only its own shard. |
+| 7. Scoped recovery and failure ordering | Retrying a different index preserved its interrupted transaction and a copied record under an unrelated wrapper. The existing shard and index sync-error fixtures passed with the new rollback ordering. |
+| 8. Pinned TinyStories recovery | A process kill after syncing all five shards left a 27,236 KiB transaction. The old index and shard checksums matched, and the old and retried models each loaded with zero max logit error. |
+| 9. Adapter and package integration | The 12 CPU adapter tests, model directory rollback and process races, dependency layers, and rockspec coverage passed. |
+| 10. Bundle and docs | Safetensors and both sharded process fixtures passed on CPU with the extracted CUDA source bundle. The recovery fixture is wired into the installed release suite, and the paired docs passed link and anchor checks across 372 pages. |
+
+Recovery preserves public shards once an attempt reaches the final index
+operation. These shards can belong to an index readers already hold.
+Use overwrite for a fresh generation when preserved files block a retry.
+Older untracked or retired shards and filesystem power-loss validation
+remain follow-ups.
+
+### Batch 80 Raw pretrained evidence in the release matrix
+
+Focused logs and the three fresh TinyStories CPU results are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch80/`.
+Full release and accelerator qualification remain scheduled for the end of
+the milestone.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Raw results required | The pre-fix matrix accepted placeholder logs for the three pretrained workloads. The revised fixtures reject each placeholder even when the corresponding gate and checksum are present. |
+| 2. Shared validation | The matrix and standalone Stage 4 CLI use the same Lua parser and pretrained checks. Baseline comparison, acceptance, and cache validation still pass their focused checks. |
+| 3. Archived reference binding | The matrix reads fixture data from the verified engine archive. The synthetic archive uses different geometry and a different model identity from the checkout and qualifies only with its own records. |
+| 4. Workload and backend identity | The matrix rejects an incorrect model revision, a CPU result declared for CUDA or vice versa, and a valid raw log attached to the wrong workload. |
+| 5. Required result fields | The checks reject missing generation flags, malformed fields, duplicate results, missing timing rows, and parity errors beyond the workload tolerance. |
+| 6. Inference timing and throughput | Prompt length comes from the archived token IDs. Reported prefill and decode rates must agree with their durations within the output rounding, and the matrix rejects a mismatched prompt length or throughput. |
+| 7. Fine-tuning evidence | The check ties token and parameter counts to the fixture, verifies the reference loss, and recomputes the reported loss error within rounding. Zero durations are rejected. |
+| 8. Long-context geometry | Length, attention window, and split must match the archived fixture. The real CPU run used 260 tokens with a 256-token window and a 200/60 split. The matrix rejects changed geometry and a widened tolerance. |
+| 9. Real and historical logs | All three fresh TinyStories CPU logs and the archived Batch 61 CPU logs passed. The fresh fine-tuning run recorded 108 parameter tensors and a loss error of `5.72209062e-05`. |
+| 10. Release harness and bundle | The focused candidate contracts and the extracted CUDA source bundle's Stage 4 regression checks passed. The extracted validator also accepted all three fresh CPU logs. |
+
+Synthetic CUDA records exercise the matrix checks. A fresh run on the
+required GPU hosts still supplies the release evidence.
+
+### Batch 81 Raw two-rank context-parallel evidence
+
+Focused logs and the historical rank-record probe are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch81/`.
+The changed release checks ran on macOS CPU using synthetic rank records.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Require raw rank measurements | The pre-fix matrix accepted an eight-row summary beside a placeholder rank log. The revised matrix rejects the placeholder even with valid evidence checksums. |
+| 2. Share report generation and replay | The sweep CLI and the matrix use the same Lua parser and aggregation. The existing standalone report and legacy summary mode passed their focused fixture. |
+| 3. Require complete rank and workload coverage | The release gate requires both ranks at 1,024 and 2,048 tokens for ring and all-gather with both partitions. Removing one raw rank rejects the matrix. |
+| 4. Pin model shape and update counts | The gate requires the two-layer, width-16 model, three warmup updates, and 15 measured updates. Fixtures rejected changed warmup or hidden size. |
+| 5. Validate attention score budgets | The raw dense and local score byte estimates must match the geometry for each algorithm and partition. A modified estimate was rejected. |
+| 6. Replay update timing | The fixture independently establishes an 8 ms median of per-update slowest ranks and 3 ms individual medians. Reordering one rank's update samples or changing the published median was rejected. |
+| 7. Validate allocator and loss evidence | The gate rejects inconsistent initial and peak counters, changed report peaks, and cross-layout mean loss disagreement. Per-rank losses may differ across partitions. |
+| 8. Bind the component logs and report | The matrix verifies all four checksummed mode logs against the combined rank log. It rejects missing or swapped mode logs and duplicate summary rows. Reordering intact summary rows is accepted. |
+| 9. Check historical GPU measurements | The Batch 53 archive had 24 real rank records with matching score budgets and allocator inequalities. The maximum difference in mean loss from contiguous ring was `2.5e-07`. The archive predates the required per-update measurements and does not qualify. |
+| 10. Candidate contracts, bundle, and docs | The focused candidate contracts and synthetic sweep passed, including the sweep from the extracted CUDA bundle. The paired docs passed links and anchors across 372 rendered pages. |
+
+Fresh two-GPU measurements and full release qualification remain scheduled
+for the end of the milestone.
+
+### Batch 82 GPT-2 restart evidence from the installed replay
+
+Focused logs and a fresh installed CPU replay are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch82/`.
+The checks use the same pinned corpus and tokenizer as the release recipe.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Require real replay artifacts | The pre-fix matrix accepted matching placeholder checkpoints. The revised matrix parses the native checkpoint and rejects matching invalid files even when their checksums agree. |
+| 2. Archive the starting model | The replay fixture records the HF configuration and initialization seed. The installed validator and matrix reconstruct the starting model on CPU and compare its configuration and weights against the saved initial export. |
+| 3. Recompute sampled windows | The trainer and evidence validator share the exact sampler. The matrix recomputes both batch starts for each of the eight updates from the pinned token count and rejects a changed start. |
+| 4. Bind loss and raw logs | The validator requires finite per-update loss, matches all three process logs to their update traces, and checks their terminal records. Fixtures rejected NaN loss and a modified final log. |
+| 5. Verify the update-3 checkpoint | The matrix requires the actual restart checkpoint and validates its recorded step and loss. The fixtures rejected a missing checkpoint, a final checkpoint substituted at update 3, and a changed checkpoint loss. |
+| 6. Verify inputs and optimizer state | The validator recomputes the model, tokenizer, and corpus identities and checks the optimizer's update counters and finite moments. Changing the corpus identity or an optimizer counter was rejected. |
+| 7. Match export to final state | The final checkpoint and Safetensors export are opened independently on CPU and compared as model tensors. Equal full and resumed exports containing the initial weights were rejected. |
+| 8. Fresh installed CPU replay | The freshly built macOS rock ran the 338,025-token corpus through separate uninterrupted, partial, and resumed processes. The update traces, final checkpoint, and exported model matched byte for byte. Final loss was `11.37579345703125`. |
+| 9. Preserve trainer and historical compatibility | The GPT-2 CPU trainer fixture passed, including float64 restart. The archived Batch 62 installed replay also passed the new artifact validator. |
+| 10. Candidate and bundle checks | Focused candidate contracts passed with small genuine GPT-2 checkpoints inside the synthetic profile fixtures. The extracted CUDA source bundle passed the CPU trainer test and replay validation on the archived installed artifacts. |
+
+The offline validator checks consistency between evidence files. CUDA replay
+and full qualification remain scheduled for the end of the milestone.
+
+### Batch 83 Bind installed test evidence to the retained package
+
+Focused logs, a freshly built macOS rock, and its package source snapshot are
+in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch83/`.
+This batch used installed CPU smoke checks and offline package inspection.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Require the retained package | The pre-fix matrix accepted a release profile with no rock. The updated matrix requires the checksummed platform rock and rejects an additional rock in the same evidence directory. |
+| 2. Bind both installed checks to the same bytes | Each gate records the SHA-256 of the private rock it installs. The matrix matches both records to the retained artifact. A mismatched release digest or package-test build record was rejected. |
+| 3. Recompute the frozen source checksum | The package source inventory covers the launcher, native sources, Lua files, rockspec, licenses, and LuaJIT pin. The archived calculation matched the build's existing path-sensitive checksum. |
+| 4. Verify build identity fields | The matrix checks the engine revision, docs revision, LuaJIT revision, package version, target platform, and source checksum, then independently recomputes the build ID. Tests rejected a changed source checksum and invalid build ID. |
+| 5. Inspect archives as data | The package reader parses the build identity without loading or executing Lua from the rock. An identity with extra Lua statements was rejected. |
+| 6. Compare shipped runtime sources | Packaged Lua files, launcher, license files, and rockspec are compared byte for byte with the frozen source. Fixtures rejected modified code, an additional file, and a launcher without its executable bit. |
+| 7. Check native architecture | The package requires the DLPack module for both platforms and the Metal module on macOS. The gate rejected an ELF module in a macOS rock and verified the native headers in both real packages. |
+| 8. Include package identity in the matrix | Passing installed profiles now report the rock path, digest, build ID, and source checksum. The NCCL profile continues to qualify its distributed evidence without a package gate. |
+| 9. Verify a fresh macOS package | Two installed smoke checks opened the same newly built rock and independently logged the same build ID and archive digest. The offline validator matched the package and both logs against the source snapshot. |
+| 10. Replay archived Linux evidence | The Batch 53 x86-64 rock matched its frozen engine archive and build identity in offline inspection. The focused candidate-contract suite passed with macOS and Linux package fixtures. |
+
+The native checks confirm the packaged architecture and the exact bytes
+referenced by the installed logs. Independent native rebuild reproducibility
+and full release qualification remain open.
+
+### Batch 84 NumPy encoding options, functional extras, and ASR seed control
+
+This batch continues on the working trees containing batches 47–83 and the
+user's uncommitted release/recovery changes; the committed bases remain engine
+`6463798` and docs `0c61516`. Logs, the manifest, and checksums are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch84/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. NPY Fortran-order writing | `sm.data.npy.write(..., { fortran_order = true })` emits a `fortran_order: True` header and column-major payload; roundtrip and NumPy `F_CONTIGUOUS` checks pass. |
+| 2. NPY big-endian writing | `sm.data.npy.write(..., { byte_order = "big" })` emits `>` descriptors with byte-swapped payloads while preserving bool descriptors; float32/64/float16/int/bool roundtrip and NumPy dtype checks pass. |
+| 3. NPZ compression level | `sm.data.npy.write_npz(..., { compressed = true, compression_level = 0..9 })` validates the exact integer range and forwards it to raw deflate; defaults remain deterministic. |
+| 4. NPZ member encoding options | `write_npz` now propagates `fortran_order` and `byte_order` to every member; NumPy reads Snowmoon Fortran/big-endian compressed archives and Snowmoon reads NumPy equivalents. |
+| 5. Extensible WAV output | `sm.data.wav.encode`/`save` accept boolean `extensible = true`, emitting a 40-byte WAVE_FORMAT_EXTENSIBLE PCM/float fmt chunk with GUID; roundtrip/info tests cover PCM16/24/32 and float32/64. |
+| 6. Gumbel-softmax | Added `sm.nn.functional.gumbel_softmax` with deterministic key/generator noise, temperature, axis, straight-through hard mode, dtype/validation handling, and gradient parity tests. |
+| 7. Pairwise distance vector | Added `sm.nn.functional.pdist` for rank-2 matrices with p=1/2/infinity/finite, dtype preservation, validation, and known-distance tests. |
+| 8. Batched beta-add | Added `sm.ops` `baddbmm` and `sm.nn.functional.baddbmm` with shape/beta/alpha validation and tests. |
+| 9. ONNX functional fixture | Added externally validated `pdist`/`baddbmm` fixture; ONNX external validation passes 169/169 graphs (`max_float_abs_error=3.81469727e-6`). |
+| 10. ASR training seed | Added `SNOWMOON_ASR_SEED` (non-negative exact integer, default 10213) for shuffled batch order and checkpoint identity, with CLI validation/resume tests. |
+
+Focused CPU verification passed NPY/NPZ encoding options, WAV extensible output,
+functional tests, ASR seed/CLI, ONNX CPU export, layers (434 Lua files), and
+rockspec (433 modules). Python NumPy interoperability passed for Fortran/big-
+endian NPY and compressed encoded NPZ. `make test-candidate-contracts`, `make
+test-cuda-bundle`, and `make test-rock` passed (installed build identity
+`9bdb67893fb9a429363e429b48dddc68bdd4e1a89757112335b1767bcfc3b942`). ONNX
+external validation passes 169/169 graphs
+(`max_float_abs_error=3.81469727e-6`). Docs engine check passes 1,773 API
+symbols; docs build renders 372 pages with links/anchors passing. No CUDA code
+changed in this batch.
+
+### Batch 85 negative axes, BLAS level-1, extensible metadata, and functional helpers
+
+This batch continues on the working trees containing batches 47–84 and the
+user's uncommitted release/recovery changes; the committed bases remain engine
+`6463798` and docs `0c61516`. Logs, the manifest, and checksums are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch85/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Softmax negative axes | `default_axis` normalizes negative axes in `sm.nn.softmax`/`log_softmax` (and functional/module paths), matching positive-axis outputs and gradients; focused softmax/functional tests pass. |
+| 2. Cosine-similarity negative axis | `cosine_similarity` normalizes negative axes before validation; focused functional tests pass. |
+| 3. OpenBLAS dot acceleration | Added optional CBLAS `sdot`/`ddot` fast path for untracked contiguous CPU `linalg.dot` with fallback parity in float32/float64. |
+| 4. OpenBLAS norm acceleration | Added optional CBLAS `snrm2`/`dnrm2` fast path for full-tensor CPU `linalg.vector_norm(ord=2)` with fallback parity. |
+| 5. WAV extensible options | `wav.encode`/`save` accept `valid_bits` and `channel_mask` with `extensible=true`, writing validated extensible headers. |
+| 6. WAV extensible metadata | `wav.info` reports `extensible`, `valid_bits`, and `channel_mask` for extensible files (and defaults for standard files); tests cover masked/valid-bit headers. |
+| 7. ASR best min-delta | Added `SNOWMOON_ASR_BEST_MIN_DELTA` selection threshold recorded and validated in best-checkpoint selection metadata; CLI validation tests pass. |
+| 8. NPY gzip level | `sm.data.npy.write(..., { gzip = true, compression_level = 0..9 })` validates and forwards the gzip level; roundtrip/validation tests pass. |
+| 9. Functional linear helpers | Exposed `mm`, `mv`, `bmm`, `addmm`, `addmv`, `addbmm`, `inner`, `ger`, and `addr` through `sm.nn.functional` with shape/option tests. |
+| 10. ONNX linear fixture | Added externally validated vecdot/inner/ger/mm fixture; ONNX external validation passes 170/170 graphs (`max_float_abs_error=3.81469727e-6`). |
+
+Focused CPU verification passed functional/softmax, OpenBLAS and fallback
+level-1 parity, WAV extensible metadata, NPY gzip levels, ASR min-delta/CLI,
+ONNX CPU export, layers (434 Lua files), and rockspec (433 modules). `make
+test-candidate-contracts`, `make test-cuda-bundle`, and `make test-rock` passed
+(installed build identity
+`75a442608ca1c93fcd851008a220b7d7f4a5bc017975f1b41bfad89495d80b1d`). ONNX
+external validation passes 170/170 graphs
+(`max_float_abs_error=3.81469727e-6`). Docs engine check passes 1,782 API
+symbols; docs build renders 372 pages with links/anchors passing. No CUDA code
+changed in this batch.
+
+### Batch 86 in-place ops, archive comments, WAV fact chunks, and BLAS norm breadth
+
+This batch continues on the working trees containing batches 47–85 and the
+user's uncommitted release/recovery changes; the committed bases remain engine
+`6463798` and docs `0c61516`. Logs, the manifest, and checksums are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch86/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. NPZ archive comments | `write_npz` accepts `comment` (string up to 65535 bytes), writes it to the ZIP EOCD, and readers accept the commented archive; roundtrip/validation tests pass. |
+| 2. argwhere alias | Added `sm.argwhere(input, options)` and `Tensor:argwhere(options)` backed by `nonzero`; alias parity test passes. |
+| 3. In-place activation ops | Added `relu_`, `sigmoid_`, `tanh_` to Tensor/top-level/functional APIs with in-place tests. |
+| 4. In-place math ops | Added `exp_`, `log_`, `sqrt_`, `abs_`, `neg_` in-place Tensor/top-level/functional APIs with value/validation tests. |
+| 5. OpenBLAS vecdot | Added CBLAS `dot` fast path for contiguous CPU rank-N last-axis `linalg.vecdot` with fallback parity. |
+| 6. OpenBLAS full norm ord=1 | Added CBLAS `asum` fast path for full-tensor CPU `linalg.vector_norm(ord=1)`. |
+| 7. OpenBLAS axis norm | Added row-wise CBLAS `nrm2`/`asum` fast paths for contiguous CPU axis-last `linalg.vector_norm(ord=1|2)`. |
+| 8. WAV fact chunk | `wav.encode`/`save` accept boolean `fact = true` for float formats, writing frame-count fact chunks while preserving decode/info behavior. |
+| 9. Gzip writer levels | All gzip-capable data writers accept `compression_level` 0–9 requiring `gzip=true`; forwarded to gzip writer with validation tests. |
+| 10. ONNX linear fixture | Added externally validated `functional_linear_aliases_onnx` fixture; ONNX external validation passes 171/171 graphs (`max_float_abs_error=3.81469727e-6`). |
+
+Focused CPU verification passed functional/in-place tests, softmax, fallback and
+OpenBLAS level-1 parity, WAV fact/extensible tests, NPY/NPZ comments,
+gzip writers, ASR tests, ONNX CPU export, layers (434 Lua files), and rockspec
+(433 modules). `make test-candidate-contracts`, `make test-cuda-bundle`, and
+`make test-rock` passed (installed build identity
+`f96b84bccc4c91d542aef8fc1a8680257974e6a64c036d995f31e529618ffb03`). ONNX
+external validation passes 171/171 graphs
+(`max_float_abs_error=3.81469727e-6`). Docs engine check passes 1,792 API
+symbols; docs build renders 372 pages with links/anchors passing. No CUDA code
+changed in this batch.
+
+### Batch 87 negative-axis reductions, WAV metadata, and ONNX reduction coverage
+
+This batch continues on the working trees containing batches 47–86 and the
+user's uncommitted release/recovery changes; the committed bases remain engine
+`6463798` and docs `0c61516`. Logs, the manifest, and checksums are in
+`/path/to/workspace/projects/snowmoon-stage-next-ten-batch87/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. WAV fact metadata | WAV parser records `fact` chunk frame counts and `wav.info` reports optional `fact_frames`; encode/info tests pass. |
+| 2. Logsumexp negative axes | `sm.logsumexp` normalizes negative scalar/table axes before reduction; export and typed tests pass. |
+| 3. Softmin negative axes | `softmin`/module axis validation accepts negative axes and normalizes through softmax; ONNX export works after normalizing composite softmax node axes. |
+| 4. OpenBLAS Frobenius norm | Added CBLAS `nrm2` fast path for contiguous batch CPU `linalg.matrix_norm({ord="fro"})` with keepdim/fallback parity. |
+| 5. ASR log cadence | Added `SNOWMOON_ASR_LOG_EVERY` (positive integer, default 50), identity-checked on resume; CLI validation/print cadence tests pass. |
+| 6. NPZ comment read | `read_npz(..., { with_comment = true })` returns the ZIP EOCD comment as a second value with boolean validation; roundtrip tests pass. |
+| 7. ONNX matrix norms | Added externally validated matrix norm mode fixture (`fro`, 1, infinity, 2). |
+| 8. ONNX sort/argsort | Added externally validated descending sort/argsort fixture. |
+| 9. ONNX negative softmin/logsumexp | Added externally validated negative-axis softmin/logsumexp fixture. |
+| 10. ONNX negative softmax | Added externally validated negative-axis softmax/log_softmax fixture; total ONNX external validation passes 175/175 graphs (`max_float_abs_error=3.81469727e-6`). |
+
+Focused CPU verification passed functional/softmax/in-place, fallback and
+OpenBLAS level-1/Frobenius parity, WAV fact/extensible, NPY/NPZ comments/options,
+gzip writers, ASR cadence/CLI, ONNX CPU export, layers (434 Lua files), and
+rockspec (433 modules). `make test-candidate-contracts`, `make test-cuda-bundle`,
+and `make test-rock` passed (installed build identity
+`43f04b0480047a7f13cdbf1ee73ccbab35b1f4e1ceb0177bd741042b7a30b1f1`). ONNX
+external validation passes 175/175 graphs
+(`max_float_abs_error=3.81469727e-6`). Docs engine check passes 1,792 API
+symbols; docs build renders 372 pages with links/anchors passing. No CUDA code
+changed in this batch.
+
+### Batch 88 negative-axis indexing breadth and ONNX loss/activation coverage
+
+Continuation on the working trees containing batches 47–87 and user release/recovery changes; committed bases remain engine `6463798` and docs `0c61516`. Evidence: `/path/to/workspace/projects/snowmoon-stage-next-ten-batch88/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Reduction negative axes | Scalar/table axes normalize in central reduction planning, covering sum/mean/max/min/argmax/var/std and nan reductions; functional tests pass. |
+| 2. Order negative axes | sort/argsort/topk/top_indices normalize negative axes before order planning. |
+| 3. Concat/stack negative axes | concat and stack normalize negative axes before shape/planning. |
+| 4. Split/chunk negative axes | split/chunk normalize negative axes in split_axis. |
+| 5. Movement negative axes | roll, flip, and repeat_interleave normalize scalar/table negative axes. |
+| 6. View negative axes | select/slice/transpose/permute normalize negative axes and select negative indices. |
+| 7. Negative get/set indices | Tensor get/set accept negative positional indices. |
+| 8. ONNX activation options | Added externally validated activation option fixture (leaky/elu/celu/threshold/hardtanh/shrink/softplus). |
+| 9. ONNX ranking/Poisson losses | Added ranking/Poisson/cosine loss fixture and capture/replay guards for host-side target checks. |
+| 10. CPU matrix norm 1/infinity | Added direct contiguous CPU fast path for matrix_norm ord=1,-1,inf,-inf with batch/keepdim parity. |
+
+Focused CPU tests, ONNX (177/177 graphs, max_float_abs_error=3.81469727e-6), docs (1,792 symbols, 372 pages, links/anchors), layers (434 Lua files), rockspec (433 modules), candidate contracts, CUDA bundle, and rock install passed. Build identity recorded in manifest. No CUDA code changed.
+
+### Batch 89 negative-axis indexing and functional math aliases
+
+Continuation on the working trees containing batches 47–88 and user release/recovery changes; committed bases remain engine `6463798` and docs `0c61516`. Evidence: `/path/to/workspace/projects/snowmoon-stage-next-ten-batch89/`.
+
+| Increment | Acceptance evidence |
+| --- | --- |
+| 1. Cumsum negative axes | `cumsum` normalizes negative axes before planning and uses the normalized plan axis for strides; export/eager tests pass. |
+| 2. Indexing composite negative axes | `index_add`/`index_copy`/`index_fill` normalize negative axes before source/scatter validation. |
+| 3. Indexed primitive negative axes | `gather`/`scatter`/`scatter_add`/`take_along_axis` normalize negative axes before planning/calls. |
+| 4. Index-select negative axis | `index_select` normalizes negative axes before checks. |
+| 5. Functional expm1/log1p aliases | Exposed `sm.nn.functional.expm1` and `log1p` with docs and tests. |
+| 6. Functional exp2/sinc aliases | Exposed `sm.nn.functional.exp2` and `sinc` with docs and tests. |
+| 7. Functional cbrt/erf/erfc aliases | Exposed `sm.nn.functional.cbrt`, `erf`, and `erfc` with docs and tests. |
+| 8. ONNX negative index fixture | Added externally validated negative-axis index_select/gather/scatter/take_along_axis fixture. |
+| 9. ONNX negative order fixture | Added externally validated negative-axis cumsum/sort/argsort/topk fixture. |
+| 10. ONNX math aliases fixture | Added externally validated functional expm1/log1p/exp2/sinc/cbrt/erf/erfc fixture; total ONNX external validation passes 180/180 graphs (`max_float_abs_error=3.81469727e-6`). |
+
+Focused CPU tests, docs (1,799 API symbols, 372 pages, links/anchors), layers (434 Lua files), rockspec (433 modules), candidate contracts, CUDA bundle, and rock install passed. Build identity recorded in manifest. No CUDA code changed.
+
+### Batch 90 functional math aliases and ONNX math/loss coverage
+
+Continuation on batches 47–89 and user release changes; evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch90/`.
+
+| Increment | Evidence |
+| --- | --- |
+| 1. `functional.logaddexp` | Alias exposed with functional tests/docs. |
+| 2. `functional.logaddexp2` | Alias exposed with functional tests/docs. |
+| 3. `functional.hypot` | Alias exposed with functional tests/docs. |
+| 4. `functional.copysign` | Alias exposed with functional tests/docs. |
+| 5. `functional.heaviside` | Alias exposed with functional tests/docs. |
+| 6. `functional.xlogy` | Alias exposed with functional tests/docs. |
+| 7. `functional.lerp` | Alias exposed with functional tests/docs. |
+| 8. `functional.logit` | Alias exposed with functional tests/docs. |
+| 9. ONNX functional math fixture | Externally validated aliases for logaddexp/logaddexp2/hypot/copysign/heaviside/xlogy/lerp/logit. |
+| 10. ONNX regression loss fixture | Externally validated mse/l1/huber/smooth_l1/soft_margin losses; total ONNX external validation 182/182 graphs (max_float_abs_error=3.81469727e-6). |
+
+Focused CPU, layers (434 files), rockspec (433 modules), docs (1,807 symbols, 372 pages, links/anchors), candidate contracts, CUDA bundle, and rock install passed. Build identity recorded in manifest. No CUDA changes.
+
+### Batch 91 functional trigonometric/hyperbolic aliases and ONNX coverage
+
+Continuation on batches 47–90 and user changes; evidence in `/path/to/workspace/projects/snowmoon-stage-next-ten-batch91/`.
+
+| Increment | Evidence |
+| --- | --- |
+| 1. `functional.sin`/`cos` | Aliases exposed and tested. |
+| 2. `functional.tan` | Alias exposed and tested. |
+| 3. `functional.asin`/`acos` | Aliases exposed and tested. |
+| 4. `functional.atan`/`atan2` | Aliases exposed and tested. |
+| 5. `functional.sinh`/`cosh` | Aliases exposed and tested. |
+| 6. `functional.asinh`/`acosh`/`atanh` | Aliases exposed and tested. |
+| 7. `functional.reciprocal`/`log2`/`log10` | Aliases exposed and tested. |
+| 8. ONNX trig aliases fixture | Externally validated sin/cos/tan/asin/acos/atan/atan2. |
+| 9. ONNX hyperbolic aliases fixture | Externally validated sinh/cosh/asinh/acosh/atanh. |
+| 10. ONNX log aliases fixture | Externally validated reciprocal/log2/log10; total ONNX external validation 185/185 graphs (max_float_abs_error=3.81469727e-6). |
+
+Focused CPU, layers (434 files), rockspec (433 modules), docs (1,822 symbols, 372 pages, links/anchors), candidate contracts, CUDA bundle, and rock install passed. Build identity in manifest. No CUDA changes.
+
+### Batch 92 functional reductions, RReLU eval export, and ONNX op fixtures
+
+Continuation on batches 47–91 and user changes; evidence `/path/to/workspace/projects/snowmoon-stage-next-ten-batch92/`.
+
+| Increment | Evidence |
+| --- | --- |
+| 1. `functional.logcumsumexp` | Alias exposed, documented, and tested. |
+| 2. `functional.logsumexp` | Alias exposed, documented, and tested (1D nil axis handling). |
+| 3. ONNX-safe RReLU eval | `functional.rrelu` eval path computes fixed-slope composite without eager module creation, enabling ONNX export while training path remains eager. |
+| 4. ONNX kron/tensordot | Externally validated kron and tensordot fixture. |
+| 5. ONNX cross | Externally validated cross fixture. |
+| 6. ONNX multi-margin loss | Externally validated multi-margin loss fixture. |
+| 7. ONNX hinge loss | Externally validated hinge loss fixture. |
+| 8. ONNX logsumexp scan | Externally validated logsumexp/logcumsumexp fixture. |
+| 9. ONNX RReLU eval | Externally validated fixed-slope RReLU fixture. |
+| 10. ONNX diagflat | Externally validated diagflat fixture; total ONNX external validation 199/199 graphs (max_float_abs_error=3.81469727e-6). |
+
+Focused CPU, layers (434 files), rockspec (433 modules), docs (1,824 symbols, 372 pages, links/anchors), candidate contracts, CUDA bundle, and rock install passed. Build identity in manifest. No CUDA code changed.
+
+### Batch 93 Release regression checks for the expanded APIs
+
+This batch reviews the changes in batches 84–92 against the preceding frozen
+candidate. The next qualification pass uses one paired engine and docs archive
+and retains its raw logs under
+`/path/to/workspace/projects/snowmoon-release-batch83.hShLsr/batch93/`.
+
+| Increment | Release check |
+| --- | --- |
+| 1. Indexed operators | Reject out-of-range negative axes before invoking gather, scatter, or scatter-add, including the BF16 cast path. |
+| 2. Softmax | Check the resolved axis before dispatch and retain the same rematerialization-aware entry points in `nn` and `nn.functional`. |
+| 3. Logsumexp | Check scalar and list axes once before invoking reductions. Reject out-of-range negative axes and malformed lists. |
+| 4. Gumbel-softmax | Keep hard samples exactly one-hot with the existing straight-through gradient, including a non-trailing class axis. |
+| 5. NPZ comments | Read tensors and the ZIP comment from the same validated archive. A footer-like sequence inside the comment must remain part of the returned comment. |
+| 6. Extensible WAV samples | Quantize PCM to the requested valid-bit width and left-align it in the sample container. Require full-width float precision on encode. |
+| 7. WAV headers | Bound format extension and RIFF sizes, preserve zero-frame `fact` metadata, and reject duplicate `fact` chunks. |
+| 8. OpenBLAS vector operations | Use the ordinary numerical path when BLAS returns a non-finite result. |
+| 9. OpenBLAS matrix norms | Preserve NaN behavior for induced norms in the direct path and check parity with and without OpenBLAS. |
+| 10. ASR resume | Keep epoch shuffle seeds in range across the full accepted seed domain. Validate saved minimum improvement thresholds and retain support for older checkpoints without the field. |
+
+Run the external ONNX evaluator across all exported fixtures in this batch.
+The LibTorch reference bridge uses C++20. For the reference run, use a local
+process environment that allows LibTorch CPU kernel code generation. The
+earlier candidate passed the CPU suite, docs, fuzz, pretrained workloads,
+and installed Notebook smoke. Its release run stopped at the DLRM reference
+when the default sandbox denied executable memory. Its evidence remains
+attached to that earlier snapshot.
+
+The first T4 release run exposed a Llama CLI test that required BF16 success
+on a device without native BF16. The corrected test exercised both BF16 modes
+on T4 and L4, requiring a capability error on T4 and generated output on L4.
+The revised freeze and qualification evidence are under
+`/path/to/workspace/projects/snowmoon-release-batch83.hShLsr/batch93/hardware-test-fix/`.
+The matrix passed all five profiles on the same engine and docs archives.
+The hosts were local macOS ARM64, the Data Hatchery x86-64 staging VPS,
+and Modal with T4, L4, and two A10 GPUs. The VPS run used a resource-limited
+container and removed its temporary directory. The manifest, package
+identities, per-profile evidence, and checksums are retained with the matrix.
+
+The GitHub install instructions cover prebuilt release assets and
+`git clone` followed by `make install`. `make release-bundle` stages the
+qualified rock with LuaJIT and writes the platform archive, checksum, and
+download installer. The macOS ARM64 and Linux x86-64 bundles passed fresh
+installs and the CPU quickstart. The Linux check ran in a separate offline
+Ubuntu 24.04 container. The local assets and checksums are under
+`/path/to/workspace/projects/snowmoon-install-check.IkctR3/assets/`.
+
+Release preparation uses tag `v0.1.0` for LuaRocks package version `0.1.0-1`.
+The candidate manifest and every evidence checksum were re-verified before
+publication: engine archive `d971e506…`, docs archive `0328baca…`, candidate
+manifest `96490af7…`, and matrix `0cf7eb1b…`; all five profiles are `pass` on
+that same paired snapshot. `RELEASE_NOTES.md` records the qualified
+platforms, tested GPU/precision combinations, install commands, asset
+checksums, build identities, and known limits. The release checklist in
+`docs/v1.md` has no open scoped-release blocker; LibriSpeech recognition
+quality remains an explicitly open research milestone rather than a release
+claim. The post-freeze packaging/install-documentation edits were tested
+separately before tagging the release commits. Publication and clean-prefix
+curl-install verification are recorded in the release evidence directory.
+
 ### Historical Phase 0 baseline
 
 **Baseline audit status: 0A COMPLETE, 0B COMPLETE, 0C COMPLETE.** The frozen
@@ -3634,9 +4993,9 @@ Cross-cutting findings that should shape future increments:
   `original_max_position_embeddings=65536`, and requires updating
   `max_position_embeddings` to 131072. Context-parallel ring/all-gather
   attention and Llama local-shard training are now implemented and tested on
-  two/four ranks; do not claim production-scale 32k/64k/128k playbook parity
-  until fused ring kernels, zigzag/head-tail balance, packed document masks
-  under CP, and staged-scale validation are completed.
+  two/four ranks with zigzag/head-tail balance added in batch 47; do not claim
+  production-scale 32k/64k/128k playbook parity until fused ring kernels,
+  packed document masks under CP, and staged-scale validation are completed.
 - **Infrastructure work is measurement-driven.** H100 BF16 GEMMs reached
   72–77% of theoretical peak while end-to-end training reached ~30% MFU; FP8
   matrix shapes were often memory-bound. Their bandwidth ladder (HBM -> NVLink
@@ -5223,7 +6582,9 @@ above and wait for user selection before implementing an item.
   Batch 35 added copied CPU DLPack widening for signed/unsigned 8/16/32-bit
   integers and sharded global checkpoint publication/load through the standard
   checkpoint codec. Batch 46 added GPT-NeoX/Einsum/tensorinv/normalize/1D-padding ONNX
-  fixtures (143/143 graphs) and DLPack byte-offset/bool/rank edges. Remaining
+  fixtures (143/143 graphs) and DLPack byte-offset/bool/rank edges; batch 47
+  added chunk/split/unbind multi-output fixtures (144/144) and batch 48 added
+  arithmetic/inf-nan/cumprod/diff/hypot fixtures (148/148). Remaining
   C5: broader DLPack revision edges, additional ONNX ops, and further
   checkpoint compatibility cases.
 
@@ -5614,9 +6975,10 @@ above and wait for user selection before implementing an item.
     on four A10G ranks ran tiny two-layer Llama training steps at global
     contexts 512/1024/2048/4096/8192 (median ~60/50/117/149/267 ms; local score
     tensor at 8192 is 2048² per head, 4x smaller than dense all-gather score
-    memory); current limits are eager-only first-order, contiguous shards, no
-    user masks/bias/dropout/scope/packed-document masks, no zigzag/head-tail, no
-    fused ring kernel, and O(local_time²) block scores, so production 32k/64k/128k
+    memory); limits at that stage were eager-only first-order, contiguous shards,
+    no user masks/bias/dropout/scope/packed-document masks and O(local_time²)
+    block scores (subsequent batches added masks/bias/dropout/scope and batch 47
+    added zigzag ring partitioning; fused ring kernel remains open), so production 32k/64k/128k
     playbook training parity is not claimed. Reference comparisons: TorchTitan
     v1 AllGatherKV/Ulysses/tests, Megatron-LM CP layouts, zhuzilin ring-flash-
     attention online LSE, lucidrains ring-attention-pytorch; docs updated in
@@ -6848,8 +8210,11 @@ above and wait for user selection before implementing an item.
   (`dropout`/`seed`) and topology-independent sharded global optimizer-state
   resharding with schema/presence validation across ranks; batch 35 added
   rank-0 atomic global checkpoint publication/load with cross-rank status and
-  validated model+optimizer restore. Remaining: multi-node/FSDP/ZeRO,
-  zigzag/head-tail CP balance, fused ring kernel. Read PyTorch
+  validated model+optimizer restore; batch 47 added zigzag ring partition
+  (`partition = "zigzag"`, ring-only, even local time, `ContextParallel:partition()`,
+  global document-ID reorder, causal/scope/user-mask/bias-gradient/dropout
+  parity, and automatic two-half Llama RoPE positions) with 2/4-rank parity
+  tests. Remaining: multi-node/FSDP/ZeRO and fused ring kernel. Read PyTorch
   distributed, JAX sharding, Meta Shampoo
   distributors; test with mock process groups and Modal multi-GPU if available.
 - [~] **S3 Mixed precision expansion.** Broader autocast policies, master
@@ -6900,7 +8265,11 @@ above and wait for user selection before implementing an item.
   GPT-Neo, and BERT classifier/token/QA heads; batch 37/38 added CPU peak
   reset, CUDA graph pooling coverage, and sharded/mmap checkpoint reads;
   batch 44 added CPU tensor storage counters to `profile_cuda`; batch 46 added the `attention` remat policy mode;
-  remaining offload/rematerialization/profiling breadth.
+  batch 47 added per-call profile timeline `events` and validated Chrome Trace
+  JSON export via `profile_trace`; batch 48 added `MasterWeights` CPU offload
+  (`device = "cpu"`) and the `rms_norm` remat policy mode; batch 49 added
+  memory counter events to `profile_trace`; remaining
+  offload/rematerialization/profiling breadth.
 
 ### Phase 4 — Ecosystem, models, and data
 
@@ -6921,7 +8290,11 @@ above and wait for user selection before implementing an item.
   targets); batch 33 added JSONL `skip_rows` cursor/fingerprint/error support;
   batch 34 added CSV `columns` and JSONL `fields` projection with
   fingerprint/cursor/validation coverage; batch 46 added WebDataset brace-range/alternative shard
-  expansion; remaining hub/Parquet-ish breadth.
+  expansion; batch 47 added WebDataset `fields` projection with strict
+  missing-field validation and fingerprint identity; batch 48 added streaming
+  gzip WebDataset shards through system zlib; batch 49 added CSV typed column
+  parsing and byte-level BPE `tokenizer.json` loading; remaining hub/Parquet-ish
+  breadth.
 - [~] **E2 Pretrained model state mapping.** Documented HuggingFace/PyTorch
   config-to-Snowmoon model constructors and weight mapping/loading (Safetensors),
   including tied weights and sharded indexes; validate on small real configs.
@@ -6950,7 +8323,12 @@ above and wait for user selection before implementing an item.
   deterministic BERT sequence-classification trainer CLI; batch 38 added
   Qwen2/Mistral cached inference and training/generation CLI integration plus
   DistilBERT classifier training. Batch 46 added GPT-NeoX causal config/state mapping, cached
-  generation, and training/resume CLI with independent NumPy parity fixtures.
+  generation, and training/resume CLI with independent NumPy parity fixtures;
+  batch 47 added BLOOM ALiBi causal config/state mapping, tied/untied heads,
+  cached generation CLI, and deterministic training/resume CLI with an
+  independent NumPy fixture; batch 48 added Falcon rotary/ALiBi
+  config/state mapping, multi-query/GQA/new-decoder layouts, cached generation
+  CLI, and deterministic training/resume CLI with independent NumPy fixtures.
   Remaining broader model/config coverage and real pretrained checkpoint runs.
 - [~] **E3 Training recipes.** Mature reference examples beyond toy sizes where
   hardware allows: small GPT, Llama-style, seq2seq, speech, vision; track
@@ -7177,34 +8555,59 @@ Use the current evidence above and §3 to set priorities.
    Stage 4 TinyStories workloads with the pinned artifact. The batches 31–32
    CPU run verified the default `arange` dtype and JSON-null import. Rerun the
    matching CUDA cases for the candidate. Batch 43 passed the pinned L4
-   inference, fine-tuning, and local-window checks. Keep the DLPack multi-hop read-only
+   inference, fine-tuning, and local-window checks. Batch 61 makes all three
+   pinned workloads and cache parity required for `cuda-bf16`. Keep the DLPack multi-hop read-only
    and saved-version tests, and qualify the external consumer lifecycle
-   before expanding zero-copy support. Run the GPT-2 recipe through a real
+   before expanding zero-copy support. Batch 60 checks that lifecycle
+   against LibTorch for copied exports and owner-thread zero-copy release.
+   Run the GPT-2 recipe through a real
    data update and fresh-process resume on the candidate GPU. Batch 43 passed
    the real-corpus GPT-2 restart on CPU and L4, including identical exports
-   within each backend. Keep interrupted model-directory publication in the
-   release backlog. The GPT-2 and Llama exporters stage config and respect overwrite for
-   that file. GPT-Neo and DistilBERT use the same publication order. Keep the
-   no-clobber checks in the clean bundle. Keep the interrupted sharded-weight
-   publication, frozen module trace, OPT tied and masked-cache replay, and
+   within each backend. Batch 82 binds the installed replay evidence to sampled
+   windows, native checkpoint state, and the final Safetensors export.
+   Batch 75 verified both canonical weight-layout changes
+   and interrupted publication on CPU. Keep no-clobber, process interruption,
+   and concurrent readers in the clean-bundle gate. Batch 76 verifies
+   recovery of identified stages after a process kill or filesystem error.
+   Batch 77 keeps the standalone index race and rollback boundaries in
+   the release suite. Batch 78 records selective shard read and header-only
+   metadata checks in the CPU and bundle gates. Batch 79 verifies recovery
+   of owned standalone shards after a process kill before index publication.
+   Track reclamation of older and possibly published shards. Keep the frozen module trace,
+   OPT tied and masked-cache replay, and
    Mistral window parity tests in the installed release gate. The batch 41 L4
    fixtures qualify the revised adapter paths. Preserve the same checks when
    accepting a revised baseline.
 2. **Maintain the accepted workload records and automate the candidate
    gates.** Stage 4 now checks required metrics, numeric loss, error bounds,
-   duration and throughput, and recorded workload identity. Re-accept
+   duration and throughput, and recorded workload identity. Batch 80
+   revalidates the three raw TinyStories results in the matrix using the
+   archived fixtures and shared Stage 4 checks. Re-accept
    changed schemas using fresh matched runs and set timing allowances from
    measured noise. Automate the
    CPU/package check and a paired engine/docs smoke gate. Build fresh docs
    before checking rendered links and use the pinned Node version. Record
    both Git revisions, model/data/fixture fingerprints, command, backend,
    precision, and the actual status of each test. Publish durable evidence
-   with the run. Preserve scoring settings, free-form recipe identity, legacy
+   with the run. Batch 56 reuses the exact tested binary for the full installed
+   suite and retains checkpoints, traces, and diagnostics. Batch 59 added
+   named qualification profiles and a matrix bound to the exact archives.
+   Batch 61 can run docs beside CPU, package, and bundle checks. Both branches
+   must finish before fuzzing or measuring pretrained workloads.
+   Run focused tests while developing and collect the results as changes land.
+   At the end of the release milestone, freeze the combined engine and docs
+   once and qualify that candidate on the required hosts. Batch 62 groups
+   release harness fixtures under `make test-candidate-contracts`.
+   Keep missing profiles pending until their own evidence arrives.
+   Preserve scoring
+   settings, free-form recipe identity, legacy
    report reads, and matched seed cohorts before using checkpoint deltas to
    select recipes (§3). Preserve the tokenizer table's escaped literal pipes
    and check its rendered cells. Recheck the clean CUDA archive and installed build
    identity for the candidate. Include native source and launcher contents
-   when qualifying the package source checksum.
+   when qualifying the package source checksum. Batch 83 recomputes that
+   checksum from the frozen archive and binds both installed logs to the
+   retained rock.
 3. **Qualify one real single-GPU training recipe and one pretrained inference
    path.** Ship and replay the existing Speech Commands train-to-inference
    example as the product demonstration. Make first inference possible from
@@ -7216,7 +8619,8 @@ Use the current evidence above and §3 to set priorities.
    logits on the revised frozen runtime and opened them from the installed
    macOS rock. Batch 43 verified first inference from the standalone WAV bundle
    on installed macOS and Linux packages. Retain these artifacts with the published run.
-   Keep measured startup and payload size as release evidence. Use the
+   Keep measured startup and payload size as release evidence. Batch 55
+   recorded both from the installed macOS candidate. Use the
    existing six-layer Shakespeare recipe and the 256/512/1024
    sweeps in [`docs/v1.md`](docs/v1.md#release-checklist). At the longest
    context run at least 100 updates on distinct batches and repeat with a
@@ -7227,7 +8631,9 @@ Use the current evidence above and §3 to set priorities.
    the context sweep and exact restart at 1,024 tokens. Keep the longer
    quality run with the full held-out evaluation schedule as a separate gate.
    Publish the best checkpoint and report its held-out loss beside the final
-   checkpoint's held-out loss. Use the best checkpoint for this recipe when
+   checkpoint's held-out loss. Batch 63 checks both checkpoints against the
+   exact loss records and validates the token budget for resumed segments.
+   Use the best checkpoint for this recipe when
    validation worsens as training loss continues to fall. Compare BF16,
    microbatch size, and recomputation only where the measured memory or
    throughput warrants it. Retain the TinyStories import, reference logits,
@@ -7235,7 +8641,10 @@ Use the current evidence above and §3 to set priorities.
    prefill/decode measurements independently, with identical prompts and
    checkpoint revision across comparative runs. Check the executed attention
    path and separately gate live-prefix cache reorder and prefill output
-   allocation where they affect the workload (§6 scaling follow-up).
+   allocation where they affect the workload (§6 scaling follow-up). Batch 74
+   added four-step branch parity and separate full and last-logit prefill
+   budgets at 16, 64, and 256 tokens. Carry these checks into the next frozen
+   CUDA run.
 4. **Move from fixture correctness to recipe decisions.** Choose one question
    the current workload can answer, such as packing at a fixed active-token
    budget or a short-to-long context extension. Use the same starting
@@ -7246,9 +8655,22 @@ Use the current evidence above and §3 to set priorities.
    and validate dynamic global supervision in the distributed recipe. The
    current SFT fixture used 16 unpacked updates and 1,056 active targets
    versus four packed updates and 1,048 active targets. Match both counts
-   before ranking packing.
+   before ranking packing. Batch 55 matched 32 updates and 160 active targets
+   per arm for two seeds in a small Shakespeare probe. Batch 59 extended
+   that comparison to variable-length batches at capacity 128. Dynamic
+   padding ran faster on CPU with dense attention. Use the target GPU recipe
+   for a throughput and quality comparison.
    For long-context quality, add a length-swept retrieval probe and a short
-   task to detect regressions. For a new model recipe, confirm promising small
+   task to detect regressions. Batch 56 established both baselines with a
+   pinned TinyStories model. Batch 57 compared short and long training at
+   a matched supervised budget. The longer arm matched the erased-fact
+   control at 320 tokens and regressed at 24 tokens. Use more diverse
+   held-out examples before selecting a longer recipe. Batch 58 addressed
+   the observed CPU tensor storage growth with scoped collection and a
+   byte-identical replay. Batch 73 verified a pinned two-update restart and
+   paired evaluation at 24, 64, 128, and 320 tokens. Qualify microbatching and recomputation separately
+   when moving the experiment to CUDA. For a new model
+   recipe, confirm promising small
    ablations on the target model before adopting defaults. The Smol Training
    Playbook motivates early downstream checks (PDF pp. 17–18, 95–98), staged
    context extension (pp. 100–102), and explicit packing comparisons
@@ -7258,9 +8680,16 @@ Use the current evidence above and §3 to set priorities.
    same-world-size recovery evidence before broadening distributed support.
    Batch 41 passed the collective restore rejection and grouped 2-to-1-to-2
    next-update parity checks on NCCL. Batch 42 repeated the topology replay
-   on the revised runtime after changing module traversal. Run `make test-cuda-topology` again
-   when changing the distributed checkpoint or optimizer contract. Use
-   measured collective cost and memory to choose the next change.
+   on the revised runtime after changing module traversal. Batch 59 added
+   the fresh same-size continuation and checked the restored state before
+   the next update. Run `make test-cuda-topology` again
+   when changing the distributed checkpoint or optimizer contract. Batch 61
+   requires `nccl-2` to record both ranks for ring and all-gather with
+   contiguous and zigzag partitions at 1,024 and 2,048 tokens. Batch 81
+   replays the raw rank evidence and verifies the derived report in the matrix.
+   Inspect the
+   per-update slowest rank, host-side collective wait, and allocator peak
+   on matching hardware before choosing the next change.
 
 Use §4 for scope approval and risk-tiered verification. Keep the Phase 0
 snapshot as historical evidence and record current candidate results separately.

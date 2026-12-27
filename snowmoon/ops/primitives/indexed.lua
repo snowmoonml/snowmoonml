@@ -106,9 +106,16 @@ registry.define{
     higher_order = embedding_transpose_higher,
 }
 
+local function normalize_axis(axis, rank, name)
+    if type(axis) == "number" and axis < 0 and math.abs(axis) < 2^53 and axis % 1 == 0 then
+        axis = rank + axis + 1
+    end
+    return layout.index(axis, rank, name .. " axis")
+end
+
 local function index_plan(name, values, indices, axis, strides)
     local rank = #values.shape
-    layout.index(axis, rank, name .. " axis")
+    axis = normalize_axis(axis, rank, name)
     assert(#indices.shape == rank, name .. " expects input and indices with the same rank")
     for dimension = 1, rank do
         assert(dimension == axis or indices.shape[dimension] <= values.shape[dimension],
@@ -154,7 +161,8 @@ registry.define{
 }
 
 local function gather(input, axis, indices)
-    return registry.call("gather", input, indices, axis)
+    local state = assert(tensor.state(input), "gather expects an input tensor")
+    return registry.call("gather", input, indices, normalize_axis(axis, #state.shape, "gather"))
 end
 
 local function scatter_backward(gradient, node)
@@ -218,7 +226,8 @@ define_scatter("scatter", false)
 define_scatter("scatter_add", true)
 
 local function scatter(input, axis, indices, source)
-    return registry.call("scatter", input, indices, source, axis)
+    local state = assert(tensor.state(input), "scatter expects an input tensor")
+    return registry.call("scatter", input, indices, source, normalize_axis(axis, #state.shape, "scatter"))
 end
 
 local function scatter_add(input, axis, indices, source)
@@ -226,10 +235,12 @@ local function scatter_add(input, axis, indices, source)
     if target and target.buffer.dtype == "bfloat16" then
         local updates = tensor.state(source)
         assert(updates and updates.buffer.dtype == "bfloat16", "tensor dtypes must match")
-        local result = registry.call("scatter_add", input:cast("float32"), indices, source:cast("float32"), axis)
+        local normalized = normalize_axis(axis, #target.shape, "scatter_add")
+        local result = registry.call("scatter_add", input:cast("float32"), indices, source:cast("float32"), normalized)
         return result:cast("bfloat16")
     end
-    return registry.call("scatter_add", input, indices, source, axis)
+    local state = assert(tensor.state(input), "scatter_add expects an input tensor")
+    return registry.call("scatter_add", input, indices, source, normalize_axis(axis, #state.shape, "scatter_add"))
 end
 
 local function expand_if_needed(input, current, target)
@@ -241,7 +252,7 @@ local function take_along_axis(input, axis, indices)
     local source = assert(tensor.state(input), "take_along_axis expects an input tensor")
     local index = assert(tensor.state(indices), "take_along_axis expects an index tensor")
     local rank = #source.shape
-    layout.index(axis, rank, "take_along_axis axis")
+    axis = normalize_axis(axis, rank, "take_along_axis")
     assert(#index.shape == rank, "take_along_axis expects input and indices with the same rank")
 
     local source_shape, index_shape = layout.copy(source.shape), layout.copy(index.shape)

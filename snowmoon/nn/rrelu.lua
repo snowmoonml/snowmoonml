@@ -73,8 +73,19 @@ end
 function rrelu.rrelu(input, options)
     local training = options ~= nil and options.training
     local lower, upper, seed, generator = settings(options, true)
+    if training ~= true then
+        local state = assert(tensor.state(input), "RReLU expects a tensor")
+        local format = state.buffer.dtype
+        assert(format == "float32" or format == "float64" or format == "bfloat16",
+            "RReLU expects a float32, float64, or bfloat16 tensor")
+        local narrow = format == "bfloat16"
+        local value = narrow and input:cast("float32") or input
+        local slope = (lower + upper) * 0.5
+        local result = registry.call("where", registry.call("le", 0, value), value, value * slope)
+        return narrow and result:cast("bfloat16") or result
+    end
     local layer = rrelu.RReLU({ lower = lower, upper = upper, seed = seed, generator = generator })
-    if training == true then layer:train() else layer:eval() end
+    layer:train()
     return layer(input)
 end
 

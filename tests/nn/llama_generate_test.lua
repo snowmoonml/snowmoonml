@@ -91,11 +91,17 @@ local precision64 = run_generate("--precision float64")
 assert(precision64 ~= "" and not precision64:find("traceback", 1, true)
     and precision64:sub(1, 1) == "a", "Llama float64 generation failed: " .. precision64)
 if device == "cuda" then
+    local supports_bf16 = require("snowmoon.backend.cuda.matmul").supports_fast_bfloat16()
     for _, precision in ipairs({ "bfloat16", "bfloat16_activations" }) do
         local result = run_generate("--precision " .. precision)
-        assert(result ~= "" and not result:find("traceback", 1, true),
-            "Llama " .. precision .. " generation failed: " .. result)
-        assert(result:sub(1, 1) == "a", "generated text should retain the prompt in " .. precision)
+        if supports_bf16 then
+            assert(result ~= "" and not result:find("traceback", 1, true),
+                "Llama " .. precision .. " generation failed: " .. result)
+            assert(result:sub(1, 1) == "a", "generated text should retain the prompt in " .. precision)
+        else
+            assert(result:find("requires CUDA compute capability 8.0 or newer", 1, true),
+                "Llama " .. precision .. " should reject unsupported CUDA hardware: " .. result)
+        end
     end
 else
     local rejected = run_generate("--precision bfloat16")

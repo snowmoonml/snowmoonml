@@ -10,6 +10,12 @@ void cblas_sgemm(int layout, int trans_a, int trans_b, int rows, int columns, in
     float alpha, const float *a, int lda, const float *b, int ldb, float beta, float *output, int ldc);
 void cblas_dgemm(int layout, int trans_a, int trans_b, int rows, int columns, int inner,
     double alpha, const double *a, int lda, const double *b, int ldb, double beta, double *output, int ldc);
+float cblas_sdot(int n, const float *x, int incx, const float *y, int incy);
+double cblas_ddot(int n, const double *x, int incx, const double *y, int incy);
+float cblas_snrm2(int n, const float *x, int incx);
+double cblas_dnrm2(int n, const double *x, int incx);
+float cblas_sasum(int n, const float *x, int incx);
+double cblas_dasum(int n, const double *x, int incx);
 const char *openblas_get_config(void);
 ]]
 
@@ -38,6 +44,47 @@ local function matmul(output, plan, left, right)
     return true
 end
 
+local function finite_result(value)
+    value = tonumber(value)
+    if value == value and math.abs(value) < math.huge then return value end
+end
+
+local function dot(format, left, left_offset, right, right_offset, count)
+    if count > 2147483647 then return nil end
+    if count == 0 then return 0 end
+    local value
+    if format == "float64" then
+        value = blas.cblas_ddot(count, left + left_offset, 1, right + right_offset, 1)
+    else
+        value = blas.cblas_sdot(count, left + left_offset, 1, right + right_offset, 1)
+    end
+    return finite_result(value)
+end
+
+local function nrm2(format, data, offset, count)
+    if count > 2147483647 then return nil end
+    if count == 0 then return 0 end
+    local value
+    if format == "float64" then
+        value = blas.cblas_dnrm2(count, data + offset, 1)
+    else
+        value = blas.cblas_snrm2(count, data + offset, 1)
+    end
+    return finite_result(value)
+end
+
+local function asum(format, data, offset, count)
+    if count > 2147483647 then return nil end
+    if count == 0 then return 0 end
+    local value
+    if format == "float64" then
+        value = blas.cblas_dasum(count, data + offset, 1)
+    else
+        value = blas.cblas_sasum(count, data + offset, 1)
+    end
+    return finite_result(value)
+end
+
 -- Keep the mixed integer and float CBLAS call in the FFI interpreter on arm64.
 if jit.arch == "arm64" then jit.off(matmul) end
-return { matmul = matmul, library = blas }
+return { matmul = matmul, dot = dot, nrm2 = nrm2, asum = asum, library = blas }

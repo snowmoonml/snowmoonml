@@ -2,6 +2,30 @@
 
 The benchmark uses six layers, width 384, six heads, 256-character contexts, float32 and an effective batch of 64. The matched run exports Snowmoon's initialized weights and sampled batches for LibTorch 2.10.0 and disables dropout and TF32. The Snowmoon sweep and profile use the training recipe's 20% dropout. Changing the microbatch size changes the assigned dropout masks, so compare losses before and after a change at the same microbatch size. Throughput counts training tokens and excludes validation and checkpoint writes. The allocator peaks cover training and validation in the same process. LibTorch reads its fixture during the timed loop, while Snowmoon samples from its loaded corpus.
 
+`quality_report.lua` checks the validation cadence, token budget, and both
+checkpoint records for one training invocation. `--validation-every` sets
+the validation cadence independently of `--checkpoint-every`. Training
+also validates at the start and end of each invocation. The report compares
+exact losses, gives the first update that reached the target, and separates
+training, validation, and observed wall time. The allocator peaks include
+training and validation in the same process.
+
+```sh
+set -o pipefail
+luajit examples/tiny_gpt/shakespeare_char.lua --device cuda --microbatch 8 \
+  --matmul-precision bfloat16 --steps 1750 --validation-batches 200 \
+  --checkpoint final.chk --best-checkpoint best.chk |
+  luajit benchmarks/shakespeare_char/timestamp_quality.lua >timed.log
+luajit benchmarks/shakespeare_char/quality_report.lua timed.log best.chk 1750 1.47 final.chk
+```
+
+For a report on a resumed segment, save its best checkpoint to a new file
+and pass the final update number as the update target. The report counts
+training tokens from the resume point. A Lua error during validation still
+saves the latest training state when a checkpoint is due. Historical
+256-context, 200-batch logs can use the original four-argument report with
+their best checkpoint.
+
 ## Success criteria
 
 | Check | Pass condition |
@@ -21,6 +45,7 @@ Run from the repository root. The checkpoint test is included in `make test` and
 make luajit
 runner="build/luajit/$(cat third-party/luajit.commit)/install/bin/luajit"
 sh tests/training/shakespeare_char.sh "$runner" cpu
+sh tests/training/shakespeare_quality.sh "$runner"
 ```
 
 The Modal launcher uses the JavaScript SDK already installed in `build/modal/node_modules`, a local `build/tiny-shakespeare.txt`, and a prepared parent image with pinned LuaJIT, LibTorch CUDA 12.6, and Nsight Systems. `prepare` builds on CPU. The benchmark uses an A10G by default and terminates its sandbox after the command completes.

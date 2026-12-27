@@ -44,9 +44,19 @@ end, function(g, node)
     return gradients.reshape(g, node.arguments[1]:shape())
 end)
 
+local function normalize_axis(axis, rank)
+    if type(axis) == "number" and axis < 0 and math.abs(axis) < 2^53 and axis % 1 == 0 then
+        return rank + axis + 1
+    end
+    return axis
+end
+
 local function permutation(input, axes)
     local rank = #input.shape
     assert(layout.dense_length(axes, "axes") == rank, "permute needs one axis per dimension")
+    local normalized = {}
+    for index = 1, rank do normalized[index] = normalize_axis(axes[index], rank) end
+    axes = normalized
     local shape, strides, inverse = {}, {}, {}
     for index, axis in ipairs(axes) do
         layout.index(axis, rank, "dimension")
@@ -68,6 +78,7 @@ end, undo_permutation)
 register("transpose", 2, function(inputs, first, second)
     local input = inputs[1]
     local rank = #input.shape
+    first, second = normalize_axis(first, rank), normalize_axis(second, rank)
     layout.index(first, rank, "dimension")
     layout.index(second, rank, "dimension")
     local axes = {}
@@ -100,8 +111,10 @@ end
 
 register("select", 2, function(inputs, axis, index)
     local input = inputs[1]
+    axis = normalize_axis(axis, #input.shape)
     layout.index(axis, #input.shape, "dimension")
     local extent = input.shape[axis]
+    index = normalize_axis(index, extent)
     layout.index(index, extent, "index")
     local shape, strides = layout.copy(input.shape), layout.copy(input.strides)
     table.remove(shape, axis)
@@ -126,6 +139,7 @@ end
 
 register("slice", 4, function(inputs, axis, first, last, step)
     local input = inputs[1]
+    axis = normalize_axis(axis, #input.shape)
     layout.index(axis, #input.shape, "dimension")
     local extent = input.shape[axis]
     first = first == nil and 1 or first

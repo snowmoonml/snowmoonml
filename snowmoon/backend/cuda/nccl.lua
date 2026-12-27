@@ -29,8 +29,10 @@ int usleep(unsigned int usec);
 local nccl, methods = {}, {}
 local library
 local uint8, int32 = 1, 2
-local sum, max, avg, in_progress = 0, 2, 4, 7
+local sum, product, max, min, avg, in_progress = 0, 1, 2, 3, 4, 7
+local operations = { sum = sum, average = avg, product = product, max = max, min = min }
 local datatypes = { bfloat16 = 9, float32 = 7, float64 = 8, int32 = 2, int64 = 4 }
+local datatype_bytes = { bfloat16 = 2, float32 = 4, float64 = 8, int32 = 4, int64 = 8 }
 local timeout = 60
 
 local function check(lib, status, operation)
@@ -133,10 +135,15 @@ function methods:control(pointer, count, maximum)
 end
 
 function methods:average(pointer, count, dtype)
+    self:all_reduce(pointer, count, dtype, "average")
+end
+
+function methods:all_reduce(pointer, count, dtype, operation)
     local comm = active(self)
     if count == 0 then return end
+    local op = assert(operations[operation or "sum"], "unsupported NCCL reduction operation")
     submitted(self, "ncclAllReduce", self.lib.ncclAllReduce(pointer, pointer, count,
-        assert(datatypes[dtype]), avg, comm, stream.handle()))
+        assert(datatypes[dtype]), op, comm, stream.handle()))
 end
 
 function methods:all_gather(source, destination, count, dtype)
@@ -158,6 +165,56 @@ function methods:reduce_scatter_sum(source, destination, count, dtype)
     if count == 0 then return end
     submitted(self, "ncclReduceScatter", self.lib.ncclReduceScatter(source, destination, count,
         assert(datatypes[dtype]), sum, comm, stream.handle()))
+end
+
+function methods:reduce_scatter_product(source, destination, count, dtype)
+    local comm = active(self)
+    if count == 0 then return end
+    submitted(self, "ncclReduceScatter", self.lib.ncclReduceScatter(source, destination, count,
+        assert(datatypes[dtype]), product, comm, stream.handle()))
+end
+
+function methods:send(pointer, count, dtype, peer)
+    local comm = active(self)
+    if count == 0 then return end
+    submitted(self, "ncclSend", self.lib.ncclSend(pointer, count, assert(datatypes[dtype]), peer, comm, stream.handle()))
+end
+
+function methods:recv(pointer, count, dtype, peer)
+    local comm = active(self)
+    if count == 0 then return end
+    submitted(self, "ncclRecv", self.lib.ncclRecv(pointer, count, assert(datatypes[dtype]), peer, comm, stream.handle()))
+end
+
+function methods:all_to_all(source, destination, count, dtype, rank, size)
+    local comm = active(self)
+    if count == 0 then return end
+    local dt = assert(datatypes[dtype])
+    local chunk_bytes = count * assert(datatype_bytes[dtype])
+    local source_bytes = ffi.cast("uint8_t *", source)
+    local destination_bytes = ffi.cast("uint8_t *", destination)
+    local lib = self.lib
+    local status = lib.ncclGroupStart()
+    if status ~= 0 then check(lib, status, "ncclGroupStart") end
+    if rank ~= nil and status == 0 then
+        for peer = 0, size - 1 do
+            if peer ~= rank then
+                status = lib.ncclSend(source_bytes + peer * chunk_bytes, count, dt, peer, comm, stream.handle())
+                if status ~= 0 then break end
+            end
+        end
+        if status == 0 then
+            for peer = 0, size - 1 do
+                if peer ~= rank then
+                    status = lib.ncclRecv(destination_bytes + peer * chunk_bytes, count, dt, peer, comm, stream.handle())
+                    if status ~= 0 then break end
+                end
+            end
+        end
+    end
+    local end_status = lib.ncclGroupEnd()
+    if status == 0 then status = end_status end
+    if status ~= 0 then finish(self, "ncclAllToAll", status) end
 end
 
 function methods:ring_exchange(source, destination, count, dtype, send_peer, receive_peer)

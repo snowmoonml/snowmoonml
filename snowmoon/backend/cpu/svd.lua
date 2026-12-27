@@ -3,6 +3,7 @@
 
 local cpu = {}
 local cpu_eigh = require("snowmoon.backend.cpu.eigh")
+local lapack = require("snowmoon.backend.cpu.lapack")
 
 local function rotation(alpha, beta, gamma)
     if gamma == 0 then return 1, 0 end
@@ -448,6 +449,9 @@ local function gram_values(input, singular, batches, input_rows, input_columns, 
 end
 
 function cpu.values(input, singular, batches, input_rows, input_columns, sweeps, tolerance)
+    if lapack.svd_values(input, singular, batches, input_rows, input_columns, sweeps, tolerance) then
+        return true
+    end
     local source, source_offset = input.buffer.data, input.offset
     local scales = {}
     for batch = 0, batches - 1 do
@@ -469,6 +473,10 @@ function cpu.values(input, singular, batches, input_rows, input_columns, sweeps,
 end
 
 function cpu.run(input, left, singular, right_transposed, batches, input_rows, input_columns, sweeps, tolerance)
+    if lapack.svd(input, left, singular, right_transposed, batches, input_rows, input_columns,
+        sweeps, tolerance) then
+        return true
+    end
     local source = input.buffer.data
     local source_offset = input.offset
     for batch = 0, batches - 1 do

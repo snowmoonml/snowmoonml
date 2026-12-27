@@ -2,16 +2,28 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local Module = require("snowmoon.nn.module")
+local capture = require("snowmoon.core.capture")
 local pool = require("snowmoon.ops.primitives.embedding_bag")
 local parameter = require("snowmoon.nn.parameter")
 local binding = require("snowmoon.nn.parameter_binding")
-local op = require("snowmoon.ops.registry").call
+local precision = require("snowmoon.core.precision")
+local registry = require("snowmoon.ops.registry")
+local replay = require("snowmoon.core.replay")
+local op = registry.call
 local random = require("snowmoon.core.random")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 local fields = { seed = true, device = true, padding_index = true, weight = true, dtype = true }
 local bag_fields = { seed = true, device = true, padding_index = true, weight = true, mode = true, dtype = true }
 local functional_fields = { mode = true, padding_index = true, per_sample_weights = true }
+
+local function storage_cast(weight, output)
+    local state = tensor.state(weight)
+    local storage = precision.activation_storage(state.buffer.device, state.buffer.dtype,
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+    return storage and output:cast(storage) or output
+end
 
 local function forward(self, indices)
     local weight = self.weight
@@ -20,10 +32,10 @@ local function forward(self, indices)
         local result = self.zero_padding
             and op("embedding_lookup", weight, indices, true)
             or op("embedding_lookup", weight, indices)
-        return result:cast("bfloat16")
+        return storage_cast(self.weight, result:cast("bfloat16"))
     end
-    if self.zero_padding then return op("embedding_lookup", weight, indices, true) end
-    return op("embedding_lookup", weight, indices)
+    if self.zero_padding then return storage_cast(self.weight, op("embedding_lookup", weight, indices, true)) end
+    return storage_cast(self.weight, op("embedding_lookup", weight, indices))
 end
 
 local function make(name, run, classes, width, seed, device, options, allowed)
@@ -78,9 +90,10 @@ end
 local function bag_forward(self, ids, offsets, per_sample_weights)
     if self.weight:dtype() == "bfloat16" then
         local result = pool(self.weight:cast("float32"), ids, offsets, self.mode, self.zero_padding, per_sample_weights)
-        return result:cast("bfloat16")
+        return storage_cast(self.weight, result:cast("bfloat16"))
     end
-    return pool(self.weight, ids, offsets, self.mode, self.zero_padding, per_sample_weights)
+    return storage_cast(self.weight,
+        pool(self.weight, ids, offsets, self.mode, self.zero_padding, per_sample_weights))
 end
 
 local embedding = {}
@@ -104,10 +117,11 @@ function embedding.apply_bag(weight, ids, offsets, options)
     assert(options.padding_index == nil or options.padding_index == 0, "EmbeddingBag padding_index must be 0")
     local weight_state = assert(tensor.state(weight), "embedding_bag expects a weight tensor")
     if weight_state.buffer.dtype == "bfloat16" then
-        return pool(weight:cast("float32"), ids, offsets, pooling_mode(options), options.padding_index == 0,
-            options.per_sample_weights):cast("bfloat16")
+        return storage_cast(weight, pool(weight:cast("float32"), ids, offsets, pooling_mode(options),
+            options.padding_index == 0, options.per_sample_weights):cast("bfloat16"))
     end
-    return pool(weight, ids, offsets, pooling_mode(options), options.padding_index == 0, options.per_sample_weights)
+    return storage_cast(weight, pool(weight, ids, offsets, pooling_mode(options),
+        options.padding_index == 0, options.per_sample_weights))
 end
 
 return embedding

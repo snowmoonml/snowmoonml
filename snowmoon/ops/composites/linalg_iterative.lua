@@ -105,21 +105,33 @@ end
 local function prepare(context, matrix, right_hand_side, options, name, defaults)
     capture.require_eager("linalg." .. name)
     replay.reject("linalg." .. name)
-    local matrix_state = require_float_tensor(matrix, "linalg." .. name)
-    local rank = #matrix_state.shape
-    assert(rank >= 2 and matrix_state.shape[rank - 1] == matrix_state.shape[rank]
-        and matrix_state.shape[rank] > 0,
-        "linalg." .. name .. " matrix must be a nonempty square 2D tensor or batched square matrix on the trailing two dimensions")
-    local n = matrix_state.shape[rank]
-    local batch_shape = {}
-    for axis = 1, rank - 2 do
-        assert(matrix_state.shape[axis] > 0, "linalg." .. name .. " batch dimensions must be positive")
-        batch_shape[axis] = matrix_state.shape[axis]
+    local matrix_operator
+    local matrix_state
+    local batch_shape, batched, batches, n
+    local rhs_basic = require_float_tensor(right_hand_side, "linalg." .. name)
+    if type(matrix) == "function" then
+        assert(#rhs_basic.shape == 1 or (#rhs_basic.shape == 2 and rhs_basic.shape[2] >= 1),
+            "linalg." .. name .. " matrix-free solver requires a vector or 2D matrix right_hand_side")
+        assert(rhs_basic.shape[1] > 0, "linalg." .. name .. " matrix-free right_hand_side must be nonempty")
+        matrix_operator = matrix
+        matrix_state = { buffer = rhs_basic.buffer }
+        n, batch_shape, batched, batches = rhs_basic.shape[1], {}, false, 1
+    else
+        matrix_state = require_float_tensor(matrix, "linalg." .. name)
+        local rank = #matrix_state.shape
+        assert(rank >= 2 and matrix_state.shape[rank - 1] == matrix_state.shape[rank]
+            and matrix_state.shape[rank] > 0,
+            "linalg." .. name .. " matrix must be a nonempty square 2D tensor or batched square matrix on the trailing two dimensions")
+        n = matrix_state.shape[rank]
+        batch_shape = {}
+        for axis = 1, rank - 2 do
+            assert(matrix_state.shape[axis] > 0, "linalg." .. name .. " batch dimensions must be positive")
+            batch_shape[axis] = matrix_state.shape[axis]
+        end
+        batched = #batch_shape > 0
+        batches = 1
+        for axis = 1, #batch_shape do batches = batches * batch_shape[axis] end
     end
-    local batched = #batch_shape > 0
-    local batches = 1
-    for axis = 1, #batch_shape do batches = batches * batch_shape[axis] end
-    require_float_tensor(right_hand_side, "linalg." .. name)
     local expanded, vector, width = normalize_rhs(right_hand_side, matrix_state, batch_shape, n,
         "linalg." .. name, "right_hand_side")
     if options == nil then options = {} end
@@ -141,7 +153,9 @@ local function prepare(context, matrix, right_hand_side, options, name, defaults
     end
     local preconditioner = options.preconditioner
     local diagonal
-    if preconditioner == "jacobi" then
+    if preconditioner == "jacobi" and matrix_operator ~= nil then
+        error("linalg." .. name .. " jacobi preconditioner requires a tensor matrix", 2)
+    elseif preconditioner == "jacobi" then
         diagonal = linalg_vectors.diagonal(matrix)
         assert(diagonal:isfinite():all():get() and diagonal:abs():min():get() > 0,
             "linalg." .. name .. " jacobi preconditioner requires nonzero finite diagonal")
@@ -170,9 +184,21 @@ local function prepare(context, matrix, right_hand_side, options, name, defaults
                 or ("linalg." .. name .. " x0 must be a matrix matching the matrix"))
     end
     local flat_matrix = matrix
-    if batched then
+    if matrix_operator ~= nil then
+        flat_matrix = nil
+    elseif batched then
         if not layout.is_contiguous(matrix_state) then flat_matrix = matrix:contiguous() end
         flat_matrix = flat_matrix:reshape({ batches, n, n })
+    end
+    local function apply_operator(x)
+        local result = matrix_operator(x)
+        local state = assert(tensor.state(result), "linalg." .. name .. " matrix operator must return a tensor")
+        assert(state.buffer.device == matrix_state.buffer.device
+            and state.buffer.dtype == matrix_state.buffer.dtype,
+            "linalg." .. name .. " matrix operator must return a tensor sharing right-hand side dtype and device")
+        assert(layout.same_shape(state.shape, x:shape()),
+            "linalg." .. name .. " matrix operator must return a tensor matching the input shape")
+        return result
     end
     local flat_rhs = flatten_batches(expanded, batched, batches, vector, n, width)
     local flat_x0 = expanded_x0 and flatten_batches(expanded_x0, batched, batches, vector, n, width) or nil
@@ -183,8 +209,9 @@ local function prepare(context, matrix, right_hand_side, options, name, defaults
         return function(residual) return residual / row end
     end
     local function matrix_at(batch)
-        if batched then return flat_matrix:select(1, batch) end
-        return flat_matrix
+        if matrix_operator ~= nil then return apply_operator end
+        local value = batched and flat_matrix:select(1, batch) or flat_matrix
+        return function(x) return registry.call("matmul", value, x) end
     end
     return {
         name = "linalg." .. name, matrix_state = matrix_state, n = n, batch_shape = batch_shape,
@@ -192,6 +219,8 @@ local function prepare(context, matrix, right_hand_side, options, name, defaults
         max_iterations = max_iterations, tolerance = tolerance, restart = restart,
         flat_matrix = flat_matrix, flat_rhs = flat_rhs, flat_x0 = flat_x0,
         matrix_at = matrix_at, apply_for = apply_for,
+        device = matrix_state.buffer.device, format = matrix_state.buffer.dtype,
+        matrix_free = matrix_operator ~= nil,
     }
 end
 
@@ -244,9 +273,8 @@ local function run_batched(context, solve, fixed)
     return result, total_iterations, max_residual
 end
 
-local function make_preconditioner(name, n, matrix_state, apply)
+local function make_preconditioner(name, n, device, format, apply)
     if apply == nil then return function(residual) return residual end end
-    local device, format = matrix_state.buffer.device, matrix_state.buffer.dtype
     return function(residual)
         local result = apply(residual)
         local state = assert(tensor.state(result), name .. " preconditioner must return a tensor")
@@ -258,11 +286,10 @@ local function make_preconditioner(name, n, matrix_state, apply)
     end
 end
 
-local function solve_bicgstab(matrix, right_hand_side, x0, apply, context)
+local function solve_bicgstab(apply_matrix, right_hand_side, x0, apply, context)
     local name, n = context.name, context.n
-    local matrix_state = tensor.state(matrix)
-    local device, format = matrix_state.buffer.device, matrix_state.buffer.dtype
-    local apply_preconditioner = make_preconditioner(name, n, matrix_state, apply)
+    local device, format = context.device, context.format
+    local apply_preconditioner = make_preconditioner(name, n, device, format, apply)
     local function finite(value, label)
         assert(value == value and math.abs(value) < math.huge,
             name .. " breakdown: " .. label .. " is non-finite")
@@ -275,7 +302,7 @@ local function solve_bicgstab(matrix, right_hand_side, x0, apply, context)
         x = x0
     end
     local residual = x0 == nil and right_hand_side
-        or (right_hand_side - registry.call("matmul", matrix, x))
+        or (right_hand_side - apply_matrix(x))
     local initial_norm = norm(residual, name)
     local rhs_norm = norm(right_hand_side, name)
     if initial_norm == 0 then return x, 0, 0 end
@@ -307,7 +334,7 @@ local function solve_bicgstab(matrix, right_hand_side, x0, apply, context)
             direction = residual + (direction - vector * omega) * beta
         end
         local preconditioned = apply_preconditioner(direction)
-        vector = registry.call("matmul", matrix, preconditioned)
+        vector = apply_matrix(preconditioned)
         local denominator = finite(dot(shadow, vector), "shadow residual dot product")
         assert(denominator ~= 0, name .. " breakdown: shadow residual dot product is zero")
         alpha = finite(rho / denominator, "alpha")
@@ -318,7 +345,7 @@ local function solve_bicgstab(matrix, right_hand_side, x0, apply, context)
             break
         end
         local intermediate_preconditioned = apply_preconditioner(intermediate)
-        local product = registry.call("matmul", matrix, intermediate_preconditioned)
+        local product = apply_matrix(intermediate_preconditioned)
         local product_squared = finite(dot(product, product), "product squared norm")
         if product_squared == 0 then
             error(name .. " breakdown: product squared norm is zero", 0)
@@ -331,8 +358,7 @@ local function solve_bicgstab(matrix, right_hand_side, x0, apply, context)
         rho_old = rho
     end
     x = x + correction * residual_scale
-    local final_residual = norm(right_hand_side:detach()
-        - registry.call("matmul", matrix:detach(), x:detach()), name)
+    local final_residual = norm(right_hand_side:detach() - apply_matrix(x:detach()), name)
     return x, iterations, final_residual
 end
 
@@ -343,11 +369,10 @@ function iterative.bicgstab(matrix, right_hand_side, options)
     return run_batched(context, solve_bicgstab)
 end
 
-local function solve_gmres(matrix, right_hand_side, x0, apply, context)
+local function solve_gmres(apply_matrix, right_hand_side, x0, apply, context)
     local name, n = context.name, context.n
-    local matrix_state = tensor.state(matrix)
-    local device, format = matrix_state.buffer.device, matrix_state.buffer.dtype
-    local apply_preconditioner = make_preconditioner(name, n, matrix_state, apply)
+    local device, format = context.device, context.format
+    local apply_preconditioner = make_preconditioner(name, n, device, format, apply)
     local function finite(value, label)
         assert(value == value and math.abs(value) < math.huge,
             name .. " breakdown: " .. label .. " is non-finite")
@@ -360,7 +385,7 @@ local function solve_gmres(matrix, right_hand_side, x0, apply, context)
         x = x0
     end
     local residual = x0 == nil and right_hand_side
-        or (right_hand_side - registry.call("matmul", matrix, x))
+        or (right_hand_side - apply_matrix(x))
     local initial_norm = norm(residual, name)
     local rhs_norm = norm(right_hand_side, name)
     if initial_norm == 0 then return x, 0, 0 end
@@ -378,7 +403,7 @@ local function solve_gmres(matrix, right_hand_side, x0, apply, context)
             iterations = iterations + 1
             local vector = basis[column]
             local preconditioned = apply_preconditioner(vector)
-            local work = registry.call("matmul", matrix, preconditioned)
+            local work = apply_matrix(preconditioned)
             hessenberg[column] = hessenberg[column] or {}
             for row = 1, column do
                 local value = finite(dot(work, basis[row]), "Arnoldi inner product")
@@ -430,7 +455,7 @@ local function solve_gmres(matrix, right_hand_side, x0, apply, context)
             update = update and update + part or part
         end
         x = x + apply_preconditioner(update)
-        residual = right_hand_side - registry.call("matmul", matrix, x)
+        residual = right_hand_side - apply_matrix(x)
         final_residual = norm(residual, name)
         if final_residual <= context.tolerance * rhs_norm then break end
     end

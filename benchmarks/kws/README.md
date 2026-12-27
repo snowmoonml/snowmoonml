@@ -56,6 +56,13 @@ confidence, and checkpoint update. Compare predictions with the third
 column of `predictions.tsv`. The second column records the true label.
 The bundle includes attribution for the selected clips. [Speech Commands dataset](https://research.google/blog/launching-the-speech-commands-dataset/)
 
+To replay the bundle during package qualification, set
+`SNOWMOON_RELEASE_KWS_BUNDLE` to its absolute path and
+`SNOWMOON_RELEASE_KWS_BUNDLE_SHA256` to the expected digest. The installed
+CPU launcher compares every WAV's predicted label and confidence with the
+archived prediction table and verifies that all predictions use the same
+checkpoint step.
+
 ## Batch 41 L4 release rehearsal
 
 The uninterrupted and restarted runs both reached **89.00% top-1 accuracy**

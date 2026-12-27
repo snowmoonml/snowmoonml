@@ -132,5 +132,31 @@ return function(device)
         nx.from_pretrained(directory, { extra = true })
     end)
     assert(os.execute("rm -rf '" .. directory .. "'"))
+
+    local pythia_directory = os.getenv("SNOWMOON_PYTHIA14M_DIR")
+    if pythia_directory ~= nil and pythia_directory ~= "" then
+        local pythia = require("tests.fixtures.pythia14m_reference")
+        local real = nx.from_pretrained(pythia_directory, { device = device })
+        assert(real.config.vocab_size == 50304 and real.config.hidden_size == 128
+            and real.config.num_hidden_layers == 6 and real.config.dtype == "float32")
+        local real_ids = sm.indices(pythia.input_ids, { 1, #pythia.input_ids },
+            { device = device, dtype = "int64" })
+        local real_logits = sm.no_grad(function() return real(real_ids) end)
+        assert(table.concat(real_logits:shape(), "x") == "1x4x50304")
+        assert(real_logits:isfinite():all():get())
+        local last_row = real_logits:select(1, 1):select(1, #pythia.input_ids)
+        for index, position in ipairs(pythia.positions) do
+            local actual = last_row:select(1, position + 1):item()
+            local expected = pythia.row4_values[index]
+            assert(math.abs(actual - expected) <= 1e-3,
+                ("Pythia-14M logit at column %d: expected %.8f, got %.8f"):format(
+                    position, expected, actual))
+        end
+        local top = last_row:max():get()
+        assert(math.abs(top - pythia.top1_score) <= 1e-3,
+            ("Pythia-14M top logit: expected %.8f, got %.8f"):format(pythia.top1_score, top))
+        print("PASS " .. device .. " Pythia-14M real pretrained NumPy parity")
+    end
+
     print("PASS " .. device .. " GPT-NeoX config, HF mapping, NumPy logits, masks, KV cache, compiled forward, and persistence")
 end

@@ -84,7 +84,7 @@ local criteria = require("snowmoon.nn.criterion")
 local pad = require("snowmoon.ops.primitives.pad")
 local splitting = require("snowmoon.ops.primitives.split")
 local ctc_loss = require("snowmoon.ops.composites.ctc")
-local ctc_decode = require("snowmoon.nn.ctc_decode")
+local ctc_decode = require("snowmoon.nn.ctc_decode"); local ctc_beam_decode = require("snowmoon.nn.ctc_beam_decode")
 local dropout = require("snowmoon.ops.composites.dropout")
 local Dropout = require("snowmoon.nn.dropout")
 local alpha_dropout = require("snowmoon.nn.alpha_dropout")
@@ -98,7 +98,7 @@ local transforms = require("snowmoon.ops.composites.transforms")
 local inplace = require("snowmoon.ops.composites.inplace")
 local shape_ops = require("snowmoon.ops.composites.shape")
 local activation_linear = require("snowmoon.nn.activation_linear")
-local softmax = require("snowmoon.ops.composites.softmax")
+local softmax = require("snowmoon.nn.softmax")
 local logsumexp = require("snowmoon.ops.composites.logsumexp").apply
 local SGD = require("snowmoon.optim.sgd")
 local Adam = require("snowmoon.optim.adam")
@@ -223,7 +223,7 @@ tensor.bind("clamp_max_", inplace.clamp_max_)
 tensor.bind("masked_fill_", inplace.masked_fill_)
 tensor.bind("masked_scatter_", inplace.masked_scatter_)
 tensor.bind("logical_not_", inplace.logical_not_)
-tensor.bind("square_", inplace.square_)
+tensor.bind("square_", inplace.square_); tensor.bind("relu_", inplace.relu_); tensor.bind("sigmoid_", inplace.sigmoid_); tensor.bind("tanh_", inplace.tanh_); tensor.bind("exp_", inplace.exp_); tensor.bind("log_", inplace.log_); tensor.bind("sqrt_", inplace.sqrt_); tensor.bind("abs_", inplace.abs_); tensor.bind("neg_", inplace.neg_); tensor.bind("argwhere", movement.argwhere)
 tensor.bind("rsqrt_", inplace.rsqrt_)
 tensor.bind("floor_", inplace.floor_)
 tensor.bind("ceil_", inplace.ceil_)
@@ -493,7 +493,7 @@ local api = registry.export({
     deg2rad_ = inplace.deg2rad_, rad2deg_ = inplace.rad2deg_,
     copysign_ = inplace.copysign_, heaviside_ = inplace.heaviside_, xlogy_ = inplace.xlogy_,
     logical_and_ = inplace.logical_and_, logical_or_ = inplace.logical_or_,
-    logical_xor_ = inplace.logical_xor_, hypot_ = inplace.hypot_, lerp_ = inplace.lerp_,
+    logical_xor_ = inplace.logical_xor_, hypot_ = inplace.hypot_, lerp_ = inplace.lerp_, relu_ = inplace.relu_, sigmoid_ = inplace.sigmoid_, tanh_ = inplace.tanh_, exp_ = inplace.exp_, log_ = inplace.log_, sqrt_ = inplace.sqrt_, abs_ = inplace.abs_, neg_ = inplace.neg_,
     addcmul_ = inplace.addcmul_, addcdiv_ = inplace.addcdiv_,
     logit = transforms.logit, count_nonzero = transforms.count_nonzero,
     finfo = inspect.finfo, iinfo = inspect.iinfo,
@@ -535,7 +535,7 @@ local api = registry.export({
     rrelu = rrelu_nn.rrelu, batch_norm = batch_norm_fn,
     gelu_linear = activation_linear.gelu, relu_linear = activation_linear.relu,
     silu_linear = activation_linear.silu, resize2d = resize2d,
-    rope = rope.apply, rope_tables = rope.tables, ctc_decode = ctc_decode,
+    rope = rope.apply, rope_tables = rope.tables, ctc_decode = ctc_decode, ctc_beam_decode = ctc_beam_decode,
     quantize_linear = require("snowmoon.nn.quantized_linear").from_weight,
     count_parameters = function(model, trainable)
         assert(type(model) == "table" and type(model.num_parameters) == "function",
@@ -582,7 +582,7 @@ local api = registry.export({
     clone = transfer.clone, to_table = transfer.to_table,
     indices = tensor.new_indices, gather = indexed.gather, take_along_axis = indexed.take_along_axis,
     topk = order.topk, sort = order.sort, argsort = order.argsort,
-    nonzero = nonzero,
+    nonzero = nonzero, argwhere = movement.argwhere,
     pad = pad,
     scatter = indexed.scatter, scatter_add = indexed.scatter_add, concat = joining.concat, stack = joining.stack,
     split = splitting.split, chunk = splitting.chunk,
@@ -803,7 +803,7 @@ local api = registry.export({
         Upsample = upsample.Upsample,
         Unflatten = container_extra.Unflatten,
         Permute = container_extra.Permute, Reshape = container_extra.Reshape,
-        ctc_loss = ctc_loss, ctc_decode = ctc_decode,
+        ctc_loss = ctc_loss, ctc_decode = ctc_decode, ctc_beam_decode = ctc_beam_decode,
     },
     optim = { SGD = SGD, Adam = Adam, AdamW = AdamW,
         Adamax = require("snowmoon.optim.adamax"),
@@ -861,7 +861,7 @@ local api = registry.export({
         lines_write = require("snowmoon.data.writers").lines_write, bytes_write = require("snowmoon.data.writers").bytes_write,
         chat = chat_data,
         bytes = require("snowmoon.data.bytes"), prefetch = require("snowmoon.data.prefetch"),
-        wav = wav, log_mel = log_mel, word_errors = word_errors, webdataset = require("snowmoon.data.webdataset") },
+        wav = wav, log_mel = log_mel, word_errors = word_errors, webdataset = require("snowmoon.data.webdataset"), npy = require("snowmoon.data.npy") },
     tokenizer = tokenizer,
     eval = evaluation,
     diagnostics = diagnostics,

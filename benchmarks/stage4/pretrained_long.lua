@@ -74,7 +74,7 @@ for layer = 1, model.config.num_layers do
     caches[layer] = sm.nn.KVCache({ batch = 1, heads = model.config.num_heads,
         capacity = reference.sequence_length, key_depth = depth, value_depth = depth, device = device })
 end
-local split = 200
+local split = reference.prefill_split or 200
 local first = sm.no_grad(function()
     return model(ids:slice(2, 1, split), { caches = caches })
 end)

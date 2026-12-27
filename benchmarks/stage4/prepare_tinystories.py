@@ -116,6 +116,7 @@ def main():
         "revision": REVISION,
         "sequence_length": 260,
         "window_size": config["window_size"],
+        "prefill_split": 200,
         "hf_ids": long_hf_ids,
         "engine_ids": [value + 1 for value in long_hf_ids],
         "positions": [{"position": position, **sampled(long_logits[position])} for position in long_positions],
@@ -148,6 +149,7 @@ def main():
     finetune_fixture = {
         "model": REPO,
         "revision": REVISION,
+        "parameter_count": sum(1 for _ in model.parameters()),
         "text": finetune_text,
         "engine_ids": finetune_engine_ids,
         "loss": round(float(finetune_loss.detach()), 9),

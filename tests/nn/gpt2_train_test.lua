@@ -139,12 +139,13 @@ files.atomic_write = write_atomic
 assert(not staged and problem:find("injected GPT-2 config staging failure", 1, true))
 assert(contents(weights) == before_weights and contents(config_path) == before_config,
     "failed GPT-2 config staging changed the old model directory")
-local sharded, shadowed = pcall(gpt2.save_pretrained, model, output, { overwrite = true, max_shard_size = 64 })
-assert(not sharded and shadowed:find("requires a directory without model.safetensors", 1, true))
-assert(contents(weights) == before_weights and contents(config_path) == before_config,
-    "rejected GPT-2 sharded export changed the old model directory")
+local index = gpt2.save_pretrained(model, output, { overwrite = true, max_shard_size = 64 })
+assert(index == output .. "/model.safetensors.index.json" and not files.exists(weights))
+local sharded = gpt2.from_pretrained(output, { device = device })
 local initial = gpt2.from_pretrained(directory, { device = device })
 local probe_ids = sm.indices({ 1, 2, 3, 4 }, { 1, 4 }, { device = device })
+assert((sharded(probe_ids) - model(probe_ids)):abs():max():get() == 0,
+    "default loading should return the newly exported GPT-2 sharded weights")
 local trained_logits = restored(probe_ids)
 assert(trained_logits:isfinite():all():get())
 assert((trained_logits - initial(probe_ids)):abs():max():get() > 1e-3,

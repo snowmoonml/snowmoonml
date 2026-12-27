@@ -29,6 +29,7 @@ local read_optional_json = files.read_optional_json
 local validate_behavior = files.validate_behavior
 local strip_accents = text.strip_accents
 local new_wordpiece = wordpiece.new_wordpiece
+local tokenizer_json = require("snowmoon.data.tokenizer.tokenizer_json")
 
 local function load_bpe(vocab_path, merges_path, options)
     options = load_bpe_options(options)
@@ -165,11 +166,20 @@ local function from_pretrained(directory, options)
     local has_bpe = file_exists(vocab_json_path) and file_exists(merges_path)
     local has_wordpiece = file_exists(vocab_txt_path)
     local has_sentencepiece = #sentencepiece_paths > 0
+    local tokenizer_json_path = join_path(directory, "tokenizer.json")
+    local has_tokenizer_json = file_exists(tokenizer_json_path)
     if kind == "bpe" then
-        assert(file_exists(vocab_json_path), "missing tokenizer vocab.json in " .. directory)
-        assert(file_exists(merges_path), "missing tokenizer merges.txt in " .. directory)
+        if not (file_exists(vocab_json_path) and file_exists(merges_path)) then
+            assert(has_tokenizer_json and not has_wordpiece and not has_sentencepiece,
+                "missing tokenizer vocab.json in " .. directory)
+            return tokenizer_json.load(directory, tokenizer_json_path, "bpe")
+        end
     elseif kind == "wordpiece" then
-        assert(file_exists(vocab_txt_path), "missing tokenizer vocab.txt in " .. directory)
+        if not file_exists(vocab_txt_path) then
+            assert(has_tokenizer_json and not has_bpe and not has_sentencepiece,
+                "missing tokenizer vocab.txt in " .. directory)
+            return tokenizer_json.load(directory, tokenizer_json_path, "wordpiece")
+        end
     elseif kind == "sentencepiece" then
         assert(#sentencepiece_paths > 0, "missing SentencePiece model file in " .. directory)
         assert(#sentencepiece_paths == 1, "ambiguous SentencePiece model files in " .. directory)
@@ -188,11 +198,11 @@ local function from_pretrained(directory, options)
         elseif has_sentencepiece then
             assert(#sentencepiece_paths == 1, "ambiguous SentencePiece model files in " .. directory)
             kind = "sentencepiece"
+        elseif has_tokenizer_json then
+            return tokenizer_json.load(directory, tokenizer_json_path)
         else
-            assert(not file_exists(join_path(directory, "tokenizer.json")),
-                "tokenizer.json files are not supported; provide vocab.json/merges.txt, vocab.txt, or a SentencePiece model")
             error("tokenizer directory " .. directory
-                .. " must contain vocab.json and merges.txt or vocab.txt or a SentencePiece .model file", 2)
+                .. " must contain vocab.json and merges.txt or vocab.txt, tokenizer.json, or a SentencePiece .model file", 2)
         end
     end
     if kind == "sentencepiece" then

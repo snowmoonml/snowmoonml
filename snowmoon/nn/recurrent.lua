@@ -3,6 +3,9 @@
 
 local Dropout = require("snowmoon.nn.dropout")
 local Module = require("snowmoon.nn.module")
+local capture = require("snowmoon.core.capture")
+local precision = require("snowmoon.core.precision")
+local replay = require("snowmoon.core.replay")
 local binding = require("snowmoon.nn.parameter_binding")
 local dtype = require("snowmoon.core.dtype")
 local joining = require("snowmoon.ops.primitives.concat")
@@ -65,29 +68,68 @@ local function input_shape(self, input, rank)
     return shape, source.buffer.device
 end
 
+local function wide_arguments(count, args)
+    for index = 1, count do
+        local value = args[index]
+        local state = value ~= nil and tensor.state(value) or nil
+        if state and dtype.is_narrow_float(state.buffer.dtype) then
+            args[index] = value:cast("float32")
+        end
+    end
+    return args
+end
+
+local function pack_outputs(...)
+    return { n = select("#", ...), ... }
+end
+
+local function run_wide(self, forward, input, args, count)
+    local modes = precision.modes()
+    if modes.activations ~= "float32" then
+        modes = { matmul = modes.matmul, autocast = modes.autocast,
+            activations = "float32", deterministic = modes.deterministic }
+        return precision.restore_modes(modes, function()
+            return pack_outputs(forward(self, input, unpack(args, 1, count)))
+        end)
+    end
+    return pack_outputs(forward(self, input, unpack(args, 1, count)))
+end
+
+local function cast_outputs(outputs, target)
+    for index = 1, outputs.n do
+        local value = outputs[index]
+        if value ~= nil and tensor.state(value) and value:dtype() ~= target then
+            outputs[index] = value:cast(target)
+        end
+    end
+    return unpack(outputs, 1, outputs.n)
+end
+
+local function activation_storage(input)
+    local state = tensor.state(input)
+    if state == nil then return nil end
+    return precision.activation_storage(state.buffer.device, state.buffer.dtype,
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+end
+
 local bf16_wrappers = {}
 local function wrap_bf16(forward)
     if bf16_wrappers[forward] then return bf16_wrappers[forward] end
     local wrapped = function(self, input, ...)
-        if tensor.state(input) and input:dtype() == "bfloat16" then
+        local input_state = tensor.state(input)
+        if input_state and dtype.is_narrow_float(input_state.buffer.dtype) then
             local count = select("#", ...)
-            local args = { ... }
-            for index = 1, count do
-                local value = args[index]
-                if value ~= nil and tensor.state(value) and value:dtype() == "bfloat16" then
-                    args[index] = value:cast("float32")
-                end
-            end
-            local outputs = { n = 0 }
-            local function pack(...) return { n = select("#", ...), ... } end
-            outputs = pack(forward(self, input:cast("float32"), unpack(args, 1, count)))
-            for index = 1, outputs.n do
-                local value = outputs[index]
-                if value ~= nil and tensor.state(value) then
-                    outputs[index] = value:cast("bfloat16")
-                end
-            end
-            return unpack(outputs, 1, outputs.n)
+            local args = wide_arguments(count, { ... })
+            local outputs = run_wide(self, forward, input:cast("float32"), args, count)
+            return cast_outputs(outputs, input_state.buffer.dtype)
+        end
+        local storage = activation_storage(input)
+        if storage then
+            local count = select("#", ...)
+            local args = wide_arguments(count, { ... })
+            local outputs = run_wide(self, forward, input, args, count)
+            return cast_outputs(outputs, storage)
         end
         return forward(self, input, ...)
     end

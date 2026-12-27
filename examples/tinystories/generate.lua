@@ -319,7 +319,7 @@ local function run(options)
     local final_text
     local logits = sm.no_grad(function()
         return with_precision(function()
-            return model(ids_tensor(prompt_ids), { caches = caches })
+            return model(ids_tensor(prompt_ids), { caches = caches, last_logits_only = true })
         end)
     end)
     local state = options.seed

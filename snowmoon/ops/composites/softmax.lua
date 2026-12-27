@@ -18,7 +18,11 @@ local function default_axis(rank, axis)
     if axis == nil and rank > 0 then
         return rank
     end
-    return axis
+    if type(axis) == "number" and axis == axis and axis < 0
+        and math.abs(axis) < 2^53 and axis % 1 == 0 then
+        axis = rank + axis + 1
+    end
+    if axis ~= nil then return layout.index(axis, rank, "softmax dimension") end
 end
 
 local function shape(inputs, axis)
@@ -135,6 +139,7 @@ end
 
 local function softmax_values(input, axis)
     local state = tensor.state(input)
+    if state then axis = default_axis(#state.shape, axis) end
     if state and state.buffer.dtype == "bfloat16" then
         if state.buffer.device == "cpu"
             and not capture.current() and not replay.current()
@@ -214,6 +219,7 @@ registry.define{
 
 local function log_softmax_values(input, axis)
     local state = tensor.state(input)
+    if state then axis = default_axis(#state.shape, axis) end
     if state and state.buffer.dtype == "bfloat16" then
         return log_softmax_values(input:cast("float32"), axis):cast("bfloat16")
     end

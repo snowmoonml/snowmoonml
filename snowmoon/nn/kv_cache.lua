@@ -116,8 +116,8 @@ function cache.new(options)
     local current = { length = 0, capacity = capacity, stored = 0, stored_capacity = stored_capacity,
         window = window, sinks = sinks or 0 }
     if window == nil then
-        current.key = tensor.empty({ batch, heads, capacity, key_depth }, target, format)
-        current.value = tensor.empty({ batch, heads, capacity, value_depth }, target, format)
+        current.key = tensor.empty({ batch, heads, 0, key_depth }, target, format)
+        current.value = tensor.empty({ batch, heads, 0, value_depth }, target, format)
     else
         current.key = tensor.empty({ batch, heads, 0, key_depth }, target, format)
         current.value = tensor.empty({ batch, heads, 0, value_depth }, target, format)
@@ -135,6 +135,11 @@ end
 
 function methods:capacity()
     return state(self).capacity
+end
+
+function methods:allocated_capacity()
+    local current = state(self)
+    return tensor.state(current.key).shape[3]
 end
 
 function methods:window_size()
@@ -187,44 +192,84 @@ function methods:reset()
     return methods.truncate(self, 0)
 end
 
+local function reorder_rows(input, rows, stored)
+    local shape = input:shape()
+    local batch, heads, capacity, depth = unpack(shape)
+    local live = stored == capacity and input or input:slice(3, 1, stored)
+    local indices = rows:expand({ batch, heads, stored, depth })
+    local gathered = indexed.gather(live, 1, indices)
+    if stored == capacity then return gathered end
+    local replacement = tensor.empty(shape, input:device(), input:dtype())
+    if stored > 0 then replacement:slice(3, 1, stored):copy_(gathered) end
+    return replacement
+end
+
+local function reorder_cpu(input, sources, stored)
+    local shape = input:shape()
+    local replacement = tensor.empty(shape, "cpu", input:dtype())
+    for row, source in ipairs(sources) do
+        local target, previous = replacement:select(1, row), input:select(1, source)
+        if stored == shape[3] then
+            target:copy_(previous)
+        else
+            for head = 1, shape[2] do
+                target:select(1, head):slice(1, 1, stored):copy_(previous:select(1, head):slice(1, 1, stored))
+            end
+        end
+    end
+    return replacement
+end
+
 function methods:reorder(sources)
     capture.require_eager("reordering a KV cache")
     replay.reject("reordering a KV cache")
     local current = state(self)
-    local key_state = tensor.state(current.key)
-    local batch, heads, capacity, depth = key_state.shape[1], key_state.shape[2],
-        key_state.shape[3], key_state.shape[4]
-    local ids
+    local batch = tensor.state(current.key).shape[1]
+    local target = current.key:device()
+    local ids, host
     local source_state = tensor.state(sources)
     if source_state ~= nil then
         assert(#source_state.shape == 1 and source_state.shape[1] == batch,
             "KV cache reorder expects one source index per batch row")
         assert(source_state.buffer.dtype == "int32" or source_state.buffer.dtype == "int64",
             "KV cache reorder sources must be integer indices")
-        ids = sources
-        if ids:device() ~= current.key:device() then ids = ids:to(current.key:device()) end
-        if ids:dtype() ~= "int64" then ids = ids:cast("int64") end
+        if target == "cpu" or source_state.buffer.device == "cpu" or current.stored == 0 then
+            host = sources:to("cpu"):to_table({ flat = true })
+            for row, index in ipairs(host) do host[row] = tonumber(index) end
+        else
+            ids = sources:to(target):contiguous()
+        end
     else
-        assert(type(sources) == "table" and #sources == batch,
+        host = sources
+    end
+    local new_key, new_value
+    if not ids then
+        assert(type(host) == "table" and #host == batch,
             "KV cache reorder expects one source index per batch row")
-        local count = 0
-        for key, value in pairs(sources) do
+        local count, unchanged = 0, true
+        for key, value in pairs(host) do
             assert(type(key) == "number" and key >= 1 and key <= batch and key % 1 == 0,
                 "KV cache reorder sources must be a dense array")
             assert(type(value) == "number" and value >= 1 and value <= batch and value % 1 == 0,
                 "KV cache reorder source index is out of range")
             count = count + 1
+            unchanged = unchanged and key == value
         end
         assert(count == batch, "KV cache reorder sources must be a dense array")
-        ids = tensor.new_indices(sources, { batch }, { dtype = "int64", device = current.key:device() })
+        if current.stored == 0 or unchanged then return self end
+        if target == "cpu" then
+            new_key = reorder_cpu(current.key, host, current.stored)
+            new_value = reorder_cpu(current.value, host, current.stored)
+        else
+            ids = tensor.new_indices(host, { batch }, { dtype = "int64", device = target })
+        end
     end
-    if capacity == 0 then return self end
-    local indices = ids:reshape({ batch, 1, 1, 1 }):expand({ batch, heads, capacity, depth })
-    current.key = indexed.gather(current.key, 1, indices)
-    local value_state = tensor.state(current.value)
-    local value_depth = value_state.shape[4]
-    local value_indices = ids:reshape({ batch, 1, 1, 1 }):expand({ batch, heads, capacity, value_depth })
-    current.value = indexed.gather(current.value, 1, value_indices)
+    if ids then
+        local rows = ids:reshape({ batch, 1, 1, 1 })
+        new_key = reorder_rows(current.key, rows, current.stored)
+        new_value = reorder_rows(current.value, rows, current.stored)
+    end
+    current.key, current.value = new_key, new_value
     return self
 end
 
@@ -238,14 +283,35 @@ local function chunk(current, field, value)
     return input.shape[3]
 end
 
+local function dense_storage(current, target)
+    local key_state, value_state = tensor.state(current.key), tensor.state(current.value)
+    local physical = key_state.shape[3]
+    if target <= physical then return current.key, current.value end
+    local batch, heads, key_depth = key_state.shape[1], key_state.shape[2], key_state.shape[4]
+    local value_depth = value_state.shape[4]
+    local capacity = physical == 0 and target
+        or math.min(current.capacity, math.max(target, physical * 2))
+    local key = tensor.empty({ batch, heads, capacity, key_depth },
+        key_state.buffer.device, key_state.buffer.dtype)
+    local value = tensor.empty({ batch, heads, capacity, value_depth },
+        value_state.buffer.device, value_state.buffer.dtype)
+    if current.length > 0 then
+        key:slice(3, 1, current.length):copy_(current.key:slice(3, 1, current.length))
+        value:slice(3, 1, current.length):copy_(current.value:slice(3, 1, current.length))
+    end
+    return key, value
+end
+
 local function append_dense(current, key, value, time, operation)
     assert(key:shape()[3] == value:shape()[3], "KV cache key and value chunks must have the same length")
     local offset = current.length
     local total = offset + time
     assert(total <= current.capacity, "KV cache capacity exceeded")
-    current.key:slice(3, offset + 1, total):copy_(key)
-    current.value:slice(3, offset + 1, total):copy_(value)
-    local output = operation(current.key:slice(3, 1, total), current.value:slice(3, 1, total), offset)
+    local keys, values = dense_storage(current, total)
+    keys:slice(3, offset + 1, total):copy_(key)
+    values:slice(3, offset + 1, total):copy_(value)
+    local output = operation(keys:slice(3, 1, total), values:slice(3, 1, total), offset)
+    current.key, current.value = keys, values
     current.length, current.stored = total, total
     return output
 end

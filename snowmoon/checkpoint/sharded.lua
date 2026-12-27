@@ -5,18 +5,20 @@ local files = require("snowmoon.core.checkpoint_file")
 local dtype = require("snowmoon.core.dtype")
 local json = require("snowmoon.checkpoint.header_json")
 local safetensors = require("snowmoon.checkpoint.safetensors")
+local shard_transaction = require("snowmoon.checkpoint.shard_transaction")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
 local sharded = {}
 local max_index = 100000000
+local invalid_shard_characters = "[\\:%c]"
 local default_max_shard_size = 10 * 1024 * 1024 * 1024
 local supported_dtypes = {
     float32 = true, float64 = true, float16 = true, bfloat16 = true,
     int32 = true, int64 = true, bool = true,
 }
 
-local function read_index(path)
+local function read_index(path, selected_name)
     local index = files.with_file(path, "rb", function(file)
         local length = assert(file:seek("end"))
         assert(length <= max_index, "Safetensors index exceeds size limit")
@@ -36,23 +38,29 @@ local function read_index(path)
     end
 
     local directory = path:match("^(.*/)")
+    local selected_file = index.weight_map[selected_name]
     local by_filename, by_name, shards, names = {}, {}, {}, {}
     for name, filename in pairs(index.weight_map) do
         assert(type(filename) == "string" and filename:lower():sub(-12) == ".safetensors"
-            and filename:sub(1, 1) ~= "/" and not filename:find("[\\:%c]") and not filename:find("//", 1, true),
+            and filename:sub(1, 1) ~= "/" and not filename:find(invalid_shard_characters)
+            and not filename:find("//", 1, true),
             "invalid Safetensors shard path for " .. name)
         for segment in filename:gmatch("[^/]+") do
             assert(segment ~= "." and segment ~= "..", "invalid Safetensors shard path for " .. name)
         end
-        local shard = by_filename[filename]
-        if not shard then
-            shard = { path = directory .. filename, names = {} }
-            by_filename[filename] = shard
-            shards[#shards + 1] = shard
+        if selected_name == nil or filename == selected_file then
+            local shard = by_filename[filename]
+            if not shard then
+                shard = { path = directory .. filename, names = {} }
+                by_filename[filename] = shard
+                shards[#shards + 1] = shard
+            end
+            shard.names[#shard.names + 1] = name
+            if selected_name == nil then
+                by_name[name] = shard
+                names[#names + 1] = name
+            end
         end
-        shard.names[#shard.names + 1] = name
-        by_name[name] = shard
-        names[#names + 1] = name
     end
     table.sort(names)
     table.sort(shards, function(a, b) return a.path < b.path end)
@@ -70,9 +78,40 @@ local function check_shard(shard, actual)
 end
 
 local function shard_reader(file, shard, widen_half)
-    local read, actual = safetensors.reader(file, widen_half)
+    local read, actual, _, inspect = safetensors.reader(file, widen_half)
     check_shard(shard, actual)
-    return read
+    return read, inspect
+end
+
+local function selected_shard(path, name)
+    local shards = read_index(files.destination(path), name)
+    return assert(shards[1], "missing Safetensors tensor " .. name)
+end
+
+function sharded.read_tensor(path, name, widen_half, mmap, options)
+    local shard = selected_shard(path, name)
+    if mmap then
+        local read, actual, _, close = safetensors.mmap_reader(shard.path, widen_half)
+        local ok, result = pcall(function()
+            check_shard(shard, actual)
+            return read(name, options)
+        end)
+        close()
+        if not ok then error(result, 0) end
+        return result
+    end
+    return files.with_file(shard.path, "rb", function(file)
+        local read = shard_reader(file, shard, widen_half)
+        return read(name, options)
+    end)
+end
+
+function sharded.tensor_info(path, name, widen_half, options)
+    local shard = selected_shard(path, name)
+    return files.with_file(shard.path, "rb", function(file)
+        local _, inspect = shard_reader(file, shard, widen_half)
+        return inspect(name, options)
+    end)
 end
 
 local function with_shards(path, widen_half, operation)
@@ -151,13 +190,15 @@ function sharded.with_reader_mmap(path, widen_half, operation)
 end
 
 function sharded.read(path, widen_half)
-    return with_shards(path, widen_half, function(read, _, metadata, shards)
-        local tensors = {}
-        for _, shard in ipairs(shards) do
+    local shards, _, _, metadata = read_index(files.destination(path))
+    local tensors = {}
+    for _, shard in ipairs(shards) do
+        files.with_file(shard.path, "rb", function(file)
+            local read = shard_reader(file, shard, widen_half)
             for _, name in ipairs(shard.names) do tensors[name] = read(name) end
-        end
-        return { tensors = tensors, metadata = metadata }
-    end)
+        end)
+    end
+    return { tensors = tensors, metadata = metadata }
 end
 
 function sharded.with_reader(path, widen_half, operation)
@@ -242,6 +283,7 @@ function sharded.write(path, tensors, options)
     assert(filename:lower():sub(-#suffix) == suffix, "expected a .safetensors.index.json output path")
     local stem = filename:sub(1, #filename - #suffix)
     assert(stem ~= "", "Safetensors index filename must include a prefix")
+    assert(not stem:find(invalid_shard_characters), "invalid Safetensors shard path for index " .. destination)
     local overwrite = options.overwrite == true
     if overwrite then
         assert(not files.is_directory(destination), "Safetensors index destination is a directory: " .. destination)
@@ -255,36 +297,40 @@ function sharded.write(path, tensors, options)
         end
     end
     metadata_entries[#metadata_entries + 1] = '"total_size":' .. ("%.0f"):format(total_bytes)
-    files.atomic_write_with_path(destination, function(file, temporary)
-        -- Keep the old index and its immutable shards readable until the new index is published.
-        local prefix = stem
-        if overwrite then prefix = stem .. "-" .. assert(temporary:match("%.partial%.([%w]+)$")) end
-        local weight_map, published = {}, {}
-        for index, shard in ipairs(shards) do
-            local name = ("%s-%05d-of-%05d.safetensors"):format(prefix, index, #shards)
-            shard.path = directory .. "/" .. name
-            files.require_new(shard.path)
-            for _, tensor_name in ipairs(shard.names) do weight_map[tensor_name] = name end
-        end
-        local ok, problem = pcall(function()
-            for _, shard in ipairs(shards) do
-                files.atomic_write(shard.path, function(shard_file)
-                    tape.no_grad(safetensors.write, shard_file, shard.tensors, shard_metadata)
-                end, false, true)
-                published[#published + 1] = shard.path
+    local index_start = '{"metadata":{' .. table.concat(metadata_entries, ",") .. '},"weight_map":{'
+    local index_end = '}}\n'
+    shard_transaction.write(destination, stem, #shards, overwrite, function(tx)
+        files.atomic_write_with_path(destination, function(file)
+            local weight_map = {}
+            for index, shard in ipairs(shards) do
+                local name = tx:shard_name(index)
+                shard.path = directory .. "/" .. name
+                files.require_new(shard.path)
+                for _, tensor_name in ipairs(shard.names) do weight_map[tensor_name] = name end
             end
             local weight_entries = {}
+            local index_size = #index_start + #index_end + #names - 1
             for _, name in ipairs(names) do
-                weight_entries[#weight_entries + 1] = json.quote(name) .. ":" .. json.quote(weight_map[name])
+                local entry = json.quote(name) .. ":" .. json.quote(weight_map[name])
+                index_size = index_size + #entry
+                assert(index_size <= max_index, "Safetensors index exceeds size limit")
+                weight_entries[#weight_entries + 1] = entry
             end
-            assert(file:write('{"metadata":{', table.concat(metadata_entries, ","),
-                '},"weight_map":{', table.concat(weight_entries, ","), '}}\n'))
-        end)
-        if not ok then
-            for _, path in ipairs(published) do os.remove(path) end
-            error(problem, 0)
-        end
-    end, overwrite, true)
+            assert(file:write(index_start, table.concat(weight_entries, ","), index_end))
+            assert(file:flush())
+            for index, shard in ipairs(shards) do
+                files.atomic_write(shard.path, function(shard_file)
+                    tape.no_grad(safetensors.write, shard_file, shard.tensors, shard_metadata)
+                end, false, true, nil, {
+                    directory = tx.payload,
+                    before_publish = function(temporary) tx:link_owner(index, temporary) end,
+                })
+            end
+        end, overwrite, true, function() tx.published = true end, {
+            directory = tx.payload,
+            before_publish = function() tx:seal() end,
+        })
+    end)
 end
 
 return sharded

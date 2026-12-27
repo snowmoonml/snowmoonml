@@ -3,8 +3,13 @@
 
 local Module = require("snowmoon.nn.module")
 local binding = require("snowmoon.nn.parameter_binding")
+local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
 local normalize = require("snowmoon.ops.composites.group_norm")
+local policy = require("snowmoon.autograd.remat_policy")
+local registry = require("snowmoon.ops.registry")
+local remat = require("snowmoon.autograd.remat")
+local replay = require("snowmoon.core.replay")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
 
@@ -36,10 +41,51 @@ local function options_for(options, fields, instance, name)
     return options, groups, axis, epsilon
 end
 
+local function run(input, channels, groups, axis, epsilon, weight, bias, name)
+    local state = tensor.state(input)
+    if state and state.buffer.device == "cuda" and state.count > 0
+        and not capture.current() and not replay.current()
+        and not registry.higher_order() and not registry.forward_active()
+        and tape.recording() and tape.requires_grad(input) then
+        local bytes = state.count * dtype.resolve(state.buffer.dtype).bytes
+        if weight ~= nil then
+            local weight_state = assert(tensor.state(weight))
+            bytes = bytes + weight_state.count * dtype.resolve(weight_state.buffer.dtype).bytes
+        end
+        if bias ~= nil then
+            local bias_state = assert(tensor.state(bias))
+            bytes = bytes + bias_state.count * dtype.resolve(bias_state.buffer.dtype).bytes
+        end
+        if policy.select("group_norm", bytes) then
+            if weight ~= nil and bias ~= nil then
+                local wrapped = remat.wrap(function(input_value, weight_value, bias_value)
+                    return normalize(input_value, channels, groups, axis, epsilon, weight_value, bias_value, name)
+                end)
+                return wrapped(input, weight, bias)
+            elseif weight ~= nil then
+                local wrapped = remat.wrap(function(input_value, weight_value)
+                    return normalize(input_value, channels, groups, axis, epsilon, weight_value, nil, name)
+                end)
+                return wrapped(input, weight)
+            elseif bias ~= nil then
+                local wrapped = remat.wrap(function(input_value, bias_value)
+                    return normalize(input_value, channels, groups, axis, epsilon, nil, bias_value, name)
+                end)
+                return wrapped(input, bias)
+            end
+            local wrapped = remat.wrap(function(input_value)
+                return normalize(input_value, channels, groups, axis, epsilon, nil, nil, name)
+            end)
+            return wrapped(input)
+        end
+    end
+    return normalize(input, channels, groups, axis, epsilon, weight, bias, name)
+end
+
 local function functional(instance, name)
     return function(input, options)
         local config, groups, axis, epsilon = options_for(options, functional_fields, instance, name)
-        return normalize(input, nil, groups, axis, epsilon, config.weight, config.bias, name)
+        return run(input, nil, groups, axis, epsilon, config.weight, config.bias, name)
     end
 end
 
@@ -49,7 +95,7 @@ local function forward(self, input)
         local rank = state and #state.shape or 0
         assert(self._expected_ranks[rank], self._rank_name .. " expects " .. self._rank_description)
     end
-    return normalize(input, self._channels, self._groups, self._axis, self._epsilon, self.weight, self.bias, self._name)
+    return run(input, self._channels, self._groups, self._axis, self._epsilon, self.weight, self.bias, self._name)
 end
 
 local function parameter(value, shape, options, initial, name)

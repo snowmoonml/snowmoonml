@@ -1,6 +1,8 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local lapack = require("snowmoon.backend.cpu.lapack")
+
 local cpu = {}
 
 local function finite(data, offset, count)
@@ -14,8 +16,11 @@ end
 -- Direct full-rank QR least squares for contiguous batched CPU matrices with
 -- rows >= columns. Near-rank-deficient, non-finite, wide, and transform inputs
 -- return false so linalg.lstsq falls back to its SVD/pinv composition.
-function cpu.run(input, rhs, solution, batches, rows, columns, width, refine)
+function cpu.run(input, rhs, solution, batches, rows, columns, width, refine, batch_map)
     assert(rows >= columns, "cpu least squares requires rows >= columns")
+    if lapack.lstsq(input, rhs, solution, batches, rows, columns, width, refine, batch_map) then
+        return true
+    end
     local source = input.buffer.data
     local source_offset = input.offset
     local rhs_data = rhs.buffer.data
@@ -24,7 +29,8 @@ function cpu.run(input, rhs, solution, batches, rows, columns, width, refine)
     local out_offset = solution.offset
     for batch = 0, batches - 1 do
         if not finite(source, source_offset + batch * rows * columns, rows * columns) then return false end
-        if not finite(rhs_data, rhs_offset + batch * rows * width, rows * width) then return false end
+        local rhs_batch = batch_map and batch_map[batch + 1] or batch
+        if not finite(rhs_data, rhs_offset + rhs_batch * rows * width, rows * width) then return false end
     end
     local rank_floor = input.buffer.dtype == "float32" and 1e-3 or 1e-7
     local a, b, v, x = {}, {}, {}, {}
@@ -32,7 +38,8 @@ function cpu.run(input, rhs, solution, batches, rows, columns, width, refine)
     for batch = 0, batches - 1 do
         local matrix_base = source_offset + batch * rows * columns
         for index = 1, rows * columns do a[index] = source[matrix_base + index - 1] end
-        local rhs_base = rhs_offset + batch * rows * width
+        local rhs_batch = batch_map and batch_map[batch + 1] or batch
+        local rhs_base = rhs_offset + rhs_batch * rows * width
         for index = 1, rows * width do b[index] = rhs_data[rhs_base + index - 1] end
         local reflectors = {}
         for step = 0, columns - 1 do

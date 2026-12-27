@@ -56,6 +56,9 @@ local function select_indices(value, count, axis, options, topk)
     if descending == nil then descending = topk end
     local input = assert(tensor.state(value), "selection expects a tensor")
     if axis == nil then axis = #input.shape end
+    if type(axis) == "number" and axis < 0 and math.abs(axis) < 2^53 and axis % 1 == 0 then
+        axis = #input.shape + axis + 1
+    end
     layout.index(axis, #input.shape, "selection axis")
     if not topk then count = input.shape[axis] end
     local dtype = options.dtype == nil and "int64" or options.dtype

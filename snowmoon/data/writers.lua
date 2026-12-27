@@ -3,6 +3,7 @@
 
 local capture = require("snowmoon.core.capture")
 local checkpoint_file = require("snowmoon.core.checkpoint_file")
+local gzip = require("snowmoon.data.gzip")
 local json = require("snowmoon.core.json")
 local replay = require("snowmoon.core.replay")
 
@@ -55,8 +56,50 @@ local function read_existing(destination, action)
     end)
 end
 
-local function output(path, overwrite, append, action, write, check_existing)
+local function compression_level_option(options, name, compress)
+    local level = options.compression_level
+    if level == nil then level = 6 end
+    assert(type(level) == "number" and level >= 0 and level <= 9 and level % 1 == 0,
+        name .. " compression_level must be an exact integer from 0 through 9")
+    if options.compression_level ~= nil and not compress then
+        error(name .. " compression_level requires gzip=true", 0)
+    end
+    return level
+end
+
+local function output(path, overwrite, append, action, write, check_existing, compress, compress_level)
     local destination = checkpoint_file.destination(path)
+    if compress then
+        if append then error("gzip output cannot be appended", 0) end
+        if not overwrite then checkpoint_file.require_new(destination) end
+        checkpoint_file.atomic_write_with_path(destination, function(_, temporary)
+            local writer = gzip.writer(temporary, {
+                zlib = "gzip output requires zlib (libz)",
+                open = "cannot open gzip output: ",
+                write = "cannot write gzip output",
+                close = "cannot close gzip output",
+            }, compress_level)
+            local ok, problem = pcall(function()
+                write({
+                    write = function(_, ...)
+                        local count = select("#", ...)
+                        if count == 0 then return true end
+                        local parts = {}
+                        for index = 1, count do
+                            local part = select(index, ...)
+                            assert(type(part) == "string", "gzip output expects strings")
+                            parts[index] = part
+                        end
+                        return writer:write(table.concat(parts))
+                    end,
+                }, nil)
+            end)
+            local closed, close_problem = pcall(writer.close, writer)
+            if not ok then error(problem, 0) end
+            if not closed then error(close_problem, 0) end
+        end, overwrite, true)
+        return destination
+    end
     if append then
         local existing = read_existing(destination, action)
         if check_existing then check_existing(existing) end
@@ -76,10 +119,12 @@ function writers.json_write(path, value, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "json_write options must be a table")
     for key in pairs(options) do
-        assert(key == "overwrite" or key == "max_depth" or key == "indent",
-            "unknown json_write option: " .. tostring(key))
+        assert(key == "overwrite" or key == "max_depth" or key == "indent" or key == "gzip"
+            or key == "compression_level", "unknown json_write option: " .. tostring(key))
     end
     local overwrite = boolean_option(options.overwrite, "json_write overwrite")
+    local compress = boolean_option(options.gzip, "json_write gzip")
+    local level = compression_level_option(options, "json_write", compress)
     local max_depth = max_depth_option(options, "json_write")
     local indent = options.indent
     if indent ~= nil then
@@ -89,7 +134,7 @@ function writers.json_write(path, value, options)
     local encoded = json.encode(value, { max_depth = max_depth or 64, indent = indent }) .. "\n"
     return output(path, overwrite, false, "writing a JSON file", function(file)
         assert(file:write(encoded))
-    end)
+    end, nil, compress, level)
 end
 
 function writers.jsonl_write(path, records, options)
@@ -97,10 +142,12 @@ function writers.jsonl_write(path, records, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "jsonl_write options must be a table")
     for key in pairs(options) do
-        assert(key == "overwrite" or key == "append" or key == "max_depth",
-            "unknown jsonl_write option: " .. tostring(key))
+        assert(key == "overwrite" or key == "append" or key == "max_depth" or key == "gzip"
+            or key == "compression_level", "unknown jsonl_write option: " .. tostring(key))
     end
     local overwrite, append = output_modes(options, "jsonl_write")
+    local compress = boolean_option(options.gzip, "jsonl_write gzip")
+    local level = compression_level_option(options, "jsonl_write", compress)
     local max_depth = max_depth_option(options, "jsonl_write")
     local count = dense_array(records, "jsonl_write records")
     local encoded = {}
@@ -112,7 +159,7 @@ function writers.jsonl_write(path, records, options)
             if existing and #existing > 0 and existing:sub(-1) ~= "\n" then assert(file:write("\n")) end
             for index = 1, count do assert(file:write(encoded[index], "\n")) end
         end
-    end)
+    end, nil, compress, level)
 end
 
 local function csv_cell(value)
@@ -163,9 +210,12 @@ function writers.lines_write(path, records, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "lines_write options must be a table")
     for key in pairs(options) do
-        assert(key == "overwrite" or key == "append", "unknown lines_write option: " .. tostring(key))
+        assert(key == "overwrite" or key == "append" or key == "gzip" or key == "compression_level",
+            "unknown lines_write option: " .. tostring(key))
     end
     local overwrite, append = output_modes(options, "lines_write")
+    local compress = boolean_option(options.gzip, "lines_write gzip")
+    local level = compression_level_option(options, "lines_write", compress)
     local count = dense_array(records, "lines_write records")
     local lines = {}
     for index = 1, count do
@@ -180,7 +230,7 @@ function writers.lines_write(path, records, options)
             if existing and #existing > 0 and existing:sub(-1) ~= "\n" then assert(file:write("\n")) end
             for index = 1, count do assert(file:write(lines[index], "\n")) end
         end
-    end)
+    end, nil, compress, level)
 end
 
 function writers.bytes_write(path, data, options)
@@ -189,12 +239,15 @@ function writers.bytes_write(path, data, options)
     if options == nil then options = {} end
     assert(type(options) == "table", "bytes_write options must be a table")
     for key in pairs(options) do
-        assert(key == "overwrite" or key == "append", "unknown bytes_write option: " .. tostring(key))
+        assert(key == "overwrite" or key == "append" or key == "gzip" or key == "compression_level",
+            "unknown bytes_write option: " .. tostring(key))
     end
     local overwrite, append = output_modes(options, "bytes_write")
+    local compress = boolean_option(options.gzip, "bytes_write gzip")
+    local level = compression_level_option(options, "bytes_write", compress)
     return output(path, overwrite, append, "writing a bytes file", function(file)
         if #data > 0 then assert(file:write(data)) end
-    end)
+    end, nil, compress, level)
 end
 
 function writers.csv_write(path, records, options)
@@ -203,10 +256,12 @@ function writers.csv_write(path, records, options)
     assert(type(options) == "table", "csv_write options must be a table")
     for key in pairs(options) do
         assert(key == "overwrite" or key == "append" or key == "delimiter"
-            or key == "quote" or key == "header",
+            or key == "quote" or key == "header" or key == "gzip" or key == "compression_level",
             "unknown csv_write option: " .. tostring(key))
     end
     local overwrite, append = output_modes(options, "csv_write")
+    local compress = boolean_option(options.gzip, "csv_write gzip")
+    local level = compression_level_option(options, "csv_write", compress)
     local delimiter = csv_char(options.delimiter, ",", "csv_write delimiter")
     local quote = csv_char(options.quote, '"', "csv_write quote")
     assert(delimiter ~= quote, "csv_write delimiter and quote must differ")
@@ -228,7 +283,7 @@ function writers.csv_write(path, records, options)
         if options.header ~= nil and existing and #existing > 0 then
             error("csv_write header cannot be appended to an existing nonempty file", 0)
         end
-    end)
+    end, compress, level)
 end
 
 function writers.tsv_write(path, records, options)
@@ -237,8 +292,8 @@ function writers.tsv_write(path, records, options)
     assert(type(options) == "table", "tsv_write options must be a table")
     for key in pairs(options) do
         if key == "delimiter" then error("tsv_write does not accept delimiter", 0) end
-        assert(key == "overwrite" or key == "append" or key == "quote" or key == "header",
-            "unknown tsv_write option: " .. tostring(key))
+        assert(key == "overwrite" or key == "append" or key == "quote" or key == "header"
+            or key == "gzip" or key == "compression_level", "unknown tsv_write option: " .. tostring(key))
     end
     local copied = {}
     for key, value in pairs(options) do copied[key] = value end

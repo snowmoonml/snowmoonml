@@ -470,7 +470,7 @@ function opt.save_pretrained(model, directory, options)
     model_directory.publish(directory, options.overwrite == true,
         function(staging)
             local staged_config = staging .. "/config.json"
-            local staged_weight = model_directory.output(staging, weights)
+            local staged_weight = model_directory.weight_output(staging, weights, options.overwrite == true)
             files.atomic_write(staged_config, function(file)
                 assert(file:write(content))
                 assert(file:flush())

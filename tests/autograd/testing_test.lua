@@ -14,7 +14,8 @@ local function selected(input, gather_ids)
     return picked * picked
 end
 
-assert(sm.profile == sm.testing.profile and sm.profile_cuda == sm.testing.profile_cuda)
+assert(sm.profile == sm.testing.profile and sm.profile_cuda == sm.testing.profile_cuda
+    and sm.profile_trace == sm.testing.profile_trace)
 assert(sm.testing.gradcheck(function(value) return value * value end, { v }))
 assert(sm.testing.gradcheck(selected, { x, indices }))
 assert(sm.testing.gradcheck(function(left, right) return left * right end, { x, x:clone() }, { argnums = { 2 } }))
@@ -69,6 +70,18 @@ do
         names[operation.name] = true
         assert(operation.calls > 0 and operation.inclusive_ms >= operation.exclusive_ms and operation.exclusive_ms >= 0)
         assert(operation.allocations >= 0 and operation.allocated_bytes >= 0)
+        assert(math.abs(operation.mean_inclusive_ms - operation.inclusive_ms / operation.calls) <= 1e-12)
+        assert(math.abs(operation.mean_exclusive_ms - operation.exclusive_ms / operation.calls) <= 1e-12)
+        assert(operation.max_inclusive_ms >= operation.mean_inclusive_ms - 1e-12
+            and operation.max_inclusive_ms <= operation.inclusive_ms + 1e-12)
+        assert(operation.max_exclusive_ms >= operation.mean_exclusive_ms - 1e-12
+            and operation.max_exclusive_ms <= operation.exclusive_ms + 1e-12)
+        assert(math.abs(operation.mean_allocations - operation.allocations / operation.calls) <= 1e-12)
+        assert(operation.max_allocations >= operation.mean_allocations - 1e-12
+            and operation.max_allocations <= operation.allocations)
+        assert(math.abs(operation.mean_allocated_bytes - operation.allocated_bytes / operation.calls) <= 1e-9)
+        assert(operation.max_allocated_bytes >= operation.mean_allocated_bytes - 1e-9
+            and operation.max_allocated_bytes <= operation.allocated_bytes)
     end
     assert(names.mul, "profile should report the mul operator")
     check.fails("nested profiling", function()
@@ -83,6 +96,49 @@ do
     assert(after_error.total_calls > 0)
     local top_report, top_value = sm.profile(function() return profile_input * 3 end)
     assert(top_report.total_calls > 0 and top_value:numel() == 4)
+    assert(type(report.events) == "table" and #report.events == report.total_calls)
+    local trace = sm.testing.profile_trace(report)
+    local decoded_trace = sm.json.decode(trace)
+    assert(decoded_trace.displayTimeUnit == "ms" and type(decoded_trace.traceEvents) == "table")
+    local complete_count, counter_count = 0, 0
+    local saw_mul_trace = false
+    local memory_events = {}
+    for _, event in ipairs(decoded_trace.traceEvents) do
+        assert(event.cat == "snowmoon" and event.pid == 1 and event.tid == 1)
+        if event.ph == "X" then
+            complete_count = complete_count + 1
+            assert(type(event.ts) == "number" and event.ts >= 0 and type(event.dur) == "number" and event.dur >= 0)
+            assert(type(event.args.allocations) == "number" and event.args.allocations >= 0
+                and type(event.args.allocated_bytes) == "number" and event.args.allocated_bytes >= 0)
+            if event.name == "mul" then saw_mul_trace = true end
+        elseif event.ph == "C" then
+            counter_count = counter_count + 1
+            assert(event.name == "snowmoon.memory" and type(event.ts) == "number" and event.ts >= 0)
+            memory_events[#memory_events + 1] = event
+        end
+    end
+    assert(complete_count == #report.events)
+    assert(counter_count == 2 and memory_events[1].args.lua_heap_kb == report.lua_heap_kb_before
+        and memory_events[2].args.lua_heap_kb == report.lua_heap_kb_after
+        and memory_events[2].args.tensor_allocated_bytes == report.tensor_allocated_bytes_after)
+    local no_memory = sm.json.decode(sm.testing.profile_trace(report, { memory = false }))
+    assert(#no_memory.traceEvents == #report.events)
+    check.fails("unknown profile_trace option", function()
+        sm.testing.profile_trace(report, { extra = true })
+    end)
+    check.fails("profile_trace memory must be a boolean", function()
+        sm.testing.profile_trace(report, { memory = 1 })
+    end)
+    assert(saw_mul_trace, "profile trace should include mul events")
+    local empty_report = { events = {} }
+    local empty_trace = sm.json.decode(sm.testing.profile_trace(empty_report))
+    assert(type(empty_trace.traceEvents) == "table" and #empty_trace.traceEvents == 0)
+    check.fails("profile_trace expects a profile report with events", function()
+        sm.testing.profile_trace({})
+    end)
+    check.fails("duration_ms must be finite and non-negative", function()
+        sm.testing.profile_trace({ events = { { name = "mul", start_ms = 0, duration_ms = -1 } } })
+    end)
 end
 if device == "cuda" then
     local left = sm.tensor({ 0.2, -0.4, 0.7, 0.1 }, { 2, 2 }, options)
@@ -111,6 +167,15 @@ if device == "cuda" then
         assert(operation.calls > 0 and operation.gpu_inclusive_ms >= operation.gpu_exclusive_ms
             and operation.gpu_exclusive_ms >= 0)
         assert(operation.allocations >= 0 and operation.allocated_bytes >= 0)
+        assert(math.abs(operation.gpu_mean_inclusive_ms - operation.gpu_inclusive_ms / operation.calls) <= 1e-9)
+        assert(math.abs(operation.gpu_mean_exclusive_ms - operation.gpu_exclusive_ms / operation.calls) <= 1e-9)
+        assert(operation.gpu_max_inclusive_ms >= operation.gpu_mean_inclusive_ms - 1e-9
+            and operation.gpu_max_inclusive_ms <= operation.gpu_inclusive_ms + 1e-9)
+        assert(operation.gpu_max_exclusive_ms >= operation.gpu_mean_exclusive_ms - 1e-9
+            and operation.gpu_max_exclusive_ms <= operation.gpu_exclusive_ms + 1e-9)
+        assert(math.abs(operation.mean_allocations - operation.allocations / operation.calls) <= 1e-12)
+        assert(operation.max_allocations >= operation.mean_allocations - 1e-12
+            and operation.max_allocations <= operation.allocations)
     end
     assert(names_cuda.mul and names_cuda.add and names_cuda.sum)
     local view_report = sm.testing.profile_cuda(function()
@@ -122,12 +187,27 @@ if device == "cuda" then
         if operation.name == "reshape" then
             saw_reshape = true
             assert(operation.calls > 0 and operation.gpu_inclusive_ms == 0 and operation.gpu_exclusive_ms == 0
+                and operation.gpu_mean_inclusive_ms == 0 and operation.gpu_mean_exclusive_ms == 0
+                and operation.gpu_max_inclusive_ms == 0 and operation.gpu_max_exclusive_ms == 0
                 and operation.allocations == 0 and operation.allocated_bytes == 0)
         end
     end
     assert(saw_reshape, "CUDA profile should report zero-time view operations")
     local top_cuda_report, top_cuda_value = sm.profile_cuda(function() return left * 3 end)
     assert(top_cuda_report.total_calls > 0 and top_cuda_value:numel() == 4)
+    assert(type(report_cuda.events) == "table" and #report_cuda.events > 0)
+    local cuda_trace = sm.json.decode(sm.profile_trace(report_cuda))
+    local cuda_trace_names, cuda_counters = {}, 0
+    for _, event in ipairs(cuda_trace.traceEvents) do
+        if event.ph == "X" then
+            assert(event.ts >= 0 and event.dur >= 0 and event.cat == "snowmoon")
+            cuda_trace_names[event.name] = true
+        elseif event.ph == "C" then
+            cuda_counters = cuda_counters + 1
+            assert(event.args.cuda_allocated_bytes ~= nil and event.args.lua_heap_kb ~= nil)
+        end
+    end
+    assert(cuda_trace_names.mul and cuda_trace_names.add and cuda_trace_names.sum and cuda_counters == 2)
     check.fails("nested profiling", function()
         sm.testing.profile_cuda(function()
             sm.testing.profile(function() return left * 2 end)

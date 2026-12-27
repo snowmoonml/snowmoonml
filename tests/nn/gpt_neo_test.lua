@@ -3,6 +3,7 @@
 
 local sm = require("snowmoon")
 local gpt_neo = require("examples.tinystories.gpt_neo")
+local files = require("snowmoon.core.checkpoint_file")
 local check = require("tests.check")
 
 return function(device)
@@ -99,6 +100,37 @@ return function(device)
     end)
     assert((reset - full:slice(2, 1, 2)):abs():max():get() <= tolerance,
         "GPT-Neo cache reset changed prefix logits")
+
+    do
+        local batch_ids = sm.concat({ ids, ids }, 1)
+        local reference = model(batch_ids):slice(2, 5, 5)
+        local projected = model(batch_ids, { last_logits_only = true })
+        assert(projected:shape()[1] == 2 and projected:shape()[2] == 1 and projected:shape()[3] == 7)
+        assert((projected - reference):abs():max():get() <= tolerance, "GPT-Neo last logits differ from dense")
+        local parameters = model:parameters()
+        local optimizer = sm.optim.AdamW(parameters)
+        reference:sum():backward()
+        local gradients = {}
+        for index, parameter in ipairs(parameters) do gradients[index] = parameter.grad:clone() end
+        optimizer:zero_grad()
+        projected:sum():backward()
+        for index, parameter in ipairs(parameters) do
+            assert((parameter.grad - gradients[index]):abs():max():get() <= tolerance,
+                "GPT-Neo last-logit gradient differs from dense")
+        end
+        optimizer:zero_grad()
+        local suffix_caches = caches()
+        local last_prefill, next_token = sm.no_grad(function()
+            local logits = model(ids:slice(2, 1, 4), { caches = suffix_caches, last_logits_only = true })
+            return logits, model(ids:slice(2, 5, 5), { caches = suffix_caches, last_logits_only = true })
+        end)
+        assert((last_prefill - full:slice(2, 4, 4)):abs():max():get() <= tolerance)
+        assert((next_token - full:slice(2, 5, 5)):abs():max():get() <= tolerance)
+        for _, cache in ipairs(suffix_caches) do assert(cache:length() == 5) end
+        check.fails("last_logits_only must be a boolean", function()
+            model(ids, { last_logits_only = 1 })
+        end)
+    end
 
     do
         local batch_ids = sm.indices({ 1, 2, 3, 4, 5, 2, 3, 7, 7, 7 }, { 2, 5 }, { device = device })
@@ -336,11 +368,24 @@ return function(device)
         assert(loaded.config.activation_function == model.config.activation_function)
         assert(loaded.config.window_size == model.config.window_size)
         assert((sm.no_grad(function() return loaded(ids) end) - full):abs():max():get() <= tolerance)
-        assert(os.remove(directory .. "/model.safetensors"))
-        local sharded_path = gpt_neo.save_pretrained(model, directory, { max_shard_size = 512, overwrite = true })
+        local replacement_config = {}
+        for key, value in pairs(config) do replacement_config[key] = value end
+        replacement_config.seed = config.seed + 1
+        replacement_config.context = config.context + 1
+        local replacement = gpt_neo.new(replacement_config, device)
+        local expected = sm.no_grad(function() return replacement(ids) end)
+        assert((expected - full):abs():max():get() > tolerance)
+        local sharded_path = gpt_neo.save_pretrained(replacement, directory, { max_shard_size = 512, overwrite = true })
         assert(sharded_path == directory .. "/model.safetensors.index.json")
         local sharded_loaded = gpt_neo.from_pretrained(directory, { device = device })
-        assert((sm.no_grad(function() return sharded_loaded(ids) end) - full):abs():max():get() <= tolerance)
+        assert(sharded_loaded.config.context == replacement_config.context)
+        assert((sm.no_grad(function() return sharded_loaded(ids) end) - expected):abs():max():get() <= tolerance,
+            "default GPT-Neo load must select the replacement sharded weights")
+        gpt_neo.save_pretrained(model, directory, { overwrite = true })
+        local monolithic = gpt_neo.from_pretrained(directory, { device = device })
+        assert(monolithic.config.context == model.config.context)
+        assert((sm.no_grad(function() return monolithic(ids) end) - full):abs():max():get() <= tolerance)
+        assert(not files.exists(sharded_path), "monolithic GPT-Neo replacement left the old canonical index")
         check.fails("unknown GPT-Neo save_pretrained option", function()
             gpt_neo.save_pretrained(model, directory, { extra = true })
         end)

@@ -45,6 +45,43 @@ local function parity(dtype)
     close(actual, attention(cq, ck, changed, { causal = true }), tolerance)
 end
 
+local function lazy_capacity()
+    local cache = sm.nn.KVCache({ batch = 2, heads = 2, capacity = 64, key_depth = 3, value_depth = 2,
+        device = device })
+    assert(cache:capacity() == 64 and cache:allocated_capacity() == 0)
+    local q = random({ 2, 2, 3, 3 }, 61)
+    local k = random({ 2, 2, 3, 3 }, 62)
+    local v = random({ 2, 2, 3, 2 }, 63)
+    sm.nn.scaled_dot_product_attention(q, k, v, { causal = true, cache = cache })
+    assert(cache:length() == 3 and cache:allocated_capacity() == 3)
+    local q2 = random({ 2, 2, 2, 3 }, 66)
+    local k2 = random({ 2, 2, 2, 3 }, 64)
+    local v2 = random({ 2, 2, 2, 2 }, 65)
+    local cache_api = require("snowmoon.nn.kv_cache")
+    local tensor = require("snowmoon.core.tensor")
+    local allocate = tensor.empty
+    tensor.empty = function(shape, ...)
+        if (shape[3] or 0) > 3 and shape[4] == 2 then error("value allocation failed") end
+        return allocate(shape, ...)
+    end
+    local ok, message = pcall(cache_api.with_append, cache, k2, v2, function() end)
+    tensor.empty = allocate
+    assert(not ok and tostring(message):find("value allocation failed", 1, true), tostring(message))
+    assert(cache:length() == 3 and cache:allocated_capacity() == 3)
+    check.fails("append operation failed", function()
+        cache_api.with_append(cache, k2, v2, function() error("append operation failed") end)
+    end)
+    assert(cache:length() == 3 and cache:allocated_capacity() == 3)
+    local actual = sm.nn.scaled_dot_product_attention(q2, k2, v2, { causal = true, cache = cache })
+    assert(cache:length() == 5 and cache:allocated_capacity() >= 5 and cache:allocated_capacity() <= 64)
+    local expected = sm.nn.scaled_dot_product_attention(sm.concat({ q, q2 }, 3),
+        sm.concat({ k, k2 }, 3), sm.concat({ v, v2 }, 3), { causal = true })
+    close(actual, expected:slice(3, 4, 5))
+    assert(cache:truncate(2) == cache and cache:length() == 2)
+    cache:reset()
+    assert(cache:length() == 0 and cache:allocated_capacity() >= 5)
+end
+
 local function failures()
     local cache = sm.nn.KVCache({ batch = 1, heads = 1, capacity = 2, key_depth = 1, device = device })
     local q = sm.zeros({ 1, 1, 1, 1 }, { device = device })
@@ -97,6 +134,53 @@ local function layer()
     close(last, expected:slice(2, 3, 4))
     check.fails("exceeds Attention context", function() module(input:slice(2, 1, 1), { cache = cache }) end)
     assert(cache:length() == 4)
+end
+
+local function reorder()
+    local cache_api = require("snowmoon.nn.kv_cache")
+    local indexed = require("snowmoon.ops.primitives.indexed")
+    local tensor = require("snowmoon.core.tensor")
+    local cache = sm.nn.KVCache({ batch = 2, heads = 1, capacity = 64, key_depth = 1, value_depth = 2,
+        device = device })
+    local bad_rows = sm.indices({ 2, 0 }, { 2 }, { dtype = "int64", device = device })
+    check.fails("out of range", function() cache:reorder(bad_rows) end)
+    assert(cache:reorder({ 2, 1 }) == cache and cache:length() == 0)
+    local key = sm.tensor({ 1, 2, 3, 4 }, { 2, 1, 2, 1 }, { device = device })
+    local value = sm.tensor({ 11, 12, 13, 14, 21, 22, 23, 24 }, { 2, 1, 2, 2 }, { device = device })
+    cache_api.with_append(cache, key, value, function() end)
+    local unchanged, allocations = check.allocations(function() return cache:reorder({ 1, 2 }) end)
+    assert(unchanged == cache and allocations == 0 and cache:allocated_capacity() == 2)
+    local invalid = sm.indices({ 2, 3 }, { 2 }, { dtype = "int32" })
+    check.fails("out of range", function() cache:reorder(invalid) end)
+    local function inspect(expected_key, expected_value)
+        cache_api.with_append(cache, key:slice(3, 1, 1), value:slice(3, 1, 1), function(k, v, offset)
+            assert(offset == 2)
+            check.tensor(k:slice(3, 1, 2), { 2, 1, 2, 1 }, expected_key)
+            check.tensor(v:slice(3, 1, 2), { 2, 1, 2, 2 }, expected_value)
+        end)
+        cache:truncate(2)
+    end
+    local gather, allocate = indexed.gather, tensor.empty
+    if device == "cpu" then
+        tensor.empty = function(shape, ...)
+            if shape[4] == 2 then error("injected value reorder failure") end
+            return allocate(shape, ...)
+        end
+    else
+        indexed.gather = function(input, axis, indices)
+            assert(input:shape()[3] == 2 and indices:shape()[3] == 2, "reorder touched unused cache slots")
+            if input:shape()[4] == 2 then error("injected value reorder failure") end
+            return gather(input, axis, indices)
+        end
+    end
+    local ok, message = pcall(cache.reorder, cache, { 2, 1 })
+    indexed.gather, tensor.empty = gather, allocate
+    assert(not ok and tostring(message):find("injected value reorder failure", 1, true), tostring(message))
+    inspect({ 1, 2, 3, 4 }, { 11, 12, 13, 14, 21, 22, 23, 24 })
+    local duplicate = sm.indices({ 2, 1, 2, 1 }, { 2, 2 }, { dtype = "int32", device = device }):select(2, 1)
+    assert(cache:reorder(duplicate) == cache)
+    assert(cache:allocated_capacity() == 4)
+    inspect({ 3, 4, 3, 4 }, { 21, 22, 23, 24, 21, 22, 23, 24 })
 end
 
 local function compact()
@@ -160,7 +244,13 @@ local function compact()
         local output = sm.nn.scaled_dot_product_attention(q:slice(3, 7, 7), k:slice(3, 7, 7),
             v:slice(3, 7, 7), { causal = true, cache = reorder_cache,
                 window_size = 3, sink_tokens = 1 })
-        assert(output:isfinite():all():get())
+        local reorder_rows = sm.indices({ 2, 1 }, { 2 }, { device = device, dtype = "int64" })
+        local function with_swapped_prefix(t)
+            local prefix = sm.index_select(t:slice(3, 1, 6), 1, reorder_rows)
+            return sm.concat({ prefix, t:slice(3, 7, 7) }, 3)
+        end
+        local reordered_full = attention(q:slice(3, 1, 7), with_swapped_prefix(k), with_swapped_prefix(v), options)
+        close(output, reordered_full:slice(3, 7, 7), 1e-5)
 
         check.fails("window_size must be a positive exact integer", function()
             sm.nn.KVCache({ batch = 1, heads = 1, key_depth = 1, capacity = 4, window_size = 0 })
@@ -206,8 +296,10 @@ local function compact()
 end
 
 failures()
+sm.no_grad(lazy_capacity)
 sm.no_grad(parity, "float32")
 sm.no_grad(parity, "bfloat16")
 sm.no_grad(layer)
+sm.no_grad(reorder)
 compact()
-print("PASS " .. device .. " KV cache prefill, incremental GQA and RoPE, masks, rollback, reset, compact retention, and Attention integration")
+print("PASS " .. device .. " KV cache prefill, incremental GQA and RoPE, masks, rollback, reset, live reorder, compact retention, and Attention integration")

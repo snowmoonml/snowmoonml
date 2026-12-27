@@ -13,6 +13,24 @@ local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
 
 local linalg_direct = require("snowmoon.ops.composites.linalg_direct")
+local openblas = require("snowmoon.backend.cpu.openblas")
+
+local function direct_level1(left_state, right_state)
+    if not openblas then return false end
+    if left_state.buffer.device ~= "cpu" or not layout.is_contiguous(left_state) then return false end
+    if right_state ~= nil and (right_state.buffer.device ~= "cpu"
+        or not layout.is_contiguous(right_state)
+        or right_state.buffer.dtype ~= left_state.buffer.dtype) then return false end
+    return true
+end
+
+local function level1_untracked(...)
+    if capture.current() or replay.current() or registry.higher_order() or registry.forward_active() then return false end
+    for _, value in ipairs({ ... }) do
+        if registry.tracked(value) then return false end
+    end
+    return true
+end
 
 local linalg = {}
 
@@ -270,6 +288,32 @@ function linalg.vector_norm(input, options)
         error("linalg.vector_norm keepdim requires axis", 0)
     end
     local reduce_axis = axis
+    if axis == nil and (ord == 1 or ord == 2) and direct_level1(state) and level1_untracked(input) then
+        local norm = ord == 2 and openblas.nrm2 or openblas.asum
+        local value = norm(state.buffer.dtype, state.buffer.data, state.offset, state.count)
+        if value ~= nil then
+            return tensor.new({ value }, {}, { device = "cpu", dtype = state.buffer.dtype })
+        end
+    end
+    if type(axis) == "number" and axis == #state.shape and not keepdim
+        and (ord == 1 or ord == 2) and direct_level1(state) and level1_untracked(input) then
+        local rank, rows = #state.shape, 1
+        for index = 1, #state.shape - 1 do rows = rows * state.shape[index] end
+        local width = state.shape[rank]
+        local values, valid = {}, true
+        local norm = ord == 2 and openblas.nrm2 or openblas.asum
+        for row = 0, rows - 1 do
+            local offset = state.offset + row * width
+            local value = norm(state.buffer.dtype, state.buffer.data, offset, width)
+            if value == nil then valid = false break end
+            values[row + 1] = value
+        end
+        if valid then
+            local shape = {}
+            for index = 1, rank - 1 do shape[index] = state.shape[index] end
+            return tensor.new(values, shape, { device = "cpu", dtype = state.buffer.dtype })
+        end
+    end
     local magnitude = registry.call("abs", input)
     if axis == nil then
         if ord == 0 then
@@ -490,6 +534,31 @@ function linalg.multi_dot(tensors)
     return combine(1, count)
 end
 
+local function induced_norm(state, ord, keepdim)
+    local shape, rank = state.shape, #state.shape
+    local rows, columns, batches = shape[rank - 1], shape[rank], 1
+    for axis = 1, rank - 2 do batches = batches * shape[axis] end
+    local by_column = ord == 1 or ord == -1
+    local outer, inner = by_column and columns or rows, by_column and rows or columns
+    local outer_stride, inner_stride = by_column and 1 or columns, by_column and columns or 1
+    local values, data = {}, state.buffer.data
+    for batch = 0, batches - 1 do
+        local base = state.offset + batch * rows * columns
+        local summary = ord > 0 and 0 or math.huge
+        for group = 0, outer - 1 do
+            local start, sum = base + group * outer_stride, 0
+            for index = 0, inner - 1 do sum = sum + math.abs(data[start + index * inner_stride]) end
+            if sum ~= sum or sum == math.huge then return nil end
+            if ord > 0 then summary = math.max(summary, sum) else summary = math.min(summary, sum) end
+        end
+        values[batch + 1] = summary
+    end
+    local out_shape = {}
+    for axis = 1, rank - 2 do out_shape[axis] = shape[axis] end
+    if keepdim then out_shape[rank - 1], out_shape[rank] = 1, 1 end
+    return tensor.new(values, out_shape, { device = "cpu", dtype = state.buffer.dtype })
+end
+
 function linalg.matrix_norm(input, options)
     local state = require_float_tensor(input, "matrix_norm")
     if options == nil then options = {} end
@@ -562,8 +631,30 @@ function linalg.matrix_norm(input, options)
         if keepdim then result = result:unsqueeze(rank) end
         return finish(result)
     end
+    if restore == nil and (ord == 1 or ord == -1 or ord == math.huge or ord == -math.huge)
+        and direct_level1(state) and level1_untracked(input) then
+        local result = induced_norm(state, ord, keepdim)
+        if result ~= nil then return result end
+    end
     local magnitude = registry.call("abs", source)
     if ord == "fro" then
+        if restore == nil and direct_level1(state) and level1_untracked(input) then
+            local batches, block = 1, shape[dim1] * shape[dim2]
+            for axis = 1, rank - 2 do batches = batches * shape[axis] end
+            local values, valid = {}, true
+            for batch = 0, batches - 1 do
+                local value = openblas.nrm2(state.buffer.dtype, state.buffer.data,
+                    state.offset + batch * block, block)
+                if value == nil then valid = false break end
+                values[batch + 1] = value
+            end
+            if valid then
+                local out_shape = {}
+                for axis = 1, rank - 2 do out_shape[axis] = shape[axis] end
+                if keepdim then out_shape[rank - 1], out_shape[rank] = 1, 1 end
+                return tensor.new(values, out_shape, { device = "cpu", dtype = state.buffer.dtype })
+            end
+        end
         local squares = registry.call("mul", source, source)
         local row_sums = squares:sum(rank, keepdim)
         local total = row_sums:sum(rank - 1, keepdim)
@@ -592,6 +683,13 @@ function linalg.dot(left, right)
     local right_state = require_float_tensor(right, "dot")
     assert(#left_state.shape == 1 and #right_state.shape == 1, "dot expects two 1D tensors")
     assert(left_state.shape[1] == right_state.shape[1], "dot tensors must have matching lengths")
+    if direct_level1(left_state, right_state) and level1_untracked(left, right) then
+        local value = openblas.dot(left_state.buffer.dtype, left_state.buffer.data, left_state.offset,
+            right_state.buffer.data, right_state.offset, left_state.count)
+        if value ~= nil then
+            return tensor.new({ value }, {}, { device = "cpu", dtype = left_state.buffer.dtype })
+        end
+    end
     return einsum("i,i->", left, right)
 end
 
@@ -616,6 +714,23 @@ function linalg.vecdot(left, right, options)
     local keepdim = options.keepdim
     if keepdim == nil then keepdim = false end
     assert(type(keepdim) == "boolean", "linalg.vecdot keepdim must be a boolean")
+    if axis == rank and not keepdim and direct_level1(left_state, right_state) and level1_untracked(left, right) then
+        local rows = 1
+        for index = 1, rank - 1 do rows = rows * left_state.shape[index] end
+        local width = left_state.shape[rank]
+        local values, valid = {}, true
+        for row = 0, rows - 1 do
+            local value = openblas.dot(left_state.buffer.dtype, left_state.buffer.data,
+                left_state.offset + row * width, right_state.buffer.data, right_state.offset + row * width, width)
+            if value == nil then valid = false break end
+            values[row + 1] = value
+        end
+        if valid then
+            local shape = {}
+            for index = 1, rank - 1 do shape[index] = left_state.shape[index] end
+            return tensor.new(values, shape, { device = "cpu", dtype = left_state.buffer.dtype })
+        end
+    end
     return registry.call("sum", registry.call("mul", left, right), axis, keepdim)
 end
 

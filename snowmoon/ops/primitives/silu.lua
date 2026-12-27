@@ -148,6 +148,16 @@ registry.define{
     end,
 }
 
+local function storage_cast(output, state)
+    if not state or state.buffer.device ~= "cuda" or state.buffer.dtype ~= "float32" then return output end
+    local output_state = tensor.state(output)
+    if not output_state or output_state.buffer.dtype ~= "float32" then return output end
+    local storage = precision.activation_storage(state.buffer.device, "float32",
+        capture.current() ~= nil or replay.current() ~= nil
+        or registry.higher_order() or registry.forward_active())
+    return storage and output:cast(storage) or output
+end
+
 return function(input)
     local state = tensor.state(input)
     local format = state and state.buffer.dtype
@@ -166,5 +176,5 @@ return function(input)
         local result = registry.call("silu", input:cast("float32"))
         return result:dtype() == "bfloat16" and result or result:cast("bfloat16")
     end
-    return registry.call("silu", input)
+    return storage_cast(registry.call("silu", input), state)
 end

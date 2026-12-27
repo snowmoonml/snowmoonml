@@ -190,6 +190,9 @@ return function(fn, options)
                 or message:find("setting the remat policy is unavailable inside sm.vmap", 1, true)
                 or message:find("linalg.matrix_exp is unavailable inside sm.vmap", 1, true)
                 or message:find("jvp is unavailable inside sm.vmap", 1, true)
+                or message:find("sampling random tensors is unavailable inside sm.vmap", 1, true)
+                or message:find("keyed dropout is unavailable inside sm.vmap", 1, true)
+                or message:find("CTC loss with dynamic targets is unavailable inside sm.vmap", 1, true)
             if fallback then
                 return run_autograd_fallback(args, physical, mapped, slots, size)
             end

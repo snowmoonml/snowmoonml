@@ -79,7 +79,7 @@ local function sync(fd, path)
     if ffi.C.fsync(fd) ~= 0 then error("cannot sync " .. path .. ": " .. ffi.string(ffi.C.strerror(ffi.errno())), 0) end
 end
 
-local function sync_directory(path)
+function checkpoint_file.sync_parent(path)
     local parent = path:match("^(.*)/[^/]+$") or "."
     if parent == "" then parent = "/" end
     local fd = ffi.C.open(parent, 0)
@@ -90,8 +90,18 @@ local function sync_directory(path)
     assert(closed == 0, "cannot close checkpoint directory " .. parent)
 end
 
-function checkpoint_file.atomic_write_with_path(path, write, replace, durable)
-    local template = path .. ".partial.XXXXXX"
+function checkpoint_file.link_new(source, path)
+    if ffi.C.link(source, path) ~= 0 then
+        local reason = ffi.errno()
+        if reason == file_exists then error(path .. " already exists; pass --overwrite to replace it", 0) end
+        error(path .. ": " .. ffi.string(ffi.C.strerror(reason)), 0)
+    end
+end
+
+function checkpoint_file.atomic_write_with_path(path, write, replace, durable, on_publish, staging)
+    local temporary_base = path
+    if staging then temporary_base = staging.directory .. "/" .. path:match("([^/]+)$") end
+    local template = temporary_base .. ".partial.XXXXXX"
     local name = ffi.new("char[?]", #template + 1, template)
     local fd = ffi.C.mkstemp(name)
     assert(fd >= 0, "cannot create temporary file for " .. path .. ": " .. ffi.string(ffi.C.strerror(ffi.errno())))
@@ -102,18 +112,17 @@ function checkpoint_file.atomic_write_with_path(path, write, replace, durable)
         local closed = ffi.C.close(fd)
         fd = -1
         assert(closed == 0, "cannot close temporary file " .. temporary)
+        if staging and staging.before_publish then staging.before_publish(temporary) end
         if replace == false then
             -- Publishing with a link fails atomically if another process got here first.
-            if ffi.C.link(temporary, path) ~= 0 then
-                local reason = ffi.errno()
-                if reason == file_exists then error(path .. " already exists; pass --overwrite to replace it", 0) end
-                error(path .. ": " .. ffi.string(ffi.C.strerror(reason)), 0)
-            end
-            assert(os.remove(temporary))
+            checkpoint_file.link_new(temporary, path)
         else
             assert(os.rename(temporary, path))
         end
-        if durable then sync_directory(path) end
+        -- The destination is visible even if temporary cleanup or fsync fails.
+        if on_publish then on_publish(path) end
+        if replace == false then assert(os.remove(temporary)) end
+        if durable then checkpoint_file.sync_parent(path) end
     end)
     if not ok then
         if fd >= 0 then ffi.C.close(fd) end
@@ -122,8 +131,9 @@ function checkpoint_file.atomic_write_with_path(path, write, replace, durable)
     end
 end
 
-function checkpoint_file.atomic_write(path, write, replace, durable)
-    return checkpoint_file.atomic_write_with_path(path, function(file) return write(file) end, replace, durable)
+function checkpoint_file.atomic_write(path, write, replace, durable, on_publish, staging)
+    return checkpoint_file.atomic_write_with_path(path, function(file) return write(file) end,
+        replace, durable, on_publish, staging)
 end
 
 return checkpoint_file

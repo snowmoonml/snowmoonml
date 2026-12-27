@@ -312,6 +312,7 @@ function llama.new(config, device)
         assert(#ids:shape() == 2 and steps_batch > 0 and steps_time > 0,
             "Llama expects [batch, time] token IDs")
         local caches, attention_mask, position_ids, context_parallel, document_ids
+        local cp_partition = "contiguous"
         if options ~= nil then
             assert(type(options) == "table", "Llama forward options must be a table")
             for key in pairs(options) do
@@ -336,14 +337,25 @@ function llama.new(config, device)
             end
             if context_parallel ~= nil then
                 assert(type(context_parallel) == "table" and type(context_parallel.attention) == "function"
-                    and type(context_parallel.rank) == "function" and type(context_parallel.size) == "function",
+                    and type(context_parallel.rank) == "function" and type(context_parallel.size) == "function"
+                    and (context_parallel.partition == nil
+                        or type(context_parallel.partition) == "function"),
                     "Llama context_parallel must be a context parallel object")
                 assert(caches == nil, "Llama context_parallel cannot be combined with caches")
+                if type(context_parallel.partition) == "function" then
+                    cp_partition = context_parallel:partition()
+                end
             end
         end
         local offset = caches and caches[1]:length() or 0
         if context_parallel then
-            offset = context_parallel:rank() * steps_time
+            if cp_partition == "zigzag" then
+                assert(steps_time >= 2 and steps_time % 2 == 0,
+                    "Llama context parallel zigzag requires an even local time dimension")
+                offset = 0
+            else
+                offset = context_parallel:rank() * steps_time
+            end
             assert(steps_time * context_parallel:size() <= context, "Llama input exceeds context")
         else
             assert(offset + steps_time <= context, "Llama input exceeds context")
@@ -369,6 +381,21 @@ function llama.new(config, device)
                 dtype = format == "float64" and "float64" or "float32" }
             if scaling ~= nil then table_options.scaling = scaling end
             rotary = { tables = nn.rope_tables(position_ids, table_options) }
+        elseif cp_partition == "zigzag" then
+            local rank, size = context_parallel:rank(), context_parallel:size()
+            local chunk = steps_time / 2
+            local positions = {}
+            for row = 1, steps_batch do
+                for index = 1, chunk do positions[#positions + 1] = rank * chunk + index end
+                local high = (2 * size - 1 - rank) * chunk + 1
+                for index = 1, chunk do positions[#positions + 1] = high + index - 1 end
+            end
+            local local_position_ids = tensor.new_indices(positions, { steps_batch, steps_time },
+                { device = ids:device(), dtype = "int64" })
+            local table_options = { dims = rotary_width, base = theta, device = ids:device(),
+                dtype = format == "float64" and "float64" or "float32" }
+            if scaling ~= nil then table_options.scaling = scaling end
+            rotary = { tables = nn.rope_tables(local_position_ids, table_options) }
         else
             rotary = { tables = self.rotary:slice(1, offset + 1, offset + steps_time) }
         end
@@ -630,7 +657,7 @@ function llama.save_pretrained(model, directory, options)
     model_directory.publish(directory, options.overwrite == true,
         function(staging)
             local staged_config = staging .. "/config.json"
-            local staged_weight = model_directory.output(staging, weights)
+            local staged_weight = model_directory.weight_output(staging, weights, options.overwrite == true)
             files.atomic_write(staged_config, function(file)
                 assert(file:write(config_content))
                 assert(file:flush())

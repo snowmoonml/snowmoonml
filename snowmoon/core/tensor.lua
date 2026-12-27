@@ -173,7 +173,11 @@ local function position(state, ...)
     assert(select("#", ...) == #state.shape, "expected one index per dimension")
     local offset = state.offset
     for dimension = 1, #state.shape do
-        local index = layout.index(select(dimension, ...), state.shape[dimension], "index")
+        local index = select(dimension, ...)
+        if type(index) == "number" and index < 0 and math.abs(index) < 2^53 and index % 1 == 0 then
+            index = state.shape[dimension] + index + 1
+        end
+        index = layout.index(index, state.shape[dimension], "index")
         offset = offset + (index - 1) * state.strides[dimension]
     end
     return offset

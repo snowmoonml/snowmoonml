@@ -646,7 +646,8 @@ os.remove(wp_empty); os.remove(wp_duplicate); os.remove(wp_blank)
 local missing_dir = temporary_directory()
 check.fails("must contain vocab.json and merges.txt or vocab.txt", function() T.from_pretrained(missing_dir) end)
 write_file(missing_dir .. "/tokenizer.json", "{}")
-check.fails("tokenizer.json files are not supported", function() T.from_pretrained(missing_dir) end)
+check.fails("tokenizer.json model", function() T.from_pretrained(missing_dir) end)
+check.fails("tokenizer.json model", function() T.from_pretrained(missing_dir, { kind = "bpe" }) end)
 os.remove(missing_dir .. "/tokenizer.json")
 write_file(missing_dir .. "/tokenizer.model", "")
 check.fails("SentencePiece model is empty", function() T.from_pretrained(missing_dir) end)
@@ -1106,5 +1107,248 @@ assert(table.concat(norm_bpe:tokenize_batch({ "Hello" })[1], "|") == table.conca
 assert(table.concat(norm_wp:tokenize_batch({ "Hello world" })[1], "|") == table.concat(norm_wp:tokenize("Hello world"), "|"))
 check.fails("BPE tokenize_batch expects a text array", function() norm_bpe:tokenize_batch("Hello") end)
 check.fails("WordPiece tokenize_batch texts must be strings", function() norm_wp:tokenize_batch({ 1 }) end)
+
+do
+    local directory = temporary_directory()
+    local vocab = sm.json.decode(read_file(bpe_dir .. "/vocab.json"))
+    local merges = {}
+    for line in read_file(bpe_dir .. "/merges.txt"):gmatch("[^\r\n]+") do
+        if line:sub(1, 8) ~= "#version" then merges[#merges + 1] = line end
+    end
+    local config_object = sm.json.decode(read_file(bpe_dir .. "/tokenizer_config.json"))
+    local added = {}
+    for id, spec in pairs(config_object.added_tokens_decoder) do
+        added[#added + 1] = {
+            id = tonumber(id), content = spec.content, special = spec.special,
+            normalized = spec.normalized, lstrip = spec.lstrip, rstrip = spec.rstrip,
+            single_word = spec.single_word,
+        }
+    end
+    table.sort(added, function(left, right) return left.id < right.id end)
+    local document = {
+        version = "1.0",
+        model = { type = "BPE", unk_token = "<|endoftext|>", byte_fallback = false,
+            ignore_merges = false, fuse_unk = false, vocab = vocab, merges = merges },
+        normalizer = sm.json.null,
+        pre_tokenizer = { type = "ByteLevel", add_prefix_space = false, trim_offsets = true, use_regex = true },
+        decoder = { type = "ByteLevel", add_prefix_space = false, trim_offsets = true, use_regex = true },
+        post_processor = { type = "TemplateProcessing", special_tokens = {},
+            single = { { Sequence = { id = "A", type_id = 0 } } },
+            pair = { { Sequence = { id = "A", type_id = 0 } }, { Sequence = { id = "B", type_id = 1 } } } },
+        added_tokens = added,
+    }
+    write_file(directory .. "/tokenizer.json", sm.json.encode(document))
+    write_file(directory .. "/tokenizer_config.json", read_file(bpe_dir .. "/tokenizer_config.json"))
+    write_file(directory .. "/special_tokens_map.json", read_file(bpe_dir .. "/special_tokens_map.json"))
+    local json_tokenizer = T.from_pretrained(directory)
+    assert(json_tokenizer:vocab_size() == file_bpe:vocab_size())
+    for _, case in ipairs(fixtures.bpe) do
+        list_equal(json_tokenizer:tokenize(case.text), case.tokens, "tokenizer.json BPE tokens " .. case.text)
+        list_equal(json_tokenizer:encode(case.text, { add_special_tokens = false }),
+            file_bpe:encode(case.text, { add_special_tokens = false }), "tokenizer.json BPE ids " .. case.text)
+        assert(json_tokenizer:decode(json_tokenizer:encode(case.text), { skip_special_tokens = true }) == case.skip)
+        assert(json_tokenizer:decode(json_tokenizer:encode(case.text), { skip_special_tokens = false }) == case.all)
+    end
+    assert(json_tokenizer:decode(json_tokenizer:encode("a XTOK b", { add_special_tokens = false }))
+        == file_bpe:decode(file_bpe:encode("a XTOK b", { add_special_tokens = false })))
+
+    local only_json = temporary_directory()
+    write_file(only_json .. "/tokenizer.json", sm.json.encode(document))
+    local auto = T.from_pretrained(only_json)
+    list_equal(auto:encode("hello world", { add_special_tokens = false }),
+        file_bpe:encode("hello world", { add_special_tokens = false }), "tokenizer.json automatic BPE")
+    assert(T.from_pretrained(only_json, { kind = "bpe" }):vocab_size() == file_bpe:vocab_size())
+
+    local function write_variant(name, mutate)
+        local variant = temporary_directory()
+        local copy = sm.json.decode(sm.json.encode(document))
+        mutate(copy)
+        write_file(variant .. "/tokenizer.json", sm.json.encode(copy))
+        local ok, message = pcall(T.from_pretrained, variant)
+        remove_directory(variant)
+        assert(not ok and tostring(message):find(name, 1, true), tostring(message))
+        return variant
+    end
+    write_variant("model type must be BPE or WordPiece", function(doc) doc.model.type = "Unigram" end)
+    write_variant("NFC normalizer is not supported", function(doc) doc.normalizer = { type = "NFC" } end)
+    write_variant("post_processor special token templates are not supported", function(doc)
+        doc.post_processor.special_tokens = { cls = { id = "cls", ids = { 1 }, tokens = { "[CLS]" } } }
+    end)
+    write_variant("added token IDs must be dense", function(doc)
+        doc.added_tokens[#doc.added_tokens].id = doc.added_tokens[#doc.added_tokens].id + 3
+    end)
+    write_variant("BPE dropout is not supported", function(doc) doc.model.dropout = { p = 0.1 } end)
+    write_variant("BPE dropout is not supported", function(doc) doc.model.dropout = 0.1 end)
+    write_variant("model.unk_token must name a token in model.vocab", function(doc)
+        doc.model.unk_token = "<missing>"
+    end)
+    write_variant("tokenizer.json padding is not supported", function(doc) doc.padding = {} end)
+    write_variant("tokenizer.json truncation is not supported", function(doc) doc.truncation = {} end)
+
+    local lower = temporary_directory()
+    local lower_doc = {
+        model = { type = "BPE", vocab = { a = 0, b = 1, ab = 2, ["<|endoftext|>"] = 3 },
+            merges = { "a b" }, unk_token = sm.json.null, dropout = 0 },
+        padding = sm.json.null,
+        truncation = sm.json.null,
+        normalizer = { type = "Lowercase" },
+        pre_tokenizer = { type = "ByteLevel", add_prefix_space = false, use_regex = true },
+        decoder = { type = "ByteLevel" },
+        added_tokens = sm.json.decode("[]"),
+    }
+    write_file(lower .. "/tokenizer.json", sm.json.encode(lower_doc))
+    local lower_tokenizer = T.from_pretrained(lower)
+    list_equal(lower_tokenizer:tokenize("AB"), { "ab" }, "tokenizer.json Lowercase normalizer")
+    check.fails("unk_token is missing", function() lower_tokenizer:encode("q") end)
+    remove_directory(lower)
+    remove_directory(only_json)
+    remove_directory(directory)
+end
+
+do
+    local json_wp_dir = temporary_directory()
+    local wp_vocab = {}
+    local wp_lines = {}
+    for line in read_file(wordpiece_dir .. "/vocab.txt"):gmatch("[^\r\n]+") do
+        wp_lines[#wp_lines + 1] = line
+    end
+    for index, token in ipairs(wp_lines) do wp_vocab[token] = index - 1 end
+    local wp_added = sm.json.decode("[]")
+    wp_added[#wp_added + 1] = {
+        id = 15, content = "FOOTOK", single_word = false, lstrip = false, rstrip = false,
+        normalized = true, special = false,
+    }
+    wp_added[#wp_added + 1] = {
+        id = 16, content = "<extra>", single_word = false, lstrip = false, rstrip = false,
+        normalized = false, special = true,
+    }
+    local function template_items(spec)
+        local items = sm.json.decode("[]")
+        for index, item in ipairs(spec) do
+            if item == "A" or item == "B" then
+                items[index] = { Sequence = { id = item, type_id = 0 } }
+            else
+                items[index] = { SpecialToken = { id = item, type_id = 0 } }
+            end
+        end
+        return items
+    end
+    local wp_post = {
+        type = "TemplateProcessing",
+        single = template_items({ "[CLS]", "A", "[SEP]" }),
+        pair = template_items({ "[CLS]", "A", "[SEP]", "B", "[SEP]" }),
+        special_tokens = {
+            ["[CLS]"] = { id = "[CLS]", ids = { 2 }, tokens = { "[CLS]" } },
+            ["[SEP]"] = { id = "[SEP]", ids = { 3 }, tokens = { "[SEP]" } },
+        },
+    }
+    local wp_doc = {
+        version = "1.0",
+        model = { type = "WordPiece", unk_token = "[UNK]", continuing_subword_prefix = "##",
+            max_input_chars_per_word = 100, vocab = wp_vocab },
+        normalizer = { type = "BertNormalizer", clean_text = true, handle_chinese_chars = true,
+            lowercase = true, strip_accents = sm.json.null },
+        pre_tokenizer = { type = "BertPreTokenizer" },
+        decoder = { type = "WordPiece", prefix = "##", cleanup = true },
+        post_processor = wp_post,
+        added_tokens = wp_added,
+    }
+    write_file(json_wp_dir .. "/tokenizer.json", sm.json.encode(wp_doc))
+    write_file(json_wp_dir .. "/tokenizer_config.json", read_file(wordpiece_dir .. "/tokenizer_config.json"))
+    write_file(json_wp_dir .. "/special_tokens_map.json", read_file(wordpiece_dir .. "/special_tokens_map.json"))
+    write_file(json_wp_dir .. "/added_tokens.json", read_file(wordpiece_dir .. "/added_tokens.json"))
+    local json_wp = T.from_pretrained(json_wp_dir)
+    assert(json_wp._kind == "WordPiece" and json_wp:vocab_size() == wordpiece_file:vocab_size())
+    assert(#json_wp:state_dict().added_tokens == #wordpiece_file:state_dict().added_tokens)
+    for _, case in ipairs(fixtures.wordpiece) do
+        list_equal(json_wp:tokenize(case.text), wordpiece_file:tokenize(case.text),
+            "tokenizer.json WordPiece tokens " .. case.text)
+        list_equal(json_wp:encode(case.text, { add_special_tokens = false }),
+            wordpiece_file:encode(case.text, { add_special_tokens = false }),
+            "tokenizer.json WordPiece ids " .. case.text)
+        list_equal(json_wp:encode(case.text), wordpiece_file:encode(case.text),
+            "tokenizer.json WordPiece special ids " .. case.text)
+        assert(json_wp:decode(json_wp:encode(case.text), { skip_special_tokens = true }) == case.skip)
+        assert(json_wp:decode(json_wp:encode(case.text), { skip_special_tokens = false }) == case.all)
+    end
+    assert(json_wp:normalize("  Hello\tWORLD  ") == wordpiece_file:normalize("  Hello\tWORLD  "))
+    assert(json_wp:normalize("你好") == wordpiece_file:normalize("你好"))
+    list_equal(json_wp:encode("Hello FOOTOK <extra>", { add_special_tokens = false }),
+        wordpiece_file:encode("Hello FOOTOK <extra>", { add_special_tokens = false }),
+        "tokenizer.json WordPiece added tokens")
+    local wp_state_copy = T.WordPiece(json_wp:state_dict())
+    list_equal(wp_state_copy:encode("Hello FOOTOK <extra>"),
+        json_wp:encode("Hello FOOTOK <extra>"), "tokenizer.json WordPiece state round trip")
+
+    -- Only tokenizer.json, explicit kind, and honest rejection of wrong explicit kind.
+    local wp_only = temporary_directory()
+    write_file(wp_only .. "/tokenizer.json", sm.json.encode(wp_doc))
+    local wp_auto = T.from_pretrained(wp_only)
+    assert(wp_auto._kind == "WordPiece" and wp_auto:vocab_size() == 17)
+    list_equal(wp_auto:encode("Hello world"), json_wp:encode("Hello world"),
+        "tokenizer.json WordPiece auto detection")
+    local wp_explicit = T.from_pretrained(wp_only, { kind = "wordpiece" })
+    list_equal(wp_explicit:encode("Hello world"), json_wp:encode("Hello world"),
+        "tokenizer.json WordPiece kind=wordpiece")
+    check.fails("tokenizer.json model type must be BPE", function()
+        T.from_pretrained(wp_only, { kind = "bpe" })
+    end)
+
+    local function wp_variant(label_text, mutate)
+        local variant = temporary_directory()
+        local copy = sm.json.decode(sm.json.encode(wp_doc))
+        mutate(copy)
+        write_file(variant .. "/tokenizer.json", sm.json.encode(copy))
+        local ok, message = pcall(T.from_pretrained, variant)
+        remove_directory(variant)
+        assert(not ok and tostring(message):find(label_text, 1, true), tostring(message))
+    end
+    wp_variant("BertNormalizer clean_text=false is not supported", function(doc)
+        doc.normalizer.clean_text = false
+    end)
+    wp_variant("NFC normalizer is not supported", function(doc) doc.normalizer = { type = "NFC" } end)
+    wp_variant("normalizer type is not supported", function(doc) doc.normalizer = { type = "Mystery" } end)
+    wp_variant("pre_tokenizer type is not supported", function(doc)
+        doc.pre_tokenizer = { type = "Whitespace" }
+    end)
+    wp_variant("decoder cleanup=false is not supported", function(doc) doc.decoder.cleanup = false end)
+    wp_variant("continuing_subword_prefix is not supported", function(doc)
+        doc.model.continuing_subword_prefix = "@@"
+    end)
+    wp_variant("max_input_chars_per_word must be a positive exact integer", function(doc)
+        doc.model.max_input_chars_per_word = 0
+    end)
+    wp_variant("WordPiece post_processor template is not supported", function(doc)
+        doc.post_processor.single = template_items({ "A" })
+    end)
+    wp_variant("post_processor special token ID mismatch", function(doc)
+        doc.post_processor.special_tokens["[CLS]"].ids = { 1 }
+    end)
+    wp_variant("post_processor template references unknown special token", function(doc)
+        doc.post_processor.single[1].SpecialToken.id = "MISSING"
+    end)
+
+    local cased = temporary_directory()
+    local cased_doc = sm.json.decode(sm.json.encode(wp_doc))
+    cased_doc.normalizer.lowercase = false
+    cased_doc.normalizer.strip_accents = false
+    write_file(cased .. "/tokenizer.json", sm.json.encode(cased_doc))
+    local cased_tokenizer = T.from_pretrained(cased)
+    list_equal(cased_tokenizer:tokenize("Hello"), { "[UNK]" }, "tokenizer.json WordPiece cased normalizer")
+    list_equal(cased_tokenizer:tokenize("hello"), { "hello" }, "tokenizer.json WordPiece cased token")
+    remove_directory(cased)
+
+    local no_post = temporary_directory()
+    local no_post_doc = sm.json.decode(sm.json.encode(wp_doc))
+    no_post_doc.post_processor = sm.json.null
+    write_file(no_post .. "/tokenizer.json", sm.json.encode(no_post_doc))
+    local no_post_tokenizer = T.from_pretrained(no_post)
+    list_equal(no_post_tokenizer:encode("Hello"), json_wp:encode("Hello"),
+        "tokenizer.json WordPiece null post_processor")
+    remove_directory(no_post)
+
+    remove_directory(wp_only)
+    remove_directory(json_wp_dir)
+end
 
 print(("PASS %s BPE/WordPiece tokenizers, file loading, training, special/added tokens, batch encoding, tensor IDs, batch lengths/special-token masks, normalize, state, checkpoints, and validation"):format(batch_device))

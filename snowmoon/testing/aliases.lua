@@ -19,6 +19,7 @@ return function(api)
     api.amin = api.min
     api.profile = api.testing.profile
     api.profile_cuda = api.testing.profile_cuda
+    api.profile_trace = api.testing.profile_trace
 
     for _, name in ipairs({ "eq", "lt", "le", "gt", "ge", "ne" }) do
         api[name] = comparisons[name]

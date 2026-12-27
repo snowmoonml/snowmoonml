@@ -12,7 +12,7 @@ local tensor = require("snowmoon.core.tensor")
 local activations = require("snowmoon.ops.composites.activations")
 local gelu = require("snowmoon.ops.composites.gelu")
 local silu = require("snowmoon.ops.primitives.silu")
-local softmax = require("snowmoon.ops.composites.softmax")
+local softmax = require("snowmoon.nn.softmax")
 local tape = require("snowmoon.autograd.tape")
 local transforms = require("snowmoon.ops.composites.transforms")
 local logsumexp = require("snowmoon.ops.composites.logsumexp").apply
@@ -168,7 +168,8 @@ end
 
 local function axis_option(axis)
     if axis == nil then return nil end
-    assert(type(axis) == "number" and axis >= 1 and axis < 2^53 and axis % 1 == 0,
+    assert(type(axis) == "number" and axis == axis and axis ~= 0
+        and math.abs(axis) < 2^53 and axis % 1 == 0,
         "Softmax axis must be a positive integer")
     return axis
 end

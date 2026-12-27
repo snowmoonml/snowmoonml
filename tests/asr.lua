@@ -184,6 +184,13 @@ return function(device)
     assert(total.frames == 8 and total.blanks == 5 and total.empty == 1)
     assert(total.char_errors == 2 and total.characters == 4 and total.decoded_characters == 3)
     assert(total.word_errors == 3 and total.words == 3 and total.utterances == 2)
+    local beam_total = metrics.new({ decoder = "beam", beam_size = 2 })
+    metrics.add(beam_total, tensor(scores, { 2, 6, speech.classes }), { 5, 3 },
+        { { 2, speech.classes, 3 }, { 2 } }, { { text = "A B", id = "first" }, { text = "A", id = "second" } })
+    assert(beam_total.frames == 8 and beam_total.blanks == 5 and beam_total.utterances == 2)
+    check.fails("decoder must be greedy or beam", function() metrics.new({ decoder = "greedy_beam" }) end)
+    check.fails("beam_size must be a positive integer", function() metrics.new({ beam_size = 0 }) end)
+    check.fails("unknown ASR metrics option", function() metrics.new({ beam = 2 }) end)
 
     local model = acoustic_model(1, 3, device)
     local clean = tensor({ 1, 2, 0, 0, 5, 4, 3, 2 }, { 2, 4, 1 })
@@ -194,5 +201,275 @@ return function(device)
     assert((prediction - expected):abs():max():get() == 0, "padded features changed the encoder output")
     sm.nn.ctc_loss(prediction, { { 2 }, { 3 } }, encoded):backward()
     assert(noisy.grad:get(1, 3, 1) == 0 and noisy.grad:get(1, 4, 1) == 0, "padded features received a gradient")
+    if device == "cpu" then
+        local ffi = require("ffi")
+        local base = os.tmpname()
+        os.remove(base)
+        local train_cache = base .. ".train.cache"
+        local train_cache_alt = base .. ".alt.cache"
+        local saved_cache = base .. ".saved.cache"
+        local validation_cache = base .. ".validation.cache"
+        local fresh_checkpoint = base .. ".fresh.weights"
+        local first_checkpoint = base .. ".first.weights"
+        local resumed_checkpoint = base .. ".resumed.weights"
+        local mismatch_checkpoint = base .. ".mismatch.weights"
+        local scheduled_checkpoint = base .. ".scheduled.weights"
+        local best_checkpoint = base .. ".best.weights"
+        local weighted_cache = base .. ".weighted.cache"
+        local other_validation = base .. ".other-validation.cache"
+        local paths = { train_cache, train_cache_alt, saved_cache, validation_cache, fresh_checkpoint,
+            first_checkpoint, resumed_checkpoint, mismatch_checkpoint, scheduled_checkpoint, best_checkpoint,
+            weighted_cache, other_validation }
+        local function bytes(path)
+            local file = assert(io.open(path, "rb"))
+            local content = file:read("*a")
+            file:close()
+            return content
+        end
+        local function write_cache(path, entries, scale)
+            local file = assert(io.open(path, "wb"))
+            assert(file:write("SNOWMOON ASR LOGMEL F32LE V1\n"))
+            local samples = ffi.new("float[1]", scale or 0)
+            local raw = ffi.string(samples, 4)
+            for _, entry in ipairs(entries) do
+                assert(file:write(("%s\t%d\t%s\n"):format(entry.id, entry.frames, entry.text)))
+                for _ = 1, entry.frames * speech.bands do assert(file:write(raw)) end
+            end
+            file:close()
+        end
+        local runner = arg[-2] == "-e" and (arg[-3] or "luajit") or (arg[-1] or "luajit")
+        local function run_cli(args, environment)
+            local command = (environment and (environment .. " ") or "")
+                .. runner .. " examples/asr/asr.lua " .. args .. " 2>&1"
+            local handle = assert(io.popen(command, "r"))
+            local output = handle:read("*a")
+            handle:close()
+            return output
+        end
+        local ok, failure = pcall(function()
+            write_cache(train_cache, {
+                { id = "1-1-1", frames = 24, text = "AB" },
+                { id = "1-2-1", frames = 28, text = "C" },
+            }, 0)
+            write_cache(train_cache_alt, {
+                { id = "1-1-1", frames = 24, text = "AB" },
+                { id = "1-2-1", frames = 28, text = "C" },
+            }, 0.5)
+            write_cache(validation_cache, {
+                { id = "2-1-1", frames = 24, text = "D" },
+            }, 0)
+            local opened = speech.open(train_cache, device)
+            local original = opened.fingerprint()
+            assert(os.rename(train_cache, saved_cache))
+            assert(os.rename(train_cache_alt, train_cache))
+            local replacement = speech.open(train_cache, device)
+            assert(replacement.fingerprint() ~= original and opened.fingerprint() == original,
+                "an open ASR cache must retain the identity of the file used for batching")
+            replacement.close()
+            opened.close()
+            assert(os.rename(train_cache, train_cache_alt))
+            assert(os.rename(saved_cache, train_cache))
+            local function train(cache, checkpoint, steps, resume, validation, environment)
+                local output = run_cli(("train '%s' '%s' %d cpu '%s' '%s'"):format(
+                    cache, checkpoint, steps, resume or "", validation or ""), environment)
+                assert(not output:find("traceback", 1, true), output)
+                assert(output:find("Saved speech checkpoint", 1, true), output)
+                return output
+            end
+            local fresh_log = train(train_cache, fresh_checkpoint, 2)
+            local first_log = train(train_cache, first_checkpoint, 1)
+            assert(first_log:find("Step 1/1", 1, true), first_log)
+            local resumed_log = train(train_cache, resumed_checkpoint, 2, first_checkpoint)
+            assert(resumed_log:find("2 steps", 1, true) and resumed_log:find("Step 2/2", 1, true), resumed_log)
+            assert(bytes(resumed_checkpoint) == bytes(fresh_checkpoint),
+                "ASR resumed checkpoint bytes diverged from uninterrupted training")
+            assert(fresh_log:find("Step 2/2", 1, true), fresh_log)
+
+            local before_mismatch = bytes(resumed_checkpoint)
+            local mismatch_output = run_cli(("train '%s' '%s' 3 cpu '%s' ''"):format(
+                train_cache_alt, mismatch_checkpoint, resumed_checkpoint))
+            assert(not mismatch_output:find("Saved speech checkpoint", 1, true),
+                "ASR resume unexpectedly accepted a changed cache")
+            assert(mismatch_output:find("ASR training cache identity mismatch", 1, true), mismatch_output)
+            assert(bytes(resumed_checkpoint) == before_mismatch,
+                "failed ASR identity load modified the checkpoint")
+
+            local diagnose_output = run_cli(("diagnose '%s' '%s' '%s' cpu"):format(
+                train_cache, resumed_checkpoint, validation_cache))
+            assert(not diagnose_output:find("traceback", 1, true), diagnose_output)
+            assert(diagnose_output:find("Checkpoint step 2 development", 1, true), diagnose_output)
+            assert(diagnose_output:find("Untrained development", 1, true), diagnose_output)
+
+            local beyond_output = run_cli(("train '%s' '%s' 2 cpu '%s' ''"):format(
+                train_cache, mismatch_checkpoint, resumed_checkpoint))
+            assert(not beyond_output:find("Saved speech checkpoint", 1, true)
+                and beyond_output:find("already at or beyond", 1, true), beyond_output)
+
+            local scheduled_environment = string.format(
+                "SNOWMOON_ASR_LR=0.002 SNOWMOON_ASR_CLIP=1 SNOWMOON_ASR_SCHEDULE=warmup_cosine "
+                .. "SNOWMOON_ASR_WARMUP=1 SNOWMOON_ASR_DECAY_STEPS=4 SNOWMOON_ASR_MIN_LR=0.0002 "
+                .. "SNOWMOON_ASR_TIME_MASKS=1 SNOWMOON_ASR_FREQ_MASKS=1 "
+                .. "SNOWMOON_ASR_ACCUM=2 SNOWMOON_ASR_VALIDATE_EVERY=1 SNOWMOON_ASR_LOG_EVERY=1 SNOWMOON_ASR_SEED=42 "
+                .. "SNOWMOON_ASR_BEST='%s' SNOWMOON_ASR_BEST_METRIC=loss", best_checkpoint)
+            local scheduled_output = train(train_cache, scheduled_checkpoint, 2, "", validation_cache,
+                scheduled_environment)
+            assert(scheduled_output:find("schedule warmup_cosine lr 0.002 clip 1 augment 1/1 accum 2 seed 42", 1, true),
+                scheduled_output)
+            assert(scheduled_output:find("Saved best validation checkpoint", 1, true)
+                and scheduled_output:find("metric loss", 1, true)
+                and scheduled_output:find("Validation 1/2", 1, true), scheduled_output)
+            assert(bytes(scheduled_checkpoint) ~= bytes(fresh_checkpoint),
+                "ASR schedule options did not affect training")
+            assert(bytes(best_checkpoint) ~= "", "ASR best validation checkpoint was not written")
+            local asr_checkpoint = require("examples.asr.asr_checkpoint")
+            local codec = require("snowmoon.checkpoint.codec")
+            local files = require("snowmoon.core.checkpoint_file")
+            local state = files.with_file(best_checkpoint, "rb", codec.read)
+            assert(state.training.selection.metric == "loss" and state.training.selection.decoder == "greedy")
+            assert(state.training.selection.min_delta == 0)
+            state.training.selection.min_delta = -1
+            files.with_file(best_checkpoint, "wb", function(file) codec.write(file, state) end)
+            check.fails("invalid ASR validation selection", function() asr_checkpoint.read_training(best_checkpoint) end)
+            state.training.selection.min_delta = nil
+            state.training.selection.score = 0
+            files.with_file(best_checkpoint, "wb", function(file) codec.write(file, state) end)
+            local previous_best = bytes(best_checkpoint)
+            write_cache(other_validation, { { id = "2-1-1", frames = 24, text = "D" } }, 0.5)
+            local changed_validation = run_cli(("train '%s' '%s' 3 cpu '%s' '%s'"):format(
+                train_cache, mismatch_checkpoint, scheduled_checkpoint, other_validation), scheduled_environment)
+            assert(changed_validation:find("ASR best checkpoint validation setup mismatch", 1, true), changed_validation)
+            assert(not files.exists(mismatch_checkpoint))
+            local changed_threshold = run_cli(("train '%s' '%s' 3 cpu '%s' '%s'"):format(
+                train_cache, mismatch_checkpoint, scheduled_checkpoint, validation_cache),
+                scheduled_environment .. " SNOWMOON_ASR_BEST_MIN_DELTA=0.1")
+            assert(changed_threshold:find("ASR best checkpoint validation setup mismatch", 1, true), changed_threshold)
+            assert(not files.exists(mismatch_checkpoint))
+            local retained = train(train_cache, mismatch_checkpoint, 3, scheduled_checkpoint, validation_cache,
+                scheduled_environment)
+            assert(retained:find("Best validation | step " .. state.training.step .. " | loss 0", 1, true), retained)
+            assert(bytes(best_checkpoint) == previous_best, "a resumed ASR run replaced a better checkpoint")
+            local preserved_cache = bytes(train_cache)
+            local aliased = run_cli(("train '%s' '%s' 1 cpu '' ''"):format(train_cache, train_cache))
+            assert(aliased:find("ASR checkpoint output would replace a feature cache", 1, true), aliased)
+            assert(bytes(train_cache) == preserved_cache)
+
+            local entries = {}
+            for index = 1, 9 do
+                entries[index] = { id = "3-1-" .. index, frames = index == 9 and 64 or 24, text = "A" }
+            end
+            write_cache(weighted_cache, entries, 0.25)
+            local dataset = speech.open(weighted_cache, "cpu")
+            local baseline = acoustic_model(speech.bands, speech.classes, "cpu")
+            local batches = dataset.batches(8, 10214)
+            local reference, legacy_reference = sm.no_grad(function()
+                local weighted, unweighted = 0, 0
+                for _ = 1, 2 do
+                    local features, targets, batch_lengths = batches()
+                    local prediction, output_lengths = baseline(features, batch_lengths)
+                    local batch_loss = sm.nn.ctc_loss(prediction, targets, output_lengths, speech.blank):get()
+                    weighted = weighted + batch_loss * #targets / dataset.count
+                    unweighted = unweighted + batch_loss / 2
+                end
+                return weighted, unweighted
+            end)
+            dataset.close()
+            assert(math.abs(reference - legacy_reference) > 1e-3)
+            local function reported_loss(log)
+                return assert(tonumber(log:match("mean CTC loss ([%d.]+)")), log)
+            end
+            local weighted_run = train(weighted_cache, fresh_checkpoint, 1, "", "", "SNOWMOON_ASR_ACCUM=2")
+            assert(math.abs(reported_loss(weighted_run) - reference) < 5.1e-5, weighted_run)
+            local weighted_identity = asr_checkpoint.read_training(fresh_checkpoint).identity
+            assert(weighted_identity.accumulation == "utterance-v1")
+            local whole = speech.open(weighted_cache, "cpu")
+            local features, targets, whole_lengths = whole.batches(whole.count)()
+            whole.close()
+            local prediction, output_lengths = baseline(features, whole_lengths)
+            local whole_loss = sm.nn.ctc_loss(prediction, targets, output_lengths, speech.blank)
+            assert(math.abs(whole_loss:get() - reference) < 1e-5, "individual microbatch scores differ from the full batch")
+            local full_parameters = baseline:parameters()
+            local whole_optimizer = sm.optim.AdamW(full_parameters, { lr = 0.001 })
+            whole_loss:backward()
+            whole_optimizer:step()
+            local accumulated = acoustic_model(speech.bands, speech.classes, "cpu"):parameters()
+            local accumulated_optimizer = sm.optim.AdamW(accumulated, { lr = 0.001 })
+            asr_checkpoint.load(fresh_checkpoint, accumulated, accumulated_optimizer)
+            local whole_states, accumulated_states = whole_optimizer:state_dict().states, accumulated_optimizer:state_dict().states
+            for index, parameter in ipairs(full_parameters) do
+                assert((parameter - accumulated[index]):abs():max():get() < 2e-5, "accumulated weights differ from the full batch")
+                for _, moment in ipairs({ "first", "second" }) do
+                    local difference = (whole_states[index][moment] - accumulated_states[index][moment]):abs():max():get()
+                    assert(difference < 1e-6, "accumulated AdamW " .. moment .. " moment differs from the full batch")
+                end
+            end
+            weighted_identity.accumulation = nil
+            local fresh_parameters = acoustic_model(speech.bands, speech.classes, "cpu"):parameters()
+            asr_checkpoint.save_identity(first_checkpoint, fresh_parameters, sm.optim.AdamW(fresh_parameters, { lr = 0.001 }),
+                0, weighted_identity)
+            local legacy_run = train(weighted_cache, resumed_checkpoint, 1, first_checkpoint, "", "SNOWMOON_ASR_ACCUM=2")
+            assert(math.abs(reported_loss(legacy_run) - legacy_reference) < 5.1e-5, legacy_run)
+            assert(asr_checkpoint.read_training(resumed_checkpoint).identity.accumulation == nil)
+
+            local multi = "SNOWMOON_ASR_ACCUM=3 SNOWMOON_ASR_TIME_MASKS=1 SNOWMOON_ASR_FREQ_MASKS=1"
+                .. " SNOWMOON_ASR_SEED=9007199254740991"
+            train(weighted_cache, fresh_checkpoint, 3, "", "", multi)
+            train(weighted_cache, first_checkpoint, 1, "", "", multi)
+            train(weighted_cache, resumed_checkpoint, 3, first_checkpoint, "", multi)
+            assert(bytes(fresh_checkpoint) == bytes(resumed_checkpoint),
+                "utterance-weighted accumulation with augmentation diverged across restart")
+            print("PASS ASR unequal microbatch loss and AdamW parity, legacy accumulation, and augmented resume")
+            local best_diagnose = run_cli(("diagnose '%s' '%s' '%s' cpu"):format(
+                train_cache, best_checkpoint, validation_cache))
+            assert(not best_diagnose:find("traceback", 1, true)
+                and best_diagnose:find("Checkpoint step", 1, true), best_diagnose)
+            local invalid_environment = run_cli(("train '%s' '%s' 1 cpu '' ''"):format(
+                train_cache, scheduled_checkpoint), "SNOWMOON_ASR_SCHEDULE=invalid")
+            assert(not invalid_environment:find("Saved speech checkpoint", 1, true)
+                and invalid_environment:find("SNOWMOON_ASR_SCHEDULE must be constant or warmup_cosine", 1, true),
+                invalid_environment)
+            local invalid_seed = run_cli(("train '%s' '%s' 1 cpu '' ''"):format(
+                train_cache, scheduled_checkpoint), "SNOWMOON_ASR_SEED=-1")
+            local invalid_log = run_cli(("train '%s' '%s' 1 cpu '' ''"):format(
+                train_cache, scheduled_checkpoint), "SNOWMOON_ASR_LOG_EVERY=0")
+            assert(not invalid_log:find("Saved speech checkpoint", 1, true)
+                and invalid_log:find("SNOWMOON_ASR_LOG_EVERY must be a positive exact integer", 1, true),
+                invalid_log)
+            assert(not invalid_seed:find("Saved speech checkpoint", 1, true)
+                and invalid_seed:find("SNOWMOON_ASR_SEED must be a non-negative exact integer", 1, true),
+                invalid_seed)
+            local invalid_accum = run_cli(("train '%s' '%s' 1 cpu '' ''"):format(
+                train_cache, scheduled_checkpoint), "SNOWMOON_ASR_ACCUM=0")
+            assert(not invalid_accum:find("Saved speech checkpoint", 1, true)
+                and invalid_accum:find("SNOWMOON_ASR_ACCUM must be a positive exact integer", 1, true),
+                invalid_accum)
+            local invalid_cadence = run_cli(("train '%s' '%s' 1 cpu '' ''"):format(
+                train_cache, scheduled_checkpoint), "SNOWMOON_ASR_VALIDATE_EVERY=0")
+            assert(not invalid_cadence:find("Saved speech checkpoint", 1, true)
+                and invalid_cadence:find("SNOWMOON_ASR_VALIDATE_EVERY must be a positive exact integer", 1, true),
+                invalid_cadence)
+            local invalid_delta = run_cli(("train '%s' '%s' 1 cpu '' ''"):format(
+                train_cache, scheduled_checkpoint), "SNOWMOON_ASR_BEST_MIN_DELTA=-1")
+            assert(not invalid_delta:find("Saved speech checkpoint", 1, true)
+                and invalid_delta:find("SNOWMOON_ASR_BEST_MIN_DELTA must be finite and non-negative", 1, true),
+                invalid_delta)
+            local invalid_metric = run_cli(("train '%s' '%s' 1 cpu '' ''"):format(
+                train_cache, scheduled_checkpoint), "SNOWMOON_ASR_BEST_METRIC=bleu")
+            assert(not invalid_metric:find("Saved speech checkpoint", 1, true)
+                and invalid_metric:find("SNOWMOON_ASR_BEST_METRIC must be wer, cer, or loss", 1, true),
+                invalid_metric)
+            local invalid_decoder = run_cli(("diagnose '%s' '%s' '%s' cpu"):format(
+                train_cache, fresh_checkpoint, validation_cache), "SNOWMOON_ASR_DECODER=invalid")
+            assert(not invalid_decoder:find("Untrained development", 1, true)
+                and invalid_decoder:find("SNOWMOON_ASR_DECODER must be greedy or beam", 1, true),
+                invalid_decoder)
+            local beam_diagnose = run_cli(("diagnose '%s' '%s' '%s' cpu"):format(
+                train_cache, best_checkpoint, validation_cache), "SNOWMOON_ASR_DECODER=beam SNOWMOON_ASR_BEAM_SIZE=2")
+            assert(not beam_diagnose:find("traceback", 1, true)
+                and beam_diagnose:find("Checkpoint step", 1, true), beam_diagnose)
+            print("PASS cpu ASR training CLI identity, schedule/clipping/accumulation/validation cadence/seed, best metric/min-delta selection, beam decoding, mismatch, and diagnose")
+        end)
+        for _, path in ipairs(paths) do os.remove(path) end
+        if not ok then error(failure, 0) end
+    end
     print("PASS " .. device .. " CTC alignments, numerical gradients, decoding, and word errors")
 end

@@ -4,6 +4,8 @@
 local movement = require("snowmoon.ops.composites.movement")
 local tensor = require("snowmoon.core.tensor")
 local transforms = require("snowmoon.ops.composites.transforms")
+local activations = require("snowmoon.ops.composites.activations")
+local registry = require("snowmoon.ops.registry")
 
 local inplace = {}
 
@@ -67,6 +69,22 @@ function inplace.masked_scatter_(input, mask, source)
     local result = transforms.masked_scatter(input, mask, source)
     return in_place_result(input, result, "masked_scatter_")
 end
+
+local function unary_inplace(name, transform)
+    return function(input)
+        local result = transform(input)
+        return in_place_result(input, result, name)
+    end
+end
+
+inplace.relu_ = unary_inplace("relu_", activations.relu)
+inplace.sigmoid_ = unary_inplace("sigmoid_", activations.sigmoid)
+inplace.tanh_ = unary_inplace("tanh_", activations.tanh)
+inplace.exp_ = unary_inplace("exp_", function(value) return registry.call("exp", value) end)
+inplace.log_ = unary_inplace("log_", function(value) return registry.call("log", value) end)
+inplace.sqrt_ = unary_inplace("sqrt_", function(value) return registry.call("sqrt", value) end)
+inplace.abs_ = unary_inplace("abs_", function(value) return registry.call("abs", value) end)
+inplace.neg_ = unary_inplace("neg_", function(value) return registry.call("neg", value) end)
 
 function inplace.logical_not_(input)
     local result = transforms.logical_not(input)

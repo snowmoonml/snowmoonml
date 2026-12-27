@@ -1,10 +1,13 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local lapack = require("snowmoon.backend.cpu.lapack")
+
 local cpu = {}
 
 -- Householder QR for contiguous batched CPU matrices.
 function cpu.run(input, orthogonal, upper, batches, rows, columns, complete)
+    if lapack.qr(input, orthogonal, upper, batches, rows, columns, complete) then return true end
     local source = input.buffer.data
     local source_offset = input.offset
     local width = rows * columns

@@ -89,10 +89,11 @@ See the [benchmark guide](../benchmarks/README.md).
 - Run a Lua file with `snowmoon run [launcher flags] SCRIPT [script flags]`.
   The launcher selects the pinned LuaJIT and locates the installed modules.
   It forwards arguments after `SCRIPT` unchanged. From the checkout, use
-  `bin/snowmoon`. Run `./install` to put the launcher in `$HOME/.local/bin`.
-  Use `./install --check` to check prerequisites or `./install PREFIX=/path/to/prefix`
-  for a custom install location. `make install` runs the same build checks
-  and install steps when GNU Make is already available.
+  `bin/snowmoon`. Run `make install` to put the launcher in `$HOME/.local/bin`.
+  Use `make check-install` to check prerequisites or `make install PREFIX=/path/to/prefix`
+  for a custom install location. The `./install` helper selects GNU Make on systems
+  where it is named `gmake`. Prebuilt releases use `sh snowmoon-install.sh`
+  and accept `--prefix DIR` or `--version TAG`.
 - Run `snowmoon doctor` to check LuaJIT, CPU execution, and CUDA when available.
   JSON output includes the installed `build` identity (`id`, `source_revision`,
   `source_checksum`, `luajit_revision`, `package_version`, `platform`,
@@ -2945,9 +2946,12 @@ and pass the converted state to `model:load_state_dict`.
 
 For a sharded model, pass `"model.safetensors.index.json"` to `load_weights`,
 `read_tensors`, or `with_tensors`. Keep the shards at the paths listed in the
-index, relative to the index file. Snowmoon validates the tensor names against
-the listed shard headers before reading tensor data. `read_tensors` and
-`with_tensors` return the index metadata for sharded weights. Export sharded
+index, relative to the index file. Snowmoon validates each shard header
+against the index before reading that shard's tensors. `read_tensors` and
+`with_tensors` validate the complete checkpoint and return its index
+metadata. `read_tensor` validates the full index and opens only the selected
+tensor's shard. `tensor_info` and `tensor_shape` use the header and report
+the requested dtype and device from the read options. Export sharded
 weights by passing a `.safetensors.index.json` path to `save_weights` or
 `write_tensors`; `max_shard_size` is a positive exact byte limit (default
 `10 GiB`) and tensors are grouped in deterministic sorted-name order without
@@ -2956,6 +2960,31 @@ names. Overwriting uses a fresh set of shard paths and then replaces the index.
 Prior shards remain available to readers holding the earlier index. The index
 records `weight_map` and numeric `metadata.total_size`. Write to a new index
 with a different `max_shard_size` to reshard existing tensors.
+
+A write error before index publication removes the shards created by that
+attempt. If the final directory sync fails after publication, the new index
+can already be visible and its shards remain available. Reopen the index
+to confirm the active generation before retrying. A later write to the same
+index recovers shards from interrupted attempts that had yet to reach index
+publication. It keeps public shards when the process stopped at the final
+publication step and readers may already have seen the index. Use
+`overwrite = true` to write a fresh generation if retained shards block a
+retry. Shards from older published indexes remain available to their readers.
+
+Pretrained model adapters publish `config.json` and the weights together.
+Their `save_pretrained` functions use `model.safetensors` by default and
+`model.safetensors.index.json` when you supply `max_shard_size`. Use
+`overwrite = true` to switch an existing directory between these layouts.
+Publication retires the previous canonical file or index during the same
+directory swap. Prior shard files and other sidecars remain available.
+To save or load another weight file alongside the canonical layout, use the
+`weights` option with its relative path.
+
+If a process stops during an export, the next save to that directory checks
+the recorded transaction against the model and staging directory identities.
+It reclaims the abandoned staging copy or retired directory when those
+identities match. Check the active directory before retrying a save that
+reported a filesystem sync error, since the atomic swap can already be visible.
 
 Pass `mmap = true` to `read_tensors`, `read_tensor`, or `with_tensors` for
 single-file or sharded reads. Aligned native CPU payloads return read-only
@@ -3381,7 +3410,11 @@ Adafactor, Shampoo, Muon, and SOAP on CPU and L4 CUDA; gradient clipping uses
 max-scaled stable p-norms and rejects NaN/infinite values for every norm
 including `math.huge`. Run
 `luajit benchmarks/stage4/workload.lua all cpu` or
-`MODAL_PROFILE=default node benchmarks/stage4/modal.cjs`. The Modal launcher accepts
+`MODAL_PROFILE=default luajit scripts/modal_benchmark.lua stage4`. The Lua
+launcher also accepts `phase0b`, `llama [PRECISION]`, `pretrained`,
+`pretrained-finetune`, and `pretrained-long`. Its `--dry-run` option
+checks archive inputs and prints the command locally. The remote transport
+uses Modal's Node SDK. The separate `examples/modal_cuda.cjs` workflow accepts
 `--plan-gpt`, `--prepare-gpt`, and `--run-gpt`. Its CPU image downloads and
 verifies the corpus before the GPU sandbox starts. Set
 `SNOWMOON_GPT_VERIFY_STEPS` with `--verify-gpt IMAGE_ID` to run a longer
@@ -3408,7 +3441,7 @@ HuggingFace Safetensors file that omits `lm_head.weight` by using the token
 embedding matrix. Prepare the local benchmark artifact with
 `benchmarks/stage4/prepare_tinystories.py` (development-time Python helper) and
 run `luajit benchmarks/stage4/pretrained.lua cpu` or
-`MODAL_PROFILE=default node benchmarks/stage4/pretrained_modal.cjs`; the
+`MODAL_PROFILE=default luajit scripts/modal_benchmark.lua pretrained`; the
 committed `benchmarks/stage4/tinystories_reference.json` fixture contains
 independent PyTorch 2.16.0/Transformers 5.27.1 sampled logits and greedy tokens.
 The model uses GPT-Neo's unscaled attention (`scale=1`) and implements
@@ -3785,8 +3818,33 @@ for the memory and throughput trade-off.
 Set `ASR_RESUME` to a training checkpoint and `ASR_STEPS` to the new total
 step count. Older speech weight files still load for evaluation. Set
 `ASR_VALIDATION_CACHE` to a speaker-disjoint development feature cache to
-report CTC loss and WER before training, every 128 updates, and after the
-last update. Reserve the official `test-clean` split for final evaluation.
+report CTC loss and WER before and after training and every
+`SNOWMOON_ASR_VALIDATE_EVERY` updates (default `128`). Reserve the official
+`test-clean` split for final evaluation.
+Optional environment settings pin training identity: `SNOWMOON_ASR_LR`
+(default `0.001`), `SNOWMOON_ASR_CLIP` (default `0`, disabled),
+`SNOWMOON_ASR_SCHEDULE=constant|warmup_cosine`,
+`SNOWMOON_ASR_WARMUP`, `SNOWMOON_ASR_DECAY_STEPS`, and
+`SNOWMOON_ASR_MIN_LR`. `SNOWMOON_ASR_SEED` sets the batch shuffle seed
+(default `10213`) and must match on resume. `SNOWMOON_ASR_LOG_EVERY` sets
+the training log interval (default `50`). Set `SNOWMOON_ASR_ACCUM` to the number of microbatches
+per optimizer update. New accumulated runs weight each microbatch by its
+utterance count, including the shorter final batch of an epoch. Resumed
+checkpoints created with equal microbatch weighting retain that policy.
+
+Set `SNOWMOON_ASR_BEST` to a separate checkpoint path and select the
+lowest validation `wer`, `cer`, or `loss` with `SNOWMOON_ASR_BEST_METRIC`
+(default `wer`). Set `SNOWMOON_ASR_BEST_MIN_DELTA` to the minimum decrease
+that counts as an improvement. The default requires a strictly lower score.
+On resume, selection continues from the saved score when the validation
+cache, metric, minimum decrease, and decoder settings match. Use a fresh best
+path when changing those settings or resuming from older artifacts that
+lack selection metadata. Optional deterministic SpecAugment masking uses
+`SNOWMOON_ASR_TIME_MASKS`, `SNOWMOON_ASR_FREQ_MASKS` (default `0`),
+`SNOWMOON_ASR_TIME_WIDTH` (default `8`), `SNOWMOON_ASR_FREQ_WIDTH`
+(default `4`), and `SNOWMOON_ASR_AUGMENT_SEED` (default `10213`). Masks
+apply within valid utterance lengths. New accumulated runs derive the mask
+draws from the microbatch position, and resume restores that position.
 
 The 512-update CPU baseline scored 99.94% WER on all 2,620 test utterances.
 Evaluation prints five reference and hypothesis pairs and reports WER, CER
@@ -4571,3 +4629,188 @@ cached generation/training CLIs; batched and broadcast-right-hand-side
 normalize, 1D geometric padding, and GPT-NeoX forward (143/143 externally
 validated graphs); and CPU/CUDA DLPack native byte-offset, bool, read-only-copy,
 and rank-limit coverage.
+
+Batch 47 additions: BLOOM causal adapter with ALiBi attention, interleaved
+fused QKV projections, tied/untied heads, padding masks, local KV cache,
+compiled forwards, independent NumPy parity fixtures, cached generation CLI,
+and deterministic training/resume CLI; zigzag context-parallel ring
+partitioning (`partition = "zigzag"`, even local time, ring-only) with
+`ContextParallel:partition()`, document-ID global reorder, causal/window/sink,
+user-mask, bias-gradient, and dropout parity, plus automatic two-half Llama
+RoPE positions; `sm.vmap` per-example fallback for random sampling and keyed
+dropout; direct one-allocation CPU shared/broadcast-RHS left
+`solve_triangular`; CUDA autocast activation storage for
+`Embedding`/`EmbeddingBag`; per-call profile `events` and validated Chrome
+Trace JSON via `sm.testing.profile_trace`/`sm.profile_trace`; WebDataset
+`fields` projection with strict missing-field validation and fingerprint
+identity; and multi-output `chunk`/`split`/`unbind` ONNX fixtures
+(144/144 externally validated graphs).
+
+Batch 48 additions: Falcon causal adapter with rotary/ALiBi attention,
+multi-query/GQA/new-decoder QKV layouts, parallel/sequential blocks, optional
+biases, exact-GELU MLP, tied/untied heads, padding masks, local KV cache,
+compiled forwards, independent NumPy fixtures, cached generation CLI, and
+deterministic training/resume CLI; all-gather zigzag context-parallel
+partitioning with global-order gathers, full SDPA, local row selection, and
+reordered reduce-scatter gradients (2/4-rank parity); `MasterWeights`
+CPU offload via `device = "cpu"` with GradScaler/state restore parity;
+`rms_norm` remat policy mode; CUDA activation-storage support for
+RNN/GRU/LSTM/cells and bilinear outputs with FP32 internals/gradients;
+streaming gzip WebDataset shards through system zlib; and ONNX fixtures for
+`remainder`/`fmod`/`floor_divide`, inf/NaN transforms, `cumprod`/`diff`, and
+`hypot` (148/148 externally validated graphs).
+
+Batch 49 additions: ViT base/image-classification adapter with NCHW patch
+projection mapping, pooler/classifier heads, dropout modes, compiled forwards,
+persistence, and independent NumPy fixtures (plus ONNX export fixtures);
+`MasterWeights:step` optimizer/GradScaler integration; CSV `types` parsing
+with exact integer/dtype checks and fingerprint identity; direct CPU
+broadcast/shared-RHS one-allocation `linalg.lstsq`; memory counter events in
+`profile_trace`; byte-level BPE `tokenizer.json` loader with explicit
+unsupported-component errors; ASR cache fingerprints and identity-pinned
+training checkpoints with legacy weights reading; Stage4 zigzag context-parallel
+benchmark support; refreshed backend feature matrix; and ONNX forward fixtures
+for ViT, BLOOM, and Falcon rotary/ALiBi (153/153 externally validated graphs).
+
+Batch 50 additions: matrix-free operator support for `sm.linalg.cg`,
+`sm.linalg.bicgstab`, and `sm.linalg.gmres` (callable vector operator with
+validated shape/dtype/device, single-vector/2D-RHS restriction, callable
+preconditioners, and gradients); `sm.data.npy.read`/`sm.data.npy.write` for
+little-endian NumPy arrays with dtype widening, scalar/empty shapes, strict
+validation, and atomic overwrite semantics; BERT WordPiece `tokenizer.json`
+loading (BertNormalizer, BertPreTokenizer, WordPiece decoder, standard
+CLS/SEP TemplateProcessing, `kind="wordpiece"`, explicit unsupported errors);
+real `EleutherAI/pythia-14m` GPT-NeoX checkpoint verification via
+`SNOWMOON_PYTHIA14M_DIR` and an independent NumPy logit fixture; per-operation
+mean/max timing and allocation statistics in `profile`/`profile_cuda` reports;
+Stage4 context-parallel benchmark `SNOWMOON_CP_MODE=all_gather` support;
+deterministic ASR training CLI identity resume/mismatch/diagnose regression
+test; FP16 activation-storage support and fixes (FP32 matmul internals in
+activation-only scopes, FP16 SiLU storage casting, wide internal SDPA arithmetic
+under activation storage) with expanded CUDA FP16/BF16 tests; and validated
+ONNX `median`/`quantile` fixtures (154/154 externally validated graphs).
+
+Batch 64 additions: packing comparison benchmark/report completion with
+cropped/padded/packed parity, counterbalanced execution order, matched-design
+and complete held-out validation (`benchmarks/stage4/packing_scale_report.lua`
+and release contract test); `softmax` built-in remat policy mode wrapping
+eligible tracked CUDA `sm.nn.softmax`/`sm.nn.log_softmax` and tensor/module
+wrappers; transparent gzip-compressed line sources with cursor/fingerprint
+validation automatically composing with JSONL and CSV sources; zero-copy
+read-only `mmap = true` `.npy` reads for aligned native arrays; lazy backing
+growth for dense one-inference KV caches (`KVCache:allocated_capacity()`);
+extended diverse TinyStories retrieval suite with separate dataset identity
+and `SNOWMOON_RETRIEVAL_SUITE=extended`; ONNX masked/GQA/window-scaled SDPA
+fixture (155/155 externally validated graphs); opt-in ASR learning-rate
+scheduling/gradient clipping (`SNOWMOON_ASR_LR`, `SNOWMOON_ASR_CLIP`,
+`SNOWMOON_ASR_SCHEDULE`, `SNOWMOON_ASR_WARMUP`, `SNOWMOON_ASR_DECAY_STEPS`,
+`SNOWMOON_ASR_MIN_LR`) and best-validation checkpoint saving
+(`SNOWMOON_ASR_BEST`) with identity pinning and deterministic CLI tests; and
+fresh two-rank L4 context-parallel release sweep evidence across ring and
+all-gather with contiguous and zigzag partitions at 1,024 and 2,048 tokens
+including collective waits and allocator peaks.
+
+Batch 65 additions: optional OpenBLAS LAPACK acceleration for CPU
+`linalg.solve`/`inv`/`det`/`slogdet`, `cholesky`/`cholesky_solve`, and `qr`
+(float32/float64 with Lua fallback); SDPA internal softmax routed through the
+remat-aware `nn.softmax` wrapper; transparent gzip support for `sm.data.bytes`;
+ONNX `tile` fixture (156/156 externally validated graphs); multi-seed
+context-extension summary reporting with paired wins/losses and uncertainty
+statistics; extracted sentence splitter module with abbreviation/initial/
+dotted-acronym/ellipsis handling; deterministic optional ASR SpecAugment
+time/frequency masks (`SNOWMOON_ASR_TIME_MASKS`/`FREQ_MASKS`, widths, seed)
+pinned in checkpoint identity; and public `ProcessGroup:all_reduce`
+(sum/average/max/min) plus `ProcessGroup:broadcast` CUDA collectives with
+two-rank L4 validation.
+
+Batch 66 additions: optional OpenBLAS LAPACK acceleration extended to CPU
+`linalg.svd`/`svdvals`, `linalg.eigh`/`eigvalsh`, `linalg.lstsq` (full-rank
+zero-refinement direct path), and `linalg.lu` factorization with deterministic
+QR sign convention and Lua fallback parity; `group_norm` built-in remat policy
+mode for eligible tracked CUDA GroupNorm/InstanceNorm calls; public
+`ProcessGroup:all_gather(value)` producing rank-major tensors; ONNX NaN
+reduction fixtures (`nanprod`/`nanmean`/`nansum`, 157/157 externally validated
+graphs); NPY v2.0 large-header writer support; CPU CTC prefix beam decoder
+(`sm.nn.ctc_beam_decode`, `sm.ctc_beam_decode`, `sm.nn.functional.ctc_beam_decode`)
+with configurable beam size and brute-force implemented reference tests; and
+refreshed 20-entry backend feature matrix covering OpenBLAS LAPACK, gzip
+sources, ProcessGroup collectives, softmax/group-norm remat, and lazy KV-cache
+growth.
+
+Batch 67 additions: `normalize` built-in remat policy mode for eligible tracked
+CUDA Lp-normalization calls; public `ProcessGroup:reduce_scatter` (sum/average),
+`ProcessGroup:barrier`, and `all_reduce` `product` operation with two-rank L4
+validation; optional OpenBLAS LAPACK triangular-solve acceleration for
+`linalg.solve_triangular`; ONNX external validation expanded to 160/160 graphs
+with `softmin`/`softshrink`, `local_response_norm`, `matrix_rank`, and QR
+fixtures; optional beam decoding for ASR metrics and CLI evaluation
+(`SNOWMOON_ASR_DECODER=beam`, `SNOWMOON_ASR_BEAM_SIZE`); and transparent gzip
+support for `sm.data.json` sources with `json-gzip-v1:` fingerprints.
+
+Batch 68 additions: transparent gzip reading and `gzip = true` atomic writing for
+`sm.data.npy`, plus gzip output options for the JSON, JSONL, lines, bytes, CSV,
+and TSV writers (all corresponding readers auto-detect gzip); public
+`ProcessGroup:all_to_all` chunk exchange; `sm.vmap` per-example fallback for
+dynamic-target CTC loss; ONNX external validation expanded to 163/163 graphs
+with extra activation, resize/interpolate, and solve-variant fixtures; optional
+OpenBLAS LAPACK `lu_solve` acceleration; and `SNOWMOON_ASR_BEST_METRIC=wer|cer|loss`
+checkpoint selection for the ASR training CLI.
+
+Batch 69 additions: big-endian and Fortran-order NPY reading; stored-ZIP NPZ
+archive reader/writer (`sm.data.npy.read_npz`/`write_npz`) with CRC32 and
+central-directory validation; optional OpenBLAS LAPACK `getri` inverse and
+`potri` Cholesky-inverse acceleration; public `ProcessGroup:gather` and
+`reduce_scatter` product reduction; ONNX normalize p=1/infinity/negative-axis
+fixture (164/164 externally validated graphs); and ASR gradient accumulation
+(`SNOWMOON_ASR_ACCUM`) pinned in training checkpoint identity.
+
+Batch 70 additions: raw-deflate compressed NPZ reading and `compressed = true`
+writing through system zlib; public `ProcessGroup:send`/`recv` point-to-point
+CUDA transfers; WAVE_FORMAT_EXTENSIBLE PCM/float decoding and 64-bit IEEE float
+WAV encode/decode/info support; ONNX fixtures for CTC lengths/blank, flat
+constant padding, fused GELU-linear projection, and softmax/log-softmax axes
+(168/168 externally validated graphs); and ASR validation cadence
+(`SNOWMOON_ASR_VALIDATE_EVERY`) pinned in checkpoint identity.
+
+Batch 84 additions: `sm.data.npy.write` options `fortran_order` and
+`byte_order = "little" | "big"` with matching NumPy headers/payload transforms;
+`sm.data.npy.write_npz` `compression_level` (0–9) and matching member
+layout/endianness options; WAV `extensible = true` output for PCM/float encode
+and save; `sm.nn.functional.gumbel_softmax` (temperature, axis, hard
+straight-through, generator/key), `pdist`, and `baddbmm`; ONNX fixture for
+`pdist`/`baddbmm` (169/169 externally validated graphs); and ASR training seed
+control (`SNOWMOON_ASR_SEED`) pinned in checkpoint identity.
+
+Batch 85 additions: negative-axis normalization for `sm.nn.softmax`/`log_softmax`
+and `cosine_similarity`; optional OpenBLAS CBLAS level-1 acceleration for
+`linalg.dot` and full-tensor `linalg.vector_norm(ord=2)`; WAV extensible
+`valid_bits`/`channel_mask` output options and matching `wav.info` metadata;
+ASR `SNOWMOON_ASR_BEST_MIN_DELTA` checkpoint selection threshold; NPY gzip
+`compression_level` (0–9); `sm.nn.functional` linear helpers (`mm`, `mv`, `bmm`,
+`addmm`, `addmv`, `addbmm`, `inner`, `ger`, `addr`); and ONNX vecdot/inner/ger/mm
+fixture (170/170 externally validated graphs).
+
+Batch 86 additions: NPZ optional ZIP archive comments; `sm.argwhere`/Tensor
+argwhere; in-place activation (`relu_`, `sigmoid_`, `tanh_`) and pointwise math
+(`exp_`, `log_`, `sqrt_`, `abs_`, `neg_`) ops; OpenBLAS CBLAS `dot`/`nrm2`/`asum`
+fast paths for `vecdot` and full/axis-last `vector_norm`; WAV float `fact` chunk
+output option; gzip writer `compression_level` 0–9 across JSON/JSONL/lines/
+bytes/CSV/TSV writers; and an ONNX functional linear-alias fixture (171/171
+externally validated graphs).
+
+Batch 87 additions: WAV `fact_frames` metadata in `wav.info`; negative-axis
+normalization for `logsumexp` and `softmin` plus normalized softmax node axes
+for ONNX export; OpenBLAS Frobenius `matrix_norm` acceleration; ASR logging
+cadence (`SNOWMOON_ASR_LOG_EVERY`); NPZ reader `with_comment` option; and ONNX
+fixtures for matrix norm modes, sort/argsort, negative-axis softmin/logsumexp,
+and negative-axis softmax/log_softmax (175/175 externally validated graphs).
+
+Batch 88 additions: negative-axis normalization across reductions, sort/argsort/topk, concat/stack, split/chunk, roll/flip/repeat_interleave, select/slice/transpose/permute, and tensor get/set indexing; CPU direct `matrix_norm` ord 1/infinity fast paths; ONNX-safe validation guards for hinge-embedding and Poisson NLL losses; and ONNX fixtures for activation options and extra ranking/Poisson losses (177/177 externally validated graphs).
+
+Batch 89 additions: negative-axis support for cumsum, indexing operations (`index_add`/`index_copy`/`index_fill`), primitive gather/scatter/scatter_add/take_along_axis, and index_select; functional aliases for expm1/log1p/exp2/sinc/cbrt/erf/erfc; and ONNX fixtures for negative indexing, negative ordering/cumsum, and functional math aliases (180/180 externally validated graphs).
+
+Batch 90 additions: `sm.nn.functional` aliases for logaddexp, logaddexp2, hypot, copysign, heaviside, xlogy, lerp, and logit; ONNX functional math alias fixture and regression losses fixture (182/182 externally validated graphs).
+
+Batch 91 additions: `sm.nn.functional` trigonometric, hyperbolic, atan2, reciprocal, log2, and log10 aliases; ONNX fixtures for trig, hyperbolic, and log aliases (185/185 externally validated graphs).
+
+Batch 92 additions: `sm.nn.functional.logsumexp`/`logcumsumexp` aliases; ONNX-safe eager RReLU evaluation; ONNX fixtures for kron/tensordot, cross, multi-margin loss, hinge loss, logsumexp/logcumsumexp scan, RReLU eval, and diagflat (199/199 externally validated graphs).

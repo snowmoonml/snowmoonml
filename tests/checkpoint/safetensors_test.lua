@@ -541,6 +541,29 @@ local function sharded_writer()
         os.remove(resharded)
 
         local files = require("snowmoon.core.checkpoint_file")
+        local atomic_with_path = files.atomic_write_with_path
+        local late_index = base .. ".late.safetensors.index.json"
+        files.atomic_write_with_path = function(destination, write, ...)
+            if destination == files.destination(late_index) then
+                local write_index = write
+                write = function(file, temporary)
+                    write_index(file, temporary)
+                    files.with_file(late_index, "wb", function(winner) assert(winner:write(before)) end)
+                end
+            end
+            return atomic_with_path(destination, write, ...)
+        end
+        local saved, collision = pcall(sm.checkpoint.write_tensors, late_index, tensors, { max_shard_size = 16 })
+        files.atomic_write_with_path = atomic_with_path
+        assert(not saved and tostring(collision):find("already exists", 1, true))
+        assert(bytes(late_index) == before)
+        for shard = 1, 3 do
+            assert(not exists(("%s.late-%05d-of-00003.safetensors"):format(base, shard)),
+                "a losing index publication left a new shard")
+        end
+        check.tensor(sm.checkpoint.read_tensors(late_index).alpha, { 2, 2 }, { 1, 2, 3, 4 }, 0)
+        os.remove(late_index)
+
         local atomic_write = files.atomic_write
         local calls, incomplete_shard = 0, nil
         files.atomic_write = function(destination, ...)
@@ -626,6 +649,99 @@ local function sharded_writer()
     os.remove(index)
 end
 
+local function sharded_publication_boundaries()
+    local files = require("snowmoon.core.checkpoint_file")
+    local base = os.tmpname()
+    os.remove(base)
+    local index = files.destination(base .. ".safetensors.index.json")
+    local initial = { value = sm.tensor({ 1, 2 }, { 2 }, { device = device }) }
+    local changed = { value = initial.value + 10 }
+    local latest = { value = initial.value + 20 }
+
+    local published_shard, rollback_synced
+    local sync_parent = files.sync_parent
+    files.sync_parent = function(path)
+        if path:sub(-12) == ".safetensors" then
+            published_shard = path
+            assert(files.exists(path))
+            error("injected shard sync failure")
+        end
+        sync_parent(path)
+        if path == index then rollback_synced = not files.exists(published_shard) end
+    end
+    local ok, problem = pcall(sm.checkpoint.write_tensors, index, initial)
+    files.sync_parent = sync_parent
+    assert(not ok and tostring(problem):find("injected shard sync failure", 1, true))
+    assert(rollback_synced and published_shard and not files.exists(published_shard) and not files.exists(index))
+
+    local remove = os.remove
+    local index_temporary
+    os.remove = function(path)
+        local index_filename = index:match("([^/]+)$")
+        if not index_temporary and path:match("([^/]+)$"):find(index_filename .. ".partial.", 1, true) == 1 then
+            index_temporary = path
+            return nil, "injected index temporary cleanup failure"
+        end
+        return remove(path)
+    end
+    ok, problem = pcall(sm.checkpoint.write_tensors, index, initial)
+    os.remove = remove
+    assert(not ok and tostring(problem):find("injected index temporary cleanup failure", 1, true))
+    assert(index_temporary and not files.exists(index_temporary))
+    check.tensor(sm.checkpoint.read_tensors(index).value, { 2 }, { 1, 2 }, 0)
+    local initial_index = bytes(index)
+
+    local replaced_index
+    files.sync_parent = function(path)
+        if path == index and not replaced_index then
+            replaced_index = bytes(path)
+            sm.checkpoint.write_tensors(index, latest, { overwrite = true })
+            error("injected overwritten index sync failure")
+        end
+        return sync_parent(path)
+    end
+    ok, problem = pcall(sm.checkpoint.write_tensors, index, changed, { overwrite = true })
+    files.sync_parent = sync_parent
+    assert(not ok and tostring(problem):find("injected overwritten index sync failure", 1, true))
+    assert(replaced_index and replaced_index ~= bytes(index))
+    check.tensor(sm.checkpoint.read_tensors(index).value, { 2 }, { 21, 22 }, 0)
+    local snapshot = base .. ".snapshot.safetensors.index.json"
+    files.with_file(snapshot, "wb", function(file) assert(file:write(replaced_index)) end)
+    check.tensor(sm.checkpoint.read_tensors(snapshot).value, { 2 }, { 11, 12 }, 0)
+    files.with_file(snapshot, "wb", function(file) assert(file:write(initial_index)) end)
+    check.tensor(sm.checkpoint.read_tensors(snapshot, { mmap = true }).value, { 2 }, { 1, 2 }, 0)
+
+    for _, stem in ipairs({ ":colon", "\\backslash", "\nnewline" }) do
+        local invalid = base .. stem .. ".safetensors.index.json"
+        check.fails("invalid Safetensors shard path", function()
+            sm.checkpoint.write_tensors(invalid, initial)
+        end)
+        assert(not files.exists(invalid) and not files.exists(base .. stem .. "-00001-of-00001.safetensors"))
+    end
+
+    -- Exercise the index limit without allocating a full production-size header.
+    local write_sharded = require("snowmoon.checkpoint.sharded").write
+    local slot, label, size_limit = 0, nil, nil
+    repeat
+        slot = slot + 1
+        label, size_limit = debug.getupvalue(write_sharded, slot)
+    until label == "max_index" or label == nil
+    assert(label == "max_index")
+    local limited = base .. ".limit.safetensors.index.json"
+    debug.setupvalue(write_sharded, slot, 32)
+    ok, problem = pcall(sm.checkpoint.write_tensors, limited, initial)
+    debug.setupvalue(write_sharded, slot, size_limit)
+    assert(not ok and tostring(problem):find("Safetensors index exceeds size limit", 1, true))
+    assert(not files.exists(limited) and not files.exists(base .. ".limit-00001-of-00001.safetensors"))
+
+    local directory = index:match("^(.*/)")
+    for _, contents in ipairs({ initial_index, replaced_index, bytes(index) }) do
+        local shard = sm.json.decode(contents).weight_map.value
+        assert(os.remove(directory .. shard))
+    end
+    assert(os.remove(index) and os.remove(snapshot))
+end
+
 local ok, problem = pcall(function()
     formats()
     models()
@@ -636,6 +752,7 @@ local ok, problem = pcall(function()
     mmap_reader()
     sharded_weights()
     sharded_writer()
+    sharded_publication_boundaries()
 end)
 os.remove(path)
 os.remove(copy)

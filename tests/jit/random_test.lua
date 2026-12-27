@@ -76,9 +76,11 @@ check.fails("requires an immutable random key", function()
 end)
 check.fails("tensor arguments or immutable random keys", function() compile_draws(probabilities, rng) end)
 assert(before.block_low == rng:state_dict().block_low)
-check.fails("sampling random tensors is unavailable inside sm.vmap", function()
-    sm.vmap(function(x0) return x0 + sm.rand(x0:shape(), key, options) end)(probabilities)
-end)
+local function add_noise(x0) return x0 + sm.rand(x0:shape(), key, options) end
+local mapped = sm.vmap(add_noise)(probabilities)
+for row = 1, probabilities:shape()[1] do
+    same(mapped:select(1, row), add_noise(probabilities:select(1, row)))
+end
 check.fails("captured functions must return captured tensors", function()
     sm.jit(function(k) return sm.random.fold_in(k, 3) end)(key)
 end)

@@ -5,7 +5,7 @@
 set -eu
 
 destination=${1:-build/tiny-shakespeare.txt}
-expected=86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed
+expected=$(cat "$(dirname "$0")/shakespeare.sha256")
 if command -v sha256sum >/dev/null 2>&1; then
     checksum() { sha256sum "$1" | cut -d ' ' -f 1; }
 else

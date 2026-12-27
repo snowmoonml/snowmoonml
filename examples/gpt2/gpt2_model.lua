@@ -8,7 +8,6 @@ local sm = require("snowmoon")
 local model_directory = require("snowmoon.core.model_directory")
 local binding = require("snowmoon.nn.parameter_binding")
 local checkpoint_file = require("snowmoon.core.checkpoint_file")
-local dtype = require("snowmoon.core.dtype")
 local json = require("snowmoon.core.json")
 local nn = sm.nn
 local Module = nn.Module
@@ -509,46 +508,16 @@ function gpt2.save_pretrained(model, directory, options)
         architecture_fields, config.context)
     local config_path = directory .. "/config.json"
     local config_destination = checkpoint_file.destination(config_path)
-    local outputs = { config_destination }
     local weight_destination = checkpoint_file.destination(weight_path)
-    outputs[#outputs + 1] = weight_destination
-    if weight_path:lower():sub(-23) == ".safetensors.index.json" then
-        local parent, filename = weight_destination:match("^(.*)/([^/]+)$")
-        local stem = filename:sub(1, #filename - 23)
-        assert(stem ~= "", "GPT-2 sharded weights filename must include a prefix")
-        local names = {}
-        for name in pairs(cpu_tensors) do names[#names + 1] = name end
-        table.sort(names)
-        local shard_count, current = 0, nil
-        local limit = max_shard_size or 10 * 1024 * 1024 * 1024
-        for _, name in ipairs(names) do
-            local value = cpu_tensors[name]
-            local state = assert(tensor.state(value), "GPT-2 checkpoint entry is not a tensor: " .. name)
-            local bytes = state.count * dtype.resolve(state.buffer.dtype).bytes
-            if current == nil or (current > 0 and current + bytes > limit) then
-                shard_count, current = shard_count + 1, bytes
-            else
-                current = current + bytes
-            end
-        end
-        assert(shard_count > 0, "GPT-2 save_pretrained requires at least one tensor")
-        for index = 1, shard_count do
-            outputs[#outputs + 1] = ("%s/%s-%05d-of-%05d.safetensors")
-                :format(parent, stem, index, shard_count)
-        end
-    end
-    for _, path in ipairs(outputs) do
+    assert(weight_destination ~= config_destination, "GPT-2 weights and config must have distinct paths")
+    for _, path in ipairs({ config_destination, weight_destination }) do
         assert(not checkpoint_file.is_directory(path), "GPT-2 output path is a directory: " .. path)
         if not options.overwrite then checkpoint_file.require_new(path) end
     end
     model_directory.publish(directory, options.overwrite == true,
         function(staging)
-            if options.weights == nil and max_shard_size ~= nil then
-                assert(not checkpoint_file.exists(staging .. "/model.safetensors"),
-                    "GPT-2 sharded export requires a directory without model.safetensors")
-            end
             local staged_config = staging .. "/config.json"
-            local staged_weight = model_directory.output(staging, weights)
+            local staged_weight = model_directory.weight_output(staging, weights, options.overwrite == true)
             checkpoint_file.atomic_write(staged_config, function(file)
                 assert(file:write(config_content))
                 assert(file:flush())

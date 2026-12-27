@@ -83,5 +83,76 @@
       "log": "build/baseline/0C/logs/test-rock.log",
       "summary": "Clean-install rock exists but differs from working tree: rockspec module list omits newly added modules (generation, metrics, nn, ops/composites, optim files). Recorded as an open baseline failure; not fixed during 0C."
     }
-  ]
+  ],
+  "feature_matrix": {
+    "core_tensor_cpu_cuda": {
+      "cpu": "verified_on_named_configuration",
+      "cuda": "verified_on_named_configuration"
+    },
+    "onnx_export": {
+      "cpu": "verified_on_named_configuration",
+      "cuda": "verified_on_named_configuration"
+    },
+    "dlpack_cpu_cuda": {
+      "cpu": "verified_on_named_configuration",
+      "cuda": "verified_on_named_configuration"
+    },
+    "context_parallel_nccl": {
+      "cuda": "verified_on_named_configuration"
+    },
+    "context_parallel_ring_zigzag": {
+      "cuda": "verified_on_named_configuration"
+    },
+    "context_parallel_all_gather_zigzag": {
+      "cuda": "verified_on_named_configuration"
+    },
+    "cuda_activation_storage_autocast": {
+      "cuda": "verified_on_named_configuration"
+    },
+    "master_weights_cpu_offload": {
+      "cpu": "verified_on_named_configuration",
+      "cuda": "verified_on_named_configuration"
+    },
+    "rms_norm_remat_policy": {
+      "cuda": "verified_on_named_configuration"
+    },
+    "webdataset_gzip_shards": {
+      "cpu": "verified_on_named_configuration"
+    },
+    "weight_plane_formats": {
+      "cpu": "verified_on_named_configuration",
+      "cuda": "verified_on_named_configuration"
+    },
+    "multi_node_distributed": {
+      "cuda": "implemented_not_verified"
+    },
+    "metal_backend": {
+      "metal": "implemented_not_verified"
+    },
+    "rocm_backend": {
+      "rocm": "test_unavailable_infrastructure"
+    },
+    "complex_tensors": {
+      "cpu": "unsupported_by_design",
+      "cuda": "unsupported_by_design",
+      "metal": "unsupported_by_design",
+      "rocm": "unsupported_by_design"
+    },
+    "openblas_lapack_cpu": {
+      "cpu": "verified_on_named_configuration"
+    },
+    "gzip_data_sources": {
+      "cpu": "verified_on_named_configuration"
+    },
+    "process_group_collectives": {
+      "cuda": "verified_on_named_configuration"
+    },
+    "softmax_group_norm_remat": {
+      "cuda": "verified_on_named_configuration"
+    },
+    "lazy_kv_cache_growth": {
+      "cpu": "verified_on_named_configuration",
+      "cuda": "verified_on_named_configuration"
+    }
+  }
 }

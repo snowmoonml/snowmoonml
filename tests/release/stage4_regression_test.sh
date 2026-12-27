@@ -83,4 +83,32 @@ grep -q "already exists" "$scratch/reaccept.log"
 if "$LUAJIT" benchmarks/stage4/regression.lua accept "$base" "$scratch/unused.log" > "$scratch/noflag.log" 2>&1; then
     echo "expected confirmation flag failure" >&2; exit 1
 fi
+cat > "$scratch/long.log" <<'EOF'
+STAGE4 pretrained_long_result passed=true device=cpu model=roneneldan/TinyStories-1M revision=77f1b168e219585646439073245fe87e56b3023e length=260 window=256 splits=200,60 prompt_max_error=0.00004 cached_max_error=0 tolerance=0.0004 cold_full_forward_ms=10 warm_full_forward_ms=9
+EOF
+validator=benchmarks/stage4/regression.lua
+"$LUAJIT" "$validator" validate "$scratch/long.log" pretrained_long cpu
+if "$LUAJIT" "$validator" validate "$scratch/long.log" pretrained_long cuda > "$scratch/backend.log" 2>&1; then
+    echo "expected backend mismatch" >&2; exit 1
+fi
+grep -q 'device did not match' "$scratch/backend.log"
+sed 's/revision=[^ ]*/revision=unexpected/' "$scratch/long.log" > "$cand"
+if "$LUAJIT" "$validator" validate "$cand" pretrained_long cpu > "$scratch/revision.log" 2>&1; then
+    echo "expected revision mismatch" >&2; exit 1
+fi
+grep -q 'model or revision mismatch' "$scratch/revision.log"
+sed 's/ warm_full_forward_ms=9//' "$scratch/long.log" > "$cand"
+if "$LUAJIT" "$validator" validate "$cand" pretrained_long cpu > "$scratch/missing_timing.log" 2>&1; then
+    echo "expected missing pretrained timing failure" >&2; exit 1
+fi
+grep -q 'warm_full_forward_ms must be a finite number' "$scratch/missing_timing.log"
+sed 's/warm_full_forward_ms=9/warm_full_forward_ms=12/' "$scratch/long.log" > "$cand"
+if "$LUAJIT" "$validator" check "$scratch/long.log" "$cand" 0.1 > "$scratch/warm_regression.log" 2>&1; then
+    echo "expected pretrained timing regression" >&2; exit 1
+fi
+grep -q 'timing regression' "$scratch/warm_regression.log"
+if "$LUAJIT" "$validator" check "$scratch/long.log" "$scratch/long.log" 0 > "$scratch/self.log" 2>&1; then
+    echo "expected self-comparison failure" >&2; exit 1
+fi
+grep -q 'must be distinct files' "$scratch/self.log"
 printf 'PASS Stage 4 regression checker correctness, timing/throughput guards, and accepted-path isolation\n'

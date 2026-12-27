@@ -169,4 +169,48 @@ do
     end)
 end
 
-print("PASS linalg.cg SPD solves, iterations, residual, warm-start x0, preconditioners, gradients, validation")
+do
+    local op_calls = 0
+    local operator = function(x)
+        op_calls = op_calls + 1
+        return sm.matmul(matrix, x)
+    end
+    local free_solution, free_iterations, free_residual = sm.linalg.cg(operator, rhs)
+    check.tensor(free_solution, { 2 }, expected:to_table({ flat = true }), 1e-6)
+    assert(free_iterations >= 1 and free_iterations <= 8 and op_calls >= 1
+        and free_residual <= 1e-6 * sm.linalg.vector_norm(rhs):get() + 1e-5)
+    local matrix_rhs = sm.tensor({ 1, 2, 3, 5 }, { 2, 2 })
+    local matrix_expected = sm.linalg.solve(matrix, matrix_rhs)
+    local matrix_free_solution = sm.linalg.cg(operator, matrix_rhs)
+    check.tensor(matrix_free_solution, { 2, 2 }, matrix_expected:to_table({ flat = true }), 1e-6)
+    local warm = sm.linalg.cg(operator, rhs, { x0 = expected })
+    assert(select(2, sm.linalg.cg(operator, rhs, { x0 = expected })) == 0)
+    check.tensor(warm, { 2 }, expected:to_table({ flat = true }), 1e-6)
+    local preconditioned = sm.linalg.cg(operator, rhs, { preconditioner = function(r) return r * 0.5 end })
+    check.tensor(preconditioned, { 2 }, expected:to_table({ flat = true }), 1e-6)
+    local free_grad = sm.grad(function(b)
+        return select(1, sm.linalg.cg(operator, b)):sum()
+    end)(rhs)
+    local expected_grad = sm.linalg.solve(matrix, sm.ones({ 2 }))
+    check.tensor(free_grad, { 2 }, expected_grad:to_table({ flat = true }), 5e-4)
+    check.fails("matrix-free solver requires a vector or 2D matrix right_hand_side", function()
+        sm.linalg.cg(operator, sm.ones({ 2, 2, 2 }))
+    end)
+    check.fails("matrix-free right_hand_side must be nonempty", function()
+        sm.linalg.cg(operator, sm.tensor({}, { 0 }))
+    end)
+    check.fails("jacobi preconditioner requires a tensor matrix", function()
+        sm.linalg.cg(operator, rhs, { preconditioner = "jacobi" })
+    end)
+    check.fails("matrix operator must return a tensor", function()
+        sm.linalg.cg(function() return 1 end, rhs)
+    end)
+    check.fails("matrix operator must return a tensor matching the input shape", function()
+        sm.linalg.cg(function() return sm.ones({ 3 }) end, rhs)
+    end)
+    check.fails("matrix operator must return a tensor sharing right-hand side dtype and device", function()
+        sm.linalg.cg(function(x) return x:cast("float64") end, rhs)
+    end)
+end
+
+print("PASS linalg.cg SPD solves, iterations, residual, warm-start x0, preconditioners, matrix-free operators, gradients, validation")

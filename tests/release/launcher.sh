@@ -5,6 +5,8 @@
 set -eu
 launcher=$1
 device=$2
+build_id=$3
+source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
@@ -30,32 +32,24 @@ grep -Fq 'https://github.com/snowmoonml/notebook#install' "$scratch/notebook.log
 status=0
 "$launcher" doctor --json > "$scratch/doctor.json" || status=$?
 test "$status" -eq 0
-grep -Fq '"format":1,"ok":true' "$scratch/doctor.json"
-grep -Fq '"build":{' "$scratch/doctor.json"
-grep -Fq '"gc64":true' "$scratch/doctor.json"
-grep -Fq 'installed tree/share/lua/5.1/snowmoon.lua' "$scratch/doctor.json"
 version=$("$launcher" --version)
 test "${version#snowmoon }" != "$version"
-grep -Fq "\"version\":\"${version#snowmoon }\"" "$scratch/doctor.json"
 "$launcher" doctor | grep -Fq 'Snowmoon is ready for CPU'
 status=0
 "$launcher" doctor --require-cuda --json > "$scratch/required.json" || status=$?
+required_status=$status
 case "$status" in
-    0) grep -Fq '"format":1,"ok":true' "$scratch/required.json" ;;
-    2)
-        test "$device" = cpu
-        grep -Fq '"required":true,"status":"error"' "$scratch/required.json"
-        grep -Fq '"format":1,"ok":false' "$scratch/required.json" ;;
+    0) ;;
+    2) test "$device" = cpu ;;
     *) cat "$scratch/required.json" >&2; exit 1 ;;
 esac
 status=0
 "$launcher" doctor --json --unknown > "$scratch/usage.json" 2> "$scratch/usage.log" || status=$?
 test "$status" -eq 64
-grep -Fq '"arguments":{"status":"error"' "$scratch/usage.json"
 status=0
 SNOWMOON_LUAJIT="$scratch/missing" "$launcher" doctor --json > "$scratch/runtime.json" 2> "$scratch/runtime.log" || status=$?
 test "$status" -eq 1
-grep -Fq '"runtime":{"status":"error"' "$scratch/runtime.json"
+"$launcher" run "$source_dir/doctor_contract.lua" "$scratch" "$build_id" "${version#snowmoon }" "$required_status"
 
 cat > "$scratch/print args.lua" <<'EOF'
 assert(#arg == 4)

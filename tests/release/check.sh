@@ -12,6 +12,12 @@ device=$5
 corpus=${6:-}
 baseline=${7:-}
 archived_checkpoint=${SNOWMOON_RELEASE_CHECKPOINT:-}
+kws_bundle=${SNOWMOON_RELEASE_KWS_BUNDLE:-}
+gpt2_tokenizer=${SNOWMOON_RELEASE_GPT2_TOKENIZER:-}
+save_rock=${SNOWMOON_RELEASE_SAVE_ROCK:-}
+save_replay=${SNOWMOON_RELEASE_REPLAY_DIR:-}
+dlpack_bridge=${SNOWMOON_RELEASE_DLPACK_BRIDGE:-}
+mnist_data=${SNOWMOON_RELEASE_MNIST_DIR:-}
 runner="$prefix/bin/luajit"
 
 case "$device" in
@@ -26,21 +32,93 @@ case "$archived_checkpoint" in
     ''|/*) ;;
     *) archived_checkpoint="$PWD/$archived_checkpoint" ;;
 esac
+case "$kws_bundle" in
+    ''|/*) ;;
+    *) kws_bundle="$PWD/$kws_bundle" ;;
+esac
+case "$gpt2_tokenizer" in
+    ''|/*) ;;
+    *) gpt2_tokenizer="$PWD/$gpt2_tokenizer" ;;
+esac
+case "$corpus" in
+    ''|/*) ;;
+    *) corpus="$PWD/$corpus" ;;
+esac
+case "$save_rock" in
+    ''|/*) ;;
+    *) save_rock="$PWD/$save_rock" ;;
+esac
+case "$save_replay" in
+    ''|/*) ;;
+    *) save_replay="$PWD/$save_replay" ;;
+esac
 
 checksum() {
-    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"
-    else shasum -a 256 "$1"
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum
+    else shasum -a 256
     fi
 }
+
+verify_checksum() (
+    path=$1
+    expected_checksum=$2
+    label=${3:-$path}
+    record=$(checksum < "$path")
+    printf '%s  %s\n' "${record%% *}" "$label"
+    if [ -n "$expected_checksum" ] && [ "${record%% *}" != "$expected_checksum" ]; then
+        printf 'SHA-256 mismatch for %s\n' "$label" >&2
+        exit 1
+    fi
+)
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 mkdir "$scratch/consumer"
-checksum "$rock"
-if [ -n "$archived_checkpoint" ]; then checksum "$archived_checkpoint"; fi
+mkdir "$scratch/inputs"
+rock_copy="$scratch/inputs/${rock##*/}"
+cp "$rock" "$rock_copy"
+rock_record=$(verify_checksum "$rock_copy" "${SNOWMOON_RELEASE_ROCK_SHA256:-}" "$rock")
+printf '%s\n' "$rock_record"
+rock_sha256=${rock_record%% *}
+if [ -n "$archived_checkpoint" ]; then
+    cp "$archived_checkpoint" "$scratch/inputs/checkpoint.chk"
+    verify_checksum "$scratch/inputs/checkpoint.chk" "${SNOWMOON_RELEASE_CHECKPOINT_SHA256:-}" "$archived_checkpoint"
+    archived_checkpoint="$scratch/inputs/checkpoint.chk"
+fi
+if [ -n "$kws_bundle" ]; then
+    cp "$kws_bundle" "$scratch/inputs/kws.tar.gz"
+    verify_checksum "$scratch/inputs/kws.tar.gz" "${SNOWMOON_RELEASE_KWS_BUNDLE_SHA256:?Set the expected KWS bundle SHA-256}" "$kws_bundle"
+    kws_bundle="$scratch/inputs/kws.tar.gz"
+fi
+if [ -n "$corpus" ]; then
+    expected_corpus=$(cat "$source/examples/tiny_gpt/shakespeare.sha256")
+    test "${#expected_corpus}" -eq 64
+    cp "$corpus" "$scratch/inputs/corpus.txt"
+    verify_checksum "$scratch/inputs/corpus.txt" "$expected_corpus" "$corpus"
+    corpus="$scratch/inputs/corpus.txt"
+fi
+if [ -n "$corpus" ] && [ -n "$dlpack_bridge" ]; then
+    cp "$dlpack_bridge" "$scratch/inputs/dlpack-bridge.so"
+    verify_checksum "$scratch/inputs/dlpack-bridge.so" \
+        "${SNOWMOON_RELEASE_DLPACK_SHA256:?Set the expected DLPack bridge SHA-256}" "$dlpack_bridge"
+    dlpack_bridge="$scratch/inputs/dlpack-bridge.so"
+fi
+if [ -n "$corpus" ] && [ "$device" = cpu ] && [ -n "$mnist_data" ]; then
+    mkdir "$scratch/inputs/mnist"
+    while read -r digest file; do
+        cp "$mnist_data/$file" "$scratch/inputs/mnist/$file"
+        verify_checksum "$scratch/inputs/mnist/$file" "$digest" "$mnist_data/$file"
+    done <<'EOF'
+ba891046e6505d7aadcbbe25680a0738ad16aec93bde7f9b65e87a2fc25776db train-images-idx3-ubyte
+65a50cbbf4e906d70832878ad85ccda5333a97f0f4c3dd2ef09a8a9eef7101c5 train-labels-idx1-ubyte
+0fa7898d509279e482958e8ce81c8e77db3f2f8254e26661ceb7762c4d494ce7 t10k-images-idx3-ubyte
+ff7bcfd416de33731a308c3f266cc351222c34898ecbeaf847f06e48f7ec33f2 t10k-labels-idx1-ubyte
+EOF
+    mnist_data="$scratch/inputs/mnist"
+fi
 tree="$scratch/installed tree"
 "$rocks" --lua-dir="$prefix" --lua-version=5.1 --tree="$tree" \
-    install --deps-mode=one "$rock"
+    install --deps-mode=one "$rock_copy"
 
 installed="$tree/share/lua/5.1"
 for name in LICENSE LICENSE-BSD-3-Clause; do
@@ -51,21 +129,44 @@ rm "$scratch/source-snowmoon/build_identity.lua"
 cp "$installed/snowmoon/build_identity.lua" "$scratch/source-snowmoon/build_identity.lua"
 diff -r "$scratch/source-snowmoon" "$installed/snowmoon"
 cmp "$source/snowmoon.lua" "$installed/snowmoon.lua"
-LUA_PATH="$installed/?.lua" "$runner" -e '
+cmp "$source/bin/snowmoon" "$tree/bin/snowmoon"
+rockspec="${rock##*/}"
+rockspec="${rockspec%.rock}"
+rockspec="${rockspec%.*}.rockspec"
+source_checksum=$(sh "$source/scripts/package_source_checksum.sh" "$source" "$rockspec")
+platform="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
+SNOWMOON_EXPECTED_SOURCE_CHECKSUM="$source_checksum" SNOWMOON_EXPECTED_PLATFORM="$platform" \
+    SNOWMOON_EXPECTED_LUAJIT_REVISION="$(cat "$source/third-party/luajit.commit")" \
+    LUA_PATH="$installed/?.lua" "$runner" -e '
 local build = require("snowmoon.build_identity")
-assert(build.format == 1 and type(build.id) == "string" and build.id ~= "development",
+assert(build.format == 1 and type(build.id) == "string" and #build.id == 64 and build.id:match("^[0-9a-f]+$"),
     "installed artifact must carry a generated build identity")
 assert(type(build.source_revision) == "string" and build.source_revision ~= "")
-assert(type(build.source_checksum) == "string" and build.source_checksum:match("^[0-9a-f]+$"))
-assert(type(build.luajit_revision) == "string" and #build.luajit_revision >= 7)
-assert(build.package_version == "0.1.0-1" and type(build.platform) == "string" and build.platform ~= "")
+assert(build.source_checksum == os.getenv("SNOWMOON_EXPECTED_SOURCE_CHECKSUM"), "installed source checksum mismatch")
+assert(build.luajit_revision == os.getenv("SNOWMOON_EXPECTED_LUAJIT_REVISION"), "installed LuaJIT revision mismatch")
+assert(build.package_version == "0.1.0-1" and build.platform == os.getenv("SNOWMOON_EXPECTED_PLATFORM"),
+    "installed package version or platform mismatch")
 assert(type(build.docs_revision) == "string" and build.docs_revision ~= "")
 local engine = os.getenv("SNOWMOON_ENGINE_REVISION")
 local docs = os.getenv("SNOWMOON_DOCS_REVISION")
 if engine and engine ~= "" then assert(build.source_revision == engine, "installed engine revision mismatch") end
 if docs and docs ~= "" then assert(build.docs_revision == docs, "installed docs revision mismatch") end
-print("PASS installed build identity " .. build.id .. " revision " .. build.source_revision)
-'
+print(build.id)
+print(build.source_revision)
+io.write(table.concat({ build.package_version, build.source_revision, build.source_checksum,
+    build.luajit_revision, build.platform, build.docs_revision }, "|"))
+' > "$scratch/build-identity"
+{
+    IFS= read -r build_id
+    IFS= read -r engine_revision
+    digest=$(checksum)
+} < "$scratch/build-identity"
+if [ "$build_id" != "${digest%% *}" ]; then
+    printf '%s\n' 'Installed build ID does not match its recorded identity fields' >&2
+    exit 1
+fi
+printf 'PASS installed build identity %s revision %s\n' "$build_id" "$engine_revision"
+printf 'PASS installed package archive SHA-256 %s\n' "$rock_sha256"
 
 cp "$source/examples/quickstart.lua" "$scratch/consumer/"
 unset LUA_INIT LUA_INIT_5_1
@@ -76,7 +177,10 @@ unset LUA_INIT LUA_INIT_5_1
     install -m 755 "$runner" "$tree/libexec/snowmoon/luajit"
     launcher="$tree/bin/snowmoon"
     "$launcher" run quickstart.lua "$device"
-    sh "$source/tests/release/launcher.sh" "$launcher" "$device"
+    sh "$source/tests/release/launcher.sh" "$launcher" "$device" "$build_id"
+    if [ -n "$save_replay" ]; then
+        "$launcher" doctor --json > "$scratch/doctor.json"
+    fi
 )
 cp -R "$source/tests/release/consumer" "$scratch/training project"
 (
@@ -84,25 +188,64 @@ cp -R "$source/tests/release/consumer" "$scratch/training project"
     unset LUA_PATH LUA_CPATH SNOWMOON_LUAJIT
     sh check.sh "$tree/bin/snowmoon" "$device" "$archived_checkpoint"
 )
-if [ -z "$corpus" ]; then exit 0; fi
-
-case "$corpus" in
-    /*) ;;
-    *) corpus="$PWD/$corpus" ;;
-esac
-expected=86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed
-if [ ! -f "$corpus" ] || [ "$(checksum "$corpus" | awk '{print $1}')" != "$expected" ]; then
-    printf 'Missing or mismatched Tiny Shakespeare corpus at %s\n' "$corpus" >&2
-    exit 1
+if [ -n "$kws_bundle" ]; then
+    mkdir "$scratch/kws"
+    tar -xzf "$kws_bundle" -C "$scratch/kws"
+    (
+        cd "$scratch/kws"
+        unset LUA_PATH LUA_CPATH SNOWMOON_LUAJIT
+        launcher="$tree/bin/snowmoon"
+        "$launcher" run examples/kws/predict.lua kws.chk clips/*.wav > actual.jsonl
+        "$launcher" run "$source/tests/release/kws_demo.lua" predictions.tsv actual.jsonl
+    )
 fi
+if [ -n "$save_rock" ]; then
+    mkdir "$save_rock"
+    cp "$rock_copy" "$save_rock/"
+fi
+if [ -n "$save_replay" ]; then
+    mkdir "$save_replay"
+    cp "$scratch/training project/partial.chk" "$scratch/training project/full.chk" \
+        "$scratch/training project/full.log" "$scratch/doctor.json" "$save_replay/"
+fi
+if [ -z "$corpus" ]; then exit 0; fi
 
 mkdir "$scratch/suite"
 cp -R "$source/tests" "$source/examples" "$scratch/suite/"
 mkdir -p "$scratch/suite/benchmarks/kws"
 cp "$source/benchmarks/kws/restart.sh" "$scratch/suite/benchmarks/kws/"
+mkdir -p "$scratch/suite/benchmarks/stage4"
+cp "$source/benchmarks/stage4/gpt2_replay_contract.lua" "$scratch/suite/benchmarks/stage4/"
 cd "$scratch/suite"
+if [ "$device" = cpu ] && [ -n "$mnist_data" ]; then
+    (
+        unset LUA_PATH LUA_CPATH SNOWMOON_LUAJIT
+        "$tree/bin/snowmoon" run examples/mnist/mlp_mnist.lua "$mnist_data" 10 adamw > "$scratch/mnist.log"
+    )
+    cat "$scratch/mnist.log"
+    awk '
+        /^Test loss / && match($0, /\([0-9]+\/10000\)$/) {
+            count = substr($0, RSTART + 1) + 0
+            passed = count >= 9700 && count <= 10000
+        }
+        END { exit !passed }
+    ' "$scratch/mnist.log"
+    printf '%s\n' 'PASS installed MNIST accuracy gate on 10000 test examples'
+fi
+if [ -n "$corpus" ] && [ -n "$gpt2_tokenizer" ]; then
+    gpt2_output="$scratch/gpt2-replay"
+    if [ -n "$save_replay" ]; then gpt2_output="$save_replay/gpt2"; fi
+    (
+        unset LUA_PATH LUA_CPATH SNOWMOON_LUAJIT
+        SNOWMOON_GPT2_BUILD_ID=$(LUA_PATH="$installed/?.lua" "$runner" -e 'print(require("snowmoon.build_identity").id)')
+        export SNOWMOON_GPT2_BUILD_ID
+        SNOWMOON_GPT2_LAUNCHER="$tree/bin/snowmoon" sh "$source/benchmarks/stage4/gpt2_resume.sh" \
+            "$runner" "$corpus" "$gpt2_tokenizer" "$gpt2_output" "$device"
+    )
+fi
 export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH="$tree/lib/lua/5.1/?.so"
 "$runner" tests/interop/dlpack_test.lua "$device"
+if [ -n "$dlpack_bridge" ]; then "$runner" tests/interop/dlpack_external_test.lua "$dlpack_bridge"; fi
 "$runner" tests/core/float64_test.lua "$device"
 "$runner" tests/precision.lua "$device"
 "$runner" tests/core/float16_test.lua "$device"
@@ -175,6 +318,9 @@ TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.pool2d_test")(os.getenv("T
 "$tree/bin/snowmoon" run tests/data/prefetch_test.lua
 "$tree/bin/snowmoon" run tests/data/jsonl_test.lua
 "$tree/bin/snowmoon" run tests/data/csv_test.lua
+"$tree/bin/snowmoon" run tests/data/npy_test.lua
+"$tree/bin/snowmoon" run tests/data/lines_gzip_test.lua
+"$tree/bin/snowmoon" run tests/data/bytes_gzip_test.lua
 "$tree/bin/snowmoon" run tests/data/webdataset_test.lua
 "$tree/bin/snowmoon" run tests/data/shard_test.lua
 "$tree/bin/snowmoon" run tests/data/shuffle_test.lua
@@ -192,8 +338,11 @@ TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.pool2d_test")(os.getenv("T
 "$tree/bin/snowmoon" run tests/data/tsv_test.lua
 "$tree/bin/snowmoon" run tests/data/pad_sequence_test.lua
 "$tree/bin/snowmoon" run tests/data/pack_sequences_test.lua
+"$runner" tests/ops/lapack_openblas_test.lua
 "$runner" tests/checkpoint.lua "$device"
 "$runner" tests/checkpoint/safetensors_test.lua "$device"
+sh tests/release/sharded_write_race.sh "$runner"
+sh tests/release/sharded_write_recovery.sh "$runner"
 "$runner" tests/checkpoint/config_test.lua
 "$runner" tests/checkpoint/metadata_test.lua
 "$runner" tests/checkpoint/read_tensor_test.lua
@@ -214,6 +363,7 @@ TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.rms_norm_test")(os.getenv(
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.llama_model_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.qwen2_mistral_test")(os.getenv("TEST_DEVICE"))'
 TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.opt_model_test")(os.getenv("TEST_DEVICE"))'
+TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.vit_model_test")(os.getenv("TEST_DEVICE"))'
 "$runner" tests/nn/opt_generate_test.lua "$device"
 "$runner" tests/nn/opt_train_test.lua "$device"
 "$runner" tests/nn/tinystories_generate_test.lua "$device"
@@ -318,7 +468,10 @@ TEST_DEVICE="$device" "$runner" -e 'require("tests.ops.composites.softmax_test")
 "$runner" tests/ops/linalg_aliases_test.lua
 "$runner" tests/core/json_encode_test.lua
 "$runner" tests/metrics/text_extra_test.lua
+"$runner" tests/metrics/sentence_split_test.lua
 "$runner" tests/metrics/aliases_test.lua
+"$runner" tests/asr_spec_augment_test.lua
+"$runner" tests/nn/ctc_beam_decode_test.lua
 "$runner" tests/core/inspect_helpers_test.lua
 "$runner" tests/core/allclose_test.lua
 "$runner" tests/core/model_directory_test.lua

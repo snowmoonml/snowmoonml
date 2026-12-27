@@ -2,13 +2,14 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local capture = require("snowmoon.core.capture")
+local dtype = require("snowmoon.core.dtype")
 local lines = require("snowmoon.data.lines")
 local replay = require("snowmoon.core.replay")
 
 local methods = {}
 local fields = { fingerprint = true, delimiter = true, quote = true, header = true, skip_blank = true,
     max_line_bytes = true, max_columns = true, trim_whitespace = true, comment = true, skip_rows = true,
-    columns = true }
+    columns = true, types = true }
 local metatable = { __index = methods }
 
 local function parse_line(line, delimiter, quote, offset, trim)
@@ -127,6 +128,72 @@ local function validate_columns(columns)
     return names
 end
 
+local allowed_types = { string = true, int32 = true, int64 = true, float32 = true, float64 = true, bool = true }
+
+local function validate_types(types)
+    assert(type(types) == "table" and not getmetatable(types),
+        "CSV source types must be a non-empty table mapping column names to types")
+    local count, names = 0, {}
+    for name, kind in next, types do
+        assert(type(name) == "string" and name ~= "",
+            "CSV source types keys must be nonempty column names")
+        assert(type(kind) == "string" and allowed_types[kind],
+            "CSV source type for " .. name .. " must be string, int32, int64, float32, float64, or bool")
+        names[#names + 1] = name
+        count = count + 1
+    end
+    assert(count > 0, "CSV source types must be a non-empty table mapping column names to types")
+    table.sort(names)
+    local result = {}
+    for _, name in ipairs(names) do result[name] = types[name] end
+    return result
+end
+
+local function convert_value(raw, kind, cursor)
+    if kind == "string" then return raw end
+    if kind == "int32" or kind == "int64" then
+        assert(raw:match("^[+-]?%d+$") ~= nil,
+            ("invalid CSV %s value at byte %d"):format(kind, cursor))
+        local value = assert(tonumber(raw))
+        assert(value == math.floor(value) and math.abs(value) <= 9007199254740991,
+            ("CSV %s value out of exact range at byte %d"):format(kind, cursor))
+        if kind == "int32" then
+            assert(value >= -2147483648 and value <= 2147483647,
+                ("CSV int32 value out of range at byte %d"):format(cursor))
+        end
+        return value
+    end
+    if kind == "bool" then
+        local lowered = raw:lower()
+        assert(lowered == "true" or lowered == "false" or lowered == "1" or lowered == "0",
+            ("invalid CSV bool value at byte %d"):format(cursor))
+        return lowered == "true" or lowered == "1"
+    end
+    local value = tonumber(raw)
+    assert(value ~= nil and value == value and math.abs(value) < math.huge,
+        ("invalid CSV %s value at byte %d"):format(kind, cursor))
+    if kind == "float32" then
+        value = dtype.scalar(value)
+        assert(value == value and math.abs(value) < math.huge,
+            ("CSV float32 value out of range at byte %d"):format(cursor))
+    end
+    return value
+end
+
+local function convert_record(record, types, cursor)
+    if types == nil then return record end
+    local converted = {}
+    for index = 1, #record do
+        local kind = types[index]
+        if kind then
+            converted[index] = convert_value(record[index], kind, cursor)
+        else
+            converted[index] = record[index]
+        end
+    end
+    return converted
+end
+
 local function assert_open(self)
     assert(self._lines, "CSV source is closed")
 end
@@ -163,6 +230,9 @@ function methods:read(cursor)
         self._max_columns, self._trim_whitespace, self._comment)
     if record ~= nil and self._column_indices ~= nil then
         record = project_record(record, self._column_indices, cursor)
+    end
+    if record ~= nil and self._value_types ~= nil then
+        record = convert_record(record, self._value_types, cursor)
     end
     return record, next_cursor
 end
@@ -206,6 +276,10 @@ return function(path, options)
     if columns ~= nil and not header then
         error("CSV source columns requires header=true", 2)
     end
+    local types = options.types ~= nil and validate_types(options.types) or nil
+    if types ~= nil and not header then
+        error("CSV source types requires header=true", 2)
+    end
     assert(options.trim_whitespace == nil or type(options.trim_whitespace) == "boolean",
         "CSV source trim_whitespace must be a boolean")
     local trim_whitespace = options.trim_whitespace == true
@@ -229,7 +303,7 @@ return function(path, options)
     assert(type(skip_rows) == "number" and skip_rows >= 0 and skip_rows < 2^53
         and skip_rows % 1 == 0, "CSV source skip_rows must be a non-negative exact integer")
     local source = lines(path, { fingerprint = options.fingerprint, max_line_bytes = max_line_bytes })
-    local start_offset, header_record, column_indices = 0, nil, nil
+    local start_offset, header_record, column_indices, value_types = 0, nil, nil, nil
     local ok, failure = pcall(function()
         for _ = 1, skip_rows do
             local record, next_offset
@@ -247,11 +321,22 @@ return function(path, options)
             if record == nil then error("CSV header is missing", 0) end
             header_record, start_offset = record, next_offset
         end
+        if types ~= nil then
+            local present = {}
+            for _, name in ipairs(header_record) do present[name] = true end
+            for name in pairs(types) do
+                assert(present[name], "CSV source types references unknown column: " .. name)
+            end
+        end
         if columns ~= nil then
             column_indices = resolve_columns(columns, header_record)
             local selected = {}
             for index, source_index in ipairs(column_indices) do selected[index] = header_record[source_index] end
             header_record = selected
+        end
+        if types ~= nil then
+            value_types = {}
+            for index, name in ipairs(header_record) do value_types[index] = types[name] end
         end
     end)
     if not ok then source:close() error(failure, 0) end
@@ -267,10 +352,23 @@ return function(path, options)
         for _, name in ipairs(columns) do parts[#parts + 1] = ("%d:%s"):format(#name, name) end
         columns_prefix = table.concat(parts, "") .. ":"
     end
-    local identity = prefix .. columns_prefix .. ("delimiter=%d:quote=%d:header=%d:%s"):format(
-        string.byte(delimiter), string.byte(quote), header and 1 or 0, source:fingerprint())
+    local types_prefix = ""
+    if types ~= nil then
+        local names = {}
+        for name in pairs(types) do names[#names + 1] = name end
+        table.sort(names)
+        local parts = { ("types=%.0f:"):format(#names) }
+        for _, name in ipairs(names) do
+            local kind = types[name]
+            parts[#parts + 1] = ("%d:%s%d:%s"):format(#name, name, #kind, kind)
+        end
+        types_prefix = table.concat(parts, "") .. ":"
+    end
+    local identity = prefix .. columns_prefix .. types_prefix
+        .. ("delimiter=%d:quote=%d:header=%d:%s"):format(
+            string.byte(delimiter), string.byte(quote), header and 1 or 0, source:fingerprint())
     return setmetatable({ _lines = source, _delimiter = delimiter, _quote = quote,
         _header = header_record, _start = start_offset, _skip_blank = skip_blank,
         _max_columns = max_columns, _trim_whitespace = trim_whitespace, _comment = comment,
-        _column_indices = column_indices, _identity = identity }, metatable)
+        _column_indices = column_indices, _value_types = value_types, _identity = identity }, metatable)
 end

@@ -169,4 +169,45 @@ do
     end)
 end
 
-print("PASS " .. device .. " linalg.bicgstab nonsymmetric solves, iterations, residual, x0, preconditioners, gradients, float64, validation")
+do
+    local operator = function(x) return sm.matmul(matrix, x) end
+    local free_solution, free_iterations, free_residual = sm.linalg.bicgstab(operator, rhs)
+    check.tensor(free_solution, { 3 }, expected:to_table({ flat = true }), tolerance)
+    assert(free_iterations >= 1 and free_iterations <= 12
+        and free_residual <= 1e-6 * sm.linalg.vector_norm(rhs):get() + 1e-5)
+    local matrix_rhs = tensor({ 1, 2, 3, 4, 5, 6 }, { 3, 2 })
+    check.tensor(sm.linalg.bicgstab(operator, matrix_rhs), { 3, 2 },
+        sm.linalg.solve(matrix, matrix_rhs):to_table({ flat = true }), tolerance)
+    local warm = sm.linalg.bicgstab(operator, rhs, { x0 = expected })
+    assert(select(2, sm.linalg.bicgstab(operator, rhs, { x0 = expected })) == 0)
+    check.tensor(warm, { 3 }, expected:to_table({ flat = true }), tolerance)
+    local preconditioned = sm.linalg.bicgstab(operator, rhs, { preconditioner = function(r) return r * 0.5 end })
+    check.tensor(preconditioned, { 3 }, expected:to_table({ flat = true }), tolerance)
+    local free_grad = sm.grad(function(b)
+        return select(1, sm.linalg.bicgstab(operator, b)):sum()
+    end)(rhs)
+    local expected_grad = sm.grad(function(b)
+        return select(1, sm.linalg.bicgstab(matrix, b)):sum()
+    end)(rhs)
+    check.tensor(free_grad, { 3 }, expected_grad:to_table({ flat = true }), 1e-4)
+    check.fails("matrix-free solver requires a vector or 2D matrix right_hand_side", function()
+        sm.linalg.bicgstab(operator, sm.ones({ 3, 2, 1 }))
+    end)
+    check.fails("matrix-free right_hand_side must be nonempty", function()
+        sm.linalg.bicgstab(operator, sm.tensor({}, { 0 }))
+    end)
+    check.fails("jacobi preconditioner requires a tensor matrix", function()
+        sm.linalg.bicgstab(operator, rhs, { preconditioner = "jacobi" })
+    end)
+    check.fails("matrix operator must return a tensor", function()
+        sm.linalg.bicgstab(function() return 1 end, rhs)
+    end)
+    check.fails("matrix operator must return a tensor matching the input shape", function()
+        sm.linalg.bicgstab(function() return sm.ones({ 4 }) end, rhs)
+    end)
+    check.fails("matrix operator must return a tensor sharing right-hand side dtype and device", function()
+        sm.linalg.bicgstab(function(x) return x:cast("float64") end, rhs)
+    end)
+end
+
+print("PASS " .. device .. " linalg.bicgstab nonsymmetric solves, iterations, residual, x0, preconditioners, matrix-free operators, gradients, float64, validation")

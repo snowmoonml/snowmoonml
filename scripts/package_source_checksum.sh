@@ -11,8 +11,8 @@ if command -v sha256sum >/dev/null 2>&1; then sha_cmd=sha256sum; else sha_cmd='s
 manifest=$(mktemp)
 trap 'rm -f "$manifest" "$manifest.hashes"' EXIT
 {
-    printf '%s\n' snowmoon.lua "$2" LICENSE LICENSE-BSD-3-Clause third-party/luajit.commit
-    find bin native snowmoon -type f -print
+    printf '%s\n' snowmoon.lua "$2" LICENSE LICENSE-BSD-3-Clause third-party/luajit.commit native/dlpack.c
+    find bin native/metal snowmoon -type f -print
 } > "$manifest"
 LC_ALL=C sort -o "$manifest" "$manifest"
 while IFS= read -r path; do

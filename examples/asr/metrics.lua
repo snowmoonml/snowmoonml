@@ -6,9 +6,19 @@ local speech = require("examples.asr.librispeech_data")
 
 local metrics = {}
 
-function metrics.new()
+function metrics.new(options)
+    if options == nil then options = {} end
+    assert(type(options) == "table", "ASR metrics options must be a table")
+    for key in pairs(options) do
+        assert(key == "decoder" or key == "beam_size", "unknown ASR metrics option: " .. tostring(key))
+    end
+    local decoder = options.decoder == nil and "greedy" or options.decoder
+    assert(decoder == "greedy" or decoder == "beam", "ASR metrics decoder must be greedy or beam")
+    local beam_size = options.beam_size == nil and 5 or options.beam_size
+    assert(type(beam_size) == "number" and beam_size >= 1 and beam_size < 2^53 and beam_size % 1 == 0,
+        "ASR metrics beam_size must be a positive integer")
     return { word_errors = 0, words = 0, char_errors = 0, characters = 0, decoded_characters = 0,
-        blanks = 0, frames = 0, empty = 0, utterances = 0 }
+        blanks = 0, frames = 0, empty = 0, utterances = 0, decoder = decoder, beam_size = beam_size }
 end
 
 local function character_tokens(text)
@@ -39,7 +49,14 @@ end
 
 function metrics.add(total, logits, lengths, targets, records, preview, inspect)
     if logits:device() ~= "cpu" then logits = logits:to("cpu") end
-    local decoded, blank_counts = sm.nn.ctc_decode(logits, lengths, speech.blank, true)
+    local decoded, blank_counts
+    if total.decoder == "beam" then
+        decoded = sm.nn.ctc_beam_decode(logits, lengths, speech.blank, { beam_size = total.beam_size })
+        local _, greedy_blanks = sm.nn.ctc_decode(logits, lengths, speech.blank, true)
+        blank_counts = greedy_blanks
+    else
+        decoded, blank_counts = sm.nn.ctc_decode(logits, lengths, speech.blank, true)
+    end
     local classes = logits:shape()[3]
     for index, record in ipairs(records) do
         local target = targets[index]

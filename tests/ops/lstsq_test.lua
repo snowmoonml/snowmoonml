@@ -61,10 +61,9 @@ end)(b)
 assert(grad:shape()[1] == 3 and grad:cast("float32"):isfinite():all():get())
 check.fails("at least two dimensions", function() sm.linalg.lstsq(t({ 1 }, { 1 }), b) end)
 check.fails("right-hand side", function() sm.linalg.lstsq(tall, t({ 1, 2 }, { 2 })) end)
-check.fails("batch dimensions must match", function()
-    sm.linalg.lstsq(batched_a, t({ 1, 2, 3 }, { 3 }))
-end)
-check.fails("share device and dtype", function()
+local broadcast_valid = sm.linalg.lstsq(batched_a, t({ 1, 2, 3 }, { 3 }))
+assert(table.concat(broadcast_valid:shape(), "x") == "2x2")
+check.fails("share a device and dtype", function()
     sm.linalg.lstsq(tall, sm.tensor({ 1, 2, 3 }, { 3 }, { dtype = "float32" }))
 end)
 check.fails("unknown linalg.pinv option", function()
@@ -109,6 +108,36 @@ do
     check.fails("unknown linalg.pinv option: typo", function()
         sm.linalg.lstsq(tall, b, { refine = 1, typo = true })
     end)
+end
+
+do
+    local batched_a = sm.stack({
+        t({ 1, 0, 0, 1, 0, 0 }, { 3, 2 }),
+        t({ 1, 0, 1, 1, 0, 1 }, { 3, 2 }),
+    }, 1)
+    local shared_vector = t({ 1, 2, 3 }, { 3 })
+    local shared_solution, shared_allocations = check.allocations(sm.linalg.lstsq, batched_a, shared_vector)
+    assert(shared_allocations == 1, "shared-vector CPU lstsq should allocate one solution")
+    check.tensor(shared_solution, { 2, 2 }, { 1, 2, 1 / 3, 7 / 3 }, 1e-10)
+    local shared_matrix = t({ 1, 0, 0, 1, 0, 0 }, { 3, 2 })
+    local shared_matrix_solution, shared_matrix_allocations =
+        check.allocations(sm.linalg.lstsq, batched_a, shared_matrix)
+    assert(shared_matrix_allocations == 1, "broadcast-matrix CPU lstsq should allocate one solution")
+    assert(table.concat(shared_matrix_solution:shape(), "x") == "2x2x2")
+    for row = 1, 2 do
+        local matrix = batched_a:select(1, row)
+        local residual = matrix:matmul(shared_matrix_solution:select(1, row)) - shared_matrix
+        local normal = matrix:transpose(1, 2):matmul(residual)
+        assert(normal:abs():max():get() <= 1e-10)
+    end
+    local expanded_vector = shared_vector:reshape({ 1, 3 }):expand({ 2, 3 })
+    local explicit_vector = sm.einsum("bri,br->bi", batched_a, expanded_vector)
+    check.tensor(sm.linalg.lstsq(batched_a, expanded_vector), shared_solution:shape(),
+        shared_solution:to_table({ flat = true }), 1e-10)
+    check.tensor(explicit_vector, { 2, 2 }, { 1, 2, 3, 5 }, 1e-10)
+    local refined_shared = sm.linalg.lstsq(batched_a, shared_matrix, { refine = 1 })
+    check.tensor(refined_shared, shared_matrix_solution:shape(),
+        shared_matrix_solution:to_table({ flat = true }), 1e-9)
 end
 
 print("PASS linalg.lstsq tall/wide/batched/vector/matrix/rank-deficient/refine/gradients/validation")

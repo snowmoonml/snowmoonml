@@ -153,6 +153,214 @@ function group_methods:context_parallel(options)
     return context_parallel.new(group, options)
 end
 
+local collective_dtypes = { bfloat16 = true, float32 = true, float64 = true, int32 = true, int64 = true }
+
+local function peer_rank(value, group, label)
+    assert(integer(value, 0, group.size - 1), "ProcessGroup:" .. label .. " peer must be a rank in [0, size)")
+    assert(value ~= group.rank, "ProcessGroup:" .. label .. " peer must differ from the current rank")
+    return value
+end
+
+local function dense_shape(value)
+    assert(type(value) == "table" and getmetatable(value) == nil,
+        "ProcessGroup:recv shape must be a dense array")
+    local count = 0
+    for key in pairs(value) do
+        assert(type(key) == "number" and key >= 1 and key <= #value and key % 1 == 0,
+            "ProcessGroup:recv shape must be a dense array")
+        count = count + 1
+    end
+    assert(count == #value, "ProcessGroup:recv shape must be a dense array")
+    local shape = {}
+    for index = 1, #value do
+        local extent = value[index]
+        assert(type(extent) == "number" and extent >= 0 and extent < 2^53 and extent % 1 == 0,
+            "ProcessGroup:recv shape entries must be non-negative exact integers")
+        shape[index] = extent
+    end
+    return shape
+end
+
+local function collective_tensor(self, value, label, allow_readonly)
+    eager("using a distributed collective")
+    local group = group_state(self)
+    local state = assert(tensor.state(value), "ProcessGroup:" .. label .. " expects a tensor")
+    assert(state.buffer.device == "cuda", label .. " tensor must be on CUDA")
+    assert(layout.is_contiguous(state), label .. " tensor must be contiguous")
+    assert(collective_dtypes[state.buffer.dtype], label .. " tensor dtype is unsupported: " .. tostring(state.buffer.dtype))
+    if not allow_readonly then
+        assert(not state.buffer.readonly, label .. " tensor storage is read-only")
+        tensor.assert_writable(state)
+    end
+    return group, state
+end
+
+function group_methods:all_gather(value)
+    local group, state = collective_tensor(self, value, "all_gather", true)
+    assert(not tape.recording(), "all_gather requires sm.no_grad")
+    local shape = { group.size }
+    for axis = 1, #state.shape do shape[#shape + 1] = state.shape[axis] end
+    local result = tensor.empty(shape, "cuda", state.buffer.dtype)
+    if state.count > 0 then
+        local destination = tensor.state(result)
+        group.comm:all_gather(state.buffer.data + state.offset, destination.buffer.data,
+            state.count, state.buffer.dtype)
+        group.comm:wait()
+    end
+    return result
+end
+
+function group_methods:reduce_scatter(value, options)
+    if options == nil then options = {} end
+    assert(type(options) == "table", "ProcessGroup:reduce_scatter options must be a table")
+    for key in pairs(options) do
+        assert(key == "op", "unknown ProcessGroup:reduce_scatter option: " .. tostring(key))
+    end
+    local operation = options.op == nil and "sum" or options.op
+    assert(operation == "sum" or operation == "average" or operation == "product",
+        "ProcessGroup:reduce_scatter op must be sum, average, or product")
+    local group, state = collective_tensor(self, value, "reduce_scatter", true)
+    assert(not tape.recording(), "reduce_scatter requires sm.no_grad")
+    assert(#state.shape >= 1 and state.shape[1] == group.size,
+        "ProcessGroup:reduce_scatter input first dimension must equal group size")
+    local shape = {}
+    for axis = 2, #state.shape do shape[#shape + 1] = state.shape[axis] end
+    local result = tensor.empty(shape, "cuda", state.buffer.dtype)
+    local local_count = state.count / group.size
+    if local_count > 0 then
+        local destination = tensor.state(result)
+        local method = operation == "average" and "reduce_scatter_average"
+            or (operation == "product" and "reduce_scatter_product" or "reduce_scatter_sum")
+        group.comm[method](group.comm, state.buffer.data + state.offset,
+            destination.buffer.data, local_count, state.buffer.dtype)
+        group.comm:wait()
+    end
+    return result
+end
+
+function group_methods:send(value, peer)
+    local group, state = collective_tensor(self, value, "send", true)
+    assert(not tape.recording(), "send requires sm.no_grad")
+    peer = peer_rank(peer, group, "send")
+    if state.count > 0 then
+        group.comm:send(state.buffer.data + state.offset, state.count, state.buffer.dtype, peer)
+        group.comm:wait()
+    end
+    return value
+end
+
+function group_methods:recv(peer, shape, options)
+    if options == nil then options = {} end
+    assert(type(options) == "table", "ProcessGroup:recv options must be a table")
+    for key in pairs(options) do
+        assert(key == "dtype", "unknown ProcessGroup:recv option: " .. tostring(key))
+    end
+    local format = options.dtype == nil and "float32" or options.dtype
+    assert(collective_dtypes[format], "ProcessGroup:recv dtype is unsupported: " .. tostring(format))
+    local group = group_state(self)
+    assert(not tape.recording(), "recv requires sm.no_grad")
+    peer = peer_rank(peer, group, "recv")
+    local target_shape = dense_shape(shape)
+    local result = tensor.empty(target_shape, "cuda", format)
+    local state = tensor.state(result)
+    if state.count > 0 then
+        group.comm:recv(state.buffer.data + state.offset, state.count, format, peer)
+        group.comm:wait()
+    end
+    return result
+end
+
+function group_methods:gather(value, options)
+    if options == nil then options = {} end
+    assert(type(options) == "table", "ProcessGroup:gather options must be a table")
+    for key in pairs(options) do
+        assert(key == "root", "unknown ProcessGroup:gather option: " .. tostring(key))
+    end
+    local root = options.root == nil and 0 or options.root
+    local group, state = collective_tensor(self, value, "gather", true)
+    assert(not tape.recording(), "gather requires sm.no_grad")
+    assert(integer(root, 0, group.size - 1), "ProcessGroup:gather root must be a rank in [0, size)")
+    local shape = { group.size }
+    for axis = 1, #state.shape do shape[#shape + 1] = state.shape[axis] end
+    local result = tensor.empty(shape, "cuda", state.buffer.dtype)
+    if state.count > 0 then
+        local destination = tensor.state(result)
+        group.comm:all_gather(state.buffer.data + state.offset, destination.buffer.data,
+            state.count, state.buffer.dtype)
+        group.comm:wait()
+    end
+    if group.rank == root then return result end
+    return nil
+end
+
+function group_methods:all_to_all(value)
+    local group, state = collective_tensor(self, value, "all_to_all", true)
+    assert(not tape.recording(), "all_to_all requires sm.no_grad")
+    assert(#state.shape >= 1 and state.shape[1] == group.size,
+        "ProcessGroup:all_to_all input first dimension must equal group size")
+    local result = tensor.empty(state.shape, "cuda", state.buffer.dtype)
+    local local_count = state.count / group.size
+    if local_count > 0 then
+        local destination = tensor.state(result)
+        local format = dtype.resolve(state.buffer.dtype)
+        local bytes = local_count * format.bytes
+        local chunk = group.rank * local_count
+        memory.copy(destination.buffer.data + destination.offset + chunk, "cuda",
+            state.buffer.data + state.offset + chunk, "cuda", bytes, state.buffer)
+        group.comm:all_to_all(state.buffer.data + state.offset, destination.buffer.data,
+            local_count, state.buffer.dtype, group.rank, group.size)
+        group.comm:wait()
+    end
+    return result
+end
+
+function group_methods:barrier()
+    local group = group_state(self)
+    assert(not tape.recording(), "barrier requires sm.no_grad")
+    local slot = tensor.empty({ 1 }, "cuda", "int32")
+    group.comm:control(tensor.state(slot).buffer.data, 1, false)
+    group.comm:wait()
+    return self
+end
+
+function group_methods:all_reduce(value, options)
+    if options == nil then options = {} end
+    assert(type(options) == "table", "ProcessGroup:all_reduce options must be a table")
+    for key in pairs(options) do
+        assert(key == "op", "unknown ProcessGroup:all_reduce option: " .. tostring(key))
+    end
+    local operation = options.op == nil and "sum" or options.op
+    assert(operation == "sum" or operation == "average" or operation == "product" or operation == "max" or operation == "min",
+        "ProcessGroup:all_reduce op must be sum, average, product, max, or min")
+    local group, state = collective_tensor(self, value, "all_reduce")
+    assert(not tape.recording(), "all_reduce requires sm.no_grad")
+    if state.count > 0 then
+        group.comm:all_reduce(state.buffer.data + state.offset, state.count, state.buffer.dtype, operation)
+        group.comm:wait()
+        tensor.bump(state)
+    end
+    return value
+end
+
+function group_methods:broadcast(value, options)
+    if options == nil then options = {} end
+    assert(type(options) == "table", "ProcessGroup:broadcast options must be a table")
+    for key in pairs(options) do
+        assert(key == "root", "unknown ProcessGroup:broadcast option: " .. tostring(key))
+    end
+    local root = options.root == nil and 0 or options.root
+    local group, state = collective_tensor(self, value, "broadcast")
+    assert(not tape.recording(), "broadcast requires sm.no_grad")
+    assert(integer(root, 0, group.size - 1), "ProcessGroup:broadcast root must be a rank in [0, size)")
+    if state.count > 0 then
+        local format = dtype.resolve(state.buffer.dtype)
+        group.comm:broadcast(state.buffer.data + state.offset, state.count * format.bytes, root)
+        group.comm:wait()
+        tensor.bump(state)
+    end
+    return value
+end
+
 function group_methods:replicate(model)
     local group = group_state(self)
     local entries = initialize(group, model, "replica")

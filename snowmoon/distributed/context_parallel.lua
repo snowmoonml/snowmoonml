@@ -13,6 +13,7 @@ local replay = require("snowmoon.core.replay")
 local shape_ops = require("snowmoon.ops.composites.shape")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
+local zigzag_layout = require("snowmoon.distributed.context_parallel_zigzag")
 
 local op = require("snowmoon.ops.registry").call
 local context_parallel, methods = {}, {}
@@ -46,6 +47,9 @@ local function gather_document_ids(self, ids)
     self._comm:wait()
     local strides, total = layout.contiguous({ self._size, batch, local_time })
     local blocks = tensor.alias(destination_state, { self._size, batch, local_time }, strides, 0, total)
+    if self._partition == "zigzag" then
+        return zigzag_layout.reorder_gathered(blocks, batch, self._size, local_time)
+    end
     local ordered = shape_ops.contiguous(op("permute", blocks, { 2, 1, 3 }))
     return op("reshape", ordered, { batch, local_time * self._size })
 end
@@ -276,14 +280,53 @@ local function ring_forward(self, query, key, value, causal, scale, window, sink
     local kv_heads = tensor.state(key).shape[2]
     local groups = math.floor(q_heads / kv_heads)
     local use_scope = window ~= nil
+    local is_zigzag = self._partition == "zigzag"
+    local query_index_tensor, key_index_tensors = nil, {}
+    local function query_indices()
+        if not query_index_tensor then query_index_tensor = zigzag_layout.indices(rank, size, time) end
+        return query_index_tensor
+    end
+    local function key_indices(block)
+        local cached = key_index_tensors[block]
+        if not cached then
+            cached = zigzag_layout.indices(block, size, time)
+            key_index_tensors[block] = cached
+        end
+        return cached
+    end
     local function block_seed(block)
         return dropout and (seed + block) % 4294967296 or nil
     end
     local function bias_for(block)
         if not bias_value then return nil end
+        if is_zigzag then
+            return zigzag_layout.user_bias_block(bias_value, query_indices(), key_indices(block),
+                time, kv_heads, groups)
+        end
         return user_bias_block(bias_value, rank * time + 1, block * time + 1, time, kv_heads, groups)
     end
     local function mask_for(block)
+        if is_zigzag then
+            local mask
+            if use_scope then
+                mask = zigzag_layout.scope_mask(query_indices(), key_indices(block), time, window, sinks, format)
+            end
+            if user_mask then
+                local user = zigzag_layout.user_mask_block(user_mask, query_indices(), key_indices(block),
+                    time, format, kv_heads, groups)
+                mask = mask and op("mul", mask, user) or user
+            end
+            if global_ids then
+                local documents = zigzag_layout.document_mask(global_ids, query_indices(), key_indices(block),
+                    time, format)
+                mask = mask and op("mul", mask, documents) or documents
+            end
+            if causal and not use_scope then
+                local diagonal = zigzag_layout.causal_mask(query_indices(), key_indices(block), time, format)
+                mask = mask and op("mul", mask, diagonal) or diagonal
+            end
+            return mask
+        end
         if not use_scope and not global_ids and not user_mask then return nil end
         local mask
         if use_scope then mask = scope_block_mask(query, time, rank * time, block * time, window, sinks) end
@@ -315,14 +358,15 @@ local function ring_forward(self, query, key, value, causal, scale, window, sink
         return mask
     end
     local current_key, current_value = key, value
-    local output, lse = block_attention(query, current_key, current_value, causal and not use_scope,
+    local diagonal = causal and not use_scope and not is_zigzag
+    local output, lse = block_attention(query, current_key, current_value, diagonal,
         scale, mask_for(rank), bias_for(rank), dropout, block_seed(rank))
     for step = 1, size - 1 do
         local received, keep = pack_exchange(self, { current_key, current_value }, tensor.state(key).shape,
             tensor.state(key).buffer.dtype)
         current_key, current_value = received[1], received[2]
         local block = (rank - step) % size
-        if (not causal) or block <= rank then
+        if (not causal) or is_zigzag or block <= rank then
             local next_output, next_lse = block_attention(query, current_key, current_value, false,
                 scale, mask_for(block), bias_for(block), dropout, block_seed(block))
             output, lse = merge_online(output, lse, next_output, next_lse)
@@ -344,14 +388,53 @@ local function ring_backward(self, saved, gradient, causal, scale, window, sinks
     local rank, size = self._rank, self._size
     local format = q.buffer.dtype
     local use_scope = window ~= nil
+    local is_zigzag = self._partition == "zigzag"
+    local query_index_tensor, key_index_tensors = nil, {}
+    local function query_indices()
+        if not query_index_tensor then query_index_tensor = zigzag_layout.indices(rank, size, time) end
+        return query_index_tensor
+    end
+    local function key_indices(block)
+        local cached = key_index_tensors[block]
+        if not cached then
+            cached = zigzag_layout.indices(block, size, time)
+            key_index_tensors[block] = cached
+        end
+        return cached
+    end
     local function block_seed(block)
         return dropout and (seed + block) % 4294967296 or nil
     end
     local function bias_for(block)
         if not bias_value then return nil end
+        if is_zigzag then
+            return zigzag_layout.user_bias_block(bias_value, query_indices(), key_indices(block),
+                time, kv_heads, groups)
+        end
         return user_bias_block(bias_value, rank * time + 1, block * time + 1, time, kv_heads, groups)
     end
     local function mask_for(block)
+        if is_zigzag then
+            local mask
+            if use_scope then
+                mask = zigzag_layout.scope_mask(query_indices(), key_indices(block), time, window, sinks, format)
+            end
+            if user_mask then
+                local user = zigzag_layout.user_mask_block(user_mask, query_indices(), key_indices(block),
+                    time, format, kv_heads, groups)
+                mask = mask and op("mul", mask, user) or user
+            end
+            if global_ids then
+                local documents = zigzag_layout.document_mask(global_ids, query_indices(), key_indices(block),
+                    time, format)
+                mask = mask and op("mul", mask, documents) or documents
+            end
+            if causal and not use_scope then
+                local diagonal = zigzag_layout.causal_mask(query_indices(), key_indices(block), time, format)
+                mask = mask and op("mul", mask, diagonal) or diagonal
+            end
+            return mask
+        end
         if not use_scope and not global_ids and not user_mask then return nil end
         local mask
         if use_scope then mask = scope_block_mask(query, time, rank * time, block * time, window, sinks) end
@@ -389,8 +472,8 @@ local function ring_backward(self, saved, gradient, causal, scale, window, sinks
     local key_gradient, value_gradient = op("mul", key, 0), op("mul", value, 0)
     for step = 0, size - 1 do
         local block = (rank - step) % size
-        if (not causal) or block <= rank then
-            local diagonal = causal and not use_scope and block == rank
+        if (not causal) or is_zigzag or block <= rank then
+            local diagonal = causal and not use_scope and not is_zigzag and block == rank
             local query5 = op("reshape", query, { batch, kv_heads, groups, time, depth })
             local key5 = op("reshape", current_key, { batch, kv_heads, 1, time, depth })
             local value5 = op("reshape", current_value, { batch, kv_heads, 1, time, depth })
@@ -450,13 +533,19 @@ local function ring_backward(self, saved, gradient, causal, scale, window, sinks
                 if bias_shape[1] == 1 and batch > 1 then
                     block_gradient = op("sum", block_gradient, 1, true)
                 end
-                local query_start = rank * time + 1
-                local key_start = block * time + 1
-                local placed = op("pad", block_gradient, {
-                    0, 0, 0, 0,
-                    query_start - 1, total - (query_start + time - 1),
-                    key_start - 1, total - (key_start + time - 1),
-                }, 0)
+                local placed
+                if is_zigzag then
+                    placed = zigzag_layout.bias_gradient_block(bias_value, query_indices(), key_indices(block),
+                        block_gradient, time)
+                else
+                    local query_start = rank * time + 1
+                    local key_start = block * time + 1
+                    placed = op("pad", block_gradient, {
+                        0, 0, 0, 0,
+                        query_start - 1, total - (query_start + time - 1),
+                        key_start - 1, total - (key_start + time - 1),
+                    }, 0)
+                end
                 bias_gradient = op("add", bias_gradient, placed)
             end
             if scale ~= 1 then score_gradient = op("mul", score_gradient, scale) end
@@ -510,6 +599,67 @@ local function gather_time(self, value)
         return result
     end
     return custom_gradient(forward, backward)(value)
+end
+
+local function gather_time_zigzag(self, value)
+    local shape = tensor.state(value).shape
+    local format = tensor.state(value).buffer.dtype
+    local local_count = shape_state(shape)
+    local batch, heads = shape[1], shape[2]
+    local function forward(input)
+        local source = contiguous(input)
+        local source_state = tensor.state(source)
+        local destination = tensor.empty({ self._size * local_count }, "cuda", format)
+        local destination_state = tensor.state(destination)
+        self._comm:all_gather(source_state.buffer.data + source_state.offset,
+            destination_state.buffer.data, local_count, format)
+        self._comm:wait()
+        local flat_shape = { self._size, batch, heads, shape[3], shape[4] }
+        local strides, total = layout.contiguous(flat_shape)
+        local blocks = tensor.alias(destination_state, flat_shape, strides, 0, total)
+        return zigzag_layout.gather_blocks(blocks, batch, heads, self._size, shape[3])
+    end
+    local function backward(_, gradient)
+        local ordered = zigzag_layout.rank_major_from_global(shape_ops.contiguous(gradient),
+            batch, heads, self._size, shape[3])
+        local ordered_state = tensor.state(ordered)
+        local result = tensor.empty(shape, "cuda", format)
+        local result_state = tensor.state(result)
+        self._comm:reduce_scatter_sum(ordered_state.buffer.data + ordered_state.offset,
+            result_state.buffer.data, local_count, format)
+        self._comm:wait()
+        return result
+    end
+    return custom_gradient(forward, backward)(value)
+end
+
+local function all_gather_attention_zigzag(self, query, key, value, causal, scale, explicit_scale, window,
+    sinks, global_ids, user_mask, user_bias, dropout, seed)
+    local attention = require("snowmoon.nn.scaled_dot_product_attention")
+    local full_query = gather_time_zigzag(self, query)
+    local full_key = gather_time_zigzag(self, key)
+    local full_value = gather_time_zigzag(self, value)
+    local local_time = tensor.state(query).shape[3]
+    local total_time = tensor.state(full_query).shape[3]
+    local format = tensor.state(query).buffer.dtype
+    local config = { causal = causal }
+    if explicit_scale then config.scale = scale end
+    if dropout then config.dropout, config.seed = dropout, seed end
+    if user_bias then config.bias = user_bias end
+    if window ~= nil then config.window_size, config.sink_tokens = window, sinks or 0 end
+    if global_ids or user_mask then
+        local allowed
+        if user_mask then
+            allowed = op("cast", comparisons.eq(user_mask, 0), format)
+        end
+        if global_ids then
+            local documents = document_full_mask(global_ids, 1, total_time, format)
+            allowed = allowed and op("mul", allowed, documents) or documents
+        end
+        config.attention_mask = op("sub", 1, allowed)
+    end
+    local output = attention.run(full_query, full_key, full_value, config)
+    return zigzag_layout.select_local_rows(output, self._rank, self._size, local_time)
 end
 
 local function all_gather_attention(self, query, key, value, causal, scale, explicit_scale, window, sinks,
@@ -595,6 +745,10 @@ local function validate_attention(self, query, key, value, options)
         "context parallel attention tensors must share a dtype")
     assert(format == "float32" or format == "float64",
         self._mode .. " context parallel attention supports float32 and float64 tensors")
+    if self._partition == "zigzag" then
+        assert(time >= 2 and time % 2 == 0,
+            "context parallel zigzag partition requires an even local time dimension")
+    end
     local document_ids, document_format = options.document_ids, 0
     if document_ids ~= nil then
         local document_state = tensor.state(document_ids)
@@ -629,7 +783,8 @@ local function validate_attention(self, query, key, value, options)
         window = window, sinks = sinks, document_ids = document_ids, user_mask = user_mask, user_bias = user_bias,
         dropout = active_dropout, seed = seed,
         layout = { batch, heads, time, depth, k.shape[2],
-            format == "float32" and 1 or 2, document_format, self._mode == "ring" and 1 or 2 },
+            format == "float32" and 1 or 2, document_format,
+            (self._mode == "ring" and 1 or 2) + (self._partition == "zigzag" and 10 or 0) },
     }
 end
 
@@ -659,14 +814,17 @@ function context_parallel.new(state, options)
     assert(options == nil or type(options) == "table", "context parallel options must be a table")
     options = options or {}
     for name in pairs(options) do
-        assert(name == "mode", "unknown context parallel option: " .. tostring(name))
+        assert(name == "mode" or name == "partition", "unknown context parallel option: " .. tostring(name))
     end
     local mode = options.mode or "ring"
     assert(mode == "ring" or mode == "all_gather", "context parallel mode must be 'ring' or 'all_gather'")
+    local partition = options.partition or "contiguous"
+    assert(partition == "contiguous" or partition == "zigzag",
+        "context parallel partition must be 'contiguous' or 'zigzag'")
     assert(type(state.rank) == "number" and type(state.size) == "number" and state.size >= 1,
         "invalid distributed context parallel state")
-    return setmetatable({ _comm = state.comm, _rank = state.rank, _size = state.size, _mode = mode },
-        { __index = methods })
+    return setmetatable({ _comm = state.comm, _rank = state.rank, _size = state.size, _mode = mode,
+        _partition = partition }, { __index = methods })
 end
 
 function methods:rank()
@@ -677,6 +835,11 @@ end
 function methods:size()
     capture.require_eager("reading context parallel size")
     return self._size
+end
+
+function methods:partition()
+    capture.require_eager("reading context parallel partition")
+    return self._partition
 end
 
 function methods:attention(query, key, value, options)
@@ -693,6 +856,10 @@ function methods:attention(query, key, value, options)
     local dropout, seed = validated.dropout, validated.seed
     local global_ids = document_ids and gather_document_ids(self, document_ids) or nil
     if self._mode == "all_gather" then
+        if self._partition == "zigzag" then
+            return all_gather_attention_zigzag(self, query, key, value, causal, scale, explicit_scale, window,
+                sinks, global_ids, user_mask, user_bias, dropout, seed)
+        end
         return all_gather_attention(self, query, key, value, causal, scale, explicit_scale, window, sinks,
             global_ids, user_mask, user_bias, dropout, seed)
     end

@@ -133,6 +133,35 @@ do
     check.tensor(upper_solution, { 2 }, { 1 / 12, 2 / 3 }, 1e-10)
     local lower_solution = sm.linalg.solve_triangular(full, rhs, { upper = false })
     check.tensor(lower_solution, { 2 }, { 0.25, 0.5 }, 1e-10)
+    local tri_batch = t({ 2, 0, 0, 3, 4, 0, 0, 5 }, { 2, 2, 2 })
+    local shared_vector = t({ 2, 7 }, { 2 })
+    local shared_left, shared_left_allocations = check.allocations(function()
+        return sm.linalg.solve_triangular(tri_batch, shared_vector, { upper = false })
+    end)
+    assert(shared_left_allocations == 1, "direct shared-RHS left solve_triangular should allocate one result")
+    assert(table.concat(shared_left:shape(), "x") == "2x2")
+    for row = 1, 2 do
+        check.tensor(tri_batch:select(1, row):matmul(shared_left:select(1, row)), { 2 },
+            { 2, 7 }, 1e-10)
+    end
+    local shared_matrix = t({ 1, 2, 3, 4 }, { 1, 2, 2 })
+    local shared_matrix_left, shared_matrix_allocations = check.allocations(function()
+        return sm.linalg.solve_triangular(tri_batch, shared_matrix, { upper = false })
+    end)
+    assert(shared_matrix_allocations == 1, "direct broadcast-matrix-RHS left solve_triangular should allocate one result")
+    assert(table.concat(shared_matrix_left:shape(), "x") == "2x2x2")
+    for row = 1, 2 do
+        local residual = tri_batch:select(1, row):matmul(shared_matrix_left:select(1, row))
+            - shared_matrix:select(1, 1)
+        assert(residual:abs():max():get() <= 1e-10)
+    end
+    local unit_shared, unit_allocations = check.allocations(function()
+        return sm.linalg.solve_triangular(tri_batch, shared_vector,
+            { upper = false, unitriangular = true })
+    end)
+    assert(unit_allocations == 1 and table.concat(unit_shared:shape(), "x") == "2x2")
+    local upper_shared = sm.linalg.solve_triangular(tri_batch:transpose(2, 3), shared_vector, { upper = true })
+    assert(table.concat(upper_shared:shape(), "x") == "2x2")
     local compiled = sm.jit(function(matrix, right)
         return sm.linalg.solve_triangular(matrix, right, { upper = true })
     end)(full, rhs)

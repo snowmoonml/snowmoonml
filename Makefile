@@ -18,6 +18,7 @@ ROCK_DEVICE ?= cpu
 RELEASE_DEVICE ?= $(ROCK_DEVICE)
 RELEASE_CORPUS ?= build/tiny-shakespeare.txt
 RELEASE_BASELINE ?= $(PERF_BASELINE)
+RELEASE_BUNDLE_DIR ?= build/release-bundles
 MNIST_EPOCHS ?= 3
 MNIST_OPTIMIZER ?= sgd
 MNIST_DATA ?= build/mnist
@@ -43,6 +44,7 @@ ASR_STEPS ?= 512
 ASR_OVERFIT_STEPS ?= 600
 ASR_DEVICE ?= cpu
 ONNX_PYTHON ?= python3
+SNOWMOON_DOCS_ROOT ?= ../snowmoon-docs
 
 ifeq ($(shell uname -s),Darwin)
 export MACOSX_DEPLOYMENT_TARGET ?= 11.0
@@ -50,7 +52,7 @@ endif
 
 .PHONY: luajit test test-ml test-cuda test-cuda-compile fuzz stability milestones cuda-bundle mnist tiny-gpt kws-fetch kws-features kws
 .PHONY: asr-features asr-train asr-evaluate asr-overfit asr-diagnose ctc-native dlpack-native
-.PHONY: quickstart rock check-install install test-rock test-release test-onnx-external test-cuda-bundle test-cuda-topology
+.PHONY: quickstart rock check-install install install-rock release-bundle test-rock test-release test-onnx-external test-cuda-bundle test-cuda-topology freeze-candidate qualify-candidate test-candidate-contracts
 .PHONY: performance bench
 .PHONY: test-cuda-allocator test-cuda-lifetime test-cuda-soak test-cuda-trim test-cuda-slow test-cuda-distributed test-cuda-context-parallel
 .PHONY: metal-native test-metal test-rocm test-rocm-compile test-rocm-mnist
@@ -72,6 +74,30 @@ test: test-ml
 
 quickstart: luajit
 	"$(LUAJIT)" examples/quickstart.lua
+
+freeze-candidate: luajit
+	@test -n "$(CANDIDATE_DIR)" || { echo 'Set CANDIDATE_DIR to a new output directory.' >&2; exit 1; }
+	"$(LUAJIT)" scripts/freeze_candidate.lua . "$(SNOWMOON_DOCS_ROOT)" "$(CANDIDATE_DIR)"
+
+qualify-candidate: luajit
+	@test -n "$(CANDIDATE_DIR)" && test -n "$(QUALIFICATION_DIR)" || { \
+		echo 'Set CANDIDATE_DIR and a new QUALIFICATION_DIR.' >&2; exit 1; }
+	SNOWMOON_DOCS_ROOT="$(SNOWMOON_DOCS_ROOT)" SNOWMOON_QUALIFICATION_PROFILE="$(QUALIFICATION_PROFILE)" \
+		"$(LUAJIT)" scripts/qualify_candidate.lua "$(CANDIDATE_DIR)" "$(QUALIFICATION_DIR)"
+
+test-candidate-contracts: luajit
+	sh tests/release/candidate_matrix_test.sh "$(LUAJIT)"
+	sh tests/release/context_parallel_report_test.sh "$(LUAJIT)"
+	sh tests/release/packing_scale_test.sh "$(LUAJIT)"
+	"$(LUAJIT)" tests/release/retrieval_suite_test.lua
+	sh tests/release/context_extension_report_test.sh "$(LUAJIT)"
+	"$(LUAJIT)" tests/release/context_extension_summary_test.lua
+	@model_dir="$${SNOWMOON_TINYSTORIES_DIR:-build/pretrained/tinystories-1m}"; \
+	if [ -d "$$model_dir" ]; then \
+		sh tests/release/tinystories_inputs_test.sh "$(LUAJIT)" "$$model_dir"; \
+	else \
+		printf '%s\n' 'SKIP TinyStories input fixture. Set SNOWMOON_TINYSTORIES_DIR to the local model directory.'; \
+	fi
 
 ctc-native: build/libsnowmoon_ctc.so
 
@@ -141,9 +167,12 @@ rock: luajit
 check-install:
 	@./install --check-build "$(MAKE)" "$(LUAROCKS)" $(CC)
 
-# LuaRocks can reuse the old module manifest in a same-version forced install.
 install: check-install
 	$(MAKE) rock
+	$(MAKE) install-rock RELEASE_ROCK="$(ROCK)"
+
+# LuaRocks can reuse the old module manifest in a same-version forced install.
+install-rock: luajit
 	@set -eu; \
 		rocks() { "$(LUAROCKS)" --lua-dir="$(LUAJIT_PREFIX)" --lua-version=5.1 --tree="$(PREFIX)" "$$@"; }; \
 		installed=$$(rocks list --porcelain snowmoon "$(ROCK_VERSION)"); \
@@ -151,10 +180,17 @@ install: check-install
 			'$$1 == "snowmoon" && $$2 == version { found = 1 } END { exit !found }'; then \
 			rocks remove --force --deps-mode=one snowmoon "$(ROCK_VERSION)"; \
 		fi; \
-		rocks install --keep --deps-mode=one "$(ROCK)"
+		rocks install --keep --deps-mode=one "$(or $(RELEASE_ROCK),$(ROCK))"
 	command -p install -d "$(PREFIX)/libexec/snowmoon"
 	command -p install -m 755 "$(LUAJIT)" "$(PREFIX)/libexec/snowmoon/luajit"
 	command -p install -m 644 "$(LUAJIT_SOURCE)/COPYRIGHT" "$(PREFIX)/libexec/snowmoon/LuaJIT-COPYRIGHT"
+
+release-bundle: $(if $(RELEASE_ROCK),luajit,rock)
+	@set -eu; \
+		staging=$$(mktemp -d); \
+		trap 'rm -rf -- "$$staging"' EXIT; \
+		$(MAKE) install-rock PREFIX="$$staging" RELEASE_ROCK="$(or $(RELEASE_ROCK),$(ROCK))"; \
+		sh scripts/build_release_bundle.sh "$$staging" "$(RELEASE_BUNDLE_DIR)"
 
 test-rock: rock
 	sh tests/release/check.sh "$(LUAROCKS)" "$(LUAJIT_PREFIX)" "$(ROCK)" "$(CURDIR)" "$(ROCK_DEVICE)"
@@ -202,6 +238,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" -e 'require("tests.metrics.standard_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.metrics.curves_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.metrics.text_test")("cpu")'
+	"$(LUAJIT)" tests/metrics/sentence_split_test.lua
 	"$(LUAJIT)" tests/metrics/chrf_test.lua
 	"$(LUAJIT)" -e 'require("tests.metrics.weighted_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.metrics.report_test")("cpu")'
@@ -210,6 +247,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/ops/extras_test.lua cpu
 	"$(LUAJIT)" tests/ops/einsum_test.lua cpu
 	"$(LUAJIT)" tests/ops/linalg_test.lua cpu
+	"$(LUAJIT)" tests/ops/lapack_openblas_test.lua
 	"$(LUAJIT)" tests/ops/decompositions_test.lua cpu
 	"$(LUAJIT)" tests/metrics/agreement_weighted_test.lua
 	"$(LUAJIT)" tests/metrics/report_zero_division_test.lua
@@ -437,6 +475,13 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" -e 'require("tests.nn.gpt_neox_model_test")("cpu")'
 	"$(LUAJIT)" tests/nn/gpt_neox_generate_test.lua cpu
 	"$(LUAJIT)" tests/nn/gpt_neox_train_test.lua cpu
+	"$(LUAJIT)" -e 'require("tests.nn.bloom_model_test")("cpu")'
+	"$(LUAJIT)" tests/nn/bloom_generate_test.lua cpu
+	"$(LUAJIT)" tests/nn/bloom_train_test.lua cpu
+	"$(LUAJIT)" -e 'require("tests.nn.falcon_model_test")("cpu")'
+	"$(LUAJIT)" tests/nn/falcon_generate_test.lua cpu
+	"$(LUAJIT)" tests/nn/falcon_train_test.lua cpu
+	"$(LUAJIT)" -e 'require("tests.nn.vit_model_test")("cpu")'
 	"$(LUAJIT)" tests/nn/qwen2_mistral_cli_test.lua cpu
 	"$(LUAJIT)" tests/nn/distilbert_classifier_train_test.lua cpu
 	"$(LUAJIT)" -e 'require("tests.nn.bert_model_test")("cpu")'
@@ -478,6 +523,9 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/data/writers_test.lua
 	"$(LUAJIT)" tests/data/jsonl_test.lua
 	"$(LUAJIT)" tests/data/csv_test.lua
+	"$(LUAJIT)" tests/data/npy_test.lua
+	"$(LUAJIT)" tests/data/lines_gzip_test.lua
+	"$(LUAJIT)" tests/data/bytes_gzip_test.lua
 	"$(LUAJIT)" tests/data/webdataset_test.lua
 	"$(LUAJIT)" tests/data/kws_cache_test.lua
 	"$(LUAJIT)" tests/data/kws_cli_test.lua
@@ -499,6 +547,8 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/data/pad_sequence_test.lua
 	"$(LUAJIT)" tests/data/pack_sequences_test.lua
 	"$(LUAJIT)" tests/data/document_mask_test.lua cpu
+	"$(LUAJIT)" tests/asr_spec_augment_test.lua
+	"$(LUAJIT)" tests/nn/ctc_beam_decode_test.lua
 	"$(LUAJIT)" tests/release/rockspec_coverage.lua
 	sh tests/release/stage4_regression_test.sh "$(LUAJIT)"
 	"$(LUAJIT)" tests/data/prefetch_test.lua
@@ -521,12 +571,15 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/gpt_reference.lua cpu
 	"$(LUAJIT)" tests/checkpoint.lua cpu
 	"$(LUAJIT)" tests/checkpoint/safetensors_test.lua cpu
+	sh tests/release/sharded_write_race.sh "$(LUAJIT)"
+	sh tests/release/sharded_write_recovery.sh "$(LUAJIT)"
 	"$(LUAJIT)" tests/checkpoint/config_test.lua
 	"$(LUAJIT)" tests/checkpoint/metadata_test.lua
 	"$(LUAJIT)" tests/checkpoint/compatibility_test.lua
 	"$(LUAJIT)" tests/checkpoint/read_tensor_test.lua
 	sh tests/training/shakespeare_char.sh "$(LUAJIT)" cpu
 	sh tests/training/shakespeare_cli.sh "$(LUAJIT)"
+	sh tests/training/shakespeare_quality.sh "$(LUAJIT)"
 	"$(LUAJIT)" tests/audio.lua
 	"$(LUAJIT)" -e 'require("tests.jit.compile_test")("cpu")'
 	"$(LUAJIT)" tests/jit/trace_serialize_test.lua cpu
@@ -598,6 +651,13 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" -e 'require("tests.nn.gpt_neox_model_test")("cuda")'
 	"$(LUAJIT)" tests/nn/gpt_neox_generate_test.lua cuda
 	"$(LUAJIT)" tests/nn/gpt_neox_train_test.lua cuda
+	"$(LUAJIT)" -e 'require("tests.nn.bloom_model_test")("cuda")'
+	"$(LUAJIT)" tests/nn/bloom_generate_test.lua cuda
+	"$(LUAJIT)" tests/nn/bloom_train_test.lua cuda
+	"$(LUAJIT)" -e 'require("tests.nn.falcon_model_test")("cuda")'
+	"$(LUAJIT)" tests/nn/falcon_generate_test.lua cuda
+	"$(LUAJIT)" tests/nn/falcon_train_test.lua cuda
+	"$(LUAJIT)" -e 'require("tests.nn.vit_model_test")("cuda")'
 	"$(LUAJIT)" tests/nn/distilbert_classifier_train_test.lua cuda
 	"$(LUAJIT)" -e 'require("tests.metrics.extra_test")("cuda")'
 	"$(LUAJIT)" -e 'require("tests.metrics.classification_test")("cuda")'
@@ -715,9 +775,16 @@ cuda-bundle:
 		COPYFILE_DISABLE=1 tar --no-xattrs -cf "$$scratch/source.tar" Makefile LICENSE LICENSE-BSD-3-Clause third-party/luajit.commit snowmoon.lua snowmoon tests native/dlpack.c \
 		benchmarks/clock.lua benchmarks/train_steps.lua benchmarks/train_steps.sh benchmarks/dlrm/workload.lua \
 		examples/mnist examples/tiny_gpt examples/kws examples/asr examples/llama examples/gpt2 \
-		examples/tinystories examples/bert examples/gptj examples/opt examples/t5 examples/gpt_neox examples/cli.lua examples/data_fingerprint.lua \
+		examples/tinystories examples/bert examples/gptj examples/opt examples/t5 examples/gpt_neox examples/bloom examples/falcon examples/vit examples/cli.lua examples/data_fingerprint.lua \
 		examples/run_settings.lua examples/training_checkpoint.lua examples/quickstart.lua \
-		benchmarks/kws benchmarks/stage4/regression.lua; \
+		benchmarks/kws benchmarks/stage4/regression.lua benchmarks/stage4/regression_checks.lua \
+		benchmarks/stage4/tinystories_reference.json benchmarks/stage4/tinystories_finetune_reference.json \
+		benchmarks/stage4/context_parallel.lua benchmarks/stage4/context_parallel_sweep.sh \
+		benchmarks/stage4/context_parallel_report.lua benchmarks/stage4/context_parallel_results.lua \
+		benchmarks/stage4/gpt2_resume.sh benchmarks/stage4/gpt2_resume_fixture.json \
+		benchmarks/stage4/gpt2_replay_contract.lua \
+		benchmarks/stage4/pretrained_cache.lua benchmarks/stage4/pretrained_cache_contract.lua \
+		benchmarks/stage4/tinystories_long_reference.json; \
 		gzip -n -c "$$scratch/source.tar" > "$$scratch/source.tar.gz"; \
 		mv "$$scratch/source.tar.gz" build/snowmoon-cuda.tar.gz
 

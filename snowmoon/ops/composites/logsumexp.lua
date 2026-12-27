@@ -1,6 +1,7 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
+local layout = require("snowmoon.core.layout")
 local reduction = require("snowmoon.ops.reduction")
 local registry = require("snowmoon.ops.registry")
 local tensor = require("snowmoon.core.tensor")
@@ -19,8 +20,27 @@ local function shifted_log_sum(shifted, axis)
     return op("where", no_max, ordinary, corrected)
 end
 
+local function normalize_axis(axis, rank)
+    if type(axis) == "number" and axis == axis and axis < 0
+        and math.abs(axis) < 2^53 and axis % 1 == 0 then
+        axis = rank + axis + 1
+    end
+    return layout.index(axis, rank, "dimension")
+end
+
+local function normalize_axes(axis, rank)
+    if type(axis) == "table" then
+        local result = {}
+        local count = layout.dense_length(axis, "reduction axes")
+        for index = 1, count do result[index] = normalize_axis(axis[index], rank) end
+        return result
+    end
+    if axis ~= nil then return normalize_axis(axis, rank) end
+end
+
 local function logsumexp(value, axis, keepdim)
     local input = assert(tensor.state(value), "logsumexp expects a tensor")
+    axis = normalize_axes(axis, #input.shape)
     local kind = input.buffer.dtype
     assert(kind == "float32" or kind == "float64" or kind == "bfloat16",
         "logsumexp expects float32, float64, or bfloat16")

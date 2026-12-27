@@ -7,6 +7,9 @@ local tensor = require("snowmoon.core.tensor")
 local function split_axis(input, axis)
     local state = assert(tensor.state(input), "splitting expects an input tensor")
     axis = axis == nil and 1 or axis
+    if type(axis) == "number" and axis < 0 and math.abs(axis) < 2^53 and axis % 1 == 0 then
+        axis = #state.shape + axis + 1
+    end
     layout.index(axis, #state.shape, "split axis")
     return axis, state.shape[axis]
 end

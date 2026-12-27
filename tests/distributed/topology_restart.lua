@@ -8,8 +8,20 @@ local files = require("snowmoon.core.checkpoint_file")
 local device, rendezvous, rank, size = arg[1], arg[2], tonumber(arg[3]), tonumber(arg[4])
 local phase = assert(os.getenv("SNOWMOON_TOPOLOGY_PHASE"))
 local directory = assert(os.getenv("SNOWMOON_TOPOLOGY_DIR"))
-local step = assert(({ publish = 1, shrink = 2, expand = 3 })[phase])
-assert(device == "cuda" and size == (phase == "shrink" and 1 or 2), "unexpected topology phase and world size")
+local phases = {
+    publish = { step = 1, size = 2 },
+    shrink = { step = 2, size = 1 },
+    expand = { step = 3, size = 2 },
+    same_size = { step = 2, size = 2, output = "same-size-step-2.chk" },
+}
+local current = assert(phases[phase], "unknown topology phase")
+local step = current.step
+assert(device == "cuda" and size == current.size and rank and rank >= 0 and rank < size and rank % 1 == 0,
+    "unexpected device, rank or world size for topology phase")
+
+local function checkpoint_path(update)
+    return directory .. "/step-" .. update .. ".chk"
+end
 
 local distributed = sm.distributed
 local id
@@ -44,25 +56,35 @@ end
 
 local sharded, reference = group:shard(network()), network()
 local resumed, baseline = optimizer(sharded), optimizer(reference)
-if step > 1 then sharded:load_global_checkpoint(directory .. "/step-" .. (step - 1) .. ".chk", resumed) end
-for index = 1, step do update(baseline, index) end
-update(resumed, step)
-
-local weights = sharded:global_state_dict().tensors
-local moments = sharded:global_optimizer_state_dict(resumed)
-local baseline_moments = baseline:state_dict().states
-assert(moments.parameter_groups.small == 1 and moments.parameter_groups.uneven == 2)
-assert(moments.groups[1].count == 1 and moments.groups[2].count == 1)
 local function same(actual, expected)
     check.tensor(actual, expected:shape(), expected:to_table({ flat = true }), 1e-7)
 end
-for index, name in ipairs({ "small", "uneven" }) do
-    same(weights["parameter." .. name], reference[name])
-    local actual, expected = moments.states[name], baseline_moments[index]
-    assert(actual.step == expected.step and actual.step == step)
-    same(actual.first, expected.first)
-    same(actual.second, expected.second)
+local function verify(update_index)
+    local weights = sharded:global_state_dict().tensors
+    local moments = sharded:global_optimizer_state_dict(resumed)
+    local dense = baseline:state_dict()
+    assert(moments.parameter_groups.small == 1 and moments.parameter_groups.uneven == 2)
+    for index, name in ipairs({ "small", "uneven" }) do
+        local optimizer_group = moments.groups[index]
+        assert(optimizer_group.count == 1 and optimizer_group.settings.lr == dense.groups[index].settings.lr)
+        same(weights["parameter." .. name], reference[name])
+        local actual, expected = moments.states[name], dense.states[index]
+        assert(actual.step == expected.step and actual.step == update_index)
+        same(actual.first, expected.first)
+        same(actual.second, expected.second)
+    end
 end
-sharded:publish_global_checkpoint(directory .. "/step-" .. step .. ".chk", resumed)
+
+if step > 1 then
+    for index = 1, step - 1 do update(baseline, index) end
+    sharded:load_global_checkpoint(checkpoint_path(step - 1), resumed)
+    verify(step - 1)
+end
+update(baseline, step)
+update(resumed, step)
+verify(step)
+
+local output = current.output and directory .. "/" .. current.output or checkpoint_path(step)
+sharded:publish_global_checkpoint(output, resumed)
 group:close()
 print(("PASS NCCL %s | rank %d/%d | update %d | grouped weights and both AdamW moments"):format(phase, rank, size, step))

@@ -25,3 +25,6 @@ run shrink 1
 run expand 2
 test -s "$work/step-3.chk"
 echo 'PASS fresh-process NCCL 2-to-1-to-2 restart and grouped AdamW next-update parity'
+run same_size 2
+test -s "$work/same-size-step-2.chk"
+echo 'PASS fresh-process NCCL 2-to-2 restart and grouped AdamW next-update parity'

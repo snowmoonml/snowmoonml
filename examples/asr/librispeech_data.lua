@@ -99,22 +99,12 @@ function speech.wav_input(path, device)
     return sm.tensor(values, { 1, frames, speech.bands }, { device = device }), frames
 end
 
-function speech.prepare(root, output, manifest_path)
-    assert(ffi.abi("le"), "LibriSpeech feature cache requires a little-endian host")
-    local records = read_manifest(root)
-    local manifest = assert(io.open(manifest_path, "wb"))
-    assert(manifest:write("ffconcat version 1.0\n"))
-    for _, item in ipairs(records) do
-        item.samples = flac_samples(item.path)
-        assert(manifest:write("file ", quote(item.path), "\n"))
-    end
-    assert(manifest:close())
-
+local function write_features(file, records, manifest_path)
+    local transform = wav_transform()
+    -- LuaJIT pipe close does not report a nonzero child status. Require a success byte after the PCM.
     local process = assert(io.popen("ffmpeg -nostdin -loglevel error -xerror -f concat -safe 0"
         .. " -protocol_whitelist file,pipe -i " .. quote(manifest_path)
-        .. " -map 0:a:0 -f s16le -acodec pcm_s16le -", "r"))
-    local file = assert(io.open(output, "wb"))
-    local transform = wav_transform()
+        .. " -map 0:a:0 -f s16le -acodec pcm_s16le - && printf '\\000'", "r"))
     local ok, problem = pcall(function()
         assert(file:write(header))
         for index, item in ipairs(records) do
@@ -125,17 +115,55 @@ function speech.prepare(root, output, manifest_path)
             local samples = {}
             for i = 1, item.samples do samples[i] = pcm[i - 1] / 32768 end
             local values, frames = transform(samples)
-            local bytes = ffi.string(normalize(values, frames), #values * float_bytes)
-            assert(file:write(("%s\t%d\t%s\n"):format(item.id, frames, item.text), bytes))
+            local features = ffi.string(normalize(values, frames), #values * float_bytes)
+            assert(file:write(("%s\t%d\t%s\n"):format(item.id, frames, item.text), features))
             if index % 256 == 0 or index == #records then
                 print(("Prepared %d/%d utterances"):format(index, #records))
             end
         end
-        assert(process:read(1) == nil, "FFmpeg returned unexpected trailing audio")
+        assert(process:read(1) == "\0" and process:read(1) == nil,
+            "FFmpeg failed or returned unexpected trailing audio")
     end)
-    local decoded, closed = process:close(), file:close()
+    local closed = process:close()
     assert(ok, problem)
-    assert(decoded and closed, "LibriSpeech feature preparation failed")
+    assert(closed, "cannot close the LibriSpeech FFmpeg pipe")
+end
+
+function speech.prepare(root, output, manifest_path)
+    assert(ffi.abi("le"), "LibriSpeech feature cache requires a little-endian host")
+    local files = require("snowmoon.core.checkpoint_file")
+    output = files.destination(output)
+    manifest_path = files.destination(manifest_path)
+    assert(output ~= manifest_path, "LibriSpeech cache and FFmpeg manifest must have distinct paths")
+    local records = read_manifest(root)
+    files.atomic_write(output, function(file)
+        files.atomic_write_with_path(manifest_path, function(manifest, staged_path)
+            assert(manifest:write("ffconcat version 1.0\n"))
+            for _, item in ipairs(records) do
+                item.samples = flac_samples(item.path)
+                assert(manifest:write("file ", quote(item.path), "\n"))
+            end
+            assert(manifest:flush())
+            write_features(file, records, staged_path)
+        end)
+    end)
+end
+
+local function fingerprint(file)
+    assert(file:seek("set", 0))
+    local identify = require("snowmoon.data.fingerprint")
+    local digest = identify(function()
+        local chunk, problem = file:read(65536)
+        assert(problem == nil, problem)
+        return chunk
+    end)
+    return "librispeech-cache-v1:" .. digest
+end
+
+function speech.fingerprint(path)
+    assert(type(path) == "string" and path ~= "" and not path:find("\0", 1, true),
+        "expected a LibriSpeech feature cache path")
+    return require("snowmoon.core.checkpoint_file").with_file(path, "rb", fingerprint)
 end
 
 function speech.open(path, device)
@@ -184,6 +212,7 @@ function speech.open(path, device)
         count = #entries,
         speakers = speakers,
         close = function() assert(file:close()) end,
+        fingerprint = function() return fingerprint(file) end,
         batches = function(size, seed, skip)
             assert(type(size) == "number" and size >= 1 and size % 1 == 0, "invalid LibriSpeech batch size")
             local order = {}
@@ -195,12 +224,16 @@ function speech.open(path, device)
                     order[index], order[other] = order[other], order[index]
                 end
             end
+            local counts = { [0] = 0 }
+            for index, first in ipairs(order) do
+                counts[index] = counts[index - 1] + math.min(size, #entries - first + 1)
+            end
             local position = skip or 0
             return function()
                 position = position + 1
                 local index = order[position]
                 if index then return batch(index, math.min(index + size - 1, #entries)) end
-            end
+            end, counts
         end,
     }
 end

@@ -3,6 +3,7 @@
   "revision": "77f1b168e219585646439073245fe87e56b3023e",
   "sequence_length": 260,
   "window_size": 256,
+  "prefill_split": 200,
   "hf_ids": [
     7454,
     2402,

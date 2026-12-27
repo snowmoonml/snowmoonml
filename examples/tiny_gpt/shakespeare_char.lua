@@ -12,6 +12,7 @@ Train the six-layer Shakespeare character model on a local corpus.
   --steps N                 Total update target, including resumed updates (default: 1)
   --microbatch N            Examples per microbatch, a divisor of 64 (default: 4)
   --validation-batches N    Batches per validation pass (default: 1)
+  --validation-every N      Validate every N updates and at the end (default: 250)
   --context N               Tokens per example (default: 256)
   --dropout P               Dropout probability (default: 0.2)
   --seed N                  Model initialization seed (default: 1337)
@@ -31,12 +32,12 @@ Train the six-layer Shakespeare character model on a local corpus.
     "data", "steps", "device", "microbatch", "validation-batches",
     "checkpoint", "resume", "checkpoint-every",
 }, { "best-checkpoint", "config", "context", "dropout", "seed", "matmul-precision", "activation-precision", "attention",
-    "remat", "export-settings", "init-from" },
+    "remat", "export-settings", "init-from", "validation-every" },
     { overwrite = true })
 
 local settings = require("examples.run_settings")
 local recipe = { recipe = "shakespeare-char-v1", width = 384, heads = 6, layers = 6, batch = 64 }
-local setting_names = { "data", "steps", "device", "microbatch", "validation-batches", "checkpoint-every", "context",
+local setting_names = { "data", "steps", "device", "microbatch", "validation-batches", "validation-every", "checkpoint-every", "context",
     "dropout", "seed", "matmul-precision", "activation-precision", "attention", "remat" }
 local options, positional = cli.read(arg)
 local checkpoint = require("examples.tiny_gpt.shakespeare_checkpoint")
@@ -86,6 +87,7 @@ local steps = cli.integer(options, "steps", positional and 5000 or 1, 5000)
 local device = cli.device(options.device, positional and "cuda" or "cpu")
 local microbatch = cli.integer(options, "microbatch", 4)
 local eval_batches = cli.integer(options, "validation-batches", positional and 200 or 1)
+local validation_every = cli.integer(options, "validation-every", 250, 2^53 - 1)
 local batch = recipe.batch
 if batch % microbatch ~= 0 then cli.fail("--microbatch must divide 64") end
 local save = options.checkpoint
@@ -165,7 +167,8 @@ local cuda = device == "cuda" and require("snowmoon.backend.cuda.runtime").load(
 local resolved, environment, previous_segments, changes, start_update
 if save or best or recorded then
     resolved = { format = 1, steps = steps, device = device, microbatch = microbatch,
-        ["validation-batches"] = eval_batches, ["checkpoint-every"] = interval, context = config.context,
+        ["validation-batches"] = eval_batches, ["validation-every"] = validation_every,
+        ["checkpoint-every"] = interval, context = config.context,
         dropout = config.dropout, seed = config.seed, ["matmul-precision"] = config.matmul_precision,
         ["activation-precision"] = config.activation_precision,
         attention = config.attention_kernel, remat = config.remat, ["data-fingerprint"] = fingerprint, overrides = overrides,
@@ -183,8 +186,10 @@ if save or best or recorded then
     changes, start_update = {}, run.step
     if embedded then
         for _, key in ipairs(setting_names) do
-            if key ~= "data" and embedded[key] ~= resolved[key] then
-                changes[#changes + 1] = { field = key, old = embedded[key], new = resolved[key], source = sources[key] }
+            local previous = embedded[key]
+            if key == "validation-every" and previous == nil then previous = 250 end
+            if key ~= "data" and previous ~= resolved[key] then
+                changes[#changes + 1] = { field = key, old = previous, new = resolved[key], source = sources[key] }
             end
         end
     end
@@ -228,12 +233,25 @@ if config.activation_precision == "bfloat16" then
 end
 if config.attention_kernel == "tiled" then print("Training attention | native tiled CUDA | direct softmax row sum") end
 if config.remat ~= "off" then print("Training remat | " .. config.remat) end
+print("Quality run " .. sm.json.encode({ format = 1, recipe = run.recipe, device = device, start_update = run.step,
+    final_update = steps, context = config.context, batch = batch, validation_batches = eval_batches,
+    validation_every = validation_every }))
+
 local function report_validation()
     sync()
     local start = now()
     local loss = run:validation(eval_batches)
     print(("Validation %d | loss %.8f | %.3f s | %d batches of %d"):format(run.step, loss, now() - start, eval_batches, batch))
+    print(("Quality loss %d %.17g"):format(run.step, loss))
     return loss
+end
+
+local function save_latest(loss)
+    local source = snapshot(save)
+    local validation = loss and { loss = loss, batches = eval_batches } or nil
+    run:save(save, validation, save_replace, source)
+    settings.export(save, source, save_replace)
+    save_replace = true
 end
 
 local function save_best(loss)
@@ -271,13 +289,15 @@ for step = start_step + 1, steps do
     if step == start_step + 1 or step % 10 == 0 or step == steps or os.getenv("SNOWMOON_CHAR_REPORT_EACH") then
         print(("Step %d/%d | train %.8f | grad norm %.7f | lr %.8g"):format(step, steps, mean, norm, lr))
     end
-    if save and (step % interval == 0 or step == steps) then
-        local source = snapshot(save)
-        run:save(save, nil, save_replace, source)
-        settings.export(save, source, save_replace)
-        save_replace = true
+    local save_due = save and (step % interval == 0 or step == steps)
+    if step % validation_every == 0 or step == steps then
+        local validated, loss = pcall(report_validation)
+        if save_due then save_latest(validated and loss or nil) end
+        if not validated then error(loss, 0) end
+        save_best(loss)
+    elseif save_due then
+        save_latest()
     end
-    if step % 250 == 0 or step == steps then save_best(report_validation()) end
 end
 local tokens = (steps - start_step) * batch * config.context
 local memory = cuda and sm.memory.stats()

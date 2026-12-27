@@ -7,6 +7,9 @@ local layout = require("snowmoon.core.layout")
 local precision = require("snowmoon.core.precision")
 local registry = require("snowmoon.ops.registry")
 local replay = require("snowmoon.core.replay")
+local remat = require("snowmoon.autograd.remat")
+local remat_policy = require("snowmoon.autograd.remat_policy")
+local tape = require("snowmoon.autograd.tape")
 local normalize = require("snowmoon.ops.composites.layer_norm")
 local tensor = require("snowmoon.core.tensor")
 local spatial = require("snowmoon.nn.spatial")
@@ -406,14 +409,18 @@ function functional.embedding(input, weight, options)
     assert(format == "float32" or format == "float64" or format == "bfloat16",
         "embedding weight must be float32 or bfloat16 or float64")
     local zero_padding = options.padding_index == 0
+    local result
     if format == "bfloat16" then
-        local result = zero_padding
+        result = zero_padding
             and op("embedding_lookup", weight:cast("float32"), input, true)
             or op("embedding_lookup", weight:cast("float32"), input)
-        return result:cast("bfloat16")
+        result = result:cast("bfloat16")
+    elseif zero_padding then
+        result = op("embedding_lookup", weight, input, true)
+    else
+        result = op("embedding_lookup", weight, input)
     end
-    if zero_padding then return op("embedding_lookup", weight, input, true) end
-    return op("embedding_lookup", weight, input)
+    return storage_cast(result, weight)
 end
 
 function functional.bilinear(input1, input2, weight, bias)
@@ -482,7 +489,29 @@ function functional.bilinear(input1, input2, weight, bias)
     output_shape[#output_shape + 1] = out_features
     result = result:contiguous():reshape(output_shape)
     if narrow_output then result = result:cast("bfloat16") end
-    return result
+    return storage_cast(result, input1)
+end
+
+local function normalize_values(input, axis, p, epsilon)
+    local state = assert(tensor.state(input), "normalize expects an input tensor")
+    local format = state.buffer.dtype
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "normalize supports float32, float64, and bfloat16 tensors")
+    local narrow = format == "bfloat16"
+    local value = narrow and input:cast("float32") or input
+    local norm
+    if p == math.huge then
+        norm = value:abs():max(axis, true)
+    elseif p == 2 then
+        norm = (value * value):sum(axis, true):sqrt()
+    else
+        norm = op("pow", value:abs(), p):sum(axis, true)
+        norm = p == 1 and norm or op("pow", norm, 1 / p)
+    end
+    local safe = op("where", norm:lt(epsilon), epsilon, norm)
+    local output = value / safe
+    if narrow then output = output:cast("bfloat16") end
+    return storage_cast(output, input)
 end
 
 function functional.normalize(input, options)
@@ -509,21 +538,19 @@ function functional.normalize(input, options)
     local epsilon = options.epsilon == nil and 1e-12 or options.epsilon
     assert(type(epsilon) == "number" and epsilon >= 0 and epsilon < math.huge,
         "normalize epsilon must be finite and non-negative")
-    local narrow = format == "bfloat16"
-    local value = narrow and input:cast("float32") or input
-    local norm
-    if p == math.huge then
-        norm = value:abs():max(axis, true)
-    elseif p == 2 then
-        norm = (value * value):sum(axis, true):sqrt()
-    else
-        norm = op("pow", value:abs(), p):sum(axis, true)
-        norm = p == 1 and norm or op("pow", norm, 1 / p)
+    if state.buffer.device == "cuda" and state.count > 0
+        and not capture.current() and not replay.current()
+        and not registry.higher_order() and not registry.forward_active()
+        and tape.recording() and tape.requires_grad(input) then
+        local bytes = state.count * dtype.resolve(state.buffer.dtype).bytes
+        if remat_policy.select("normalize", bytes) then
+            local wrapped = remat.wrap(function(input_value)
+                return normalize_values(input_value, axis, p, epsilon)
+            end)
+            return wrapped(input)
+        end
     end
-    local safe = op("where", norm:lt(epsilon), epsilon, norm)
-    local output = value / safe
-    if narrow then output = output:cast("bfloat16") end
-    return storage_cast(output, input)
+    return normalize_values(input, axis, p, epsilon)
 end
 
 function functional.max_pool1d(input, kernel, options)
@@ -596,7 +623,7 @@ end
 functional.gelu = require("snowmoon.ops.composites.gelu")
 functional.silu = require("snowmoon.ops.primitives.silu")
 functional.swish = functional.silu
-local softmax_module = require("snowmoon.ops.composites.softmax")
+local softmax_module = require("snowmoon.nn.softmax")
 functional.softmax = softmax_module.softmax
 functional.log_softmax = softmax_module.log_softmax
 local regression_loss = require("snowmoon.nn.regression_loss")
@@ -634,6 +661,7 @@ end
 functional.cosine_similarity = similarity_module.cosine_similarity
 functional.cosine_embedding_loss = similarity_module.cosine_embedding_loss
 functional.pairwise_distance = similarity_module.pairwise_distance
+functional.pdist = similarity_module.pdist
 local alpha_dropout_module = require("snowmoon.nn.alpha_dropout")
 functional.alpha_dropout = alpha_dropout_module.alpha_dropout
 functional.feature_alpha_dropout = alpha_dropout_module.feature_alpha_dropout
@@ -651,6 +679,16 @@ function functional.pixel_unshuffle(input, downscale_factor)
 end
 functional.one_hot = movement_module.one_hot
 functional.cdist = linear_extra_module.cdist
+functional.baddbmm = linear_extra_module.baddbmm
+functional.addmm = linear_extra_module.addmm
+functional.addmv = linear_extra_module.addmv
+functional.addbmm = linear_extra_module.addbmm
+functional.mm = linear_extra_module.mm
+functional.mv = linear_extra_module.mv
+functional.bmm = linear_extra_module.bmm
+functional.inner = linear_extra_module.inner
+functional.ger = linear_extra_module.ger
+functional.addr = linear_extra_module.addr
 functional.batch_norm = require("snowmoon.nn.batch_norm").batch_norm
 local group_norm_module = require("snowmoon.nn.group_norm")
 functional.group_norm = group_norm_module.group_norm
@@ -682,11 +720,107 @@ functional.gelu_linear = activation_linear.gelu
 functional.relu_linear = activation_linear.relu
 functional.silu_linear = activation_linear.silu
 functional.ctc_decode = require("snowmoon.nn.ctc_decode")
+functional.ctc_beam_decode = require("snowmoon.nn.ctc_beam_decode")
 functional.quantize_linear = require("snowmoon.nn.quantized_linear").from_weight
+local inplace_module = require("snowmoon.ops.composites.inplace")
+functional.relu_ = inplace_module.relu_
+functional.sigmoid_ = inplace_module.sigmoid_
+functional.tanh_ = inplace_module.tanh_
+functional.exp_ = inplace_module.exp_
+functional.log_ = inplace_module.log_
+functional.sqrt_ = inplace_module.sqrt_
+functional.abs_ = inplace_module.abs_
+functional.neg_ = inplace_module.neg_
+local function unary_registry(name)
+    return function(input) return op(name, input) end
+end
+functional.expm1 = unary_registry("expm1")
+functional.log1p = unary_registry("log1p")
+functional.exp2 = unary_registry("exp2")
+functional.sinc = unary_registry("sinc")
+functional.cbrt = unary_registry("cbrt")
+functional.erf = unary_registry("erf")
+functional.erfc = unary_registry("erfc")
+local transforms_module = require("snowmoon.ops.composites.transforms")
+functional.logaddexp = function(left, right) return op("logaddexp", left, right) end
+functional.logaddexp2 = transforms_module.logaddexp2
+functional.hypot = transforms_module.hypot
+functional.copysign = transforms_module.copysign
+functional.heaviside = transforms_module.heaviside
+functional.xlogy = transforms_module.xlogy
+functional.lerp = transforms_module.lerp
+functional.logit = transforms_module.logit
+for _, name in ipairs({ "sin", "cos", "tan", "asin", "acos", "atan",
+    "sinh", "cosh", "asinh", "acosh", "atanh" }) do
+    functional[name] = unary_registry(name)
+end
+functional.atan2 = function(left, right) return op("atan2", left, right) end
+functional.reciprocal = transforms_module.reciprocal
+functional.log2 = transforms_module.log2
+functional.log10 = transforms_module.log10
+functional.logcumsumexp = transforms_module.logcumsumexp
+function functional.logsumexp(input, axis, keepdim)
+    local state = assert(tensor.state(input), "logsumexp expects a tensor")
+    if axis == nil and #state.shape == 1 then axis = 1 end
+    return require("snowmoon.ops.composites.logsumexp").apply(input, axis, keepdim)
+end
+
 function functional.count_parameters(model, trainable)
     assert(type(model) == "table" and type(model.num_parameters) == "function",
         "count_parameters expects a module")
     return model:num_parameters(trainable)
+end
+
+function functional.gumbel_softmax(input, options)
+    local state = assert(tensor.state(input), "gumbel_softmax expects an input tensor")
+    local format = state.buffer.dtype
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "gumbel_softmax supports float32, float64, and bfloat16 tensors")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "gumbel_softmax options must be a table")
+    for key in pairs(options) do
+        assert(key == "temperature" or key == "hard" or key == "axis"
+            or key == "generator" or key == "key",
+            "unknown gumbel_softmax option: " .. tostring(key))
+    end
+    local temperature = options.temperature == nil and 1 or options.temperature
+    assert(type(temperature) == "number" and temperature == temperature
+        and temperature > 0 and temperature < math.huge,
+        "gumbel_softmax temperature must be a positive finite number")
+    local hard = options.hard
+    if hard == nil then hard = false end
+    assert(type(hard) == "boolean", "gumbel_softmax hard must be a boolean")
+    local rank = #state.shape
+    assert(rank >= 1, "gumbel_softmax expects a tensor with at least one axis")
+    local axis = options.axis == nil and rank or options.axis
+    assert(type(axis) == "number" and axis == axis and math.abs(axis) < 2^53 and axis % 1 == 0,
+        "gumbel_softmax axis must be an exact integer")
+    if axis < 0 then axis = rank + axis + 1 end
+    assert(axis >= 1 and axis <= rank, "gumbel_softmax axis is out of range")
+    local classes = state.shape[axis]
+    assert(classes > 0, "gumbel_softmax requires a non-empty class axis")
+    assert(not (options.generator ~= nil and options.key ~= nil),
+        "gumbel_softmax generator and key cannot be combined")
+    local source = options.generator
+    if source == nil then source = options.key end
+    assert(source ~= nil, "gumbel_softmax requires a random generator or key")
+    local uniform = require("snowmoon.ops.random").rand(state.shape, source, { device = state.buffer.device })
+    local compute = format == "float64" and input or (format == "bfloat16" and input:cast("float32") or input)
+    if format == "float64" then uniform = uniform:cast("float64") end
+    local epsilon = format == "float64" and 1e-15 or 1e-7
+    local bounded = uniform * (1 - 2 * epsilon) + epsilon
+    local gumbel = op("neg", op("log", op("neg", op("log", bounded))))
+    local scores = (compute + gumbel) / temperature
+    local soft = softmax_module.softmax(scores, axis)
+    local result = soft
+    if hard then
+        local chosen = op("argmax", scores, axis, false)
+        local hot = movement_module.one_hot(chosen, classes, { dtype = format == "bfloat16" and "float32" or format })
+        if rank > 1 then hot = movement_module.movedim(hot, rank, axis) end
+        result = hot + (soft - soft:detach())
+    end
+    if format == "bfloat16" then result = result:cast("bfloat16") end
+    return result
 end
 
 return functional

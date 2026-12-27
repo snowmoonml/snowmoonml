@@ -5,12 +5,12 @@
 // Run a shell command against a source archive in a private Modal sandbox.
 // MODAL_PROFILE=default node scripts/modal_probe.cjs --command '...' [--gpu L4|--cpu]
 //   [--timeout 160] [--image IMAGE_ID] [--archive ENGINE_TAR_GZ | --path PATH ...]
+//   [--paths-only] [--dry-run]
 
 const { execFileSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
-const { readFileSync } = require("node:fs");
+const { existsSync, readFileSync, realpathSync } = require("node:fs");
 const path = require("node:path");
-const { ModalClient } = require(path.resolve(__dirname, "../build/modal/node_modules/modal"));
 
 function option(name, fallback) {
     const index = process.argv.indexOf(name);
@@ -21,7 +21,7 @@ function option(name, fallback) {
 
 const command = option("--command", null);
 if (!command) throw Error("usage: scripts/modal_probe.cjs --command '...' [--gpu L4|--cpu] [--timeout 160]"
-    + " [--image IMAGE_ID] [--archive ENGINE_TAR_GZ | --path PATH ...]");
+    + " [--image IMAGE_ID] [--archive ENGINE_TAR_GZ | --path PATH ...] [--paths-only] [--dry-run]");
 const timeout = Number(option("--timeout", "160"));
 const cpu = process.argv.includes("--cpu");
 const gpu = cpu ? undefined : option("--gpu", "L4");
@@ -30,28 +30,58 @@ const frozen = option("--archive", null);
 if (!Number.isFinite(timeout) || timeout < 1) throw Error("timeout must be positive");
 if (cpu && process.argv.includes("--gpu")) throw Error("--cpu and --gpu are mutually exclusive");
 
-const root = path.resolve(__dirname, "..");
-let engineRevision = process.env.SNOWMOON_ENGINE_REVISION;
-if (!engineRevision) {
-    try {
-        engineRevision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
-        const dirty = execFileSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" }).trim();
-        if (dirty) engineRevision += "-dirty";
-    } catch {
-        engineRevision = "unrecorded";
-    }
-}
-engineRevision = String(engineRevision).replace(/[^A-Za-z0-9._+-]/g, "_");
-const archivePaths = ["Makefile", "snowmoon.lua", "snowmoon", "examples", "tests", "third-party/luajit.commit"];
+const root = realpathSync(path.resolve(__dirname, ".."));
+const pathsOnly = process.argv.includes("--paths-only");
+const archivePaths = pathsOnly ? []
+    : ["Makefile", "snowmoon.lua", "snowmoon", "examples", "tests", "third-party/luajit.commit"];
 for (let index = 0; index < process.argv.length; index += 1) {
     if (process.argv[index] !== "--path") continue;
     if (index + 1 >= process.argv.length) throw Error("missing value for --path");
     archivePaths.push(process.argv[index + 1]);
 }
-if (frozen && process.argv.includes("--path")) throw Error("--archive requires a complete source archive");
+if (frozen && (pathsOnly || process.argv.includes("--path"))) {
+    throw Error("--archive requires a complete source archive");
+}
+if (pathsOnly && archivePaths.length === 0) throw Error("--paths-only requires at least one --path");
 const archive = frozen ? readFileSync(frozen)
-    : execFileSync("tar", ["--no-xattrs", "-czf", "-", "-C", root, ...archivePaths], { maxBuffer: 128 * 1024 * 1024 });
+    : execFileSync("tar", ["--no-xattrs", "-czf", "-", "-C", root, "--", ...archivePaths],
+        { maxBuffer: 128 * 1024 * 1024 });
 const archiveDigest = createHash("sha256").update(archive).digest("hex");
+
+function sourceRevision() {
+    const explicit = process.env.SNOWMOON_ENGINE_REVISION;
+    if (frozen) {
+        const manifest = path.join(path.dirname(path.resolve(frozen)), "candidate.json");
+        if (!existsSync(manifest)) return explicit || "unrecorded";
+        const { format, engine } = JSON.parse(readFileSync(manifest, "utf8"));
+        if (format !== 1 || !engine || engine.archive !== path.basename(frozen)
+            || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(engine.revision)
+            || typeof engine.dirty !== "boolean" || engine.sha256 !== archiveDigest) {
+            throw Error("source archive does not match " + manifest);
+        }
+        const revision = engine.revision + (engine.dirty ? "-dirty" : "");
+        if (explicit && explicit !== revision) throw Error("explicit engine revision differs from the archive manifest");
+        return revision;
+    }
+    if (explicit) return explicit;
+    try {
+        const git = (...args) => execFileSync("git", args, {
+            cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
+        if (git("rev-parse", "--show-toplevel") !== root) return "unrecorded";
+        return git("rev-parse", "HEAD") + (git("status", "--porcelain") ? "-dirty" : "");
+    } catch {
+        return "unrecorded";
+    }
+}
+
+const engineRevision = sourceRevision().replace(/[^A-Za-z0-9._+-]/g, "_");
+if (process.argv.includes("--dry-run")) {
+    console.log(JSON.stringify({ command, cpu, gpu, timeout, imageId, engineRevision,
+        archivePaths: frozen ? undefined : archivePaths, archiveBytes: archive.length, archiveDigest }));
+    process.exit(0);
+}
+const { ModalClient } = require(path.resolve(__dirname, "../build/modal/node_modules/modal"));
 const client = new ModalClient();
 let sandbox;
 let stopped;

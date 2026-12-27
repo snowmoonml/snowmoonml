@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 local fft = require("snowmoon.data.fft")
+local ffi = require("ffi")
 local sm = require("snowmoon")
 local check = require("tests.check")
 
@@ -117,14 +118,137 @@ assert(sm.data.wav.encode({ 0 }, 8000, { bits = 32, format = "float" }) == sm.da
 check.fails("WAV format must be 'pcm' or 'float'", function()
     sm.data.wav.encode({ 0 }, 8000, { bits = 16, format = "mulaw" })
 end)
-check.fails("WAV float format requires 32 bits", function()
+check.fails("WAV float format requires 32 or 64 bits", function()
     sm.data.wav.encode({ 0 }, 8000, { bits = 24, format = "float" })
+end)
+local function extensible_guid(tag)
+    return le16(tag) .. "\0\0\0\0\16\0\128\0\0\170\0\56\155\113"
+end
+local function extensible_fmt(tag, channels, rate, bits)
+    local block = channels * bits / 8
+    return le16(0xFFFE) .. le16(channels) .. le32(rate) .. le32(rate * block)
+        .. le16(block) .. le16(bits) .. le16(22) .. le16(bits) .. le32(3) .. extensible_guid(tag)
+end
+local ext_pcm_fmt = extensible_fmt(1, 1, 8000, 16)
+local ext_pcm_body = "WAVE" .. chunk("fmt ", ext_pcm_fmt)
+    .. chunk("data", le16(32768) .. le16(0) .. le16(16384))
+local ext_pcm_file = "RIFF" .. le32(#ext_pcm_body) .. ext_pcm_body
+local ext_pcm, ext_rate, ext_channels = sm.data.wav.decode(ext_pcm_file)
+assert(ext_rate == 8000 and ext_channels == 1 and #ext_pcm == 3
+    and ext_pcm[1] == -1 and ext_pcm[2] == 0 and ext_pcm[3] == 0.5)
+local ext_pcm_info = sm.data.wav.info(ext_pcm_file)
+assert(ext_pcm_info.bits == 16 and ext_pcm_info.format == "pcm" and ext_pcm_info.channels == 1
+    and ext_pcm_info.frames == 3 and ext_pcm_info.data_bytes == 6)
+local ext_float_bytes = ffi.new("float[1]", -0.5)
+local ext_float_fmt = extensible_fmt(3, 1, 8000, 32)
+local ext_float_body = "WAVE" .. chunk("fmt ", ext_float_fmt)
+    .. chunk("data", ffi.string(ext_float_bytes, 4))
+local ext_float_file = "RIFF" .. le32(#ext_float_body) .. ext_float_body
+local ext_float, ext_float_rate = sm.data.wav.decode(ext_float_file)
+assert(ext_float_rate == 8000 and #ext_float == 1 and ext_float[1] == -0.5)
+local ext_float_info = sm.data.wav.info(ext_float_file)
+assert(ext_float_info.bits == 32 and ext_float_info.format == "float" and ext_float_info.frames == 1)
+local bad_guid_fmt = le16(0xFFFE) .. le16(1) .. le32(8000) .. le32(16000) .. le16(2) .. le16(16)
+    .. le16(22) .. le16(16) .. le32(3) .. string.rep("\0", 16)
+local bad_guid_body = "WAVE" .. chunk("fmt ", bad_guid_fmt) .. chunk("data", le16(0))
+local bad_guid_file = "RIFF" .. le32(#bad_guid_body) .. bad_guid_body
+check.fails("unsupported WAVE_FORMAT_EXTENSIBLE subformat", function() sm.data.wav.decode(bad_guid_file) end)
+local short_ext_fmt = le16(0xFFFE) .. le16(1) .. le32(8000) .. le32(16000) .. le16(2) .. le16(16)
+local short_ext_body = "WAVE" .. chunk("fmt ", short_ext_fmt) .. chunk("data", le16(0))
+local short_ext_file = "RIFF" .. le32(#short_ext_body) .. short_ext_body
+check.fails("invalid WAVE_FORMAT_EXTENSIBLE fmt chunk", function() sm.data.wav.decode(short_ext_file) end)
+local float64_encoded = sm.data.wav.encode({ 0, 0.25, -0.5, -1, 2.5 }, 8000, { bits = 64 })
+local float64_values, float64_rate = sm.data.wav.decode(float64_encoded)
+assert(float64_rate == 8000 and #float64_values == 5 and float64_values[1] == 0
+    and float64_values[2] == 0.25 and float64_values[3] == -0.5
+    and float64_values[4] == -1 and float64_values[5] == 2.5)
+local float64_info = sm.data.wav.info(float64_encoded)
+assert(float64_info.bits == 64 and float64_info.format == "float"
+    and float64_info.frames == 5 and float64_info.data_bytes == 40)
+check.fails("WAV PCM format requires 8, 16, 24, or 32 bits", function()
+    sm.data.wav.encode({ 0 }, 8000, { bits = 64, format = "pcm" })
+end)
+for _, case in ipairs({
+    { bits = 16, format = "pcm", channels = 1 },
+    { bits = 24, format = "pcm", channels = 2 },
+    { bits = 32, format = "pcm", channels = 1 },
+    { bits = 32, format = "float", channels = 1 },
+    { bits = 64, format = "float", channels = 2 },
+}) do
+    local count = case.channels * 2
+    local values = {}
+    for index = 1, count do values[index] = (index - 1) / math.max(1, count - 1) * 0.5 end
+    local encoded_ext = sm.data.wav.encode(values, 8000,
+        { bits = case.bits, format = case.format, channels = case.channels, extensible = true })
+    local fmt_position = assert(encoded_ext:find("fmt ", 1, true))
+    assert(encoded_ext:sub(fmt_position + 8, fmt_position + 9) == "\254\255",
+        "extensible WAV output lacks 0xFFFE format tag")
+    assert(encoded_ext:sub(fmt_position + 4, fmt_position + 7) == "\40\0\0\0",
+        "extensible WAV fmt chunk size mismatch")
+    local decoded_ext, rate_ext, channels_ext = sm.data.wav.decode(encoded_ext)
+    assert(rate_ext == 8000 and channels_ext == case.channels and #decoded_ext == count)
+    for index = 1, count do assert(math.abs(decoded_ext[index] - values[index]) < 1e-3) end
+    local info_ext = sm.data.wav.info(encoded_ext)
+    assert(info_ext.bits == case.bits and info_ext.format == case.format
+        and info_ext.channels == case.channels and info_ext.frames == 2
+        and info_ext.extensible == true and info_ext.valid_bits == case.bits and info_ext.channel_mask == 0)
+end
+local masked_ext = sm.data.wav.encode({ 0, 0, 0.5, 0.5 }, 8000,
+    { bits = 16, channels = 2, extensible = true, valid_bits = 12, channel_mask = 3 })
+local masked_info = sm.data.wav.info(masked_ext)
+assert(masked_info.extensible and masked_info.valid_bits == 12 and masked_info.channel_mask == 3
+    and masked_info.channels == 2 and masked_info.frames == 2)
+local reduced_pcm = sm.data.wav.encode({ 0.5001, -0.5001, 1 }, 8000,
+    { bits = 16, extensible = true, valid_bits = 12 })
+assert(reduced_pcm:sub(-6) == string.char(0, 64, 0, 192, 240, 127),
+    "extensible PCM must left-align the quantized samples")
+local reduced_samples = sm.data.wav.decode(reduced_pcm)
+assert(reduced_samples[1] == 0.5 and reduced_samples[2] == -0.5 and reduced_samples[3] == 2047 / 2048)
+check.fails("invalid WAVE_FORMAT_EXTENSIBLE fmt chunk", function()
+    sm.data.wav.info(reduced_pcm:sub(1, 36) .. string.char(23, 0) .. reduced_pcm:sub(39))
+end)
+check.fails("WAV float valid_bits must equal bits", function()
+    sm.data.wav.encode({ 1 }, 8000, { bits = 32, extensible = true, valid_bits = 24 })
+end)
+local plain_info = sm.data.wav.info(sm.data.wav.encode({ 0 }, 8000))
+assert(plain_info.extensible == false and plain_info.valid_bits == 16 and plain_info.channel_mask == 0)
+check.fails("valid_bits and channel_mask require extensible=true", function()
+    sm.data.wav.encode({ 0 }, 8000, { channel_mask = 1 })
+end)
+check.fails("wav.encode channel_mask must be a 32-bit", function()
+    sm.data.wav.encode({ 0 }, 8000, { extensible = true, channel_mask = -1 })
+end)
+check.fails("wav.encode valid_bits must be a positive", function()
+    sm.data.wav.encode({ 0 }, 8000, { extensible = true, bits = 16, valid_bits = 17 })
+end)
+check.fails("wav.encode extensible must be a boolean", function()
+    sm.data.wav.encode({ 0 }, 8000, { extensible = 1 })
+end)
+check.fails("unknown wav.save option", function()
+    sm.data.wav.save(path, { 0 }, 8000, { extensible = 1 })
+end)
+local fact_encoded = sm.data.wav.encode({ 0.25, -0.5 }, 8000, { bits = 32, format = "float", fact = true })
+assert(fact_encoded:find("fact", 1, true) ~= nil)
+local fact_samples, fact_rate = sm.data.wav.decode(fact_encoded)
+assert(fact_rate == 8000 and #fact_samples == 2 and fact_samples[1] == 0.25 and fact_samples[2] == -0.5)
+assert(sm.data.wav.info(fact_encoded).fact_frames == 2)
+local empty_fact = sm.data.wav.encode({}, 8000, { bits = 32, fact = true })
+assert(sm.data.wav.info(empty_fact).fact_frames == 0)
+local fact_offset = assert(empty_fact:find("fact", 1, true))
+local duplicate_fact = empty_fact:sub(1, fact_offset + 11) .. empty_fact:sub(fact_offset)
+duplicate_fact = duplicate_fact:sub(1, 4) .. string.char(#duplicate_fact - 8, 0, 0, 0) .. duplicate_fact:sub(9)
+check.fails("invalid WAV fact chunk", function() sm.data.wav.info(duplicate_fact) end)
+check.fails("fact chunk requires float format", function()
+    sm.data.wav.encode({ 0 }, 8000, { bits = 16, fact = true })
+end)
+check.fails("wav.encode fact must be a boolean", function()
+    sm.data.wav.encode({ 0 }, 8000, { bits = 32, fact = 1 })
 end)
 local fixture_info = sm.data.wav.info(file)
 assert(fixture_info.sample_rate == 16000 and fixture_info.bits == 16 and fixture_info.format == "pcm"
     and fixture_info.frames == 3 and fixture_info.channels == 1)
 check.fails("expected a RIFF/WAVE file", function() sm.data.wav.info("invalid") end)
-check.fails("WAV bits must be 8, 16, 24, or 32", function()
+check.fails("WAV bits must be 8, 16, 24, 32, or 64", function()
     sm.data.wav.encode({ 0 }, 8000, { bits = 12 })
 end)
 check.fails("unknown wav.encode option", function()
@@ -155,7 +279,7 @@ local ok, failure = pcall(function()
     assert(check_file:read("*a") == existing32pcm)
     check_file:close()
     sm.data.wav.save(path, { 0.25, -1 }, 8000, { overwrite = true, bits = 24 })
-    check.fails("WAV bits must be 8, 16, 24, or 32", function()
+    check.fails("WAV bits must be 8, 16, 24, 32, or 64", function()
         sm.data.wav.save(path, { 0 }, 8000, { overwrite = true, bits = 12 })
     end)
     local file24 = assert(io.open(path, "rb"))
@@ -274,4 +398,4 @@ do
         stereo_log_mel(interleaved, #interleaved + 1)
     end)
 end
-print("PASS audio WAV 8/16/24/32-bit mono/multichannel encode/decode/info/save, log-mel options, and FFT")
+print("PASS audio WAV 8/16/24/32-bit PCM, 32/64-bit float, WAVE_FORMAT_EXTENSIBLE, multichannel encode/decode/info/save, log-mel options, and FFT")

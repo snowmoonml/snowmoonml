@@ -587,4 +587,55 @@ do
     equal(mapped, expected, 1e-10)
 end
 
+do
+    local inputs = sm.tensor({ 0.25, -0.5, 0.75, 0.1, -0.2, 0.4 }, { 3, 2 }, { device = device })
+    local key = sm.random.key(1234)
+    local sampled = sm.vmap(function(value)
+        return sm.rand(value:shape(), key, { device = value:device() })
+    end)(inputs)
+    assert(table.concat(sampled:shape(), "x") == "3x2")
+    local expected_sample = sm.rand({ 2 }, key, { device = device })
+    for index = 1, 3 do
+        equal(sampled:select(1, index), expected_sample, 0)
+    end
+    local generator = sm.random.generator(17)
+    local seeded = sm.vmap(function(value)
+        return value + sm.rand(value:shape(), generator, { device = value:device() })
+    end)(inputs)
+    local expected_generator = sm.random.generator(17)
+    for index = 1, 3 do
+        local expected_seeded = sm.rand({ 2 }, expected_generator, { device = device })
+        equal(seeded:select(1, index), inputs:select(1, index) + expected_seeded, 0)
+    end
+    local dropped = sm.vmap(function(value)
+        return sm.nn.dropout(value, 0.5, key)
+    end)(inputs)
+    for index = 1, 3 do
+        equal(dropped:select(1, index), sm.nn.dropout(inputs:select(1, index), 0.5, key), 0)
+    end
+    local gradient = sm.grad(function(value)
+        local mapped = sm.vmap(function(row)
+            return (row * sm.rand(row:shape(), key, { device = row:device() })):sum()
+        end)(value)
+        return mapped:sum()
+    end)(inputs)
+    local weights = sm.rand({ 2 }, key, { device = device })
+    for index = 1, 3 do equal(gradient:select(1, index), weights, 0) end
+end
+
+do
+    local ctc_logits = tensor({
+        0.7, 0.1, -0.2, -0.1, 0.9, 0.2,
+        0.8, 0.3, -0.4, -0.3, 0.2, 0.7,
+    }, { 2, 1, 2, 3 })
+    local mapped_ctc = sm.vmap(function(sample)
+        return sm.nn.ctc_loss(sample, { { 2 } }, nil, 1)
+    end)(ctc_logits)
+    local expected_ctc = sm.stack({
+        sm.nn.ctc_loss(ctc_logits:select(1, 1), { { 2 } }, nil, 1),
+        sm.nn.ctc_loss(ctc_logits:select(1, 2), { { 2 } }, nil, 1),
+    }, 1)
+    equal(mapped_ctc, expected_ctc, 1e-6)
+end
+
 print("automatic batching (including spatial conv/pool/fold, linalg, recurrent, masks, RoPE, and C2 movement ops) passed on " .. device)

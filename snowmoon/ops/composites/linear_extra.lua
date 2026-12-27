@@ -69,6 +69,20 @@ function linear.addbmm(input, batch1, batch2, options)
     return add_scaled(summed, input, beta, alpha)
 end
 
+function linear.baddbmm(input, batch1, batch2, options)
+    local target = state(input, "baddbmm")
+    local left, right = state(batch1, "baddbmm"), state(batch2, "baddbmm")
+    local beta, alpha = coefficients(options, "baddbmm")
+    assert(#left.shape == 3 and #right.shape == 3, "baddbmm batch1 and batch2 must be rank-3 tensors")
+    assert(left.shape[1] == right.shape[1], "baddbmm batch dimensions must match")
+    assert(left.shape[3] == right.shape[2], "baddbmm inner dimensions must match")
+    assert(#target.shape == 3 and target.shape[1] == left.shape[1]
+        and target.shape[2] == left.shape[2] and target.shape[3] == right.shape[3],
+        "baddbmm input shape must match the batched product")
+    local product = registry.call("matmul", batch1, batch2)
+    return add_scaled(product, input, beta, alpha)
+end
+
 function linear.cdist(x1, x2, options)
     local first, second = state(x1, "cdist"), state(x2, "cdist")
     assert(#first.shape == 3 and #second.shape == 3, "cdist expects rank-3 {batch, rows, features} tensors")

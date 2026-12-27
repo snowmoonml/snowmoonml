@@ -9,7 +9,9 @@ local cuda_backend = require("snowmoon.backend.cuda.rms_norm")
 local binding = require("snowmoon.nn.parameter_binding")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
+local policy = require("snowmoon.autograd.remat_policy")
 local precision = require("snowmoon.core.precision")
+local remat = require("snowmoon.autograd.remat")
 local replay = require("snowmoon.core.replay")
 local tape = require("snowmoon.autograd.tape")
 local tensor = require("snowmoon.core.tensor")
@@ -151,7 +153,7 @@ local function wide_value(value)
     return value:dtype() == "bfloat16" and value:cast("float32") or value
 end
 
-local function normalize(input, normalized, width, epsilon, weight)
+local function normalize_core(input, normalized, width, epsilon, weight)
     local state = tensor.state(input)
     assert(state and #state.shape > 0 and is_float(state.buffer.dtype),
         "RMSNorm input must be a float32, float64, or bfloat16 tensor with at least one axis")
@@ -227,6 +229,33 @@ local function normalize(input, normalized, width, epsilon, weight)
     end
     if state.buffer.dtype == "bfloat16" then output = output:cast("bfloat16") end
     return output
+end
+
+local function normalize(input, normalized, width, epsilon, weight)
+    local state = tensor.state(input)
+    if state ~= nil and state.buffer.device == "cuda"
+        and not capture.current() and not replay.current()
+        and not registry.higher_order() and not registry.forward_active()
+        and tape.recording() and tape.requires_grad(input) then
+        local bytes = state.count * dtype.resolve(state.buffer.dtype).bytes
+        if weight ~= nil then
+            local weight_state = tensor.state(weight)
+            bytes = bytes + weight_state.count * dtype.resolve(weight_state.buffer.dtype).bytes
+        end
+        if policy.select("rms_norm", bytes) then
+            if weight ~= nil then
+                local wrapped = remat.wrap(function(input_value, weight_value)
+                    return normalize_core(input_value, normalized, width, epsilon, weight_value)
+                end)
+                return wrapped(input, weight)
+            end
+            local wrapped = remat.wrap(function(input_value)
+                return normalize_core(input_value, normalized, width, epsilon, nil)
+            end)
+            return wrapped(input)
+        end
+    end
+    return normalize_core(input, normalized, width, epsilon, weight)
 end
 
 local function storage_cast(output, input)

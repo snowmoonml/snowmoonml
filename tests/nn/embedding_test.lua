@@ -217,5 +217,37 @@ return function(device)
             sm.nn.Embedding(3, 2, { seed = 1, device = device, dtype = "int32" })
         end)
     end
+    if device == "cuda" then
+        sm.autocast({ activations = "bfloat16" }, function()
+            local layer_auto = sm.nn.Embedding(3, 2, {
+                weight = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 3, 2 }, { device = device }):requires_grad_(),
+            })
+            local ids_auto = tokens({ 1, 2, 1 })
+            local output_auto = layer_auto(ids_auto)
+            assert(layer_auto.weight:dtype() == "float32", "Embedding weight should remain float32 under autocast")
+            assert(output_auto:dtype() == "bfloat16", "Embedding output should honor autocast activation storage")
+            output_auto:cast("float32"):sum():backward()
+            assert(layer_auto.weight.grad and layer_auto.weight.grad:dtype() == "float32")
+            check.tensor(layer_auto.weight.grad:to("cpu"), { 3, 2 }, { 2, 2, 1, 1, 0, 0 })
+
+            local functional_auto_weights = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 3, 2 }, { device = device })
+            local functional_output = sm.nn.functional.embedding(ids_auto, functional_auto_weights)
+            assert(functional_output:dtype() == "bfloat16",
+                "functional embedding should honor autocast activation storage")
+
+            local bag_auto = sm.nn.EmbeddingBag(3, 2, {
+                weight = sm.tensor({ 1, 2, 3, 4, 5, 6 }, { 3, 2 }, { device = device }):requires_grad_(),
+                mode = "sum",
+            })
+            local bag_ids = sm.indices({ 1, 2, 3 }, nil, { device = device })
+            local bag_offsets = sm.indices({ 0, 1, 3 }, nil, { device = device })
+            local bag_output_auto = bag_auto(bag_ids, bag_offsets)
+            assert(bag_output_auto:dtype() == "bfloat16",
+                "EmbeddingBag output should honor autocast activation storage")
+            bag_output_auto:cast("float32"):sum():backward()
+            assert(bag_auto.weight.grad and bag_auto.weight.grad:dtype() == "float32")
+            check.tensor(bag_auto.weight.grad:to("cpu"), { 3, 2 }, { 1, 1, 1, 1, 1, 1 })
+        end)
+    end
     return check_collision_sums(device)
 end

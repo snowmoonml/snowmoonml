@@ -207,7 +207,7 @@ registry.define{
         local strides = layout.contiguous(input.shape)
         plan.slice_shape, plan.shape = plan.shape, input.shape
         plan.slices = plan.reduction_count == 0 and 0 or input.count / plan.reduction_count
-        plan.inner, plan.reverse = strides[axis], reverse
+        plan.inner, plan.reverse = strides[plan.axis], reverse
         plan.dtype = output_type
         return plan
     end,
@@ -228,6 +228,9 @@ registry.define{
 return function(value, axis, output_type)
     local input = assert(tensor.state(value), "cumsum expects a tensor")
     if axis == nil and #input.shape == 1 then axis = 1 end
+    if type(axis) == "number" and axis < 0 and math.abs(axis) < 2^53 and axis % 1 == 0 then
+        axis = #input.shape + axis + 1
+    end
     layout.index(axis, #input.shape, "cumsum axis")
     local kind = input.buffer.dtype
     assert(kind ~= "bool", "cumsum expects a numeric tensor")

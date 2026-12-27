@@ -6,6 +6,7 @@ local capture = require("snowmoon.core.capture")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local loss = require("snowmoon.nn.loss")
+local concat = require("snowmoon.ops.primitives.concat")
 local op = require("snowmoon.ops.registry").call
 local replay = require("snowmoon.core.replay")
 local tensor = require("snowmoon.core.tensor")
@@ -46,6 +47,9 @@ function similarity.cosine_similarity(input1, input2, options)
     local rank = #shape
     assert(rank >= 1, "cosine_similarity expects a tensor with at least one axis")
     local axis = options.axis == nil and rank or options.axis
+    if type(axis) == "number" and axis < 0 and math.abs(axis) < 2^53 and axis % 1 == 0 then
+        axis = rank + axis + 1
+    end
     assert(type(axis) == "number" and axis >= 1 and axis <= rank and axis % 1 == 0,
         "cosine_similarity axis must be a valid exact integer axis")
     local epsilon = finite_positive(options.epsilon == nil and 1e-8 or options.epsilon,
@@ -100,6 +104,46 @@ function similarity.pairwise_distance(input1, input2, options)
         if keepdim ~= true then distance = distance:reshape({}) end
     end
     return narrow and distance:cast("bfloat16") or distance
+end
+
+function similarity.pdist(input, options)
+    local state = assert(tensor.state(input), "pdist expects a tensor")
+    local format = state.buffer.dtype
+    assert(format == "float32" or format == "float64" or format == "bfloat16",
+        "pdist supports float32, float64, and bfloat16 tensors")
+    assert(#state.shape == 2, "pdist expects a rank-2 {rows, features} tensor")
+    if options == nil then options = {} end
+    assert(type(options) == "table", "pdist options must be a table")
+    for key in pairs(options) do
+        assert(key == "p", "unknown pdist option: " .. tostring(key))
+    end
+    local p = options.p == nil and 2 or options.p
+    assert(type(p) == "number" and (p == math.huge or (p > 0 and p < math.huge)),
+        "pdist p must be positive or math.huge")
+    local rows = state.shape[1]
+    if rows < 2 then return tensor.empty({ 0 }, state.buffer.device, format) end
+    local narrow = format == "bfloat16"
+    local value = narrow and input:cast("float32") or input
+    local parts = {}
+    for first = 1, rows - 1 do
+        for second = first + 1, rows do
+            local difference = value:select(1, first) - value:select(1, second)
+            local magnitude = op("abs", difference)
+            local distance
+            if p == math.huge then
+                distance = op("max", magnitude, 1, false)
+            elseif p == 1 then
+                distance = op("sum", magnitude, 1, false)
+            elseif p == 2 then
+                distance = op("sqrt", op("sum", op("mul", difference, difference), 1, false))
+            else
+                distance = op("pow", op("sum", op("pow", magnitude, p), 1, false), 1 / p)
+            end
+            parts[#parts + 1] = distance:reshape({ 1 })
+        end
+    end
+    local result = concat.concat(parts, 1)
+    return narrow and result:cast("bfloat16") or result
 end
 
 function similarity.PairwiseDistance(options)

@@ -1,6 +1,7 @@
 {
   "model": "roneneldan/TinyStories-1M",
   "revision": "77f1b168e219585646439073245fe87e56b3023e",
+  "parameter_count": 108,
   "text": "Once upon a time, there was a little girl named Lily.",
   "engine_ids": [
     7454,
