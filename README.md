@@ -84,13 +84,15 @@ and JSON diagnostics.
 | Speech Commands keyword spotting | `make kws-features` then `make kws` |
 | LibriSpeech CTC speech recognition | [Training and evaluation guide](docs/guide.md#train-and-evaluate-speech-recognition) |
 
-The [engine guide](docs/guide.md) covers the tensor API, checkpoints, and
-profiling.
+The [documentation site](https://docs.snowmoonml.com/) includes the Lua API
+reference, training guides, and installation instructions. The
+[engine guide](docs/guide.md) covers checkpoints and profiling.
 
 ## Notebook
 
-Snowmoon Notebook is a separate browser editor and LuaJIT kernel for Jupyter.
-Its public installation instructions will accompany the Notebook release.
+[Snowmoon Notebook](https://snowmoon-notebook.pages.dev/) is a separate browser
+editor and LuaJIT kernel for Jupyter. See its
+[installation instructions](https://github.com/snowmoonml/notebook#install).
 
 ## Development installation
 
