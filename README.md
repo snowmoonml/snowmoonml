@@ -8,8 +8,8 @@ NVIDIA CUDA, and Apple Metal with a subset of FP32 training operations.
 
 ### Prebuilt release
 
-When prebuilt assets are available on [GitHub Releases](https://github.com/snowmoonml/snowmoonml/releases),
-install Snowmoon on macOS ARM64 or Linux x86-64 without a compiler or LuaRocks.
+Prebuilt releases are distributed on [GitHub Releases](https://github.com/snowmoonml/snowmoonml/releases).
+Install Snowmoon on macOS ARM64 or Linux x86-64 without a compiler or LuaRocks.
 
 ```sh
 curl -fsSL https://github.com/snowmoonml/snowmoonml/releases/latest/download/install.sh -o snowmoon-install.sh &&
@@ -42,7 +42,7 @@ snowmoon run examples/quickstart.lua
 ```
 
 ```text
-cpu | loss 0.693147 -> 0.021477 | 2/2 correct
+cpu | loss 0.693147 -> 0.021478 | 2/2 correct
 ```
 
 Use the same API from a Lua script or notebook cell.

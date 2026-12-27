@@ -82,7 +82,8 @@ Source builds require Git, GNU Make, a C compiler, and LuaRocks. Add
 ```sh
 snowmoon --version
 snowmoon doctor
-snowmoon run "$HOME/.local/share/snowmoon/quickstart.lua"
+# Run the bundled quickstart using the path printed by the installer:
+# snowmoon run "<prefix>/libexec/snowmoon-releases/.../share/snowmoon/quickstart.lua"
 ```
 
 ## Supported platforms and precision
