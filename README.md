@@ -1,4 +1,5 @@
 # Snowmoon ML
+<img width="1200" height="630" alt="snowmoon-ml-social-preview" src="https://github.com/user-attachments/assets/500b2f51-f98c-47e7-a577-44a4ba37cf6b" />
 
 Snowmoon is a machine learning framework for LuaJIT with tensors, automatic
 differentiation, neural network layers, and optimizers. It runs on CPU,
