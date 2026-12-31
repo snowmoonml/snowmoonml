@@ -70,7 +70,7 @@ $(LUAJIT_BUILD)/install/.ready:
 	touch "$@"
 
 test: test-ml
-	"$(LUAJIT)" tests/overfit.lua
+	"$(LUAJIT)" tests/training/overfit.lua
 
 quickstart: luajit
 	"$(LUAJIT)" examples/quickstart.lua
@@ -204,7 +204,7 @@ test-release: $(if $(RELEASE_ROCK),luajit,rock)
 
 test-ml: luajit dlpack-native
 	"$(LUAJIT)" -v
-	"$(LUAJIT)" tests/runtime.lua
+	"$(LUAJIT)" tests/core/runtime.lua
 	LUA_CPATH="$(CURDIR)/build/native/?.so;;" "$(LUAJIT)" tests/interop/dlpack_test.lua cpu
 	"$(LUAJIT)" tests/layers.lua
 	"$(LUAJIT)" tests/core/tensor_test.lua
@@ -217,10 +217,10 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/jit/random_test.lua cpu
 	"$(LUAJIT)" tests/ops/sampling_test.lua cpu
 	"$(LUAJIT)" tests/ops/token_sampling_test.lua cpu
-	"$(LUAJIT)" tests/generation_test.lua cpu
-	"$(LUAJIT)" tests/generation_constrained_test.lua cpu
+	"$(LUAJIT)" tests/nn/generation_test.lua cpu
+	"$(LUAJIT)" tests/nn/generation_constrained_test.lua cpu
 	"$(LUAJIT)" -e 'require("tests.eval.eval_harness_test")("cpu")'
-	"$(LUAJIT)" tests/diagnostics_test.lua cpu
+	"$(LUAJIT)" tests/core/diagnostics_test.lua cpu
 	"$(LUAJIT)" tests/data/chat_test.lua cpu
 	"$(LUAJIT)" tests/optim/schedule_stateful_test.lua cpu
 	"$(LUAJIT)" tests/infrastructure_test.lua cpu
@@ -353,7 +353,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/ops/where_test.lua cpu
 	"$(LUAJIT)" tests/ops/add3_test.lua cpu
 	"$(LUAJIT)" tests/ops/movement_test.lua cpu
-	"$(LUAJIT)" tests/autograd.lua
+	"$(LUAJIT)" tests/autograd/backward_test.lua
 	"$(LUAJIT)" tests/autograd/value_and_grad_test.lua cpu
 	"$(LUAJIT)" tests/autograd/higher_order_test.lua cpu
 	"$(LUAJIT)" tests/autograd/saved_versions_stress.lua cpu
@@ -391,11 +391,11 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/jit/custom_operator_test.lua cpu
 	"$(LUAJIT)" tests/autograd/testing_test.lua cpu
 	"$(LUAJIT)" tests/autograd/remat_test.lua cpu
-	"$(LUAJIT)" tests/autograd_graph.lua cpu
-	"$(LUAJIT)" tests/saved_versions.lua
-	"$(LUAJIT)" tests/gradient_reference.lua
-	"$(LUAJIT)" tests/dtype_reference.lua cpu
-	"$(LUAJIT)" tests/precision.lua cpu
+	"$(LUAJIT)" tests/autograd/graph_test.lua cpu
+	"$(LUAJIT)" tests/autograd/saved_versions_test.lua
+	"$(LUAJIT)" tests/autograd/gradient_reference_test.lua
+	"$(LUAJIT)" tests/core/dtype_reference.lua cpu
+	"$(LUAJIT)" tests/core/precision.lua cpu
 	"$(LUAJIT)" tests/core/float16_test.lua cpu
 	"$(LUAJIT)" tests/optim/grad_scaler_test.lua cpu
 	"$(LUAJIT)" tests/optim/master_weights_test.lua cpu
@@ -404,7 +404,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/optim/hooks_test.lua
 	"$(LUAJIT)" tests/optim/add_param_group_test.lua
 	"$(LUAJIT)" tests/optim/zero_grad_test.lua
-	"$(LUAJIT)" tests/module_lifetime.lua
+	"$(LUAJIT)" tests/jit/module_lifetime.lua
 	"$(LUAJIT)" tests/nn/bf16_parameter_modules_test.lua cpu
 	"$(LUAJIT)" tests/nn/functional_extra_test.lua
 	"$(LUAJIT)" tests/nn/functional_more_test.lua
@@ -501,7 +501,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/optim/lbfgs_test.lua cpu
 	"$(LUAJIT)" tests/optim/muon_test.lua cpu
 	"$(LUAJIT)" tests/optim/soap_test.lua cpu
-	"$(LUAJIT)" tests/deterministic.lua cpu
+	"$(LUAJIT)" tests/core/deterministic.lua cpu
 	sh tests/training/adaptive_resume.sh "$(LUAJIT)" cpu
 	"$(LUAJIT)" -e 'require("tests.nn.resize2d_test")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.nn.pool2d_test")("cpu")'
@@ -565,11 +565,11 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" tests/backend/rocm/compiler_test.lua mock
 	"$(LUAJIT)" tests/backend/cuda/compiler_test.lua
 	"$(LUAJIT)" tests/backend/cuda/runtime_test.lua
-	"$(LUAJIT)" tests/transformer.lua
-	"$(LUAJIT)" tests/models.lua cpu
-	"$(LUAJIT)" tests/hf_models.lua cpu
+	"$(LUAJIT)" tests/nn/transformer_integration_test.lua
+	"$(LUAJIT)" tests/nn/model_conformance_test.lua cpu
+	"$(LUAJIT)" tests/nn/hf_models_test.lua cpu
 	"$(LUAJIT)" tests/gpt_reference.lua cpu
-	"$(LUAJIT)" tests/checkpoint.lua cpu
+	"$(LUAJIT)" tests/checkpoint/integration_test.lua cpu
 	"$(LUAJIT)" tests/checkpoint/safetensors_test.lua cpu
 	sh tests/release/sharded_write_race.sh "$(LUAJIT)"
 	sh tests/release/sharded_write_recovery.sh "$(LUAJIT)"
@@ -584,7 +584,7 @@ test-ml: luajit dlpack-native
 	"$(LUAJIT)" -e 'require("tests.jit.compile_test")("cpu")'
 	"$(LUAJIT)" tests/jit/trace_serialize_test.lua cpu
 	"$(LUAJIT)" -e 'require("tests.jit.fusion_test")("cpu")'
-	"$(LUAJIT)" -e 'require("tests.bfloat16")("cpu")'
+	"$(LUAJIT)" -e 'require("tests.core.bfloat16")("cpu")'
 	"$(LUAJIT)" -e 'require("tests.asr")("cpu")'
 
 test-cuda: luajit dlpack-native
@@ -608,8 +608,8 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/jit/random_test.lua cuda
 	"$(LUAJIT)" tests/ops/sampling_test.lua cuda
 	"$(LUAJIT)" tests/ops/token_sampling_test.lua cuda
-	"$(LUAJIT)" tests/generation_test.lua cuda
-	"$(LUAJIT)" tests/generation_constrained_test.lua cuda
+	"$(LUAJIT)" tests/nn/generation_test.lua cuda
+	"$(LUAJIT)" tests/nn/generation_constrained_test.lua cuda
 	sh tests/training/random_resume.sh "$(LUAJIT)" cuda
 	"$(LUAJIT)" tests/ops/primitives/concat_test.lua cuda
 	"$(LUAJIT)" tests/ops/primitives/pad_test.lua cuda
@@ -617,7 +617,7 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/ops/primitives/stack_test.lua cuda
 	"$(LUAJIT)" tests/ops/primitives/indexed_test.lua cuda
 	"$(LUAJIT)" tests/ops/primitives/nonzero_test.lua cuda
-	"$(LUAJIT)" tests/autograd_graph.lua cuda
+	"$(LUAJIT)" tests/autograd/graph_test.lua cuda
 	"$(LUAJIT)" tests/autograd/custom_gradient_test.lua cuda
 	"$(LUAJIT)" tests/autograd/custom_operator_test.lua cuda
 	"$(LUAJIT)" tests/jit/custom_operator_test.lua cuda
@@ -681,7 +681,7 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/nn/embedding_bag_test.lua cuda
 	"$(LUAJIT)" tests/nn/init_test.lua cuda
 	"$(LUAJIT)" tests/optim/adaptive_test.lua cuda
-	"$(LUAJIT)" tests/deterministic.lua cuda
+	"$(LUAJIT)" tests/core/deterministic.lua cuda
 	sh tests/training/adaptive_resume.sh "$(LUAJIT)" cuda
 	"$(LUAJIT)" tests/ops/sigmoid_softplus_test.lua cuda
 	"$(LUAJIT)" -e 'require("tests.nn.resize2d_test")("cuda")'
@@ -693,16 +693,16 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/nn/kl_div_test.lua cuda
 	"$(LUAJIT)" tests/nn/parameter_binding_test.lua cuda
 	"$(LUAJIT)" tests/backend/cuda/allocator_integration_test.lua
-	"$(LUAJIT)" tests/dtype_reference.lua cuda
+	"$(LUAJIT)" tests/core/dtype_reference.lua cuda
 	"$(LUAJIT)" tests/core/float64_test.lua cuda
-	"$(LUAJIT)" tests/precision.lua cuda
+	"$(LUAJIT)" tests/core/precision.lua cuda
 	"$(LUAJIT)" tests/core/float16_test.lua cuda
 	"$(LUAJIT)" tests/optim/grad_scaler_test.lua cuda
 	"$(LUAJIT)" tests/optim/master_weights_test.lua cuda
 	"$(LUAJIT)" tests/fuzz.lua 4 16 9137 cuda
-	"$(LUAJIT)" tests/cuda_gpt.lua
+	"$(LUAJIT)" tests/backend/cuda/gpt_update_test.lua
 	"$(LUAJIT)" tests/gpt_reference.lua cuda
-	"$(LUAJIT)" tests/checkpoint.lua cuda
+	"$(LUAJIT)" tests/checkpoint/integration_test.lua cuda
 	"$(LUAJIT)" tests/checkpoint/safetensors_test.lua cuda
 	"$(LUAJIT)" tests/nn/lora_test.lua cuda
 	"$(LUAJIT)" tests/nn/kv_cache_test.lua cuda
@@ -710,7 +710,7 @@ test-cuda: luajit dlpack-native
 	"$(LUAJIT)" tests/nn/long_context_test.lua cuda
 	"$(LUAJIT)" tests/nn/packed_documents_test.lua cuda
 	"$(LUAJIT)" -e 'require("tests.eval.eval_harness_test")("cuda")'
-	"$(LUAJIT)" tests/diagnostics_test.lua cuda
+	"$(LUAJIT)" tests/core/diagnostics_test.lua cuda
 	"$(LUAJIT)" tests/data/chat_test.lua cuda
 	"$(LUAJIT)" tests/optim/schedule_stateful_test.lua cuda
 	"$(LUAJIT)" tests/infrastructure_test.lua cuda
@@ -750,22 +750,22 @@ test-cuda-compile: luajit
 	"$(LUAJIT)" tests/backend/cuda/compiler_integration_test.lua
 
 test-cuda-allocator: luajit
-	"$(LUAJIT)" tests/gpt_allocator.lua cuda
+	"$(LUAJIT)" tests/training/gpt_allocator.lua cuda
 
 test-cuda-lifetime: luajit
-	"$(LUAJIT)" tests/gpt_allocator.lua cuda 1000 200 reload
+	"$(LUAJIT)" tests/training/gpt_allocator.lua cuda 1000 200 reload
 
 test-cuda-soak: luajit
-	"$(LUAJIT)" tests/gpt_allocator.lua cuda 10000 7500 soak
+	"$(LUAJIT)" tests/training/gpt_allocator.lua cuda 10000 7500 soak
 
 test-cuda-slow: luajit
-	"$(LUAJIT)" tests/gpt_allocator.lua cuda 1000 200 reload 300
-	"$(LUAJIT)" tests/gpt_allocator.lua cuda 10000 7500 soak
+	"$(LUAJIT)" tests/training/gpt_allocator.lua cuda 1000 200 reload 300
+	"$(LUAJIT)" tests/training/gpt_allocator.lua cuda 10000 7500 soak
 
 test-cuda-trim: luajit
 	"$(LUAJIT)" tests/backend/cuda/allocator_integration_test.lua
-	"$(LUAJIT)" tests/gpt_allocator.lua cuda 1000 200 reload
-	"$(LUAJIT)" tests/gpt_allocator.lua cuda 1000 200 trim
+	"$(LUAJIT)" tests/training/gpt_allocator.lua cuda 1000 200 reload
+	"$(LUAJIT)" tests/training/gpt_allocator.lua cuda 1000 200 trim
 
 cuda-bundle:
 	mkdir -p build

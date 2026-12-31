@@ -308,7 +308,7 @@ case "$PROFILE" in
         run_log test-cuda-compile make test-cuda-compile
         run_log test-cuda make test-cuda
         if [ "$PROFILE" = cuda-bf16 ]; then
-            run_log cuda-bf16 "$LJ" -e 'require("tests.bfloat16")("cuda")'
+            run_log cuda-bf16 "$LJ" -e 'require("tests.core.bfloat16")("cuda")'
         fi
         run_log test-rock env SNOWMOON_RELEASE_SAVE_ROCK="$LOG_DIR/package" make test-rock ROCK_DEVICE=cuda
         checked_rock=1 ;;

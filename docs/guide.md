@@ -23,11 +23,11 @@ Dedicated tests use the library path with a `_test.lua` suffix, such as
 under `tests/ops/` use the public op name. Shared workloads such as Tiny GPT
 and fuzzing live directly under `tests/`.
 
-`tests/models.lua` runs a deterministic conformance suite across model
+`tests/nn/model_conformance_test.lua` runs a deterministic conformance suite across model
 families without downloading datasets: linear regression, an MLP classifier,
 a CNN with BatchNorm, an MLP autoencoder, a VAE, LSTM and GRU sequence
 classifiers, a non-causal Transformer encoder, and a GAN with alternating
-updates. `tests/hf_models.lua` ports HuggingFace-style BERT masked-language and
+updates. `tests/nn/hf_models_test.lua` ports HuggingFace-style BERT masked-language and
 Llama decoder blocks (tied embeddings, padding masks, ignore_index, GQA, RoPE,
 SwiGLU, KV-cache decoding, and ModuleList). `tests/nn/transformer_test.lua`
 covers Transformer encoder/decoder layers and containers with masks, dropout,
@@ -41,7 +41,7 @@ complete in a few seconds on CPU.
 `make test-cuda-allocator` runs 1,000 Tiny GPT training steps with two
 alternating shapes. It checks post-collection live bytes, steady reserved
 bytes after warmup, and reuse of cached blocks. The workload collects at each
-step boundary. Pass `cuda 1000 200 auto` to `tests/gpt_allocator.lua` with
+step boundary. Pass `cuda 1000 200 auto` to `tests/training/gpt_allocator.lua` with
 the pinned LuaJIT to also allow automatic collections during steps.
 Teardown checks live bytes with native LuaJIT traces still in place.
 `make test-cuda-lifetime` checks 50 model replacements in one process.
@@ -3886,7 +3886,7 @@ modules, losses, `einsum` contractions, linear solves and Cholesky
 factorization, optimizers with parameter groups and schedules, factored Adafactor,
 Shampoo, Muon, closure-based LBFGS, gradient clipping/accumulation, mixed precision, checkpointing, DLPack, ONNX
 export, JIT replay, confusion matrices, ROC AUC, average precision,
-BPE/WordPiece tokenization, and greedy/sampling/beam/beam-sampling/diverse-group/constrained token generation. `tests/models.lua`, `tests/hf_models.lua`, and the dedicated
+BPE/WordPiece tokenization, and greedy/sampling/beam/beam-sampling/diverse-group/constrained token generation. `tests/nn/model_conformance_test.lua`, `tests/nn/hf_models_test.lua`, and the dedicated
 layer tests exercise simple through composite training loops on CPU, and the
 existing reference tests compare numerical gradients and full model
 forward/backward results with LibTorch where available.
