@@ -7,6 +7,8 @@ local stream = require("snowmoon.backend.cuda.stream")
 
 local sample_interval = 256 * 1024 * 1024
 local collection_growth = 128 * 1024 * 1024
+-- Persistent model weights should not defer collection by several GiB.
+local collection_growth_fraction = 1 / 16
 
 return function(api, observer)
     local bins = {}
@@ -166,7 +168,7 @@ return function(api, observer)
             proactive_collections = proactive_collections + 1
             memory.collect()
             local live = allocated + capacity
-            collection_limit = live + math.max(collection_growth, live / 4)
+            collection_limit = live + math.max(collection_growth, live * collection_growth_fraction)
             if multistream then poll() end
             local raw = take_cached(bin)
             if raw ~= nil then return raw end
@@ -196,7 +198,7 @@ return function(api, observer)
         allocations = allocations + 1
     end
 
-    function allocator.allocate(bytes, pointer_type)
+    function allocator.allocate(bytes, pointer_type, scratch)
         update_stream_mode()
         local capacity = 256
         while capacity < bytes do
@@ -229,17 +231,28 @@ return function(api, observer)
         if observer then origin = observer.allocate(bytes, capacity, requested, allocated, reserved) end
         -- Account for the block before boxing the result pointer can run LuaJIT's collector.
         if raw == nil then raw = result[0] end
-        return ffi.gc(ffi.cast(pointer_type, raw), function()
+        local function recycle()
             if multistream then retire(bin, capacity, raw)
             else bin[#bin + 1] = raw end
             bin.live_blocks = bin.live_blocks - 1
             allocated = allocated - capacity
             requested = requested - bytes
             if collection_limit > 2 * collection_growth and allocated < collection_limit / 2 then
-                collection_limit = allocated + math.max(collection_growth, allocated / 4)
+                collection_limit = allocated + math.max(collection_growth, allocated * collection_growth_fraction)
             end
             if observer then observer.release(origin, bytes, capacity) end
-        end)
+        end
+        local pointer = ffi.gc(ffi.cast(pointer_type, raw), recycle)
+        if scratch then
+            return pointer, function()
+                if pointer == nil then return end
+                ffi.gc(pointer, nil)
+                pointer = nil
+                update_stream_mode()
+                recycle()
+            end
+        end
+        return pointer
     end
 
     function allocator.reset_peak()
