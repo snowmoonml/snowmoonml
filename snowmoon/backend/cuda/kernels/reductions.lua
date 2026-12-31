@@ -81,6 +81,49 @@ extern "C" __global__ void sm_extreme_kernel(const __grid_constant__ sm_typed_re
     }
 }
 
+__device__ bool prefer_argmax(float value, sm_index index, float best, sm_index winner)
+{
+    if (best != best) return value != value && index < winner;
+    return value != value || value > best || (value == best && index < winner);
+}
+
+extern "C" __global__ void sm_argmax_contiguous(const __grid_constant__ sm_typed_reduction args)
+{
+    __shared__ float values[128];
+    __shared__ sm_index indices[128];
+    const int lane = threadIdx.x;
+    for (sm_index row = blockIdx.x; row < args.count; row += gridDim.x) {
+        const sm_index base = args.offset + row * args.reduction_count;
+        float best = -1.0f / 0.0f;
+        sm_index winner = args.reduction_count;
+        for (sm_index col = lane; col < args.reduction_count; col += blockDim.x) {
+            const float value = args.input_type == sm_bfloat16
+                ? decode_bfloat16(((const unsigned short *)args.input)[base + col])
+                : ((const float *)args.input)[base + col];
+            if (prefer_argmax(value, col, best, winner)) {
+                best = value;
+                winner = col;
+            }
+        }
+        values[lane] = best;
+        indices[lane] = winner;
+        __syncthreads();
+        for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+            if (lane < stride && prefer_argmax(values[lane + stride], indices[lane + stride],
+                                               values[lane], indices[lane])) {
+                values[lane] = values[lane + stride];
+                indices[lane] = indices[lane + stride];
+            }
+            __syncthreads();
+        }
+        if (lane == 0) {
+            if (args.output_type == sm_int64) ((long long *)args.output)[row] = indices[0] + 1;
+            else ((int *)args.output)[row] = indices[0] + 1;
+        }
+        __syncthreads();
+    }
+}
+
 template <typename T>
 __device__ double mean_slice(const sm_typed_reduction &args, sm_index base,
         const sm_index *shape, const sm_index *strides)

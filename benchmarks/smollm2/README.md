@@ -1,4 +1,4 @@
-# SmolLM2-135M verification
+# SmolLM checkpoint verification
 
 The harness loads the published SmolLM2-135M checkpoint and compares Snowmoon against an independent LibTorch C++ implementation. It uses two fixed six-token sequences. The trace records the embedding, rotated queries, attention output, gated MLP activation, and residual at each block, followed by final normalized activations, every logit, and cross-entropy loss.
 
@@ -186,3 +186,10 @@ c++ -std=c++17 -O2 -I"$ONNX_RUNTIME/include" tests/jit/onnx_runtime.cpp \
     -L"$ONNX_RUNTIME/lib" -Wl,-rpath,"$ONNX_RUNTIME/lib" -lonnxruntime -o "$out/verify-onnx"
 "$out/verify-onnx" "$out/onnx" 0.003
 ```
+
+## Inference benchmarks
+
+Use the [CUDA inference benchmark suite](../inference/README.md) for
+last-token prefill, long-context decoding, and cross-runtime timing.
+The [SmolLM prefill baseline](../inference/records/#earlier-smollm-prefill-checks)
+summarizes the L40S results and identifies the archive with the H100 runs.

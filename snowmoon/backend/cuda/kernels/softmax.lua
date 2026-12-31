@@ -14,6 +14,86 @@ __device__ float softmax_score(const sm_softmax_rows &args, sm_index row, int co
     return column <= query ? softmax_row_input(args, row, column) / divisor : -1.0f / 0.0f;
 }
 
+__device__ void cached_causal_softmax_row(sm_cached_causal_softmax args, sm_index row, int lane)
+{
+    float *scores = args.scores + row * args.keys;
+    const sm_index visible = min(args.keys, args.offset + row % args.queries + 1);
+    float maximum = -1.0f / 0.0f;
+    for (sm_index col = lane; col < visible; col += 32) {
+        const float value = scores[col] / args.divisor;
+        maximum = (maximum != maximum || maximum >= value) ? maximum : value;
+    }
+    for (int bit = 16; bit > 0; bit >>= 1) {
+        const float value = __shfl_xor_sync(0xffffffff, maximum, bit);
+        maximum = (maximum != maximum || maximum >= value) ? maximum : value;
+    }
+    double sum = 0.0;
+    for (sm_index col = lane; col < visible; col += 32) {
+        const float weight = expf(scores[col] / args.divisor - maximum);
+        scores[col] = weight;
+        sum += weight;
+    }
+    const float denominator = softmax_warp_sum(sum);
+    for (sm_index col = lane; col < args.keys; col += 32) {
+        const float probability = col < visible ? scores[col] / denominator : 0.0f;
+        if (args.weights) args.weights[row * args.keys + col] = encode_bfloat16(probability);
+        else scores[col] = probability;
+    }
+}
+
+extern "C" __global__ void sm_cached_causal_softmax_forward(sm_cached_causal_softmax args)
+{
+    const int lane = threadIdx.x % 32;
+    SM_WARP_ROWS(row, args.rows) cached_causal_softmax_row(args, row, lane);
+}
+
+extern "C" __global__ void sm_cached_decode_softmax_forward(sm_cached_causal_softmax args)
+{
+    __shared__ float warp_maxima[4], maximum, denominator;
+    const sm_index row = blockIdx.x;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    float *scores = args.scores + row * args.keys;
+    unsigned short *weights = args.weights + row * args.keys;
+    float local_max = -1.0f / 0.0f;
+    for (sm_index col = threadIdx.x; col < args.keys; col += blockDim.x) {
+        const float value = scores[col] / args.divisor;
+        local_max = (local_max != local_max || local_max >= value) ? local_max : value;
+    }
+    for (int bit = 16; bit > 0; bit >>= 1) {
+        const float value = __shfl_xor_sync(0xffffffff, local_max, bit);
+        local_max = (local_max != local_max || local_max >= value) ? local_max : value;
+    }
+    if (lane == 0) warp_maxima[warp] = local_max;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        maximum = warp_maxima[0];
+        for (int i = 1; i < 4; ++i) {
+            const float value = warp_maxima[i];
+            maximum = (maximum != maximum || maximum >= value) ? maximum : value;
+        }
+    }
+    __syncthreads();
+    if (!isfinite(maximum)) {
+        if (warp == 0) cached_causal_softmax_row(args, row, lane);
+        return;
+    }
+    for (sm_index col = threadIdx.x; col < args.keys; col += blockDim.x) {
+        scores[col] = expf(scores[col] / args.divisor - maximum);
+    }
+    __syncthreads();
+    if (warp == 0) {
+        // Preserve the original per-lane order and FP64 warp reduction.
+        double sum = 0;
+        for (sm_index col = lane; col < args.keys; col += 32) sum += scores[col];
+        const float total = softmax_warp_sum(sum);
+        if (lane == 0) denominator = total;
+    }
+    __syncthreads();
+    for (sm_index col = threadIdx.x; col < args.keys; col += blockDim.x) {
+        weights[col] = encode_bfloat16(scores[col] / denominator);
+    }
+}
+
 template <bool causal, bool dropout = false, int items = 8>
 __device__ void softmax_wide_forward(const sm_softmax_rows &args)
 {

@@ -89,6 +89,8 @@ local cases = {
     { name = "dlrm", batch = dlrm.batch_size, units = "examples/s", prepare = recommend },
 }
 
+if ... == "benchmarks.train_steps" then return cases end
+
 if arg[1] == "--list" then
     for _, case in ipairs(cases) do print(case.name) end
     return

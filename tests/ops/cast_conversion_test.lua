@@ -67,4 +67,47 @@ local replayed_wide = jit_wide(tensor({ 1, 2, 3 }, { 3 }, "int32"))
 assert(replayed_wide:dtype() == "int64")
 check.tensor(replayed_wide:to("cpu"), { 3 }, { 1, 2, 3 })
 
+if device == "cuda" then
+    local ffi = require("ffi")
+    local tensor_core = require("snowmoon.core.tensor")
+    local function compare_bits(source, target, patterns, input_type, output_type)
+        local count = 1024 * 1024 + 3
+        local packed = tensor_core.empty({ count }, "cpu", source)
+        local spaced = tensor_core.empty({ count * 2 }, "cpu", source)
+        local input = ffi.cast(input_type, tensor_core.state(packed).buffer.data)
+        local reference = ffi.cast(input_type, tensor_core.state(spaced).buffer.data)
+        for i = 1, count do
+            local pattern = patterns[(i - 1) % #patterns + 1]
+            input[i - 1], reference[2 * (i - 1)] = pattern, pattern
+        end
+        local actual = packed:to("cuda"):cast(target):to("cpu")
+        local expected = spaced:to("cuda"):slice(1, 1, 2 * count - 1, 2):cast(target):to("cpu")
+        local a = ffi.cast(output_type, tensor_core.state(actual).buffer.data)
+        local b = ffi.cast(output_type, tensor_core.state(expected).buffer.data)
+        for i = 0, count - 1 do assert(a[i] == b[i], "vectorized cast changed the output bits") end
+    end
+    compare_bits("float32", "bfloat16", { 0x80000000, 0x7f800001, 0xff800000, 0x3f808000,
+        0x3f818000, 0x00010000, 0x7f7fffff }, "uint32_t*", "uint16_t*")
+    compare_bits("bfloat16", "float32", { 0x8000, 0x7f81, 0xff81, 0x7f80, 0x0001, 0x3f80, 0xff80 },
+        "uint16_t*", "uint32_t*")
+
+    local compiler = require("snowmoon.backend.cuda.compiler")
+    local function transpose_cast(source, target, kernel)
+        local input = sm.rand({ 1, 8, 1024, 128 }, sm.random.key(42), { device = device }):cast(source):transpose(2, 3)
+        local expected = input:contiguous():cast(target)
+        local enqueue, dispatched = compiler.enqueue, false
+        compiler.enqueue = function(name, count, args, ...)
+            if name == kernel and args[0].rank == 4 then dispatched = true end
+            return enqueue(name, count, args, ...)
+        end
+        local ok, actual = pcall(input.cast, input, target)
+        compiler.enqueue = enqueue
+        assert(ok, actual)
+        assert(dispatched and actual:cast("float32"):eq(expected:cast("float32")):all():get(),
+            "strided vectorized cast changed the output")
+    end
+    transpose_cast("float32", "bfloat16", "sm_copy_float32_to_bfloat16_strided")
+    transpose_cast("bfloat16", "float32", "sm_copy_bfloat16_to_float32_strided")
+end
+
 print("PASS " .. device .. " integer and floating casts, truncation, range checks, gradients, and JIT")

@@ -14,7 +14,7 @@ local methods = {}
 local states = setmetatable({}, { __mode = "k" })
 local metatable = { __index = methods, __metatable = "Snowmoon KV cache" }
 local fields = { batch = true, heads = true, capacity = true, key_depth = true, value_depth = true,
-    device = true, dtype = true, window_size = true, sink_tokens = true }
+    device = true, dtype = true, window_size = true, sink_tokens = true, preallocate = true }
 
 local function size(value, name)
     assert(type(value) == "number" and value > 0 and value < 2^53 and value % 1 == 0,
@@ -107,6 +107,9 @@ function cache.new(options)
     assert(sinks == nil or (type(sinks) == "number" and sinks >= 0 and sinks < 2^53
         and sinks % 1 == 0), "KV cache sink_tokens must be a non-negative exact integer")
     assert(sinks == nil or window ~= nil, "KV cache sink_tokens requires window_size")
+    assert(options.preallocate == nil or type(options.preallocate) == "boolean",
+        "KV cache preallocate must be a boolean")
+    assert(not options.preallocate or window == nil, "KV cache preallocate requires a dense cache")
     local target = device.normalize(options.device)
     local format = options.dtype == nil and "float32" or options.dtype
     assert(format == "float32" or format == "float64" or format == "bfloat16",
@@ -114,7 +117,7 @@ function cache.new(options)
     local result = setmetatable({}, metatable)
     local stored_capacity = window == nil and capacity or math.min(capacity, window + (sinks or 0))
     local current = { length = 0, capacity = capacity, stored = 0, stored_capacity = stored_capacity,
-        window = window, sinks = sinks or 0 }
+        window = window, sinks = sinks or 0, preallocate = options.preallocate }
     if window == nil then
         current.key = tensor.empty({ batch, heads, 0, key_depth }, target, format)
         current.value = tensor.empty({ batch, heads, 0, value_depth }, target, format)
@@ -291,6 +294,7 @@ local function dense_storage(current, target)
     local value_depth = value_state.shape[4]
     local capacity = physical == 0 and target
         or math.min(current.capacity, math.max(target, physical * 2))
+    if current.preallocate then capacity = current.capacity end
     local key = tensor.empty({ batch, heads, capacity, key_depth },
         key_state.buffer.device, key_state.buffer.dtype)
     local value = tensor.empty({ batch, heads, capacity, value_depth },

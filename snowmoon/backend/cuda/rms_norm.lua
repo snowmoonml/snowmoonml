@@ -25,9 +25,27 @@ local function arguments(output, plan, input, weight, gradient, dweight)
 end
 
 function rms_norm.forward(output, plan, inputs)
-    plan.inv = memory.allocate(plan.rows, float32, "cuda")
-    compiler.enqueue("sm_rms_norm_forward", plan.rows * 32,
+    local wide_row = plan.inv == nil and inputs[2] == nil and plan.rows <= 4
+        and plan.width >= 2048 and plan.width <= 4096 and compiler.block_threads == 128
+        and inputs[1].buffer.dtype == "bfloat16" and output.buffer.dtype == "bfloat16"
+    local kernel = wide_row and "sm_rms_norm_forward_wide_row" or "sm_rms_norm_forward"
+    local threads = wide_row and compiler.block_threads or 32
+    compiler.enqueue(kernel, plan.rows * threads,
         arguments(output, plan, inputs[1], inputs[2]), output, { inputs, plan })
+end
+
+function rms_norm.forward_tracked(output, plan, inputs)
+    plan.inv = memory.allocate(plan.rows, float32, "cuda")
+    rms_norm.forward(output, plan, inputs)
+end
+
+function rms_norm.supports_bf16_round_weight()
+    return compiler.block_threads == 128
+end
+
+function rms_norm.forward_bf16_round_weight(output, plan, inputs)
+    compiler.enqueue("sm_rms_norm_forward_wide_weighted", plan.rows * compiler.block_threads,
+        arguments(output, plan, inputs[1], inputs[2]), output, inputs)
 end
 
 function rms_norm.backward_input(output, plan, gradient, input, weight)

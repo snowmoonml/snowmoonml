@@ -22,6 +22,13 @@ function cuda.allocate(bytes, pointer_type)
     end
 end
 
+-- Only for private temporaries after their final use has been submitted to CUDA.
+function cuda.allocate_scratch(count, dtype)
+    local bytes = count * dtype.bytes
+    assert(bytes > 0 and bytes < 2^53, "invalid CUDA scratch size")
+    return cache().allocate(bytes, dtype.pointer, true)
+end
+
 function cuda.copy(destination, destination_device, source, source_device, bytes)
     local api = runtime.load()
     local kind = destination_device == source_device and 3 or (destination_device == "cuda" and 1 or 2)

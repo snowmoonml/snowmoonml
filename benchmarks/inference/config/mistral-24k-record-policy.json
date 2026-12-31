@@ -1,0 +1,14 @@
+{
+  "schema": "snowmoon.benchmark.policy.v1",
+  "case": "mistral-24k-record",
+  "inputs": { "prompt_tokens": 24576, "generated_tokens": 256 },
+  "metrics": {
+    "request_latency": { "unit": "ms", "scope": "in_process_request", "aggregation": "median", "population": "requests", "min_samples": 3, "min": 0 },
+    "first_token_latency": { "unit": "ms", "scope": "in_process_request", "aggregation": "median", "population": "requests", "min_samples": 3, "min": 0 },
+    "decode_latency": { "unit": "ms/token", "scope": "after_first_token", "aggregation": "median", "population": "requests", "min_samples": 3, "min": 0 },
+    "decode_throughput": { "unit": "token/s", "scope": "after_first_token", "aggregation": "reciprocal_of_median_latency", "population": "requests", "min_samples": 3, "min": 0 },
+    "reserved_memory_peak": { "unit": "By", "scope": "runtime_allocator", "aggregation": "max", "population": "requests", "min_samples": 3, "min": 0 },
+    "device_memory_peak": { "unit": "By", "scope": "sampled_device_memory", "aggregation": "max", "population": "polls", "min_samples": 3, "optional": true },
+    "device_memory_spike": { "unit": "By", "scope": "sampled_device_memory_above_ready_baseline", "aggregation": "max", "population": "polls", "min_samples": 3, "optional": true }
+  }
+}

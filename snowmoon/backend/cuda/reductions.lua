@@ -6,6 +6,7 @@ local compiler = require("snowmoon.backend.cuda.compiler")
 local dtype = require("snowmoon.core.dtype")
 local layout = require("snowmoon.core.layout")
 local memory = require("snowmoon.core.memory")
+local storage = require("snowmoon.core.storage")
 
 local double = { bytes = ffi.sizeof("double"), pointer = ffi.typeof("double *") }
 local tile_rows = 128
@@ -151,7 +152,26 @@ end
 local sum_float = reduce(0)
 local sum_double = reduce_typed("sm_double_sum_kernel")
 local max_float = reduce(1)
-local extreme = reduce_typed("sm_extreme_kernel")
+local serial_extreme = reduce_typed("sm_extreme_kernel")
+local function extreme(output, plan, inputs)
+    if output.count == 0 then return end
+    local input = inputs[1]
+    if plan.indices and not plan.minimum
+        and (input.buffer.dtype == "float32" or input.buffer.dtype == "bfloat16")
+        and plan.reduction_count >= 512 and (plan.axis == nil or plan.axis == #input.shape)
+        and layout.is_contiguous(input) then
+        local args = ffi.new("sm_typed_reduction[1]", {{
+            input = input.buffer.data, output = output.buffer.data, offset = input.offset,
+            count = output.count, reduction_count = plan.reduction_count,
+            input_type = dtype.resolve(input.buffer.dtype).copy_code,
+            output_type = dtype.resolve(output.buffer.dtype).copy_code,
+        }})
+        compiler.enqueue("sm_argmax_contiguous", output.count * compiler.block_threads, args, output, inputs)
+    else
+        serial_extreme(output, plan, inputs)
+    end
+    if plan.indices then storage.record_index_bounds(output.buffer, 1, plan.reduction_count) end
+end
 
 return {
     sum = function(output, plan, inputs)

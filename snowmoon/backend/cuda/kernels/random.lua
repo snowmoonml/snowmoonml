@@ -204,6 +204,75 @@ extern "C" __global__ void sm_copy_kernel(const __grid_constant__ sm_copy args)
     }
 }
 
+template<bool strided>
+__device__ sm_index sm_vector_cast_input(const sm_copy& args, sm_index start)
+{
+    if (!strided) return start;
+    const sm_index* shape = args.metadata ? args.metadata : args.inline_metadata;
+    return position(start, shape, shape + args.rank, args.rank);
+}
+
+template<bool strided>
+__device__ void sm_vector_float32_to_bfloat16(const sm_copy& args)
+{
+    SM_GRID_LOOP(group, (args.count + 3) / 4) {
+        const sm_index start = group * 4;
+        if (start + 4 <= args.count) {
+            const float4 value = ((const float4*)args.input)[sm_vector_cast_input<strided>(args, start) / 4];
+            const unsigned int a = encode_bfloat16(value.x) | ((unsigned int)encode_bfloat16(value.y) << 16);
+            const unsigned int b = encode_bfloat16(value.z) | ((unsigned int)encode_bfloat16(value.w) << 16);
+            ((uint2*)args.output)[group] = uint2{a, b};
+        } else {
+            for (sm_index i = start; i < args.count; ++i)
+                copy_value(args.output, i, args.input, i, sm_float32, sm_bfloat16, nullptr);
+        }
+    }
+}
+
+__device__ unsigned int sm_widen_bfloat16(unsigned short value)
+{
+    const unsigned int bits = (unsigned int)value << 16;
+    // The generic cast widens through double, which quiets signaling NaNs.
+    return (bits & 0x7fffffffU) > 0x7f800000U ? bits | 0x00400000U : bits;
+}
+
+template<bool strided>
+__device__ void sm_vector_bfloat16_to_float32(const sm_copy& args)
+{
+    SM_GRID_LOOP(group, (args.count + 3) / 4) {
+        const sm_index start = group * 4;
+        if (start + 4 <= args.count) {
+            const uint2 value = ((const uint2*)args.input)[sm_vector_cast_input<strided>(args, start) / 4];
+            ((uint4*)args.output)[group] = uint4{
+                sm_widen_bfloat16(value.x), sm_widen_bfloat16(value.x >> 16),
+                sm_widen_bfloat16(value.y), sm_widen_bfloat16(value.y >> 16)};
+        } else {
+            for (sm_index i = start; i < args.count; ++i)
+                copy_value(args.output, i, args.input, i, sm_bfloat16, sm_float32, nullptr);
+        }
+    }
+}
+
+extern "C" __global__ void sm_copy_float32_to_bfloat16(const __grid_constant__ sm_copy args)
+{
+    sm_vector_float32_to_bfloat16<false>(args);
+}
+
+extern "C" __global__ void sm_copy_float32_to_bfloat16_strided(const __grid_constant__ sm_copy args)
+{
+    sm_vector_float32_to_bfloat16<true>(args);
+}
+
+extern "C" __global__ void sm_copy_bfloat16_to_float32(const __grid_constant__ sm_copy args)
+{
+    sm_vector_bfloat16_to_float32<false>(args);
+}
+
+extern "C" __global__ void sm_copy_bfloat16_to_float32_strided(const __grid_constant__ sm_copy args)
+{
+    sm_vector_bfloat16_to_float32<true>(args);
+}
+
 extern "C" __global__ void sm_add_gradient_slice(const __grid_constant__ sm_gradient_slice args)
 {
     SM_GRID_LOOP(i, args.count) {

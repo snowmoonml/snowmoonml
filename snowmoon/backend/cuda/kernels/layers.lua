@@ -256,18 +256,23 @@ __device__ float rms_norm_weight(const sm_rms_norm &args, sm_index index)
         : ((const float *)args.weight)[index];
 }
 
+__device__ float rms_norm_sum(const sm_rms_norm &args, sm_index base, int lane)
+{
+    double sum = 0;
+    for (sm_index col = lane; col < args.width; col += 32) {
+        const float value = rms_norm_input(args, base + col);
+        sum += (float)(value * value);
+    }
+    return warp_row_sum(sum);
+}
+
 extern "C" __global__ void sm_rms_norm_forward(sm_rms_norm args)
 {
     const int lane = threadIdx.x % 32;
     SM_WARP_ROWS(row, args.rows) {
         const sm_index input_base = row * args.width;
         const sm_index output_base = row * args.width;
-        double sum = 0;
-        for (sm_index col = lane; col < args.width; col += 32) {
-            const float value = rms_norm_input(args, input_base + col);
-            sum += (float)(value * value);
-        }
-        const float mean = warp_row_sum(sum) / (float)args.width;
+        const float mean = rms_norm_sum(args, input_base, lane) / (float)args.width;
         const float deviation = sqrtf(mean + args.epsilon);
         const float inverse = 1.0f / deviation;
         if (lane == 0 && args.inv) args.inv[row] = inverse;
@@ -278,6 +283,58 @@ extern "C" __global__ void sm_rms_norm_forward(sm_rms_norm args)
             else ((float *)args.output)[output_base + col] = value;
         }
     }
+}
+
+template <bool round_then_weight>
+__device__ __forceinline__ void rms_norm_forward_wide_row(sm_rms_norm args)
+{
+    __shared__ double partial[4];
+    __shared__ float sum;
+    __shared__ bool exact;
+    const sm_index base = (sm_index)blockIdx.x * args.width;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    double local_sum = 0;
+    for (sm_index col = threadIdx.x; col < args.width; col += blockDim.x) {
+        const float value = rms_norm_input(args, base + col);
+        local_sum += (float)(value * value);
+    }
+    for (int offset = 16; offset > 0; offset /= 2) {
+        local_sum += __shfl_down_sync(0xffffffff, local_sum, offset);
+    }
+    if (lane == 0) partial[warp] = local_sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const double total = (partial[0] + partial[1]) + (partial[2] + partial[3]);
+        // Bound the combined double summation error for at most 4,096 nonnegative terms.
+        // If both ends round alike, the original warp's float sum must match.
+        const double margin = total * 3.637978807091713e-12; // 2^-38
+        exact = isfinite(total) && (float)(total - margin) == (float)(total + margin);
+        sum = (float)total;
+    }
+    __syncthreads();
+    if (!exact && warp == 0) {
+        const float original = rms_norm_sum(args, base, lane);
+        if (lane == 0) sum = original;
+    }
+    if (threadIdx.x == 0) sum = 1.0f / sqrtf(sum / (float)args.width + args.epsilon);
+    __syncthreads();
+    for (sm_index col = threadIdx.x; col < args.width; col += blockDim.x) {
+        float value = rms_norm_input(args, base + col) * sum;
+        if (round_then_weight) {
+            value = __fmul_rn(decode_bfloat16(encode_bfloat16(value)), rms_norm_weight(args, col));
+        }
+        ((unsigned short *)args.output)[base + col] = encode_bfloat16(value);
+    }
+}
+
+extern "C" __global__ void sm_rms_norm_forward_wide_row(sm_rms_norm args)
+{
+    rms_norm_forward_wide_row<false>(args);
+}
+
+extern "C" __global__ void sm_rms_norm_forward_wide_weighted(sm_rms_norm args)
+{
+    rms_norm_forward_wide_row<true>(args);
 }
 
 extern "C" __global__ void sm_rms_norm_backward(sm_rms_norm args)

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -16,9 +17,15 @@
 #include <vector>
 
 using torch::Tensor;
-constexpr int batch = 2, context = 6, width = 576, heads = 9, kv_heads = 3, layers = 30;
-constexpr int head_width = width / heads, vocabulary = 49152, sample_count = 257;
-constexpr double eps = 1e-5, lr = 2e-5, decay = 0.1, adam_eps = 1e-5;
+constexpr int batch = 2, context = 6, width = 576, vocabulary = 49152, sample_count = 257;
+struct Architecture {
+    int width, heads, kv_heads, layers, vocabulary, rope_interval;
+    double rope_base, epsilon;
+};
+constexpr Architecture small{width, 9, 3, 30, vocabulary, 0, 100000., 1e-5};
+constexpr Architecture large{2048, 32, 32, 24, vocabulary, 0, 130000., 1e-5};
+constexpr Architecture smollm3{2048, 16, 4, 36, 128256, 4, 5000000., 1e-6};
+constexpr double lr = 2e-5, decay = 0.1, adam_eps = 1e-5;
 const std::string embedding_name = "model.embed_tokens.weight";
 
 class RoundBFloat16 : public torch::autograd::Function<RoundBFloat16> {
@@ -50,8 +57,36 @@ private:
 
 class Model {
 public:
-    Model(const char* path, torch::ScalarType type, bool train)
-        : type(type), mixed(train && type == torch::kBFloat16) {
+    Model(const char* path, torch::ScalarType type, bool train, Architecture architecture = small)
+        : type(type), mixed(train && type == torch::kBFloat16), architecture(architecture) {
+        const std::filesystem::path checkpoint(path);
+        if (checkpoint.extension() == ".json") {
+            std::ifstream index(checkpoint);
+            TORCH_CHECK(index, "cannot open Safetensors index");
+            const auto manifest = nlohmann::json::parse(index);
+            std::set<std::string> shards;
+            for (const auto& [name, shard] : manifest.at("weight_map").items()) {
+                const auto filename = shard.get<std::string>();
+                TORCH_CHECK(std::filesystem::path(filename).filename() == filename, "invalid shard path");
+                shards.insert(filename);
+            }
+            for (const auto& shard : shards) {
+                load_weights(checkpoint.parent_path() / shard, train);
+            }
+            const auto& weight_map = manifest.at("weight_map");
+            TORCH_CHECK(weights.size() == weight_map.size(), "Safetensors shard index does not match weights");
+            for (const auto& entry : weight_map.items()) {
+                TORCH_CHECK(weights.count(entry.key()) == 1, "missing indexed weight ", entry.key());
+            }
+        } else {
+            load_weights(checkpoint, train);
+        }
+        TORCH_CHECK(weights.size() == static_cast<std::size_t>(2 + 9 * architecture.layers)
+            && !weights.count("lm_head.weight"), "unexpected SmolLM state layout");
+    }
+
+private:
+    void load_weights(const std::filesystem::path& path, bool train) {
         std::ifstream file(path, std::ios::binary | std::ios::ate);
         const auto size = file.tellg();
         std::uint64_t length = 0;
@@ -75,10 +110,12 @@ public:
             file.seekg(sizeof(length) + length + range[0]);
             file.read(reinterpret_cast<char*>(packed.data_ptr<at::BFloat16>()), packed.nbytes());
             TORCH_CHECK(file, "cannot read ", name);
-            weights.emplace(name, packed.to(mixed ? torch::kFloat32 : type).set_requires_grad(train));
+            TORCH_CHECK(weights.emplace(name, packed.to(mixed ? torch::kFloat32 : type).set_requires_grad(train)).second,
+                "duplicate tensor ", name);
         }
-        TORCH_CHECK(weights.size() == 272 && !weights.count("lm_head.weight"), "unexpected SmolLM2 state layout");
     }
+
+public:
 
     Tensor rounded(const Tensor& value) const { return mixed ? value : value.to(type); }
 
@@ -98,14 +135,19 @@ public:
 
     Tensor normalize(const std::string& name, const Tensor& input) const {
         const auto work = type == torch::kBFloat16 ? input.to(torch::kFloat32) : input;
-        const auto norm = work * torch::rsqrt(work.square().mean(-1, true) + eps);
+        const auto norm = work * torch::rsqrt(work.square().mean(-1, true) + architecture.epsilon);
         return rounded(norm) * weights.at(name + ".weight");
     }
 
     Tensor forward(const Tensor& ids, Trace* trace, bool train = false) {
+        const auto batch = ids.size(0), context = ids.size(1);
+        const auto width = architecture.width, heads = architecture.heads, kv_heads = architecture.kv_heads;
+        const auto layers = architecture.layers;
+        const auto rope_base = architecture.rope_base;
+        const auto head_width = width / heads;
         const auto arithmetic = type == torch::kFloat64 ? type : torch::kFloat32;
         const auto exponent = -torch::arange(0, head_width, 2, arithmetic) / head_width;
-        const auto phase = torch::arange(context, arithmetic).unsqueeze(1) * torch::pow(100000., exponent);
+        const auto phase = torch::arange(context, arithmetic).unsqueeze(1) * torch::pow(rope_base, exponent);
         const auto angles = torch::cat({phase, phase}, -1);
         const auto cosine = angles.cos(), sine = angles.sin();
         const auto mask = torch::ones({context, context}, torch::kBool).triu(1);
@@ -124,8 +166,13 @@ public:
             auto split = [&](const char* suffix, int count) {
                 return project(name + "self_attn." + suffix, pre).reshape({batch, context, count, head_width}).transpose(1, 2);
             };
-            const auto query = rotate(split("q_proj", heads));
-            const auto key = rotate(split("k_proj", kv_heads)).repeat_interleave(heads / kv_heads, 1);
+            auto query = split("q_proj", heads);
+            auto key = split("k_proj", kv_heads);
+            if (architecture.rope_interval == 0 || (layer + 1) % architecture.rope_interval != 0) {
+                query = rotate(query);
+                key = rotate(key);
+            }
+            key = key.repeat_interleave(heads / kv_heads, 1);
             const auto value = split("v_proj", kv_heads).repeat_interleave(heads / kv_heads, 1);
             const auto scores = torch::matmul(query.to(arithmetic), key.to(arithmetic).transpose(-1, -2)) / std::sqrt(head_width);
             const auto joined = torch::matmul(torch::softmax(scores.masked_fill(mask, -INFINITY), -1), value.to(arithmetic))
@@ -156,6 +203,7 @@ public:
 private:
     torch::ScalarType type;
     bool mixed;
+    Architecture architecture;
 };
 
 Tensor sample(const Tensor& value) {
@@ -167,8 +215,32 @@ Tensor sample(const Tensor& value) {
 }
 
 int main(int argc, char** argv) {
-    TORCH_CHECK(argc == 5, "usage: reference MODEL.safetensors tokens.txt TRACE.bin fp32|fp64|bf16|bf16-train");
+    TORCH_CHECK(argc == 5, "usage: reference MODEL.safetensors tokens.txt TRACE.bin fp32|fp64|bf16|bf16-train|1.7b-last|3b-last");
     const std::string mode(argv[4]);
+    if (mode == "1.7b-last" || mode == "3b-last") {
+        torch::set_num_threads(4);
+        torch::NoGradGuard guard;
+        const auto architecture = mode == "3b-last" ? smollm3 : large;
+        Model model(argv[1], torch::kFloat32, false, architecture);
+        std::ifstream fixture(argv[2]);
+        TORCH_CHECK(fixture, "cannot open token fixture");
+        const auto prompts = nlohmann::json::parse(fixture).get<std::vector<std::vector<int64_t>>>();
+        TORCH_CHECK(!prompts.empty(), "empty token fixture");
+        auto result = nlohmann::json::array();
+        for (const auto& prompt : prompts) {
+            TORCH_CHECK(!prompt.empty() && prompt.size() <= 32
+                && std::all_of(prompt.begin(), prompt.end(), [&](auto id) { return id >= 0 && id < architecture.vocabulary; }),
+                "invalid prompt");
+            const auto ids = torch::tensor(prompt).unsqueeze(0);
+            const auto logits = model.forward(ids, nullptr).select(0, ids.size(1) - 1).contiguous();
+            const auto* values = logits.data_ptr<float>();
+            result.push_back({{"tokens", prompt}, {"logits", std::vector<float>(values, values + logits.numel())}});
+        }
+        std::ofstream file(argv[3]);
+        file << result << '\n';
+        TORCH_CHECK(file, "cannot write SmolLM2 reference");
+        return 0;
+    }
     TORCH_CHECK(mode == "fp32" || mode == "fp64" || mode == "bf16" || mode == "bf16-train", "unknown trace mode");
     const bool train = mode == "fp32" || mode == "bf16-train";
     torch::set_num_threads(2);

@@ -19,6 +19,30 @@ local tensor = require("snowmoon.core.tensor")
 local rms_norm = {}
 
 registry.define{
+    name = "rms_norm_bf16_round_weight", arity = 2, parameters = 1, internal = true, bfloat16 = true,
+    shape = function(inputs, epsilon)
+        local input = inputs[1]
+        return { shape = input.shape, width = 4096, rows = input.count / 4096, epsilon = epsilon }
+    end,
+    forward = { cuda = cuda_backend.forward_bf16_round_weight },
+}
+
+-- Some transformer recipes scale the already-rounded BF16 activation.
+function rms_norm.bf16_round_weight(input, weight, epsilon)
+    local x, w = tensor.state(input), tensor.state(weight)
+    if x.buffer.device == "cuda" and w.buffer.device == "cuda"
+        and x.buffer.dtype == "bfloat16" and w.buffer.dtype == "bfloat16"
+        and x.shape[#x.shape] == 4096 and #w.shape == 1 and w.shape[1] == 4096
+        and x.count >= 4096 and x.count <= 16384 and cuda_backend.supports_bf16_round_weight()
+        and layout.is_contiguous(x) and layout.is_contiguous(w)
+        and precision.get("matmul") == "bfloat16" and precision.get("autocast") == "float32"
+        and not precision.is_deterministic() and not capture.current() and not replay.current()
+        and not tape.recording() and not registry.higher_order() and not registry.forward_active() then
+        return registry.call("rms_norm_bf16_round_weight", input, weight, epsilon)
+    end
+end
+
+registry.define{
     name = "rms_norm_unweighted_cuda_rows", arity = 1, parameters = 2, internal = true,
     mixed_dtypes = true, bfloat16 = true,
     shape = function(inputs, epsilon, width)
@@ -27,6 +51,7 @@ registry.define{
         return { shape = inputs[1].shape, width = width, epsilon = epsilon, rows = inputs[1].count / width }
     end,
     forward = { cuda = cuda_backend.forward },
+    forward_tracked = { cuda = cuda_backend.forward_tracked },
     save_inputs = { 1 },
     backward = function(gradient, node)
         local input = node.arguments[1]
@@ -53,6 +78,7 @@ registry.define{
         return { shape = input.shape, width = width, epsilon = epsilon, rows = input.count / width }
     end,
     forward = { cuda = cuda_backend.forward },
+    forward_tracked = { cuda = cuda_backend.forward_tracked },
     save_inputs = { 1, 2 },
     backward = function(gradient, node)
         local input, weight = node.arguments[1], node.arguments[2]
@@ -176,9 +202,12 @@ local function normalize_core(input, normalized, width, epsilon, weight)
     end
 
     local weight_state = weight and tensor.state(weight)
+    local cuda_width = width <= cuda_backend.max_width
+        or (width <= 4096 and not tape.recording() and (weight_state == nil
+            or (state.buffer.dtype == "float32" and weight_state.buffer.dtype == "float32")))
     if state.buffer.device == "cuda" and weight == nil
         and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
-        and state.count > 0 and width <= cuda_backend.max_width
+        and state.count > 0 and cuda_width
         and layout.is_contiguous(state) and not capture.current() and not replay.current()
         and not registry.higher_order() and not registry.forward_active() then
         return registry.call("rms_norm_unweighted_cuda_rows", input, epsilon, width)
@@ -186,7 +215,7 @@ local function normalize_core(input, normalized, width, epsilon, weight)
     if state.buffer.device == "cuda" and weight_state ~= nil
         and (state.buffer.dtype == "float32" or state.buffer.dtype == "bfloat16")
         and (weight_state.buffer.dtype == "float32" or weight_state.buffer.dtype == "bfloat16")
-        and state.count > 0 and width <= cuda_backend.max_width
+        and state.count > 0 and cuda_width
         and layout.is_contiguous(state) and layout.is_contiguous(weight_state)
         and not capture.current() and not replay.current()
         and not registry.higher_order() and not registry.forward_active() then

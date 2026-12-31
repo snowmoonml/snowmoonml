@@ -304,6 +304,12 @@ typedef struct {
     int output_bfloat16, input_bfloat16;
 } sm_softmax_rows;
 typedef struct {
+    float *scores;
+    unsigned short *weights;
+    sm_index rows, keys, queries, offset;
+    float divisor;
+} sm_cached_causal_softmax;
+typedef struct {
     void *output;
     const void *input;
     const sm_index *metadata;

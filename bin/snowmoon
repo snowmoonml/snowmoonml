@@ -39,6 +39,7 @@ Usage: snowmoon <command> [args...]
 
   run       Run a Lua script
   doctor    Check your installation
+  bench     Run benchmarks from a Snowmoon checkout
   notebook  Open Snowmoon Notebook (separate install)
 
   -h, --help  Show help
@@ -66,7 +67,7 @@ fail() {
 }
 
 unknown_command() {
-    suggestion=$(printf '%s\n' run doctor notebook help | awk -v input="$1" '
+    suggestion=$(printf '%s\n' run doctor bench notebook help | awk -v input="$1" '
         {
             # A possible correction differs by one edit or an adjacent swap.
             split_at = 1
@@ -108,7 +109,7 @@ case "$command_name" in
     --version)
         [ "$#" -eq 1 ] || fail "Use 'snowmoon --version' without other arguments."
         shift ;;
-    run) shift ;;
+    run|bench) shift ;;
     doctor)
         shift
         for option do
@@ -137,6 +138,7 @@ cuda_lib=
 require_cuda=0
 seen_json=0
 while [ "$#" -gt 0 ]; do
+    [ "$command_name" != bench ] || break
     case "$1" in
         -h|--help) show_help "$command_name"; exit 0 ;;
         --cuda-lib-dir)
@@ -174,10 +176,24 @@ configure_runtime() {
         runtime="$prefix/build/luajit/$revision/install/bin/luajit"
         modules="$prefix"
         export LUA_CPATH="$prefix/build/native/?.so;${LUA_CPATH:-;}"
+        if [ "$command_name" = bench ] && [ -z "${SNOWMOON_LUAJIT:-}" ] && [ ! -x "$runtime" ] &&
+            [ -f "$prefix/luajit-source/src/luajit.c" ]; then
+            runtime="$prefix/luajit-source/src/luajit"
+            if [ ! -x "$runtime" ]; then
+                if [ "$(uname -s)" = Darwin ]; then
+                    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+                fi
+                make -C "$prefix/luajit-source" -j4 BUILDMODE=static >&2 || fail 'Could not build bundled LuaJIT.' 1
+            fi
+        fi
     else
         runtime="$prefix/libexec/snowmoon/luajit"
         modules="$prefix/share/lua/5.1"
         export LUA_CPATH="$prefix/lib/lua/5.1/?.so;${LUA_CPATH:-;}"
+        if [ -z "${SNOWMOON_LUAJIT:-}" ] && [ ! -x "$runtime" ] && [ -f "$modules/snowmoon.lua" ]; then
+            runtime=$(command -v luajit) ||
+                fail 'LuaJIT unavailable. Install LuaJIT 2.1 with GC64 and add it to PATH, or set SNOWMOON_LUAJIT.' 1
+        fi
     fi
     runner=${SNOWMOON_LUAJIT:-$runtime}
     if [ ! -x "$runner" ]; then
@@ -218,6 +234,11 @@ elif [ -n "$cuda_lib" ]; then
     fail '--cuda-lib-dir requires a Linux host'
 fi
 
+if [ "$command_name" = bench ]; then
+    [ -f "$prefix/benchmarks/cli.lua" ] || fail 'Benchmarks require a Snowmoon source checkout or benchmark bundle.'
+    unset LUA_INIT LUA_INIT_5_1
+    exec "$runner" "$prefix/benchmarks/cli.lua" "$prefix" "$runner" "$(pwd -P)" "$@"
+fi
 if [ "$command_name" = run ]; then
     exec "$runner" -e 'assert(require("ffi").abi("gc64"), "Snowmoon requires LuaJIT with GC64")' -- "$@"
 fi

@@ -302,18 +302,18 @@ async function main() {
       if [ "$mode" = --verify-gpt ]; then
         "$runner" examples/tiny_gpt/tiny_gpt.lua /opt/snowmoon/build/tiny-shakespeare.txt "$steps" cuda
       elif [ "$mode" = --verify-allocator ]; then
-        "$runner" tests/gpt_allocator.lua cuda
+        "$runner" tests/training/gpt_allocator.lua cuda
       elif [ "$mode" = --verify-lifetime ]; then
-        "$runner" tests/cuda_gpt.lua
-        "$runner" tests/gpt_allocator.lua cuda 1000 200 reload
+        "$runner" tests/backend/cuda/gpt_update_test.lua
+        "$runner" tests/training/gpt_allocator.lua cuda 1000 200 reload
       elif [ "$mode" = --verify-long-lifetime ]; then
-        "$runner" tests/gpt_allocator.lua cuda 1000 200 reload 300
+        "$runner" tests/training/gpt_allocator.lua cuda 1000 200 reload 300
       elif [ "$mode" = --verify-soak ]; then
-        "$runner" tests/gpt_allocator.lua cuda 10000 7500 soak
+        "$runner" tests/training/gpt_allocator.lua cuda 10000 7500 soak
       elif [ "$mode" = --verify-trim ]; then
         "$runner" tests/backend/cuda/allocator_integration_test.lua
-        "$runner" tests/gpt_allocator.lua cuda 1000 200 reload
-        "$runner" tests/gpt_allocator.lua cuda 1000 200 trim
+        "$runner" tests/training/gpt_allocator.lua cuda 1000 200 reload
+        "$runner" tests/training/gpt_allocator.lua cuda 1000 200 trim
       elif [ "$mode" = --verify-clean ]; then
         revision=$(cat third-party/luajit.commit)
         source="build/luajit/$revision/source"
@@ -348,11 +348,11 @@ async function main() {
         "$runner" tests/backend/cuda/compiler_integration_test.lua
         "$runner" tests/cuda.lua
         "$runner" tests/backend/cuda/allocator_integration_test.lua
-        "$runner" tests/dtype_reference.lua cuda
+        "$runner" tests/core/dtype_reference.lua cuda
         "$runner" tests/fuzz.lua 4 16 9137 cuda
-        "$runner" tests/cuda_gpt.lua
+        "$runner" tests/backend/cuda/gpt_update_test.lua
         "$runner" tests/gpt_reference.lua cuda
-        "$runner" tests/checkpoint.lua cuda
+        "$runner" tests/checkpoint/integration_test.lua cuda
         "$runner" tests/stability.lua cuda
       fi
     `, "snowmoon-cuda-check", mode, gptSteps, ...archiveChunks(archive)] : ["make", "-s", ...workload];

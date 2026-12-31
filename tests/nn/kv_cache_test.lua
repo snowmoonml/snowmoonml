@@ -16,12 +16,12 @@ local function close(a, b, tolerance)
     assert(error <= (tolerance or 3e-6), "cached attention differs from the full sequence: " .. error)
 end
 
-local function parity(dtype)
+local function parity(dtype, preallocate)
     local q = random({ 2, 4, 7, 4 }, 23, dtype)
     local k = random({ 2, 7, 2, 4 }, 24, dtype):transpose(2, 3)
     local v = random({ 2, 2, 7, 3 }, 25, dtype)
     local cache = sm.nn.KVCache({ batch = 2, heads = 2, capacity = 9, key_depth = 4, value_depth = 3,
-        dtype = dtype, device = device })
+        dtype = dtype, device = device, preallocate = preallocate })
     local rotary = { base = 1000 }
     local expected = attention(sm.nn.rope(q, rotary), sm.nn.rope(k, rotary), v, { causal = true })
     local function append(last)
@@ -31,14 +31,26 @@ local function parity(dtype)
             sm.nn.rope(k:slice(3, offset + 1, last), positions), v:slice(3, offset + 1, last), { cache = cache })
     end
     local tolerance = dtype == "bfloat16" and 4e-5 or nil
-    local first, next, last = append(3), append(4), append(7)
+    if preallocate then
+        assert(cache:allocated_capacity() == 0)
+        check.fails("append operation failed", function()
+            require("snowmoon.nn.kv_cache").with_append(cache, k:slice(3, 1, 3), v:slice(3, 1, 3),
+                function() error("append operation failed") end)
+        end)
+        assert(cache:length() == 0 and cache:allocated_capacity() == 0)
+    end
+    local first = append(3)
+    if preallocate then assert(cache:allocated_capacity() == 9) end
+    local next, last = append(4), append(7)
     assert(cache:length() == 7 and cache:capacity() == 9)
+    if preallocate then assert(cache:allocated_capacity() == 9) end
     close(sm.concat({ first, next, last }, 3), expected, tolerance)
 
     -- Reuse a prompt, then reset and replace it with different data on the same storage.
     assert(cache:truncate(3) == cache)
     close(append(7), expected:slice(3, 4, 7), tolerance)
     assert(cache:reset() == cache and cache:length() == 0)
+    if preallocate then assert(cache:allocated_capacity() == 9) end
     local changed = random({ 2, 2, 1, 3 }, 26, dtype)
     local cq, ck = sm.nn.rope(q:slice(3, 1, 1), rotary), sm.nn.rope(k:slice(3, 1, 1), rotary)
     local actual = attention(cq, ck, changed, { cache = cache })
@@ -134,6 +146,113 @@ local function layer()
     close(last, expected:slice(2, 3, 4))
     check.fails("exceeds Attention context", function() module(input:slice(2, 1, 1), { cache = cache }) end)
     assert(cache:length() == 4)
+end
+
+local function wide_grouped_cache(format)
+    local prefix, suffix = 1029, 5
+    local length = prefix + suffix
+    local value_depth = format == "bfloat16" and 4 or 3
+    local q = random({ 2, 6, length, 4 }, 92, format)
+    local k = random({ 2, 2, length, 4 }, 93, format)
+    local v = random({ 2, 2, length, value_depth }, 94, format)
+    local cache = sm.nn.KVCache({ batch = 2, heads = 2, capacity = length + 1,
+        key_depth = 4, value_depth = value_depth, dtype = format, device = device })
+    local cache_options = { cache = cache }
+    local function append(first, last)
+        local a, b, c = q:slice(3, first, last), k:slice(3, first, last), v:slice(3, first, last)
+        if format == "bfloat16" then return sm.matmul_precision("bfloat16", attention, a, b, c, cache_options) end
+        return attention(a, b, c, cache_options)
+    end
+    append(1, 513)
+    append(514, prefix)
+    local expected = attention(q:slice(3, prefix + 1, length), k, v,
+        { causal = true, query_offset = prefix })
+    close(append(prefix + 1, length), expected, format == "bfloat16" and 2e-3 or 1e-5)
+    assert(cache:length() == length)
+end
+
+local function split_grouped_decode()
+    local cache_api = require("snowmoon.nn.kv_cache")
+    local length = 8193
+    local query = random({ 2, 16, 1, 128 }, 125, "bfloat16")
+    local key = random({ 2, 4, length, 128 }, 126, "bfloat16")
+    local value = random({ 2, 4, length, 128 }, 127, "bfloat16")
+    local cache = sm.nn.KVCache({ batch = 2, heads = 4, key_depth = 128,
+        capacity = length + 1, device = device, dtype = "bfloat16" })
+    cache_api.with_append(cache, key, value, function() end)
+    cache:truncate(length - 1)
+    local expected = attention(query:cast("float32"), key:cast("float32"), value:cast("float32"),
+        { causal = true, query_offset = length - 1 })
+    local actual = sm.matmul_precision("bfloat16", attention, query, key:slice(3, length, length),
+        value:slice(3, length, length), { cache = cache })
+    close(actual, expected, 2e-5)
+    assert(cache:length() == length)
+end
+
+local function tiled_grouped_append(queries, prefix)
+    local cache_api = require("snowmoon.nn.kv_cache")
+    prefix = prefix or 528
+    local length = prefix + queries
+    local query = random({ 2, 16, queries, 128 }, 131, "bfloat16")
+    local key = random({ 2, 4, length, 128 }, 132, "bfloat16")
+    local value = random({ 2, 4, length, 128 }, 133, "bfloat16")
+    local cache = sm.nn.KVCache({ batch = 2, heads = 4, key_depth = 128,
+        capacity = length, device = device, dtype = "bfloat16" })
+    cache_api.with_append(cache, key:slice(3, 1, prefix), value:slice(3, 1, prefix), function() end)
+    local actual = sm.matmul_precision("bfloat16", attention, query, key:slice(3, prefix + 1, length),
+        value:slice(3, prefix + 1, length), { cache = cache })
+    if queries == 65 or queries == 512 then
+        local cached = require("snowmoon.nn.scaled_dot_product_attention").cached
+        cache:truncate(prefix)
+        local direct = sm.matmul_precision("bfloat16", cached, query, key:slice(3, prefix + 1, length),
+            value:slice(3, prefix + 1, length), cache, nil, true):transpose(2, 3)
+        assert(direct:dtype() == "bfloat16", "eligible cached prefill must write BF16")
+        local tensor = require("snowmoon.core.tensor")
+        assert(require("snowmoon.core.layout").is_contiguous(tensor.state(direct)),
+            "cached prefill output projection must have contiguous token rows")
+        local ffi = require("ffi")
+        local reference = actual:transpose(2, 3):cast("bfloat16"):to("cpu")
+        local host = direct:to("cpu")
+        local bytes = host:numel() * 2
+        assert(ffi.string(tensor.state(host).buffer.data, bytes)
+            == ffi.string(tensor.state(reference).buffer.data, bytes), "direct cached prefill changed BF16 output bits")
+    end
+    local reference_offset = prefix
+    if queries > 2048 then
+        -- Validate the final tile without allocating a dense reference for every query.
+        local first = queries - 15
+        query = query:slice(3, first, queries)
+        actual = actual:slice(3, first, queries)
+        reference_offset = prefix + first - 1
+    end
+    local expected = attention(query:cast("float32"), key:cast("float32"), value:cast("float32"),
+        { causal = true, query_offset = reference_offset })
+    local error = (actual - expected):square():sum():sqrt():get() / expected:square():sum():sqrt():get()
+    assert(error < 0.005, "tiled cache output exceeded the relative error bound: " .. error)
+    assert(cache:length() == length)
+end
+
+local function tiled_unaligned_cache()
+    local tensor = require("snowmoon.core.tensor")
+    local prefill = require("snowmoon.backend.cuda.cached_prefill")
+    local queries, keys = 65, 593
+    local q = random({ 1, 1, 4 * queries, 128 }, 137, "bfloat16")
+    local k = random({ 1, 1, keys, 128 }, 138, "bfloat16")
+    local v = random({ 1, 1, keys, 128 }, 139, "bfloat16")
+    local function shifted(value)
+        local backing = tensor.empty({ value:numel() + 2 }, "cuda", "bfloat16")
+        local view = backing:slice(1, 3, value:numel() + 2):reshape(value:shape())
+        assert(tensor.state(view).offset == 2)
+        view:copy_(value)
+        return view
+    end
+    local function run(key, value)
+        local out = tensor.empty(q:shape(), "cuda", "float32")
+        local plan = { queries = queries, offset = keys - queries, divisor = math.sqrt(128) }
+        prefill.forward(tensor.state(out), plan, { tensor.state(q), tensor.state(key), tensor.state(value) })
+        return out
+    end
+    assert(run(k, v):eq(run(shifted(k), shifted(v))):all():get())
 end
 
 local function reorder()
@@ -299,7 +418,27 @@ failures()
 sm.no_grad(lazy_capacity)
 sm.no_grad(parity, "float32")
 sm.no_grad(parity, "bfloat16")
+sm.no_grad(parity, "bfloat16", true)
 sm.no_grad(layer)
+if device == "cuda" then
+    sm.no_grad(wide_grouped_cache, "float32")
+    if require("snowmoon.backend.cuda.matmul").supports_fast_bfloat16() then
+        sm.no_grad(wide_grouped_cache, "bfloat16")
+        sm.no_grad(split_grouped_decode)
+        local capability = require("snowmoon.backend.cuda.runtime").load().capability
+        if capability == 89 or capability == 90 then
+            sm.no_grad(tiled_grouped_append, 512)
+            sm.no_grad(tiled_grouped_append, 65)
+            sm.no_grad(tiled_grouped_append, 377)
+            sm.no_grad(tiled_grouped_append, 512, 529)
+        end
+        if capability == 89 then
+            sm.no_grad(tiled_grouped_append, 2048)
+            sm.no_grad(tiled_grouped_append, 4096)
+            sm.no_grad(tiled_unaligned_cache)
+        end
+    end
+end
 sm.no_grad(reorder)
 compact()
 print("PASS " .. device .. " KV cache prefill, incremental GQA and RoPE, masks, rollback, reset, live reorder, compact retention, and Attention integration")

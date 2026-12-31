@@ -179,6 +179,28 @@ return function(device)
         assert(mixed:dtype() == "float64" and mixed:cast("float32"):isfinite():all():get())
     end
     if device == "cuda" then
+        local rows = sm.rand({ 2, 2048 }, sm.random.key(81), { device = device })
+        local scale = sm.rand({ 2048 }, sm.random.key(82), { device = device })
+        local epsilon = 1e-6
+        local expected = rows * (1 / ((rows * rows):mean(2, true) + epsilon):sqrt())
+        local function check_wide()
+            assert((norm(rows, { epsilon = epsilon }) - expected):abs():max():get() <= 3e-6)
+            assert((norm(rows, { weight = scale, epsilon = epsilon }) - expected * scale):abs():max():get() <= 3e-6)
+        end
+        sm.no_grad(check_wide)
+
+        local function compare_wide_bfloat16(row)
+            local batch = sm.concat({ row, row, row, row, row }, 1)
+            local fast = norm(row)
+            local reference = norm(batch):slice(1, 1, 1)
+            assert((fast:cast("float32") - reference:cast("float32")):abs():max():get() == 0)
+        end
+        compare_wide_bfloat16(sm.rand({ 1, 4096 }, sm.random.key(83), { device = device }):cast("bfloat16"))
+        -- The squared sum lies on the float32 rounding boundary above one.
+        local halfway = { 1, 2 ^ -12 }
+        for i = 3, 2048 do halfway[i] = 0 end
+        compare_wide_bfloat16(input(halfway, { 1, 2048 }):cast("bfloat16"))
+
         local values, scale_values, seed_values = {}, {}, {}
         for index = 1, 24 do
             values[index] = ((index * 13 + 5) % 29 - 14) / 9

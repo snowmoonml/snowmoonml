@@ -4,6 +4,18 @@
 local sm = require("snowmoon")
 local check = require("tests.check")
 
+if arg[1] == "cuda" then
+    local width = 1027
+    local values = {}
+    for index = 1, 4 * width do values[index] = -math.huge end
+    values[width + 19], values[width + 850] = 7, 7
+    values[2 * width + 33], values[2 * width + 70] = 0 / 0, 0 / 0
+    local rows = sm.tensor(values, { 4, width }, { device = "cuda" }):slice(1, 2, 4)
+    check.tensor(rows:argmax(2, true, "int32"), { 3, 1 }, { 19, 33, 1 })
+    check.tensor(rows:argmax(), {}, { width + 33 })
+    check.tensor(rows:cast("bfloat16"):argmax(2), { 3 }, { 19, 33, 1 })
+end
+
 local x = sm.tensor({ 2, 7, 7, 9, 3, 1 }, { 2, 3 }):requires_grad_()
 local flat = sm.argmax(x)
 assert(flat:dtype() == "int64" and flat:device() == x:device() and not flat:requires_grad())

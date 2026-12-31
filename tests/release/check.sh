@@ -173,9 +173,10 @@ unset LUA_INIT LUA_INIT_5_1
 (
     cd "$scratch/consumer"
     unset LUA_PATH LUA_CPATH SNOWMOON_LUAJIT
+    launcher="$tree/bin/snowmoon"
+    PATH="$(dirname "$runner"):$PATH" "$launcher" run quickstart.lua cpu
     install -d "$tree/libexec/snowmoon"
     install -m 755 "$runner" "$tree/libexec/snowmoon/luajit"
-    launcher="$tree/bin/snowmoon"
     "$launcher" run quickstart.lua "$device"
     sh "$source/tests/release/launcher.sh" "$launcher" "$device" "$build_id"
     if [ -n "$save_replay" ]; then
@@ -247,7 +248,7 @@ export LUA_PATH="$installed/?.lua;$scratch/suite/?.lua" LUA_CPATH="$tree/lib/lua
 "$runner" tests/interop/dlpack_test.lua "$device"
 if [ -n "$dlpack_bridge" ]; then "$runner" tests/interop/dlpack_external_test.lua "$dlpack_bridge"; fi
 "$runner" tests/core/float64_test.lua "$device"
-"$runner" tests/precision.lua "$device"
+"$runner" tests/core/precision.lua "$device"
 "$runner" tests/core/float16_test.lua "$device"
 "$runner" tests/optim/grad_scaler_test.lua "$device"
 "$runner" tests/optim/master_weights_test.lua "$device"
@@ -339,7 +340,7 @@ TEST_DEVICE="$device" "$runner" -e 'require("tests.nn.pool2d_test")(os.getenv("T
 "$tree/bin/snowmoon" run tests/data/pad_sequence_test.lua
 "$tree/bin/snowmoon" run tests/data/pack_sequences_test.lua
 "$runner" tests/ops/lapack_openblas_test.lua
-"$runner" tests/checkpoint.lua "$device"
+"$runner" tests/checkpoint/integration_test.lua "$device"
 "$runner" tests/checkpoint/safetensors_test.lua "$device"
 sh tests/release/sharded_write_race.sh "$runner"
 sh tests/release/sharded_write_recovery.sh "$runner"

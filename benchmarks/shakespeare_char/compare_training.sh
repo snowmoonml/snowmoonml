@@ -57,14 +57,14 @@ end
 package.preload["snowmoon.ops.primitives.views"] = function()
     return dofile("baseline/snowmoon/ops/primitives/views.lua")
 end'
-        "$runner" tests/autograd_graph.lua cuda
+        "$runner" tests/autograd/graph_test.lua cuda
         ;;
     select-slice)
         baseline='require("snowmoon.ops.registry").add_gradient_slice = function(destination, source)
     destination:add_(source)
 end'
         compare_libtorch=1
-        "$runner" tests/autograd_graph.lua cuda
+        "$runner" tests/autograd/graph_test.lua cuda
         ;;
     attention-weights)
         mkdir baseline
@@ -125,7 +125,7 @@ $collection_override"
         baseline="$candidate
 require(\"snowmoon.autograd.tape\").single_use = function(_, fn, ...) return fn(...) end"
         steps=32
-        "$runner" tests/autograd_graph.lua cuda
+        "$runner" tests/autograd/graph_test.lua cuda
         ;;
     single-use-collections)
         baseline="local schedule
@@ -135,7 +135,7 @@ $collection_override"
         candidate="local schedule = { 1 / 3, 2 / 3 }
 $collection_override"
         steps=32
-        "$runner" tests/autograd_graph.lua cuda
+        "$runner" tests/autograd/graph_test.lua cuda
         ;;
     late-collection)
         candidate="local schedule = { 2 / 3 }
@@ -171,7 +171,7 @@ $collect_forward"
 $collect_forward"
         fi
         steps=32
-        "$runner" tests/autograd_graph.lua cuda
+        "$runner" tests/autograd/graph_test.lua cuda
         "$runner" -e 'require("tests.nn.attention_test")("cuda")'
         "$runner" -e 'require("benchmarks.shakespeare_char.attention_replay").verify("cuda")'
         ;;

@@ -97,6 +97,28 @@ end
 collectgarbage("restart")
 
 do
+    local scratch = make_allocator(api)
+    local block, release = scratch.allocate(64, format, true)
+    local scratch_address = tostring(block)
+    release()
+    release()
+    assert(scratch.stats().allocated_bytes == 0 and scratch.stats().cached_bytes == 256)
+    block = scratch.allocate(64, format)
+    assert(tostring(block) == scratch_address and scratch.stats().device_allocations == 1)
+    block = nil
+    memory.collect()
+    assert(scratch.stats().allocated_bytes == 0 and scratch.stats().cached_bytes == 256)
+    local function abandon()
+        local pointer, retire = scratch.allocate(64, format, true)
+        assert(pointer and retire)
+    end
+    abandon()
+    memory.collect()
+    assert(scratch.stats().allocated_bytes == 0 and scratch.stats().cached_bytes == 256)
+    scratch.empty_cache()
+end
+
+do
     local peaked = make_allocator(api)
     local first_peak = peaked.allocate(100, format)
     local second_peak = peaked.allocate(100, format)
@@ -255,6 +277,22 @@ do
     reused = nil
     memory.collect()
     pool.empty_cache()
+
+    -- A persistent checkpoint should not postpone collection of large temporaries.
+    collectgarbage("setpause", 10000)
+    local checkpoint = pool.allocate(8 * 1024 * mib, format)
+    local function dropped_temporary() return tostring(pool.allocate(768 * mib, format)) end
+    local temporary_address = dropped_temporary()
+    local before = pool.stats()
+    local temporary = pool.allocate(768 * mib, format)
+    local after = pool.stats()
+    collectgarbage("setpause", pause)
+    assert(checkpoint ~= nil and tostring(temporary) == temporary_address)
+    assert(after.proactive_collections == before.proactive_collections + 1)
+    assert(after.device_allocations == before.device_allocations)
+    checkpoint, temporary = nil, nil
+    memory.collect()
+    pool.empty_cache()
 end
 
 local allocations, releases = {}, {}
@@ -360,9 +398,10 @@ local legacy_address = tostring(legacy)
 legacy = nil
 memory.collect()
 active = true
-local side = mixed.allocate(64, format)
+local side, release_side = mixed.allocate(64, format, true)
 assert(tostring(side) ~= legacy_address and mixed.stats().pending_bytes == 256)
 local side_address = tostring(side)
+release_side()
 side = nil
 memory.collect()
 assert(mixed.stats().pending_bytes == 512)
