@@ -12,6 +12,8 @@ trap 'rm -rf "$scratch"' EXIT
 tar -xzf "$bundle" -C "$scratch"
 cd "$scratch"
 export LUA_PATH="$scratch/?.lua;$scratch/?/init.lua;;"
+sh tests/benchmarks/inference_plan_test.sh "$runner"
+"$runner" -e 'assert(require("benchmarks.smollm2.model"))'
 "$runner" tests/core/model_directory_test.lua
 sh tests/release/model_directory_race.sh "$runner"
 "$runner" tests/checkpoint/safetensors_test.lua cpu

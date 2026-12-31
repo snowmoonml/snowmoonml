@@ -60,6 +60,28 @@ function process.connect(fd)
     configure(fd)
 end
 
+local function spawn(executable, arguments, pid)
+    local args = { executable }
+    for _, value in ipairs(arguments) do args[#args + 1] = value end
+    local argv = ffi.new("const char *[?]", #args + 1, args)
+    argv[#args] = nil
+    local environment = darwin and ffi.C._NSGetEnviron()[0] or ffi.C.environ
+    return ffi.C.posix_spawnp(pid, executable, nil, nil, ffi.cast("char **", argv), environment)
+end
+
+function process.run(executable, arguments)
+    assert(darwin or ffi.os == "Linux", "child processes require macOS or Linux")
+    local pid = ffi.new("int[1]")
+    local result = spawn(executable, arguments, pid)
+    if result ~= 0 then failure("starting " .. executable, result) end
+    local status = ffi.new("int[1]")
+    repeat result = ffi.C.waitpid(pid[0], status, 0) until result >= 0 or ffi.errno() ~= interrupted
+    if result < 0 then failure("waiting for " .. executable, ffi.errno()) end
+    local signal = status[0] % 128
+    if signal ~= 0 then return 128 + signal end
+    return math.floor(status[0] / 256) % 256
+end
+
 function process.start(executable, arguments)
     assert(darwin or ffi.os == "Linux", "prefetch workers require macOS or Linux")
     local sockets = ffi.new("int[2]")
@@ -68,13 +90,10 @@ function process.start(executable, arguments)
     local ok, problem = pcall(function()
         configure(sockets[0])
         -- Only the child's endpoint remains open across exec.
-        local args = { executable }
+        local args = {}
         for _, value in ipairs(arguments) do args[#args + 1] = value end
         args[#args + 1] = tostring(sockets[1])
-        local argv = ffi.new("const char *[?]", #args + 1, args)
-        argv[#args] = nil
-        local environment = darwin and ffi.C._NSGetEnviron()[0] or ffi.C.environ
-        local status = ffi.C.posix_spawnp(pid, executable, nil, nil, ffi.cast("char **", argv), environment)
+        local status = spawn(executable, args, pid)
         if status ~= 0 then failure("starting prefetch worker", status) end
     end)
     ffi.C.close(sockets[1])

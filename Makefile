@@ -53,8 +53,9 @@ endif
 .PHONY: luajit test test-ml test-cuda test-cuda-compile fuzz stability milestones cuda-bundle mnist tiny-gpt kws-fetch kws-features kws
 .PHONY: asr-features asr-train asr-evaluate asr-overfit asr-diagnose ctc-native dlpack-native
 .PHONY: quickstart rock check-install install install-rock release-bundle test-rock test-release test-onnx-external test-cuda-bundle test-cuda-topology freeze-candidate qualify-candidate test-candidate-contracts
-.PHONY: performance bench
+.PHONY: performance bench bench-inference
 .PHONY: test-cuda-allocator test-cuda-lifetime test-cuda-soak test-cuda-trim test-cuda-slow test-cuda-distributed test-cuda-context-parallel
+.PHONY: test-cuda-inference test-inference-plan
 .PHONY: metal-native test-metal test-rocm test-rocm-compile test-rocm-mnist
 luajit: $(LUAJIT_BUILD)/install/.ready
 
@@ -202,7 +203,7 @@ test-release: $(if $(RELEASE_ROCK),luajit,rock)
 	sh tests/release/check.sh "$(LUAROCKS)" "$(LUAJIT_PREFIX)" "$(or $(RELEASE_ROCK),$(ROCK))" "$(CURDIR)" \
 		"$(RELEASE_DEVICE)" "$(RELEASE_CORPUS)" "$(RELEASE_BASELINE)"
 
-test-ml: luajit dlpack-native
+test-ml: luajit dlpack-native test-inference-plan
 	"$(LUAJIT)" -v
 	"$(LUAJIT)" tests/core/runtime.lua
 	LUA_CPATH="$(CURDIR)/build/native/?.so;;" "$(LUAJIT)" tests/interop/dlpack_test.lua cpu
@@ -734,6 +735,12 @@ test-cuda: luajit dlpack-native
 	sh tests/training/shakespeare_char.sh "$(LUAJIT)" cuda
 	"$(LUAJIT)" tests/stability.lua cuda
 
+test-inference-plan: luajit
+	sh tests/benchmarks/inference_plan_test.sh "$(LUAJIT)"
+
+test-cuda-inference: luajit
+	sh tests/backend/cuda/inference_smoke.sh "$(LUAJIT)"
+
 test-cuda-distributed: luajit
 	sh tests/distributed/data_parallel.sh "$(LUAJIT)"
 
@@ -772,8 +779,10 @@ cuda-bundle:
 	@set -eu; \
 		scratch=$$(mktemp -d build/.cuda-bundle.XXXXXX); \
 		trap 'rm -rf "$$scratch"' EXIT; \
-		COPYFILE_DISABLE=1 tar --no-xattrs -cf "$$scratch/source.tar" Makefile LICENSE LICENSE-BSD-3-Clause third-party/luajit.commit snowmoon.lua snowmoon tests native/dlpack.c \
-		benchmarks/clock.lua benchmarks/train_steps.lua benchmarks/train_steps.sh benchmarks/dlrm/workload.lua \
+		COPYFILE_DISABLE=1 tar --no-xattrs --exclude=benchmarks/inference/records --exclude='*/__pycache__' --exclude='*.pyc' -cf "$$scratch/source.tar" Makefile LICENSE LICENSE-BSD-3-Clause third-party/luajit.commit bin/snowmoon snowmoon.lua snowmoon tests native/dlpack.c \
+		benchmarks/clock.lua benchmarks/cli.lua benchmarks/check.lua benchmarks/contract.lua benchmarks/import_choice_eval.lua \
+		benchmarks/train_steps.lua benchmarks/dlrm/workload.lua \
+		benchmarks/inference benchmarks/smollm2/model.lua \
 		examples/mnist examples/tiny_gpt examples/kws examples/asr examples/llama examples/gpt2 \
 		examples/tinystories examples/bert examples/gptj examples/opt examples/t5 examples/gpt_neox examples/bloom examples/falcon examples/vit examples/cli.lua examples/data_fingerprint.lua \
 		examples/run_settings.lua examples/training_checkpoint.lua examples/quickstart.lua \
@@ -802,7 +811,14 @@ performance: luajit
 	"$(LUAJIT)" tests/performance.lua "$(PERF_BASELINE)" "$(PERF_DEVICE)"
 
 bench: luajit
-	sh benchmarks/train_steps.sh "$(LUAJIT)" "$(BENCH_DEVICE)" "$(BENCH_MODE)" "$(BENCH_CASE)"
+	"$(LUAJIT)" benchmarks/cli.lua "$(CURDIR)" "$(LUAJIT)" "$(CURDIR)" train "$(or $(strip $(BENCH_CASE)),all)" --device "$(BENCH_DEVICE)" --mode "$(BENCH_MODE)"
+
+bench-inference:
+ifneq ($(strip $(BENCH_CASE)),)
+	bash benchmarks/inference/run.sh --only "$(BENCH_CASE)"
+else
+	bash benchmarks/inference/run.sh
+endif
 
 milestones:
 	$(MAKE) mnist MNIST_EPOCHS=10 MNIST_OPTIMIZER=adamw
