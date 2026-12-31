@@ -46,6 +46,19 @@ function softmax.normalize_causal_scratch(scratch, width, divisor)
         row_arguments(scratch, plan, scratch), scratch)
 end
 
+function softmax.normalize_cached_causal_scratch(scratch, keys, queries, offset, divisor, weights)
+    local rows = scratch.count / keys
+    local args = ffi.new("sm_cached_causal_softmax[1]", {{
+        scores = scratch.buffer.data, weights = weights and weights.buffer.data or nil,
+        rows = rows, keys = keys, queries = queries,
+        offset = offset, divisor = divisor,
+    }})
+    local decode = weights and queries == 1 and offset == keys - 1 and keys >= 512 and keys <= 8192
+        and rows <= 65535 and compiler.block_threads == 128
+    local kernel = decode and "sm_cached_decode_softmax_forward" or "sm_cached_causal_softmax_forward"
+    compiler.enqueue(kernel, rows * (decode and compiler.block_threads or 32), args, scratch, weights)
+end
+
 function softmax.forward_rows(output, plan, inputs)
     local rows = output.count / plan.width
     local kernel = plan.width <= 128 and "sm_softmax_rows_forward" or "sm_softmax_wide_forward"

@@ -77,10 +77,14 @@ function attention.apply(query, key, value, plan)
 
     local weights
     if allowed then
-        rows = rows or op("lt", 0, allowed:sum(4, true))
         local selected = op("where", allowed, scores, -math.huge)
-        -- Keep softmax well-defined and its gradient zero on fully blocked rows.
-        weights = op("where", rows, softmax(op("where", rows, selected, 0), 4), 0)
+        if plan.nonempty_causal_rows then
+            weights = softmax(selected, 4)
+        else
+            rows = rows or op("lt", 0, allowed:sum(4, true))
+            -- Keep softmax well-defined and its gradient zero on fully blocked rows.
+            weights = op("where", rows, softmax(op("where", rows, selected, 0), 4), 0)
+        end
     else
         weights = softmax(scores, 4)
     end
@@ -182,6 +186,21 @@ local function run(query, key, value, config, cache_offset, key_positions)
     local dropout = config.dropout and config.dropout > 0 and config.dropout or nil
     local offset = cache_offset or config.query_offset or 0
     local scoped = config.window_size ~= nil
+    local dense_cache = cache_offset ~= nil and offset >= 0
+        and not mask and not bias and not scoped and key_positions == nil
+    local fast_precision = (format == "float32" and precision.get("matmul") == "float32")
+        or (format == "bfloat16" and precision.get("matmul") == "bfloat16")
+    if dense_cache and device == "cuda" and fast_precision and config.scale == nil
+        and not capture.current() and not replay.current() and not tape.recording()
+        and not registry.forward_active() and not precision.is_deterministic()
+        and precision.get("activations") == "float32" and precision.get("autocast") == "float32" then
+        if heads == kv_heads then return inference.cached(query, key, value, divisor, queries, offset) end
+        -- A KV head can serve all its queries in one matrix product.
+        local grouped = packed(query, { batch, kv_heads, (heads / kv_heads) * queries, depth })
+        local result = inference.cached(grouped, key, value, divisor, queries, offset, config.prefill_bfloat16)
+        if config.prefill_bfloat16 and result:dtype() == "bfloat16" then return result:transpose(2, 3) end
+        return result:reshape({ batch, heads, queries, value_depth })
+    end
     if causal and queries == keys and offset == 0 and heads == kv_heads
         and format == "float32" and not mask and not bias and not scoped and key_positions == nil then
         local causal_divisor, causal_scale = divisor, nil
@@ -228,6 +247,8 @@ local function run(query, key, value, config, cache_offset, key_positions)
     if format == "bfloat16" then value = value:cast("float32") end
     local plan = { divisor = divisor, scale = config.scale, dropout = dropout, seed = config.seed,
         allowed = allowed, bias = bias, score_shape = score_shape }
+    -- An unmasked dense cache always exposes its first key to every query.
+    plan.nonempty_causal_rows = dense_cache
     if heads ~= kv_heads then
         local group = heads / kv_heads
         query = packed(query, { batch, kv_heads, group, queries, depth })
@@ -314,9 +335,9 @@ function attention.run(query, key, value, options)
     return execute(query, key, value, config)
 end
 
-function attention.cached(query, key, value, cache, project)
+function attention.cached(query, key, value, cache, project, prefill_bfloat16)
     return storage_cast(query, wide(query, function()
-        return run_cached(query, key, value, { cache = cache }, project)
+        return run_cached(query, key, value, { cache = cache, prefill_bfloat16 = prefill_bfloat16 }, project)
     end))
 end
 
