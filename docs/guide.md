@@ -2990,6 +2990,8 @@ Pass `mmap = true` to `read_tensors`, `read_tensor`, or `with_tensors` for
 single-file or sharded reads. Aligned native CPU payloads return read-only
 views that retain their mappings after the reader closes. Keep mapped contents
 immutable and clone the tensors when training requires writable storage.
+CUDA reads of aligned native payloads with a matching dtype copy directly
+from the mapping into writable device storage.
 
 To build a model directly from Safetensors, let its constructor accept
 a tensor reader. `with_tensors` reads only the named tensors requested by the
@@ -3027,6 +3029,9 @@ space up to `capacity` and accepts projected keys and values in
 `[batch, heads, time, depth]` order. `heads` counts KV heads, so grouped-query
 attention can use fewer KV heads than query heads. `value_depth` defaults to
 `key_depth`, and `dtype` defaults to `"float32"`.
+
+Dense caches can set `preallocate = true` to allocate their full capacity
+on the first successful append. Use this when the request length is known.
 
 ```lua
 local cache = sm.nn.KVCache({ batch = 1, heads = 2, key_depth = 64, capacity = 512 })

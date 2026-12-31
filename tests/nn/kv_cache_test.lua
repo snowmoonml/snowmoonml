@@ -16,12 +16,12 @@ local function close(a, b, tolerance)
     assert(error <= (tolerance or 3e-6), "cached attention differs from the full sequence: " .. error)
 end
 
-local function parity(dtype)
+local function parity(dtype, preallocate)
     local q = random({ 2, 4, 7, 4 }, 23, dtype)
     local k = random({ 2, 7, 2, 4 }, 24, dtype):transpose(2, 3)
     local v = random({ 2, 2, 7, 3 }, 25, dtype)
     local cache = sm.nn.KVCache({ batch = 2, heads = 2, capacity = 9, key_depth = 4, value_depth = 3,
-        dtype = dtype, device = device })
+        dtype = dtype, device = device, preallocate = preallocate })
     local rotary = { base = 1000 }
     local expected = attention(sm.nn.rope(q, rotary), sm.nn.rope(k, rotary), v, { causal = true })
     local function append(last)
@@ -31,14 +31,26 @@ local function parity(dtype)
             sm.nn.rope(k:slice(3, offset + 1, last), positions), v:slice(3, offset + 1, last), { cache = cache })
     end
     local tolerance = dtype == "bfloat16" and 4e-5 or nil
-    local first, next, last = append(3), append(4), append(7)
+    if preallocate then
+        assert(cache:allocated_capacity() == 0)
+        check.fails("append operation failed", function()
+            require("snowmoon.nn.kv_cache").with_append(cache, k:slice(3, 1, 3), v:slice(3, 1, 3),
+                function() error("append operation failed") end)
+        end)
+        assert(cache:length() == 0 and cache:allocated_capacity() == 0)
+    end
+    local first = append(3)
+    if preallocate then assert(cache:allocated_capacity() == 9) end
+    local next, last = append(4), append(7)
     assert(cache:length() == 7 and cache:capacity() == 9)
+    if preallocate then assert(cache:allocated_capacity() == 9) end
     close(sm.concat({ first, next, last }, 3), expected, tolerance)
 
     -- Reuse a prompt, then reset and replace it with different data on the same storage.
     assert(cache:truncate(3) == cache)
     close(append(7), expected:slice(3, 4, 7), tolerance)
     assert(cache:reset() == cache and cache:length() == 0)
+    if preallocate then assert(cache:allocated_capacity() == 9) end
     local changed = random({ 2, 2, 1, 3 }, 26, dtype)
     local cq, ck = sm.nn.rope(q:slice(3, 1, 1), rotary), sm.nn.rope(k:slice(3, 1, 1), rotary)
     local actual = attention(cq, ck, changed, { cache = cache })
@@ -299,6 +311,7 @@ failures()
 sm.no_grad(lazy_capacity)
 sm.no_grad(parity, "float32")
 sm.no_grad(parity, "bfloat16")
+sm.no_grad(parity, "bfloat16", true)
 sm.no_grad(layer)
 sm.no_grad(reorder)
 compact()

@@ -215,9 +215,9 @@ end
 
 mapped_tensor = function(mapping, start, entry, target, format)
     local native = entry.reader == nil and not entry.half and formats[entry.tag] == entry.dtype
-    if target == "cpu" and format == entry.dtype and native then
+    if (target == "cpu" or target == "cuda") and format == entry.dtype and native then
         if (entry.finish - entry.start) == 0 then
-            return tensor.empty(entry.shape, "cpu", entry.dtype)
+            return tensor.empty(entry.shape, target, entry.dtype)
         end
         if ((start + entry.start) % dtype.resolve(entry.dtype).bytes) == 0 then
             local item = dtype.resolve(entry.dtype)
@@ -228,8 +228,9 @@ mapped_tensor = function(mapping, start, entry, target, format)
                 device = "cpu", dtype = entry.dtype, version = 0, readonly = true,
                 owner = mapping:retain(),
             }
-            return tensor.alias({ buffer = buffer }, entry.shape,
+            local mapped = tensor.alias({ buffer = buffer }, entry.shape,
                 layout.contiguous(entry.shape), 0, count)
+            return target == "cpu" and mapped or mapped:to(target)
         end
     end
     local position = start + entry.start
