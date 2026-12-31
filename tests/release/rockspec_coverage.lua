@@ -1,7 +1,7 @@
 -- SPDX-FileCopyrightText: Copyright (c) 2026 Snowmoon contributors
 -- SPDX-License-Identifier: Apache-2.0
 
-local rockspec = arg[1] or "snowmoon-0.1.0-1.rockspec"
+local rockspec = arg[1] or "snowmoon-0.1.1-1.rockspec"
 local input = assert(io.open(rockspec, "r"), "cannot read rockspec: " .. tostring(rockspec))
 local listed = {}
 for line in input:lines() do

@@ -23,7 +23,7 @@ unsigned int archive_entry_perm(struct archive_entry *);
 ]]
 
 local package_evidence = {}
-local package_version = "0.1.0-1"
+local package_version = "0.1.1-1"
 local rockspec = "snowmoon-" .. package_version .. ".rockspec"
 local identity_path = "lua/snowmoon/build_identity.lua"
 local regular_file, directory = tonumber("100000", 8), tonumber("40000", 8)
