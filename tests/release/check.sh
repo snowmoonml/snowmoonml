@@ -144,7 +144,7 @@ assert(build.format == 1 and type(build.id) == "string" and #build.id == 64 and 
 assert(type(build.source_revision) == "string" and build.source_revision ~= "")
 assert(build.source_checksum == os.getenv("SNOWMOON_EXPECTED_SOURCE_CHECKSUM"), "installed source checksum mismatch")
 assert(build.luajit_revision == os.getenv("SNOWMOON_EXPECTED_LUAJIT_REVISION"), "installed LuaJIT revision mismatch")
-assert(build.package_version == "0.1.0-1" and build.platform == os.getenv("SNOWMOON_EXPECTED_PLATFORM"),
+assert(build.package_version == "0.1.1-1" and build.platform == os.getenv("SNOWMOON_EXPECTED_PLATFORM"),
     "installed package version or platform mismatch")
 assert(type(build.docs_revision) == "string" and build.docs_revision ~= "")
 local engine = os.getenv("SNOWMOON_ENGINE_REVISION")

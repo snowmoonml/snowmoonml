@@ -1,4 +1,22 @@
-# Snowmoon 0.1.0
+# Snowmoon 0.1.1
+
+Release tag **`v0.1.1`**.
+
+LuaRocks package version **`0.1.1-1`**.
+
+- Improve CUDA BF16 prefill and decode with cached attention kernels, scratch
+  reuse, and earlier allocation-triggered collection.
+- Add dense KV cache preallocation and direct CUDA loads for eligible mapped
+  Safetensors payloads.
+- Add a CUDA inference benchmark CLI with PyTorch and LibTorch comparisons,
+  output parity checks, and timing, allocation, and device memory measurements.
+  See the [recorded baselines](benchmarks/inference/records/README.md).
+- Let the LuaRocks-installed launcher find LuaJIT on `PATH` when no bundled
+  runtime or explicit override is present.
+
+The qualification records below apply to Snowmoon 0.1.0.
+
+## Snowmoon 0.1.0
 
 Release tag: **`v0.1.0`**  
 LuaRocks package version: **`0.1.0-1`**
@@ -8,7 +26,7 @@ engine. It includes eager tensors and autograd, neural-network layers and
 optimizers, cached transformer inference and training adapters, versioned
 checkpoints, CPU/CUDA execution, and the installed `snowmoon` launcher.
 
-## Qualification and provenance
+### Qualification and provenance
 
 The release candidate was frozen and qualified as one paired engine/docs
 snapshot. All five named hardware/backend profiles passed:
@@ -40,12 +58,12 @@ sources are the candidate archives above, not the recorded Git base alone.
 Release packaging and install documentation edits made after the freeze were
 tested separately before publication.
 
-## Install
+### Install
 
-### Prebuilt installer (macOS ARM64 or Linux x86-64)
+#### Prebuilt installer (macOS ARM64 or Linux x86-64)
 
 ```sh
-curl -fsSL https://github.com/snowmoonml/snowmoonml/releases/latest/download/install.sh -o snowmoon-install.sh &&
+curl -fsSL https://github.com/snowmoonml/snowmoonml/releases/download/v0.1.0/install.sh -o snowmoon-install.sh &&
   sh snowmoon-install.sh
 ```
 
@@ -69,7 +87,7 @@ copy the `CPU example` command printed by the installer.
 | `snowmoon-macos-arm64.tar.gz` | `35eceea331d2447bd3305287ce00215f078e5ca83f9ef3598a7e69c41b8ab3bb` |
 | `snowmoon-linux-x86_64.tar.gz` | `43f9e9e958ca9d53d427f68c48b3d394ecce314e9ac315f50e3e6c3db578e162` |
 
-### Source checkout
+#### Source checkout
 
 ```sh
 git clone https://github.com/snowmoonml/snowmoonml.git
@@ -86,7 +104,7 @@ snowmoon doctor
 snowmoon run examples/quickstart.lua
 ```
 
-## Supported platforms and precision
+### Supported platforms and precision
 
 - **CPU:** macOS ARM64 and Linux x86-64 are the release-qualified platforms.
 - **CUDA:** NVIDIA T4 FP32, NVIDIA L4 FP32 and native BF16 matmul, and
@@ -96,7 +114,7 @@ snowmoon run examples/quickstart.lua
   inherits the build host's glibc floor; use the source build on older libc
   systems.
 
-## Known limits
+### Known limits
 
 - Eager execution is the stable v1 execution contract. `sm.jit`, automatic
   recomputation, and tiled attention cover documented eligible subsets;

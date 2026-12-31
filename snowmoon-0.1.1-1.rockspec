@@ -3,9 +3,10 @@
 
 rockspec_format = "3.0"
 package = "snowmoon"
-version = "0.1.0-1"
+version = "0.1.1-1"
 source = {
     url = "git+https://github.com/snowmoonml/snowmoonml.git",
+    tag = "v0.1.1",
 }
 description = {
     summary = "Machine learning framework for LuaJIT",

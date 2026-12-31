@@ -27,12 +27,12 @@ mkdir -p "$candidate" "$scratch/engine/third-party" "$scratch/engine/examples/ti
     "$scratch/engine/benchmarks/stage4" "$scratch/engine/native/metal" "$scratch/engine/bin" \
     "$scratch/engine/snowmoon" "$scratch/docs" "$scratch/inputs/tinystories"
 printf '%s\n' "$luajit_revision" >"$scratch/engine/third-party/luajit.commit"
-for name in snowmoon.lua snowmoon-0.1.0-1.rockspec LICENSE LICENSE-BSD-3-Clause native/dlpack.c \
+for name in snowmoon.lua snowmoon-0.1.1-1.rockspec LICENSE LICENSE-BSD-3-Clause native/dlpack.c \
     native/metal/bridge.m bin/snowmoon snowmoon/build_identity.lua; do
     printf 'Synthetic package source %s\n' "$name" >"$scratch/engine/$name"
 done
 chmod +x "$scratch/engine/bin/snowmoon"
-source_checksum=$(sh scripts/package_source_checksum.sh "$scratch/engine" snowmoon-0.1.0-1.rockspec)
+source_checksum=$(sh scripts/package_source_checksum.sh "$scratch/engine" snowmoon-0.1.1-1.rockspec)
 printf '%s\n' 'Synthetic documentation fixture' >"$scratch/docs/README.md"
 awk 'BEGIN { for (i = 0; i < 300; i++) printf "abcbac" }' >"$scratch/inputs/corpus.txt"
 digest "$scratch/inputs/corpus.txt" >"$scratch/engine/examples/tiny_gpt/shakespeare.sha256"
@@ -61,7 +61,7 @@ printf '%s\n' '{"model_type":"gpt2","vocab_size":4,"n_positions":32,"n_embd":4,"
 sh benchmarks/stage4/gpt2_resume.sh "$runner" "$scratch/inputs/corpus.txt" "$scratch/inputs/tinystories" \
     "$scratch/gpt2-fixture" cpu "$recipe" >"$scratch/gpt2-fixture.log"
 tar -czf "$candidate/engine.tar.gz" -C "$scratch/engine" third-party examples benchmarks \
-    snowmoon.lua snowmoon-0.1.0-1.rockspec LICENSE LICENSE-BSD-3-Clause native bin snowmoon
+    snowmoon.lua snowmoon-0.1.1-1.rockspec LICENSE LICENSE-BSD-3-Clause native bin snowmoon
 tar -czf "$candidate/docs.tar.gz" -C "$scratch/docs" README.md
 printf '{"format":1,"engine":{"archive":"engine.tar.gz","dirty":true,"revision":"%s","sha256":"%s"},"docs":{"archive":"docs.tar.gz","dirty":false,"revision":"%s","sha256":"%s"}}\n' \
     "$engine_revision" "$(digest "$candidate/engine.tar.gz")" "$docs_revision" "$(digest "$candidate/docs.tar.gz")" \
@@ -74,7 +74,7 @@ package_fixture() (
     folder="$scratch/package-$arch"
     mkdir -p "$folder/bin" "$folder/lua/snowmoon" "$folder/doc" "$folder/lib/snowmoon"
     cp "$scratch/engine/snowmoon.lua" "$folder/lua/"
-    cp "$scratch/engine/snowmoon-0.1.0-1.rockspec" "$folder/"
+    cp "$scratch/engine/snowmoon-0.1.1-1.rockspec" "$folder/"
     cp "$scratch/engine/LICENSE" "$scratch/engine/LICENSE-BSD-3-Clause" "$folder/doc/"
     cp -p "$scratch/engine/bin/snowmoon" "$folder/bin/"
     printf 'Synthetic package manifest\n' >"$folder/rock_manifest"
@@ -84,14 +84,14 @@ package_fixture() (
     else
         printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\003\000\076\000' >"$folder/lib/snowmoon/_dlpack.so"
     fi
-    printf '%s' "0.1.0-1|$engine_revision-dirty|$source_checksum|$luajit_revision|$platform|$docs_revision" \
+    printf '%s' "0.1.1-1|$engine_revision-dirty|$source_checksum|$luajit_revision|$platform|$docs_revision" \
         >"$scratch/build-fields"
     id=$(digest "$scratch/build-fields")
-    printf 'return {\n    format = 1,\n    id = "%s",\n    source_revision = "%s-dirty",\n    source_checksum = "%s",\n    luajit_revision = "%s",\n    package_version = "0.1.0-1",\n    platform = "%s",\n    docs_revision = "%s",\n}\n' \
+    printf 'return {\n    format = 1,\n    id = "%s",\n    source_revision = "%s-dirty",\n    source_checksum = "%s",\n    luajit_revision = "%s",\n    package_version = "0.1.1-1",\n    platform = "%s",\n    docs_revision = "%s",\n}\n' \
         "$id" "$engine_revision" "$source_checksum" "$luajit_revision" "$platform" "$docs_revision" \
         >"$folder/lua/snowmoon/build_identity.lua"
-    binary="$scratch/snowmoon-0.1.0-1.$arch.rock"
-    (cd "$folder" && zip -q -r "$binary" bin doc lib lua rock_manifest snowmoon-0.1.0-1.rockspec)
+    binary="$scratch/snowmoon-0.1.1-1.$arch.rock"
+    (cd "$folder" && zip -q -r "$binary" bin doc lib lua rock_manifest snowmoon-0.1.1-1.rockspec)
     printf 'PASS installed build identity %s revision %s-dirty\nPASS installed package archive SHA-256 %s\n' \
         "$id" "$engine_revision" "$(digest "$binary")" >"$scratch/package-$arch.log"
 )
@@ -131,7 +131,7 @@ evidence() (
     if [ -f "$directory/test-release.log" ]; then
         case "$host" in Darwin/arm64) arch=macosx-aarch64;; *) arch=linux-x86_64;; esac
         mkdir "$directory/package"
-        cp "$scratch/snowmoon-0.1.0-1.$arch.rock" "$directory/package/"
+        cp "$scratch/snowmoon-0.1.1-1.$arch.rock" "$directory/package/"
         for gate in test-rock test-release; do cat "$scratch/package-$arch.log" >>"$directory/$gate.log"; done
         cp -R "$scratch/inputs" "$directory/inputs"
         if [ -f "$directory/release-tokenizer.log" ]; then
@@ -242,9 +242,9 @@ end
 local pending, one, all = report("pending"), report("one"), report("all")
 assert(not pending.complete and not one.complete and all.complete)
 assert(one.profiles["macos-arm64"].status == "pass")
-assert(one.profiles["macos-arm64"].package.artifact == "package/snowmoon-0.1.0-1.macosx-aarch64.rock")
+assert(one.profiles["macos-arm64"].package.artifact == "package/snowmoon-0.1.1-1.macosx-aarch64.rock")
 assert(#one.profiles["macos-arm64"].package.build_id == 64)
-assert(all.profiles["cuda-bf16"].package.artifact == "package/snowmoon-0.1.0-1.linux-x86_64.rock")
+assert(all.profiles["cuda-bf16"].package.artifact == "package/snowmoon-0.1.1-1.linux-x86_64.rock")
 assert(all.profiles["nccl-2"].package == nil)
 assert(one.profiles["linux-x86_64"].status == "pending")
 assert(#all.profiles["nccl-2"].devices == 2 and all.profiles["cuda-bf16"].devices[1].gpu == "NVIDIA L4")
@@ -288,7 +288,7 @@ seal "$bad"
 fail 'expected a checksummed passing gate log' "$bad"
 cp "$mac/gates.tsv" "$bad/gates.tsv"
 
-rock_name=snowmoon-0.1.0-1.macosx-aarch64.rock
+rock_name=snowmoon-0.1.1-1.macosx-aarch64.rock
 mv "$bad/package/$rock_name" "$scratch/retained.rock"
 seal "$bad"
 fail 'missing checksummed package' "$bad"
@@ -312,7 +312,7 @@ reject_rock() (
     expected=$1
     package_root="$scratch/package-macosx-aarch64"
     rm "$bad/package/$rock_name"
-    (cd "$package_root" && zip -q -r "$bad/package/$rock_name" bin doc lib lua rock_manifest snowmoon-0.1.0-1.rockspec)
+    (cd "$package_root" && zip -q -r "$bad/package/$rock_name" bin doc lib lua rock_manifest snowmoon-0.1.1-1.rockspec)
     actual=$(digest "$bad/package/$rock_name")
     for gate in test-rock test-release; do
         sed "s/^PASS installed package archive SHA-256 .*/PASS installed package archive SHA-256 $actual/" \
