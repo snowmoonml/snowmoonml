@@ -1,0 +1,114 @@
+{
+  "snowmoon": {
+    "gpu_sample_interval_ms": 250,
+    "summary": {
+      "requests": 2,
+      "elapsed_s": 99.66258869218827,
+      "ttft_ms": 3521.446081638336,
+      "decode_ms": 22.623277119910014,
+      "total_peak_live_GiB": 19.71104073524475,
+      "total_peak_pool_GiB": 21.226036548614502,
+      "prefill_pool_live_peak_GiB": 19.030174255371094,
+      "prefill_pool_reserve_peak_GiB": 21.22585153579712,
+      "decode_pool_live_peak_GiB": 19.71104073524475,
+      "decode_pool_reserve_peak_GiB": 21.226036548614502,
+      "device_allocations": 8212,
+      "decode_device_allocations": 1310,
+      "proactive_collections": 485,
+      "decode_proactive_collections": 245,
+      "sampled_device_peak_GiB": 21.7734375
+    }
+  },
+  "libtorch": {
+    "gpu_sample_interval_ms": 250,
+    "summary": {
+      "requests": 2,
+      "elapsed_s": 95.47299445,
+      "ttft_ms": 3577.884261,
+      "decode_ms": 21.572356116267706,
+      "total_peak_live_GiB": 20.521324157714844,
+      "total_peak_pool_GiB": 23.763671875,
+      "prefill_pool_live_peak_GiB": 20.521324157714844,
+      "prefill_pool_reserve_peak_GiB": 23.763671875,
+      "decode_pool_live_peak_GiB": 16.771756649017334,
+      "decode_pool_reserve_peak_GiB": 23.763671875,
+      "sampled_device_peak_GiB": 24.23046875
+    }
+  },
+  "candidate-7b": {
+    "gpu_sample_interval_ms": 250,
+    "summary": {
+      "requests": 2,
+      "elapsed_s": 95.38252597093582,
+      "ttft_ms": 3572.0011439323425,
+      "decode_ms": 21.55313231144874,
+      "total_peak_live_GiB": 19.030174255371094,
+      "total_peak_pool_GiB": 20.36773991584778,
+      "prefill_pool_live_peak_GiB": 19.030174255371094,
+      "prefill_pool_reserve_peak_GiB": 20.365765810012817,
+      "decode_pool_live_peak_GiB": 18.767346620559692,
+      "decode_pool_reserve_peak_GiB": 20.36773991584778,
+      "device_allocations": 15519,
+      "decode_device_allocations": 8617,
+      "proactive_collections": 241,
+      "decode_proactive_collections": 1,
+      "sampled_device_peak_GiB": 20.779296875
+    }
+  },
+  "control-48": {
+    "gpu_sample_interval_ms": 250,
+    "summary": {
+      "requests": 2,
+      "elapsed_s": 70.26896338748932,
+      "ttft_ms": 3205.343428850174,
+      "decode_ms": 31.211278851314255,
+      "total_peak_live_GiB": 26.374026775360107,
+      "total_peak_pool_GiB": 29.52588725090027,
+      "prefill_pool_live_peak_GiB": 26.073257446289062,
+      "prefill_pool_reserve_peak_GiB": 29.204848766326904,
+      "decode_pool_live_peak_GiB": 26.374026775360107,
+      "decode_pool_reserve_peak_GiB": 29.52588725090027,
+      "device_allocations": 18045,
+      "decode_device_allocations": 10046,
+      "proactive_collections": 264,
+      "decode_proactive_collections": 31,
+      "sampled_device_peak_GiB": 30.865234375
+    }
+  },
+  "candidate-48": {
+    "gpu_sample_interval_ms": 250,
+    "summary": {
+      "requests": 2,
+      "elapsed_s": 67.96559874677658,
+      "ttft_ms": 3222.384337902069,
+      "decode_ms": 30.068831901746062,
+      "total_peak_live_GiB": 26.073257446289062,
+      "total_peak_pool_GiB": 28.00601029396057,
+      "prefill_pool_live_peak_GiB": 26.073257446289062,
+      "prefill_pool_reserve_peak_GiB": 28.003652811050415,
+      "decode_pool_live_peak_GiB": 25.374200105667114,
+      "decode_pool_reserve_peak_GiB": 28.00601029396057,
+      "device_allocations": 15625,
+      "decode_device_allocations": 7639,
+      "proactive_collections": 233,
+      "decode_proactive_collections": 0,
+      "sampled_device_peak_GiB": 28.41796875
+    }
+  },
+  "libtorch-48": {
+    "gpu_sample_interval_ms": 250,
+    "summary": {
+      "requests": 2,
+      "elapsed_s": 68.50421641999999,
+      "ttft_ms": 3250.8485794999997,
+      "decode_ms": 30.304261612903225,
+      "total_peak_live_GiB": 25.704971313476562,
+      "total_peak_pool_GiB": 28.294921875,
+      "prefill_pool_live_peak_GiB": 25.704971313476562,
+      "prefill_pool_reserve_peak_GiB": 28.294921875,
+      "decode_pool_live_peak_GiB": 23.205434322357178,
+      "decode_pool_reserve_peak_GiB": 28.294921875,
+      "sampled_device_peak_GiB": 28.76171875
+    }
+  }
+}

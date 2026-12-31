@@ -191,5 +191,5 @@ c++ -std=c++17 -O2 -I"$ONNX_RUNTIME/include" tests/jit/onnx_runtime.cpp \
 
 Use the [CUDA inference benchmark suite](../inference/README.md) for
 last-token prefill, long-context decoding, and cross-runtime timing.
-The earlier L40S and H100 measurements are in the
-[SmolLM inference records](../inference/records/smollm-development.md).
+The [SmolLM prefill baseline](../inference/records/#earlier-smollm-prefill-checks)
+summarizes the L40S results and identifies the archive with the H100 runs.

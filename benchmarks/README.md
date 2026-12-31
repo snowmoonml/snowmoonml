@@ -211,7 +211,7 @@ within a process. Repeated requests from one process measure within-run
 variation. Report request counts with tail percentiles, and collect fresh
 process pairs to estimate run-to-run variation.
 
-The [Mistral 7B matched record](inference/records/2026-12-30T171756Z-vast-mistral7b-matched/result.md)
+The [Mistral 7B matched record](inference/records/#mistral-7b-runtime-comparison)
 shows why the baseline label matters. At 24,576 prompt tokens, Snowmoon
 completed in 9.203 s, PyTorch/Transformers with a growing cache in 10.637 s,
 and LibTorch with a preallocated cache in 8.981 s. Snowmoon took 5.8% more

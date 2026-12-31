@@ -7,8 +7,8 @@ uses the same greedy decoding workload.
 Run the suite through `snowmoon bench inference`. Hardware and checkpoint settings
 live in [config](config/), and [references](references/) contains the
 PyTorch and LibTorch adapters. [profiles](profiles/) contains individual
-diagnostics. [records](records/) holds dated measurements from completed
-runs. Runner output, weights, and binaries go under the ignored
+diagnostics. [records](records/) holds selected baselines and their
+provenance. Runner output, weights, and binaries go under the ignored
 `build/` directory.
 
 Use `--plan` or `--preflight` on a machine without CUDA. The CUDA worker
@@ -208,10 +208,12 @@ the source snapshot with any published result.
 
 ## Run history
 
-Keep each finished run in its own UTC-stamped directory under
-[`records/`](records/). Save the context summary JSON files and record the
-hardware, software versions, and source snapshot in that run's notes.
-Keep the full logs, logit dumps, and profiles with the raw evidence.
+Keep a short report and aggregate JSON for selected baselines in
+[`records/`](records/). Include the workload, runtime and GPU versions,
+source and checkpoint revisions, trial counts, timing and memory metrics,
+and parity results. Archive complete UTC-stamped runs with their logs,
+logit dumps, and profiles, and record the archive location and checksum
+in the report.
 
 ## Benchmark design
 
