@@ -106,7 +106,12 @@ end
 local function gemm(output, plan, left, right, a_op, lda, b_op, ldb, bfloat16, unbatched, fast)
     local api = runtime.load()
     local blas = api.cublas
-    local handle = blas_handle(blas, fast == true)
+    -- Use default math for multi-row BF16 products in an explicit BF16 scope.
+    -- Keep the small products on the decode path on the existing handle.
+    -- The GEMM compute type below still requests FP32 accumulation.
+    local native_bf16 = bfloat16 and plan.rows >= 8 and precision.get("matmul") == "bfloat16"
+        and not precision.is_deterministic()
+    local handle = blas_handle(blas, fast == true or native_bf16)
     local group, left_stride, right_stride = 1
     if not unbatched then
         group, left_stride, right_stride = batch_group(plan)
@@ -132,7 +137,8 @@ local function gemm(output, plan, left, right, a_op, lda, b_op, ldb, bfloat16, u
                 stream.synchronize()
                 return false
             end
-            local output_type = float64 and CUDA_R_64F or CUDA_R_32F
+            local output_type = output.buffer.dtype == "bfloat16" and CUDA_R_16BF
+                or (float64 and CUDA_R_64F or CUDA_R_32F)
             local input_type = bfloat16 and CUDA_R_16BF or (float16 and CUDA_R_16F or output_type)
             local compute_type = float64 and CUBLAS_COMPUTE_64F or (fast and CUBLAS_COMPUTE_32F_FAST_16BF or CUBLAS_COMPUTE_32F)
             if group > 1 then
@@ -227,6 +233,12 @@ function matmul.forward(output, plan, inputs)
         end
         local complete, retry = gemm(output, plan, left, right, a_op, lda, b_op, ldb, bfloat16)
         if complete or (retry and gemm(output, plan, left, right, a_op, lda, b_op, ldb, bfloat16, true)) then return end
+    end
+    if output.buffer.dtype == "bfloat16" then
+        local temporary = tensor.state(tensor.empty(output.shape, "cuda", "float32"))
+        matmul.forward(temporary, plan, { left, right })
+        cast.forward(output, nil, { temporary })
+        return
     end
     local metadata = compiler.metadata(plan.batch_shape, plan.left_batch_strides, plan.right_batch_strides)
     local args = ffi.new("sm_matmul[1]")
