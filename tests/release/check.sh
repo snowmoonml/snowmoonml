@@ -173,9 +173,10 @@ unset LUA_INIT LUA_INIT_5_1
 (
     cd "$scratch/consumer"
     unset LUA_PATH LUA_CPATH SNOWMOON_LUAJIT
+    launcher="$tree/bin/snowmoon"
+    PATH="$(dirname "$runner"):$PATH" "$launcher" run quickstart.lua cpu
     install -d "$tree/libexec/snowmoon"
     install -m 755 "$runner" "$tree/libexec/snowmoon/luajit"
-    launcher="$tree/bin/snowmoon"
     "$launcher" run quickstart.lua "$device"
     sh "$source/tests/release/launcher.sh" "$launcher" "$device" "$build_id"
     if [ -n "$save_replay" ]; then

@@ -37,15 +37,20 @@ See the [CUDA](docs/guide.md#cuda-verification) and
 
 The [LuaRocks package](https://luarocks.org/modules/snowmoon/snowmoon) builds
 from source with a C compiler and an existing LuaJIT 2.1 build with GC64.
-Set `LUAJIT_PREFIX` to the directory containing `bin/luajit` and the LuaJIT headers.
+Use the standard install command with LuaRocks configured for LuaJIT and
+`luajit` on your `PATH`.
 
 ```sh
-luarocks --lua-dir="$LUAJIT_PREFIX" --lua-version=5.1 --tree="$HOME/.luarocks" \
-  --only-server=https://luarocks.org/manifests/snowmoon install snowmoon 0.1.0-1
-export PATH="$HOME/.luarocks/bin:$PATH"
-export SNOWMOON_LUAJIT="$LUAJIT_PREFIX/bin/luajit"
+luarocks install snowmoon
 snowmoon doctor
 ```
+
+Add the LuaRocks tree's `bin` directory to `PATH` if needed. For a custom
+LuaJIT installation, pass `--lua-dir="$LUAJIT_PREFIX" --lua-version=5.1`
+before `install`, with `LUAJIT_PREFIX` pointing to the directory containing
+`bin/luajit` and its headers. Set `SNOWMOON_LUAJIT` to the executable's
+absolute path if it is outside `PATH` or if you installed the original
+`0.1.0-1` rock from LuaRocks.org.
 
 ## Usage
 

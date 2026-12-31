@@ -190,6 +190,10 @@ configure_runtime() {
         runtime="$prefix/libexec/snowmoon/luajit"
         modules="$prefix/share/lua/5.1"
         export LUA_CPATH="$prefix/lib/lua/5.1/?.so;${LUA_CPATH:-;}"
+        if [ -z "${SNOWMOON_LUAJIT:-}" ] && [ ! -x "$runtime" ] && [ -f "$modules/snowmoon.lua" ]; then
+            runtime=$(command -v luajit) ||
+                fail 'LuaJIT unavailable. Install LuaJIT 2.1 with GC64 and add it to PATH, or set SNOWMOON_LUAJIT.' 1
+        fi
     fi
     runner=${SNOWMOON_LUAJIT:-$runtime}
     if [ ! -x "$runner" ]; then
